@@ -260,6 +260,16 @@ class RefinelDevClient(
         sendClientMessage(ClientMessage.SetState(name = name, value = value))
     }
 
+    fun setInteractionState(hovered: List<String>, pressed: List<String>, focused: String?) {
+        sendClientMessage(
+            ClientMessage.SetInteractionState(
+                hovered = hovered,
+                pressed = pressed,
+                focused = focused,
+            ),
+        )
+    }
+
     // MARK: - Incoming Server Messages
 
     suspend fun handleServerMessage(message: ServerMessage) {

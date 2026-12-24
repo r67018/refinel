@@ -40,6 +40,9 @@ pub(super) fn render_literal_editor(
             card_inner_w,
             callbacks,
         ),
+        "bg" if matches!(effective, ResolvedPropValue::LinearGradient { .. }) => {
+            render_expression_editor(effective, theme, preview_is_dark, fonts)
+        }
         "bg" | "color" | "border-color" | "accent" => render_literal_color_editor(
             node,
             prop_name,
@@ -141,21 +144,26 @@ pub(super) fn render_literal_editor(
             inputs,
             callbacks,
         ),
-        "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" | "thickness"
-        | "rows" | "step" => render_numeric_editor(
-            node,
-            prop_name,
-            effective,
-            is_set_or_live,
-            tokens,
-            None,
-            theme,
-            preview_is_dark,
-            fonts,
-            card_inner_w,
-            inputs,
-            callbacks,
-        ),
+        "size" | "padding" | "margin" | "gap" | "radius" | "radius-top" | "radius-bottom"
+        | "radius-top-left" | "radius-top-right" | "radius-bottom-right"
+        | "radius-bottom-left" | "shadow" | "border" | "border-top" | "border-right"
+        | "border-bottom" | "border-left" | "thickness" | "rows" | "step" | "opacity" | "scale"
+        | "rotate" | "backdrop-blur" | "blur" | "line-height" | "letter-spacing" | "max-lines" => {
+            render_numeric_editor(
+                node,
+                prop_name,
+                effective,
+                is_set_or_live,
+                tokens,
+                None,
+                theme,
+                preview_is_dark,
+                fonts,
+                card_inner_w,
+                inputs,
+                callbacks,
+            )
+        }
         "min" | "max" if node.kind == "slider" => render_numeric_editor(
             node,
             prop_name,
@@ -291,7 +299,8 @@ pub(super) fn render_literal_editor(
             ResolvedPropValue::Asset { .. } => {
                 render_src_editor(node, effective, tokens, theme, inputs, callbacks)
             }
-            ResolvedPropValue::StringList { .. }
+            ResolvedPropValue::LinearGradient { .. }
+            | ResolvedPropValue::StringList { .. }
             | ResolvedPropValue::Action { .. }
             | ResolvedPropValue::StateBind { .. } => {
                 render_expression_editor(effective, theme, preview_is_dark, fonts)
@@ -870,6 +879,14 @@ pub(super) fn render_numeric_editor(
     if !is_auto || prop_name == "shadow" {
         let unit = if matches!(prop_name, "duration" | "delay") {
             "ms"
+        } else if prop_name == "rotate" {
+            "°"
+        } else if prop_name == "scale" {
+            "×"
+        } else if prop_name == "max-lines" {
+            "行"
+        } else if prop_name == "opacity" && !is_percent_dimension {
+            ""
         } else if prop_name == "shadow" || is_percent_dimension {
             "%"
         } else {
@@ -1461,6 +1478,41 @@ pub(super) fn render_dynamic_value_preview(
             .text_color(theme.text_primary)
             .child(name.clone())
             .into_any_element(),
+        ResolvedPropValue::LinearGradient { angle, stops } => {
+            let first = stops.first();
+            let last = stops.last();
+            let c0 = first
+                .and_then(|s| theme::parse_hex_hsla(if preview_is_dark { &s.dark } else { &s.light }))
+                .unwrap_or(theme.accent);
+            let c1 = last
+                .and_then(|s| theme::parse_hex_hsla(if preview_is_dark { &s.dark } else { &s.light }))
+                .unwrap_or(c0);
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .font_family(fonts.mono())
+                        .text_size(px(11.5))
+                        .text_color(theme.text_badge)
+                        .child(format!("{}°", format_number(*angle))),
+                )
+                .child(
+                    div()
+                        .w(px(52.0))
+                        .h(px(15.0))
+                        .rounded(px(5.0))
+                        .bg(gpui::linear_gradient(
+                            90.0,
+                            gpui::linear_color_stop(c0, 0.0),
+                            gpui::linear_color_stop(c1, 1.0),
+                        ))
+                        .shadow(theme.knob_shadows()),
+                )
+                .into_any_element()
+        }
         ResolvedPropValue::StringList { values } => div()
             .text_size(px(11.5))
             .text_color(theme.text_primary)

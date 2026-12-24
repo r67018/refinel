@@ -358,17 +358,40 @@ public struct RefinelNodeRenderer: View {
                 childRenderer(for: child, isRoot: false)
             }
         } else {
-            renderedBody(props: resolvedProps).modifier(
-                RefinelNodeMotion(
-                    props: resolvedProps,
-                    replayToken: client.animationReplayToken(for: node)
-                )
+            AnyView(
+                renderedBody(props: resolvedProps)
+                    .modifier(RefinelVisualEffectsModifier(props: resolvedProps))
+                    .modifier(
+                        RefinelInteractionTrackModifier(
+                            nodeId: node.id,
+                            tracksHover: node.tracksHover,
+                            tracksPress: node.tracksPress,
+                            tracksFocus: node.tracksFocus,
+                            client: client
+                        )
+                    )
+                    .modifier(
+                        RefinelNodeMotion(
+                            props: resolvedProps,
+                            replayToken: client.animationReplayToken(for: node)
+                        )
+                    )
             )
         }
     }
 
     @ViewBuilder
     private func renderedBody(props: [String: ResolvedPropValue]) -> some View {
+        switch node.kind {
+        case "vstack", "hstack", "zstack", "box", "spacer", "text", "span", "button", "if", "for":
+            renderedPrimaryBody(props: props)
+        default:
+            renderedControlBody(props: props)
+        }
+    }
+
+    @ViewBuilder
+    private func renderedPrimaryBody(props: [String: ResolvedPropValue]) -> some View {
         switch node.kind {
         case "vstack":
             let alignment = horizontalAlignment(from: keywordValue(props["align"]))
@@ -456,15 +479,40 @@ public struct RefinelNodeRenderer: View {
             let heightVal = numberValue(props["height"])
             let widthPercentVal = isRoot ? nil : percentValue(props["width"])
             let heightPercentVal = isRoot ? nil : percentValue(props["height"])
-            let bgColor = colorValue(props["bg"])
-            let radiusVal = numberValue(props["radius"])
-            let borderVal = numberValue(props["border"])
-            let borderColor = colorValue(props["border-color"])
             let shadowVal = numberValue(props["shadow"])
             let wrap = RefinelTextWrap.resolve(props["wrap"])
+            let maxLinesVal = numberValue(props["max-lines"]).map { max(1, Int($0)) }
+            let lineHeightVal = resolvedLineHeight(props["line-height"], fontSize: size)
+            let letterSpacingVal = numberValue(props["letter-spacing"])
+            let underlineVal = boolValue(props["underline"]) ?? false
+            let strikethroughVal = boolValue(props["strikethrough"]) ?? false
+            let hasSpans = !node.children.isEmpty
 
             let baseText = Group {
-                if let iconName {
+                if hasSpans {
+                    let attrText = buildRichAttributedString(
+                        parentProps: props,
+                        children: node.children,
+                        baseText: textValue,
+                        parentSize: size,
+                        parentFg: fgColor ?? Color.primary
+                    )
+                    if let iconName {
+                        HStack(spacing: 6) {
+                            Image(systemName: RefinelIcons.sfSymbolName(for: iconName))
+                                .font(font)
+                            Text(attrText)
+                                .font(font)
+                                .multilineTextAlignment(alignKeyword.map(textAlignment(from:)) ?? .leading)
+                        }
+                        .foregroundStyle(fgColor ?? Color.primary)
+                    } else {
+                        Text(attrText)
+                            .font(font)
+                            .foregroundStyle(fgColor ?? Color.primary)
+                            .multilineTextAlignment(alignKeyword.map(textAlignment(from:)) ?? .leading)
+                    }
+                } else if let iconName {
                     if textValue.isEmpty {
                         Image(systemName: RefinelIcons.sfSymbolName(for: iconName))
                             .font(font)
@@ -495,23 +543,37 @@ public struct RefinelNodeRenderer: View {
                         .foregroundStyle(fgColor ?? Color.primary)
                 }
             }
+            .tracking(letterSpacingVal ?? 0)
+            .underline(underlineVal)
+            .strikethrough(strikethroughVal)
+            .lineSpacing(lineHeightVal.map { max(0, $0 - size * 1.2) } ?? 0)
+
+            let wrappedText = Group {
+                if let maxLinesVal {
+                    baseText
+                        .lineLimit(maxLinesVal)
+                        .truncationMode(.tail)
+                } else {
+                    baseText.modifier(RefinelTextWrapModifier(wrap: wrap))
+                }
+            }
 
             optionalLeafBox(
-                baseText.modifier(RefinelTextWrapModifier(wrap: wrap)),
+                wrappedText,
+                props: props,
                 padding: paddingVal,
                 margin: marginVal,
                 width: widthVal,
                 height: heightVal,
                 widthPercent: widthPercentVal,
                 heightPercent: heightPercentVal,
-                bg: bgColor,
-                radius: radiusVal,
-                borderWidth: borderVal,
-                borderColor: borderColor,
                 shadow: shadowVal,
                 isRoot: isRoot
             )
             .id(node.id)
+
+        case "span":
+            EmptyView()
 
         case "button":
             let sourceID = node.sourceId ?? node.id
@@ -579,6 +641,27 @@ public struct RefinelNodeRenderer: View {
             .buttonStyle(.plain)
             .id(node.id)
 
+        case "if":
+            Group {
+                if let activeChild = node.children.first {
+                    childRenderer(for: activeChild, isRoot: isRoot)
+                }
+            }
+            .id(node.id)
+
+        case "for":
+            ForEach(node.children) { child in
+                childRenderer(for: child, isRoot: false)
+            }
+
+        default:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func renderedControlBody(props: [String: ResolvedPropValue]) -> some View {
+        switch node.kind {
         case "text-field":
             let sourceID = node.sourceId ?? node.id
             let placeholder = stringValue(props["placeholder"]) ?? ""
@@ -894,19 +977,6 @@ public struct RefinelNodeRenderer: View {
                 )
                 .id(node.id)
 
-        case "if":
-            Group {
-                if let activeChild = node.children.first {
-                    childRenderer(for: activeChild, isRoot: isRoot)
-                }
-            }
-            .id(node.id)
-
-        case "for":
-            ForEach(node.children) { child in
-                childRenderer(for: child, isRoot: false)
-            }
-
         default:
             Text(node.kind)
                 .font(.caption.monospaced())
@@ -915,14 +985,16 @@ public struct RefinelNodeRenderer: View {
         }
     }
 
-    private func childRenderer(for child: RenderNode, isRoot: Bool) -> RefinelNodeRenderer {
-        RefinelNodeRenderer(
-            node: child,
-            client: client,
-            isRoot: isRoot,
-            applyPreviewOverrides: applyPreviewOverrides,
-            onInvokeAction: onInvokeAction,
-            onSetState: onSetState
+    private func childRenderer(for child: RenderNode, isRoot: Bool) -> AnyView {
+        AnyView(
+            RefinelNodeRenderer(
+                node: child,
+                client: client,
+                isRoot: isRoot,
+                applyPreviewOverrides: applyPreviewOverrides,
+                onInvokeAction: onInvokeAction,
+                onSetState: onSetState
+            )
         )
     }
 
@@ -1025,9 +1097,11 @@ public struct RefinelNodeRenderer: View {
         let heightVal = numberValue(props["height"])
         let widthPercentVal = isRoot ? nil : percentValue(props["width"])
         let heightPercentVal = isRoot ? nil : percentValue(props["height"])
-        let bgColor = colorValue(props["bg"])
-        let radiusVal = numberValue(props["radius"]) ?? 0
-        let borderWidth = numberValue(props["border"]) ?? 0
+        let bgStyle = backgroundShapeStyle(props["bg"])
+        let backdropBlur = numberValue(props["backdrop-blur"]) ?? 0
+        let cornerRadii = resolvedCornerRadii(props, defaultRadius: 0)
+        let hasCorners = cornerRadii.anyPositive
+        let edgeBorders = resolvedEdgeBorders(props)
         let borderColor = colorValue(props["border-color"]) ?? Color.primary
         let shadowVal = numberValue(props["shadow"])
         let tapAction = actionValue(props["on-tap"])
@@ -1049,10 +1123,11 @@ public struct RefinelNodeRenderer: View {
             heightPercent: heightPercentVal,
             alignment: alignment
         )
-        let backgrounded = percentFramed.background(bgColor ?? Color.clear)
+        let frosted = percentFramed.modifier(RefinelBackdropBlurModifier(radius: backdropBlur))
+        let backgrounded = frosted.background(bgStyle)
         let decorated = Group {
-            if radiusVal > 0 {
-                backgrounded.clipShape(RoundedRectangle(cornerRadius: radiusVal, style: .continuous))
+            if hasCorners {
+                backgrounded.clipShape(cornerRadii.shape)
             } else {
                 backgrounded
             }
@@ -1070,16 +1145,13 @@ public struct RefinelNodeRenderer: View {
                 decorated
             }
         }
-        let bordered = Group {
-            if borderWidth > 0 {
-                shadowed.overlay(
-                    RoundedRectangle(cornerRadius: radiusVal, style: .continuous)
-                        .strokeBorder(borderColor, lineWidth: borderWidth)
-                )
-            } else {
-                shadowed
-            }
-        }
+        let bordered = shadowed.modifier(
+            RefinelEdgeBorderModifier(
+                borders: edgeBorders,
+                color: borderColor,
+                corners: cornerRadii
+            )
+        )
         let tappable = Group {
             if tapAction != nil || hasTapTrigger {
                 bordered
@@ -1124,19 +1196,22 @@ public struct RefinelNodeRenderer: View {
     @ViewBuilder
     private func optionalLeafBox<Content: View>(
         _ content: Content,
+        props: [String: ResolvedPropValue],
         padding: CGFloat?,
         margin: CGFloat?,
         width: CGFloat?,
         height: CGFloat?,
         widthPercent: Double?,
         heightPercent: Double?,
-        bg: Color?,
-        radius: CGFloat?,
-        borderWidth: CGFloat?,
-        borderColor: Color?,
         shadow: CGFloat?,
         isRoot: Bool
     ) -> some View {
+        let backdropBlur = numberValue(props["backdrop-blur"]) ?? 0
+        let bgStyle = backgroundShapeStyle(props["bg"])
+        let corners = resolvedCornerRadii(props, defaultRadius: 0)
+        let borders = resolvedEdgeBorders(props)
+        let borderColor = colorValue(props["border-color"]) ?? Color.primary
+
         let step1 = Group {
             if let padding {
                 content.padding(padding)
@@ -1157,31 +1232,24 @@ public struct RefinelNodeRenderer: View {
             widthPercent: widthPercent,
             heightPercent: heightPercent
         )
-        let step3 = Group {
-            if let bg {
-                step2.background(bg)
-            } else {
-                step2
-            }
-        }
+        let step3 = step2
+            .modifier(RefinelBackdropBlurModifier(radius: backdropBlur))
+            .background(bgStyle)
         let clipped = Group {
-            if let radius {
-                step3.clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            if corners.anyPositive {
+                step3.clipShape(corners.shape)
             } else {
                 step3
             }
         }
         let shadowed = clipped.refinelElementShadow(shadow)
-        let bordered = Group {
-            if let borderWidth, borderWidth > 0 {
-                shadowed.overlay(
-                    RoundedRectangle(cornerRadius: radius ?? 0, style: .continuous)
-                        .strokeBorder(borderColor ?? Color.primary, lineWidth: borderWidth)
-                )
-            } else {
-                shadowed
-            }
-        }
+        let bordered = shadowed.modifier(
+            RefinelEdgeBorderModifier(
+                borders: borders,
+                color: borderColor,
+                corners: corners
+            )
+        )
         if let margin, margin > 0 {
             bordered.padding(margin)
         } else {
@@ -1258,21 +1326,141 @@ public struct RefinelNodeRenderer: View {
         )
 
         let styled = framed
-            .background(bgColor ?? Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .modifier(RefinelBackdropBlurModifier(radius: numberValue(resolvedProps["backdrop-blur"]) ?? 0))
+            .background(backgroundShapeStyle(resolvedProps["bg"]))
+            .clipShape(resolvedCornerRadii(resolvedProps, defaultRadius: radius).shape)
             .refinelElementShadow(shadow)
-        let bordered = Group {
-            if let borderWidth, borderWidth > 0 {
-                styled.overlay(
-                    RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .strokeBorder(borderColor ?? Color.primary, lineWidth: borderWidth)
-                )
-            } else {
-                styled
-            }
-        }
+        let bordered = styled.modifier(
+            RefinelEdgeBorderModifier(
+                borders: resolvedEdgeBorders(resolvedProps),
+                color: borderColor ?? Color.primary,
+                corners: resolvedCornerRadii(resolvedProps, defaultRadius: radius)
+            )
+        )
         bordered
             .padding(margin ?? 0)
+    }
+
+    private func boolValue(_ value: ResolvedPropValue?) -> Bool? {
+        guard case .bool(let b) = value else { return nil }
+        return b
+    }
+
+    private func resolvedLineHeight(_ value: ResolvedPropValue?, fontSize: CGFloat) -> CGFloat? {
+        switch value {
+        case .number(let n) where n > 0:
+            return CGFloat(n)
+        case .percent(let p) where p > 0:
+            return fontSize * CGFloat(p / 100.0)
+        default:
+            return nil
+        }
+    }
+
+    private func backgroundShapeStyle(_ value: ResolvedPropValue?) -> AnyShapeStyle {
+        switch value {
+        case .linearGradient(let angle, let stops) where stops.count >= 2:
+            let rad = angle * .pi / 180.0
+            let dx = sin(rad)
+            let dy = -cos(rad)
+            let start = UnitPoint(x: min(max(0.5 - 0.5 * dx, 0), 1), y: min(max(0.5 - 0.5 * dy, 0), 1))
+            let end = UnitPoint(x: min(max(0.5 + 0.5 * dx, 0), 1), y: min(max(0.5 + 0.5 * dy, 0), 1))
+            let gradStops = stops.map { stop in
+                let hex = activeColorScheme == .dark ? stop.dark : stop.light
+                return Gradient.Stop(
+                    color: Color(refinelHex: hex) ?? Color.clear,
+                    location: stop.position
+                )
+            }
+            return AnyShapeStyle(LinearGradient(stops: gradStops, startPoint: start, endPoint: end))
+        default:
+            return AnyShapeStyle(colorValue(value) ?? Color.clear)
+        }
+    }
+
+    private func resolvedCornerRadii(_ props: [String: ResolvedPropValue], defaultRadius: CGFloat) -> RefinelCornerRadii {
+        let base = numberValue(props["radius"]) ?? defaultRadius
+        let top = numberValue(props["radius-top"]) ?? base
+        let bottom = numberValue(props["radius-bottom"]) ?? base
+        return RefinelCornerRadii(
+            topLeading: numberValue(props["radius-top-left"]) ?? top,
+            topTrailing: numberValue(props["radius-top-right"]) ?? top,
+            bottomTrailing: numberValue(props["radius-bottom-right"]) ?? bottom,
+            bottomLeading: numberValue(props["radius-bottom-left"]) ?? bottom
+        )
+    }
+
+    private func resolvedEdgeBorders(_ props: [String: ResolvedPropValue]) -> RefinelEdgeBorders {
+        let base = numberValue(props["border"]) ?? 0
+        return RefinelEdgeBorders(
+            top: numberValue(props["border-top"]) ?? base,
+            right: numberValue(props["border-right"]) ?? base,
+            bottom: numberValue(props["border-bottom"]) ?? base,
+            left: numberValue(props["border-left"]) ?? base
+        )
+    }
+
+    private func buildRichAttributedString(
+        parentProps: [String: ResolvedPropValue],
+        children: [RenderNode],
+        baseText: String,
+        parentSize: CGFloat,
+        parentFg: Color
+    ) -> AttributedString {
+        var out = AttributedString()
+        if !baseText.isEmpty {
+            out.append(AttributedString(baseText))
+        }
+        func appendChildren(_ nodes: [RenderNode]) {
+            for child in nodes {
+                if child.kind == "if" || child.kind == "for" {
+                    appendChildren(child.children)
+                    continue
+                }
+                guard child.kind == "span" else { continue }
+                let sprops = applyPreviewOverrides
+                    ? client.effectiveProps(for: child)
+                    : Dictionary(uniqueKeysWithValues: child.props.map { ($0.name, $0.value) })
+                let val = stringValue(sprops["value"]) ?? ""
+                var seg = AttributedString(val)
+                let segSize = numberValue(sprops["size"]) ?? parentSize
+                let segFont = RefinelTypography.resolveFont(
+                    fontProp: sprops["font"] ?? parentProps["font"],
+                    size: segSize,
+                    weightKeyword: keywordValue(sprops["weight"]) ?? keywordValue(parentProps["weight"]),
+                    defaultWeight: "regular"
+                )
+                seg.font = segFont
+                var col = colorValue(sprops["color"]) ?? parentFg
+                if let op = resolveOpacity(sprops["opacity"]) {
+                    col = col.opacity(op)
+                }
+                seg.foregroundColor = col
+                if let bg = colorValue(sprops["bg"]) {
+                    seg.backgroundColor = bg
+                }
+                if let ls = numberValue(sprops["letter-spacing"]) {
+                    seg.kern = ls
+                }
+                if boolValue(sprops["underline"]) == true {
+                    seg.underlineStyle = .single
+                }
+                if boolValue(sprops["strikethrough"]) == true {
+                    seg.strikethroughStyle = .single
+                }
+                out.append(seg)
+            }
+        }
+        appendChildren(children)
+        return out
+    }
+
+    private func resolveOpacity(_ value: ResolvedPropValue?) -> Double? {
+        switch value {
+        case .number(let n): return min(max(n, 0), 1)
+        case .percent(let p): return min(max(p / 100.0, 0), 1)
+        default: return nil
+        }
     }
 
     // MARK: - Prop Value Converters
@@ -1288,7 +1476,7 @@ public struct RefinelNodeRenderer: View {
         case .icon(let name): return name
         case .asset(_, let path): return path
         case .stringList(let values): return values.joined(separator: ", ")
-        case .percent, .color, .action: return nil
+        case .percent, .color, .linearGradient, .action: return nil
         }
     }
 
@@ -1705,6 +1893,192 @@ private struct RefinelDevFlowLayout: Layout {
             subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
             x += size.width + spacing
             lineHeight = max(lineHeight, size.height)
+        }
+    }
+}
+
+private struct RefinelCornerRadii {
+    let topLeading: CGFloat
+    let topTrailing: CGFloat
+    let bottomTrailing: CGFloat
+    let bottomLeading: CGFloat
+
+    var anyPositive: Bool {
+        topLeading > 0 || topTrailing > 0 || bottomTrailing > 0 || bottomLeading > 0
+    }
+
+    var shape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: topLeading,
+            bottomLeadingRadius: bottomLeading,
+            bottomTrailingRadius: bottomTrailing,
+            topTrailingRadius: topTrailing,
+            style: .continuous
+        )
+    }
+}
+
+private struct RefinelEdgeBorders {
+    let top: CGFloat
+    let right: CGFloat
+    let bottom: CGFloat
+    let left: CGFloat
+
+    var anyPositive: Bool {
+        top > 0 || right > 0 || bottom > 0 || left > 0
+    }
+
+    var isUniform: Bool {
+        abs(top - right) < 0.001 && abs(top - bottom) < 0.001 && abs(top - left) < 0.001
+    }
+}
+
+private struct RefinelBackdropBlurModifier: ViewModifier {
+    let radius: CGFloat
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if radius <= 0 {
+            content
+        } else if radius <= 8 {
+            content.background(.ultraThinMaterial)
+        } else if radius <= 16 {
+            content.background(.thinMaterial)
+        } else if radius <= 28 {
+            content.background(.regularMaterial)
+        } else {
+            content.background(.thickMaterial)
+        }
+    }
+}
+
+private struct RefinelEdgeBorderModifier: ViewModifier {
+    let borders: RefinelEdgeBorders
+    let color: Color
+    let corners: RefinelCornerRadii
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if !borders.anyPositive {
+            content
+        } else if borders.isUniform {
+            content.overlay(corners.shape.strokeBorder(color, lineWidth: borders.top))
+        } else {
+            content
+                .overlay(alignment: .top) {
+                    if borders.top > 0 { Rectangle().fill(color).frame(height: borders.top) }
+                }
+                .overlay(alignment: .bottom) {
+                    if borders.bottom > 0 { Rectangle().fill(color).frame(height: borders.bottom) }
+                }
+                .overlay(alignment: .leading) {
+                    if borders.left > 0 { Rectangle().fill(color).frame(width: borders.left) }
+                }
+                .overlay(alignment: .trailing) {
+                    if borders.right > 0 { Rectangle().fill(color).frame(width: borders.right) }
+                }
+        }
+    }
+}
+
+private struct RefinelVisualEffectsModifier: ViewModifier {
+    let props: [String: ResolvedPropValue]
+
+    private var blurRadius: CGFloat {
+        if case .number(let n) = props["blur"], n > 0 { return CGFloat(n) }
+        return 0
+    }
+
+    private var staticOpacity: Double {
+        switch props["opacity"] {
+        case .number(let n): return min(max(n, 0), 1)
+        case .percent(let p): return min(max(p / 100.0, 0), 1)
+        default: return 1.0
+        }
+    }
+
+    private var staticScale: CGFloat {
+        switch props["scale"] {
+        case .number(let n): return CGFloat(max(n, 0))
+        case .percent(let p): return CGFloat(max(p / 100.0, 0))
+        default: return 1.0
+        }
+    }
+
+    private var staticRotate: Double {
+        if case .number(let n) = props["rotate"] { return n }
+        return 0
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let blurred = Group {
+            if blurRadius > 0 {
+                content.blur(radius: blurRadius)
+            } else {
+                content
+            }
+        }
+        let faded = Group {
+            if abs(staticOpacity - 1.0) > 0.0001 {
+                blurred.opacity(staticOpacity)
+            } else {
+                blurred
+            }
+        }
+        let scaled = Group {
+            if abs(staticScale - 1.0) > 0.0001 {
+                faded.scaleEffect(staticScale)
+            } else {
+                faded
+            }
+        }
+        if abs(staticRotate) > 0.0001 {
+            scaled.rotationEffect(.degrees(staticRotate))
+        } else {
+            scaled
+        }
+    }
+}
+
+private struct RefinelInteractionTrackModifier: ViewModifier {
+    let nodeId: String
+    let tracksHover: Bool
+    let tracksPress: Bool
+    let tracksFocus: Bool
+    let client: RefinelDevClient
+    @FocusState private var isFocused: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let hovered = Group {
+            if tracksHover {
+                content.onHover { hovering in
+                    client.setNodeHovered(nodeId, active: hovering)
+                }
+            } else {
+                content
+            }
+        }
+        let pressed = Group {
+            if tracksPress {
+                hovered.simultaneousGesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in client.setNodePressed(nodeId, active: true) }
+                        .onEnded { _ in client.setNodePressed(nodeId, active: false) }
+                )
+            } else {
+                hovered
+            }
+        }
+        if tracksFocus {
+            pressed
+                .focused($isFocused)
+                .onChange(of: isFocused) { _, next in
+                    client.setNodeFocused(nodeId, active: next)
+                }
+        } else {
+            pressed
         }
     }
 }

@@ -322,6 +322,14 @@ pub fn render_expr(expr: &ExprSpec) -> Result<String, String> {
                 Ok(format!("({name} {})", args.join(" ")))
             }
         }
+        ExprSpec::InteractionQuery { kind, target } => {
+            let fn_name = kind.as_fn_name();
+            if let Some(target) = target {
+                Ok(format!("({fn_name} {})", escape_string(target)))
+            } else {
+                Ok(format!("({fn_name})"))
+            }
+        }
         ExprSpec::Call { name, args } => {
             let name = validate_ident(name, "function name")?;
             if matches!(
@@ -615,6 +623,26 @@ pub fn render_prop_value(prop_name: &str, value: &PropValueSpec) -> Result<Strin
             let name = name.trim_start_matches(':').trim_start_matches("asset/");
             let name = validate_keyword(name, "asset name")?;
             Ok(format!(":asset/{name}"))
+        }
+        PropValueSpec::LinearGradient { angle, stops } => {
+            if stops.len() < 2 {
+                return Err("linear_gradient requires at least 2 color stops".to_string());
+            }
+            let mut parts = Vec::with_capacity(stops.len() + 2);
+            parts.push("linear-gradient".to_string());
+            parts.push(format_number(*angle));
+            for stop in stops {
+                let color_sexpr = stop.color.to_sexpr_string();
+                if let Some(pos) = stop.position {
+                    parts.push(format!(
+                        "(stop {color_sexpr} {}%)",
+                        format_number(pos * 100.0)
+                    ));
+                } else {
+                    parts.push(color_sexpr);
+                }
+            }
+            Ok(format!("({})", parts.join(" ")))
         }
         PropValueSpec::ActionCall { name, args } => render_action_call(name, args),
         PropValueSpec::StateBind(name) => validate_variable(name, "bound state name"),

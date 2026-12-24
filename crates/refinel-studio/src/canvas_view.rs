@@ -1,14 +1,15 @@
 use crate::backend::StudioClientState;
 use crate::fonts::{FontCatalog, RefinelWeight, ui_font_family};
-use crate::icons::{Icon, catalog_icon};
+use crate::icons::{Icon, catalog_icon_transformed};
 use crate::text_input::{StudioTextInput, TextHorizontalAlign, TextInputStyle};
 use crate::theme::{self, ResolvedTheme};
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, BoxShadow, ContentMask, Corners, CursorStyle,
     DispatchPhase, Element, ElementId, Entity, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
     Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    PathBuilder, Pixels, Point, ShapedLine, SharedString, Style, TextAlign, TextRun, Window,
-    WrappedLine, canvas, div, fill, font, hsla, point, prelude::*, px, relative, size,
+    PathBuilder, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign,
+    TextRun, UnderlineStyle, Window, WrappedLine, canvas, div, fill, font, hsla, linear_color_stop,
+    linear_gradient, point, prelude::*, px, relative, size,
 };
 use refinel_core::ast::ViewKind;
 use refinel_core::{
@@ -16,7 +17,7 @@ use refinel_core::{
     RuntimeValue, ScrollAxis, TextWrap,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::f32::consts::PI;
 use std::rc::Rc;
 
@@ -32,6 +33,9 @@ pub struct NodeGeometry {
     pub is_root: bool,
     pub is_container: bool,
     pub is_hstack: bool,
+    pub tracks_hover: bool,
+    pub tracks_press: bool,
+    pub tracks_focus: bool,
 }
 
 #[derive(Debug, Default)]
@@ -76,6 +80,75 @@ impl NodeBoundsRegistry {
                 && geom.bounds.contains(&pos)
             {
                 return Some(geom);
+            }
+        }
+        None
+    }
+
+    pub fn has_hover_tracking(&self) -> bool {
+        self.nodes.values().any(|g| g.tracks_hover)
+    }
+
+    pub fn has_press_tracking(&self) -> bool {
+        self.nodes.values().any(|g| g.tracks_press)
+    }
+
+    pub fn has_focus_tracking(&self) -> bool {
+        self.nodes.values().any(|g| g.tracks_focus)
+    }
+
+    pub fn hit_test_hovered_tracked(&self, pos: Point<Pixels>) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if let Some(cb) = self.canvas_bounds
+            && !cb.contains(&pos)
+        {
+            return out;
+        }
+        for geom in self.nodes.values() {
+            if geom.tracks_hover
+                && f32::from(geom.bounds.size.width) > 0.5
+                && f32::from(geom.bounds.size.height) > 0.5
+                && geom.bounds.contains(&pos)
+            {
+                out.insert(geom.id.clone());
+            }
+        }
+        out
+    }
+
+    pub fn hit_test_pressed_tracked(&self, pos: Point<Pixels>) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if let Some(cb) = self.canvas_bounds
+            && !cb.contains(&pos)
+        {
+            return out;
+        }
+        for geom in self.nodes.values() {
+            if geom.tracks_press
+                && f32::from(geom.bounds.size.width) > 0.5
+                && f32::from(geom.bounds.size.height) > 0.5
+                && geom.bounds.contains(&pos)
+            {
+                out.insert(geom.id.clone());
+            }
+        }
+        out
+    }
+
+    pub fn hit_test_deepest_focus_tracked(&self, pos: Point<Pixels>) -> Option<String> {
+        if let Some(cb) = self.canvas_bounds
+            && !cb.contains(&pos)
+        {
+            return None;
+        }
+        for id in self.paint_order.iter().rev() {
+            if let Some(geom) = self.nodes.get(id)
+                && geom.tracks_focus
+                && f32::from(geom.bounds.size.width) > 0.5
+                && f32::from(geom.bounds.size.height) > 0.5
+                && geom.bounds.contains(&pos)
+            {
+                return Some(geom.id.clone());
             }
         }
         None
@@ -354,6 +427,7 @@ fn resolve_motion_and_offset(
 ) -> Option<NodeMotionTransform> {
     let offset_x = number_val(props.get("offset-x")).unwrap_or(0.0);
     let offset_y = number_val(props.get("offset-y")).unwrap_or(0.0);
+    let static_opacity = opacity_val(props.get("opacity"));
     let has_offset = offset_x.abs() > 0.01 || offset_y.abs() > 0.01;
     let anim_frame = animation_spec_from_props(props).and_then(|spec| {
         let triggered = props.contains_key("animate-on");
@@ -364,13 +438,14 @@ fn resolve_motion_and_offset(
         }
     });
 
-    if anim_frame.is_none() && !has_offset {
+    if anim_frame.is_none() && !has_offset && static_opacity.is_none() {
         return None;
     }
 
     let frame = anim_frame.unwrap_or_default();
+    let eff_opacity = (frame.opacity * static_opacity.unwrap_or(1.0)).clamp(0.0, 1.0);
     Some(NodeMotionTransform {
-        opacity: frame.opacity,
+        opacity: eff_opacity,
         translate_x: frame.translate_x + offset_x,
         translate_y: frame.translate_y + offset_y,
     })
@@ -1817,12 +1892,15 @@ fn render_node(
     }
 
     let props = node_props(node, client, opts.apply_live_overrides);
-    let raw_radius = number_val(props.get("radius")).unwrap_or(0.0);
-    let radius = if is_root && opts.root_corner_radius > 0.0 {
-        raw_radius.max(opts.root_corner_radius)
-    } else {
-        raw_radius
-    };
+    let corner_radii = resolved_corner_radii(
+        &props,
+        if is_root && opts.root_corner_radius > 0.0 {
+            opts.root_corner_radius
+        } else {
+            0.0
+        },
+    );
+    let radius = corner_radii.0.max(corner_radii.1).max(corner_radii.2).max(corner_radii.3);
 
     let visible_children = flatten_transparent_children(&node.children);
     let direct_child_ids: Vec<String> = visible_children
@@ -1837,6 +1915,9 @@ fn render_node(
     let parent_owned = parent_id.map(ToOwned::to_owned);
     let is_container = matches!(node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box");
     let is_hstack = node.kind == "hstack";
+    let tracks_hover = node.tracks_hover;
+    let tracks_press = node.tracks_press;
+    let tracks_focus = node.tracks_focus;
 
     let bounds_tracker = canvas(
         move |bounds, _, _| {
@@ -1855,6 +1936,9 @@ fn render_node(
                         is_root,
                         is_container,
                         is_hstack,
+                        tracks_hover,
+                        tracks_press,
+                        tracks_focus,
                     },
                 );
             }
@@ -1954,8 +2038,8 @@ fn render_node(
                 .px(px(pad_x))
                 .py(px(pad_y))
                 .gap(px(gap))
-                .rounded(px(radius))
                 .when(wrap, |el| el.flex_wrap());
+            d = apply_corner_radii(d, corner_radii);
             d = apply_container_scroll(d, scroll, clip);
             d = apply_main_axis_justify(d, justify, anchor.vertical);
             d = match anchor.horizontal {
@@ -1968,6 +2052,7 @@ fn render_node(
             d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = wrap_container_tap(d);
+            d = apply_backdrop_layers(d, &props, corner_radii, theme);
             d = d.child(bounds_tracker);
 
             for child in &visible_children {
@@ -2007,8 +2092,8 @@ fn render_node(
                 .px(px(pad_x))
                 .py(px(pad_y))
                 .gap(px(gap))
-                .rounded(px(radius))
                 .when(wrap, |el| el.flex_wrap());
+            d = apply_corner_radii(d, corner_radii);
             d = apply_container_scroll(d, scroll, clip);
             d = apply_main_axis_justify(d, justify, anchor.horizontal);
             d = match anchor.vertical {
@@ -2021,6 +2106,7 @@ fn render_node(
             d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = wrap_container_tap(d);
+            d = apply_backdrop_layers(d, &props, corner_radii, theme);
             d = d.child(bounds_tracker);
 
             for child in &visible_children {
@@ -2054,8 +2140,8 @@ fn render_node(
                 .flex()
                 .flex_col()
                 .px(px(pad_x))
-                .py(px(pad_y))
-                .rounded(px(radius));
+                .py(px(pad_y));
+            d = apply_corner_radii(d, corner_radii);
             d = apply_container_scroll(d, scroll, clip);
 
             d = match anchor.vertical {
@@ -2073,6 +2159,7 @@ fn render_node(
             d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = wrap_container_tap(d);
+            d = apply_backdrop_layers(d, &props, corner_radii, theme);
             d = d.child(bounds_tracker);
 
             for child in &visible_children {
@@ -2106,8 +2193,8 @@ fn render_node(
                 .flex_col()
                 .px(px(pad_x))
                 .py(px(pad_y))
-                .rounded(px(radius))
                 .when(clip, |el| el.overflow_hidden());
+            d = apply_corner_radii(d, corner_radii);
             d = match anchor.vertical {
                 AxisAlign::Start => d.justify_start(),
                 AxisAlign::End => d.justify_end(),
@@ -2123,6 +2210,7 @@ fn render_node(
             d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = wrap_container_tap(d);
+            d = apply_backdrop_layers(d, &props, corner_radii, theme);
             d = d.child(bounds_tracker);
 
             for (idx, child) in visible_children.iter().enumerate() {
@@ -2198,9 +2286,17 @@ fn render_node(
         }
         "text" => {
             let text = string_val(props.get("value")).unwrap_or_default();
-            let size_pt = number_val(props.get("size"))
+            let scale = scale_val(props.get("scale"));
+            let rotate_deg = rotate_val(props.get("rotate"));
+            let base_size_pt = number_val(props.get("size"))
                 .unwrap_or(16.0)
                 .clamp(6.0, 240.0);
+            let size_pt = (base_size_pt * scale).clamp(4.0, 360.0);
+            let line_height_pt = resolved_line_height(&props, size_pt);
+            let letter_spacing = number_val(props.get("letter-spacing")).unwrap_or(0.0) * scale;
+            let max_lines = number_val(props.get("max-lines")).map(|v| (v.round() as usize).max(1));
+            let underline = bool_val(props.get("underline")).unwrap_or(false);
+            let strikethrough = bool_val(props.get("strikethrough")).unwrap_or(false);
             let weight = RefinelWeight::from_keyword(
                 keyword_val(props.get("weight")),
                 RefinelWeight::Regular,
@@ -2218,7 +2314,8 @@ fn render_node(
                 .as_ref()
                 .filter(|edit| edit.node_id == node.id);
 
-            let has_text = !text.is_empty();
+            let has_spans = !visible_children.is_empty();
+            let has_text = !text.is_empty() || has_spans;
             let has_icon_present = icon_name.is_some();
 
             let mut d = div()
@@ -2230,12 +2327,12 @@ fn render_node(
                 .when(icon_name.is_some() && has_text, |el| el.gap(px(6.0)))
                 .px(px(pad_x))
                 .py(px(pad_y))
-                .rounded(px(radius))
-                .font_family(family)
+                .font_family(family.clone())
                 .font_weight(weight.to_gpui())
                 .text_size(px(size_pt))
-                .line_height(px((size_pt * 1.24).max(16.0)))
+                .line_height(px(line_height_pt))
                 .text_color(fg);
+            d = apply_corner_radii(d, corner_radii);
             d = match text_align.as_str() {
                 "center" => d.justify_center(),
                 "trailing" | "right" => d.justify_end(),
@@ -2259,26 +2356,90 @@ fn render_node(
                 d = d.min_w(px((size_pt * 2.5).max(64.0)));
             }
             d = wrap_interactive(d);
+            d = apply_backdrop_layers(d, &props, corner_radii, theme);
             d = d.child(bounds_tracker);
 
             if let Some(ref name) = icon_name {
-                d = d.child(catalog_icon(name, (size_pt * 0.92).clamp(12.0, 36.0), fg));
+                let icon_base = (base_size_pt * 0.92).clamp(12.0, 36.0);
+                d = d.child(catalog_icon_transformed(
+                    name, icon_base, fg, scale, rotate_deg,
+                ));
             }
             if has_text || !has_icon_present {
-                if wrap_mode == TextWrap::Ellipsis {
+                let needs_rich = has_spans
+                    || max_lines.is_some()
+                    || letter_spacing.abs() > 0.01
+                    || underline
+                    || strikethrough
+                    || wrap_mode == TextWrap::Ellipsis;
+                if needs_rich {
                     let align = match text_align.as_str() {
                         "center" => TextAlign::Center,
                         "trailing" | "right" => TextAlign::Right,
                         _ => TextAlign::Left,
                     };
-                    d = d.child(CanvasEllipsisText {
-                        text: SharedString::from(
-                            text.replace("\r\n", " ").replace(['\r', '\n'], " "),
-                        ),
+                    let mut segments: Vec<RichTextSegment> = Vec::new();
+                    if !text.is_empty() {
+                        segments.push(RichTextSegment {
+                            text: text.clone(),
+                            font_family: family.clone(),
+                            weight: weight.to_gpui(),
+                            color: fg,
+                            bg: None,
+                            underline,
+                            strikethrough,
+                        });
+                    }
+                    for span_node in &visible_children {
+                        if span_node.kind != "span" {
+                            continue;
+                        }
+                        let sp = node_props(span_node, client, opts.apply_live_overrides);
+                        let stxt = string_val(sp.get("value")).unwrap_or_default();
+                        if stxt.is_empty() {
+                            continue;
+                        }
+                        let s_family = if sp.contains_key("font") {
+                            fonts.resolve(sp.get("font"))
+                        } else {
+                            family.clone()
+                        };
+                        let s_weight = if sp.contains_key("weight") {
+                            RefinelWeight::from_keyword(keyword_val(sp.get("weight")), weight)
+                        } else {
+                            weight
+                        };
+                        let mut s_fg = color_val(sp.get("color"), theme).unwrap_or(fg);
+                        if let Some(op) = opacity_val(sp.get("opacity")) {
+                            s_fg = s_fg.opacity(op);
+                        }
+                        let s_bg = color_val(sp.get("bg"), theme);
+                        let s_ul = bool_val(sp.get("underline")).unwrap_or(underline);
+                        let s_st = bool_val(sp.get("strikethrough")).unwrap_or(strikethrough);
+                        segments.push(RichTextSegment {
+                            text: stxt,
+                            font_family: s_family,
+                            weight: s_weight.to_gpui(),
+                            color: s_fg,
+                            bg: s_bg,
+                            underline: s_ul,
+                            strikethrough: s_st,
+                        });
+                    }
+                    let effective_max_lines = match (max_lines, wrap_mode) {
+                        (Some(m), _) => Some(m),
+                        (None, TextWrap::Ellipsis) => Some(1),
+                        _ => None,
+                    };
+                    let allow_wrap = wrap_mode != TextWrap::NoWrap;
+                    d = d.child(CanvasRichText {
+                        segments,
                         font_size: px(size_pt),
-                        line_height: px((size_pt * 1.24).max(16.0)),
-                        color: fg,
+                        line_height: px(line_height_pt),
+                        letter_spacing: px(letter_spacing),
                         align,
+                        allow_wrap,
+                        max_lines: effective_max_lines,
                         hidden: inline_edit.is_some(),
                     });
                 } else {
@@ -2321,11 +2482,18 @@ fn render_node(
             d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
+        "span" => div().w(px(0.0)).h(px(0.0)).into_any_element(),
         "button" => {
             let label = string_val(props.get("label")).unwrap_or_default();
-            let size_pt = number_val(props.get("size"))
+            let scale = scale_val(props.get("scale"));
+            let rotate_deg = rotate_val(props.get("rotate"));
+            let base_size_pt = number_val(props.get("size"))
                 .unwrap_or(16.0)
                 .clamp(6.0, 240.0);
+            let size_pt = (base_size_pt * scale).clamp(4.0, 360.0);
+            let line_height_pt = resolved_line_height(&props, size_pt).max(18.0);
+            let underline = bool_val(props.get("underline")).unwrap_or(false);
+            let strikethrough = bool_val(props.get("strikethrough")).unwrap_or(false);
             let weight = RefinelWeight::from_keyword(
                 keyword_val(props.get("weight")),
                 RefinelWeight::Medium,
@@ -2333,6 +2501,10 @@ fn render_node(
             let family = fonts.resolve(props.get("font"));
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let bg = color_val(props.get("bg"), theme);
+            let has_gradient_bg = matches!(
+                props.get("bg"),
+                Some(ResolvedPropValue::LinearGradient { .. })
+            );
             let icon_name = icon_name_val(props.get("icon"));
             let action_call = action_val(props.get("on-tap"))
                 .map(|(name, args)| (name.to_string(), args.to_vec()));
@@ -2375,25 +2547,32 @@ fn render_node(
                     visible_children.is_empty() && icon_name.is_some() && has_label,
                     |el| el.gap(px(6.0)),
                 )
-                .px(px(pad_x))
-                .py(px(pad_y))
+                .px(px(pad_x * scale))
+                .py(px(pad_y * scale))
                 .when(margin_x > 0.0, |el| el.mx(px(margin_x)))
                 .when(margin_y > 0.0, |el| el.my(px(margin_y)))
-                .rounded(px(radius))
                 .font_family(family)
                 .font_weight(weight.to_gpui())
                 .text_size(px(size_pt))
-                .line_height(px((size_pt * 1.24).max(18.0)))
+                .line_height(px(line_height_pt))
                 .text_color(fg)
+                .when(underline, |el| el.underline())
+                .when(strikethrough, |el| el.line_through())
                 .cursor_pointer();
+            d = apply_corner_radii(d, corner_radii);
 
-            if let Some(base_bg) = bg {
+            if has_gradient_bg {
+                d = apply_background_fill(d, &props, theme);
+            } else if let Some(base_bg) = bg {
                 let hover_bg = if theme.is_dark {
                     theme::lerp_hsla(base_bg, gpui::white(), 0.08)
                 } else {
                     theme::lerp_hsla(base_bg, gpui::black(), 0.06)
                 };
-                d = d.bg(base_bg).hover(move |s| s.bg(hover_bg));
+                d = d.bg(base_bg);
+                if !node.tracks_hover {
+                    d = d.hover(move |s| s.bg(hover_bg));
+                }
             }
             d = apply_border(d, &props, theme);
             d = apply_element_shadow(d, &props);
@@ -2493,7 +2672,13 @@ fn render_node(
                 }
             } else {
                 if let Some(ref name) = icon_name {
-                    d = d.child(catalog_icon(name, (size_pt * 0.92).clamp(12.0, 28.0), fg));
+                    d = d.child(catalog_icon_transformed(
+                        name,
+                        (base_size_pt * 0.92).clamp(12.0, 28.0),
+                        fg,
+                        scale,
+                        rotate_deg,
+                    ));
                 }
                 if has_label || icon_name.is_none() {
                     d = d.child(
@@ -2551,8 +2736,8 @@ fn render_node(
                 .justify_center()
                 .min_w_0()
                 .when(margin_x > 0.0, |el| el.mx(px(margin_x)))
-                .when(margin_y > 0.0, |el| el.my(px(margin_y)))
-                .rounded(px(radius));
+                .when(margin_y > 0.0, |el| el.my(px(margin_y)));
+            d = apply_corner_radii(d, corner_radii);
 
             // Screen root always fills the viewport; otherwise SwiftUI TextField spans full
             // available container width unless `:width` is set.
@@ -3057,6 +3242,230 @@ fn apply_container_scroll(
     }
 }
 
+pub fn opacity_val(val: Option<&ResolvedPropValue>) -> Option<f32> {
+    match val? {
+        ResolvedPropValue::Number { value } => Some((*value as f32).clamp(0.0, 1.0)),
+        ResolvedPropValue::Percent { value } => Some((*value as f32 / 100.0).clamp(0.0, 1.0)),
+        _ => None,
+    }
+}
+
+pub fn scale_val(val: Option<&ResolvedPropValue>) -> f32 {
+    match val {
+        Some(ResolvedPropValue::Number { value }) => (*value as f32).max(0.0),
+        Some(ResolvedPropValue::Percent { value }) => (*value as f32 / 100.0).max(0.0),
+        _ => 1.0,
+    }
+}
+
+pub fn rotate_val(val: Option<&ResolvedPropValue>) -> f32 {
+    match val {
+        Some(ResolvedPropValue::Number { value }) => *value as f32,
+        _ => 0.0,
+    }
+}
+
+pub fn resolved_line_height(props: &HashMap<String, ResolvedPropValue>, font_size: f32) -> f32 {
+    match props.get("line-height") {
+        Some(ResolvedPropValue::Number { value }) if *value > 0.0 => *value as f32,
+        Some(ResolvedPropValue::Percent { value }) if *value > 0.0 => {
+            font_size * (*value as f32 / 100.0)
+        }
+        _ => (font_size * 1.24).max(16.0),
+    }
+}
+
+pub fn resolved_corner_radii(
+    props: &HashMap<String, ResolvedPropValue>,
+    min_radius: f32,
+) -> (f32, f32, f32, f32) {
+    let base = number_val(props.get("radius")).unwrap_or(0.0).max(0.0);
+    let top = number_val(props.get("radius-top")).unwrap_or(base).max(0.0);
+    let bottom = number_val(props.get("radius-bottom"))
+        .unwrap_or(base)
+        .max(0.0);
+    let tl = number_val(props.get("radius-top-left"))
+        .unwrap_or(top)
+        .max(min_radius);
+    let tr = number_val(props.get("radius-top-right"))
+        .unwrap_or(top)
+        .max(min_radius);
+    let br = number_val(props.get("radius-bottom-right"))
+        .unwrap_or(bottom)
+        .max(min_radius);
+    let bl = number_val(props.get("radius-bottom-left"))
+        .unwrap_or(bottom)
+        .max(min_radius);
+    (tl, tr, br, bl)
+}
+
+pub(crate) fn apply_corner_radii(
+    mut d: gpui::Stateful<gpui::Div>,
+    radii: (f32, f32, f32, f32),
+) -> gpui::Stateful<gpui::Div> {
+    let (tl, tr, br, bl) = radii;
+    let s = d.style();
+    s.corner_radii.top_left = Some(px(tl).into());
+    s.corner_radii.top_right = Some(px(tr).into());
+    s.corner_radii.bottom_right = Some(px(br).into());
+    s.corner_radii.bottom_left = Some(px(bl).into());
+    d
+}
+
+pub(crate) fn apply_background_fill(
+    mut d: gpui::Stateful<gpui::Div>,
+    props: &HashMap<String, ResolvedPropValue>,
+    theme: &ResolvedTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let rotate_deg = rotate_val(props.get("rotate"));
+    if rotate_deg.abs() > 0.01 {
+        // Rotated shapes paint their background via rotated PathBuilder canvas.
+        return d;
+    }
+    match props.get("bg") {
+        Some(ResolvedPropValue::LinearGradient { angle, stops }) if stops.len() >= 2 => {
+            let first = &stops[0];
+            let last = &stops[stops.len() - 1];
+            let c0 = theme::parse_hex_hsla(if theme.is_dark {
+                &first.dark
+            } else {
+                &first.light
+            })
+            .unwrap_or_else(gpui::transparent_black);
+            let c1 = theme::parse_hex_hsla(if theme.is_dark {
+                &last.dark
+            } else {
+                &last.light
+            })
+            .unwrap_or_else(gpui::transparent_black);
+            d = d.bg(linear_gradient(
+                *angle as f32,
+                linear_color_stop(c0, first.position as f32),
+                linear_color_stop(c1, last.position as f32),
+            ));
+        }
+        _ => {
+            if let Some(bg) = color_val(props.get("bg"), theme) {
+                d = d.bg(bg);
+            }
+        }
+    }
+    d
+}
+
+pub(crate) fn apply_backdrop_layers(
+    mut d: gpui::Stateful<gpui::Div>,
+    props: &HashMap<String, ResolvedPropValue>,
+    radii: (f32, f32, f32, f32),
+    theme: &ResolvedTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let backdrop_blur = number_val(props.get("backdrop-blur")).unwrap_or(0.0);
+    let rotate_deg = rotate_val(props.get("rotate"));
+
+    if rotate_deg.abs() > 0.01 {
+        let fill_color = match props.get("bg") {
+            Some(ResolvedPropValue::LinearGradient { stops, .. }) if !stops.is_empty() => {
+                let s0 = &stops[0];
+                theme::parse_hex_hsla(if theme.is_dark { &s0.dark } else { &s0.light })
+            }
+            other => color_val(other, theme),
+        };
+        let border_w = number_val(props.get("border")).unwrap_or(0.0);
+        let border_color = color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
+        if fill_color.is_some() || border_w > 0.0 {
+            let rad = rotate_deg.to_radians();
+            let (sin_r, cos_r) = rad.sin_cos();
+            d = d.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+                        let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+                        let hw = f32::from(bounds.size.width) * 0.5;
+                        let hh = f32::from(bounds.size.height) * 0.5;
+                        let rot_pt = |dx: f32, dy: f32| {
+                            point(
+                                px(cx + dx * cos_r - dy * sin_r),
+                                px(cy + dx * sin_r + dy * cos_r),
+                            )
+                        };
+                        let corners = [
+                            rot_pt(-hw, -hh),
+                            rot_pt(hw, -hh),
+                            rot_pt(hw, hh),
+                            rot_pt(-hw, hh),
+                        ];
+                        if let Some(bg) = fill_color {
+                            let mut b = PathBuilder::fill();
+                            b.move_to(corners[0]);
+                            b.line_to(corners[1]);
+                            b.line_to(corners[2]);
+                            b.line_to(corners[3]);
+                            b.close();
+                            if let Ok(path) = b.build() {
+                                window.paint_path(path, bg);
+                            }
+                        }
+                        if border_w > 0.0 {
+                            let mut b = PathBuilder::stroke(px(border_w));
+                            b.move_to(corners[0]);
+                            b.line_to(corners[1]);
+                            b.line_to(corners[2]);
+                            b.line_to(corners[3]);
+                            b.close();
+                            if let Ok(path) = b.build() {
+                                window.paint_path(path, border_color);
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+    }
+
+    if backdrop_blur > 0.0 {
+        let strength = (backdrop_blur / 24.0).clamp(0.15, 1.0);
+        let glass_tint = if theme.is_dark {
+            hsla(220.0 / 360.0, 0.22, 0.72, 0.12 + 0.14 * strength)
+        } else {
+            hsla(0.0, 0.0, 1.0, 0.32 + 0.24 * strength)
+        };
+        let top_sheen = if theme.is_dark {
+            hsla(0.0, 0.0, 1.0, 0.16 * strength)
+        } else {
+            hsla(0.0, 0.0, 1.0, 0.55 * strength)
+        };
+        let (tl, tr, br, bl) = radii;
+        d = d.child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let mut q = fill(
+                        bounds,
+                        linear_gradient(
+                            180.0,
+                            linear_color_stop(top_sheen, 0.0),
+                            linear_color_stop(glass_tint, 0.35),
+                        ),
+                    );
+                    q.corner_radii = Corners {
+                        top_left: px(tl),
+                        top_right: px(tr),
+                        bottom_right: px(br),
+                        bottom_left: px(bl),
+                    };
+                    window.paint_quad(q);
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
+    }
+    d
+}
+
 fn apply_size_and_bg(
     mut d: gpui::Stateful<gpui::Div>,
     kind: &str,
@@ -3065,6 +3474,7 @@ fn apply_size_and_bg(
     parent_is_hstack: bool,
     theme: &ResolvedTheme,
 ) -> gpui::Stateful<gpui::Div> {
+    let scale = scale_val(props.get("scale"));
     let (margin_x, margin_y) = resolved_margin(props);
     if margin_x > 0.0 {
         d = d.mx(px(margin_x));
@@ -3090,7 +3500,7 @@ fn apply_size_and_bg(
         } else if let Some(pct) = width_percent {
             d = d.w(relative(pct / 100.0)).min_w_0();
         } else if let Some(w) = explicit_w {
-            d = d.w(px(w));
+            d = d.w(px(w * scale));
         }
         if height_fill {
             if parent_is_hstack {
@@ -3101,7 +3511,7 @@ fn apply_size_and_bg(
         } else if let Some(pct) = height_percent {
             d = d.h(relative(pct / 100.0)).min_h_0();
         } else if let Some(h) = explicit_h {
-            d = d.h(px(h));
+            d = d.h(px(h * scale));
         }
         let main_axis_fill = if parent_is_hstack {
             width_fill
@@ -3119,9 +3529,7 @@ fn apply_size_and_bg(
             d = d.flex_shrink_0();
         }
     }
-    if let Some(bg) = color_val(props.get("bg"), theme) {
-        d = d.bg(bg);
-    }
+    d = apply_background_fill(d, props, theme);
     apply_element_shadow(d, props)
 }
 
@@ -3129,22 +3537,31 @@ pub(crate) fn apply_element_shadow(
     mut d: gpui::Stateful<gpui::Div>,
     props: &HashMap<String, ResolvedPropValue>,
 ) -> gpui::Stateful<gpui::Div> {
-    let Some(strength) = number_val(props.get("shadow")) else {
-        return d;
-    };
-    let alpha = refinel_core::shadow_alpha(f64::from(strength)) as f32;
-    if alpha <= 0.0 {
-        return d;
+    let mut shadows = Vec::new();
+    if let Some(strength) = number_val(props.get("shadow")) {
+        let alpha = refinel_core::shadow_alpha(f64::from(strength)) as f32;
+        if alpha > 0.0 {
+            shadows.push(BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, alpha),
+                offset: point(px(0.0), px(refinel_core::SHADOW_OFFSET_Y as f32)),
+                blur_radius: px(refinel_core::SHADOW_BLUR_RADIUS as f32),
+                spread_radius: px(0.0),
+            });
+        }
     }
-    d = d.shadow(vec![BoxShadow {
-        color: hsla(0.0, 0.0, 0.0, alpha),
-        offset: point(
-            px(0.0),
-            px(refinel_core::SHADOW_OFFSET_Y as f32),
-        ),
-        blur_radius: px(refinel_core::SHADOW_BLUR_RADIUS as f32),
-        spread_radius: px(0.0),
-    }]);
+    if let Some(blur_r) = number_val(props.get("blur"))
+        && blur_r > 0.0
+    {
+        shadows.push(BoxShadow {
+            color: hsla(0.0, 0.0, 0.5, (blur_r / 20.0).clamp(0.12, 0.38)),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(blur_r * 1.5),
+            spread_radius: px(blur_r * 0.25),
+        });
+    }
+    if !shadows.is_empty() {
+        d = d.shadow(shadows);
+    }
     d
 }
 
@@ -3153,29 +3570,230 @@ pub(crate) fn apply_border(
     props: &HashMap<String, ResolvedPropValue>,
     theme: &ResolvedTheme,
 ) -> gpui::Stateful<gpui::Div> {
-    let width = number_val(props.get("border")).unwrap_or(0.0);
-    if width > 0.0 {
+    if rotate_val(props.get("rotate")).abs() > 0.01 {
+        return d;
+    }
+    let base = number_val(props.get("border")).unwrap_or(0.0).max(0.0);
+    let top = number_val(props.get("border-top")).unwrap_or(base).max(0.0);
+    let right = number_val(props.get("border-right"))
+        .unwrap_or(base)
+        .max(0.0);
+    let bottom = number_val(props.get("border-bottom"))
+        .unwrap_or(base)
+        .max(0.0);
+    let left = number_val(props.get("border-left"))
+        .unwrap_or(base)
+        .max(0.0);
+    if top > 0.0 || right > 0.0 || bottom > 0.0 || left > 0.0 {
         let color = color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
-        d = d.border(px(width)).border_color(color);
+        d = d.border_color(color);
+        let s = d.style();
+        if top > 0.0 {
+            s.border_widths.top = Some(px(top).into());
+        }
+        if right > 0.0 {
+            s.border_widths.right = Some(px(right).into());
+        }
+        if bottom > 0.0 {
+            s.border_widths.bottom = Some(px(bottom).into());
+        }
+        if left > 0.0 {
+            s.border_widths.left = Some(px(left).into());
+        }
     }
     d
 }
 
-struct CanvasEllipsisText {
-    text: SharedString,
+struct RichTextSegment {
+    text: String,
+    font_family: SharedString,
+    weight: FontWeight,
+    color: Hsla,
+    bg: Option<Hsla>,
+    underline: bool,
+    strikethrough: bool,
+}
+
+struct CanvasRichText {
+    segments: Vec<RichTextSegment>,
     font_size: Pixels,
     line_height: Pixels,
-    color: Hsla,
+    letter_spacing: Pixels,
     align: TextAlign,
+    allow_wrap: bool,
+    max_lines: Option<usize>,
     hidden: bool,
 }
 
-struct CanvasEllipsisLayout {
-    line: Option<WrappedLine>,
+struct SpacedGlyph {
+    shaped: ShapedLine,
+    x: Pixels,
+    width: Pixels,
+    color: Hsla,
+    bg: Option<Hsla>,
+    underline: bool,
+    strikethrough: bool,
+}
+
+struct SpacedLine {
+    glyphs: Vec<SpacedGlyph>,
     width: Pixels,
 }
 
-impl IntoElement for CanvasEllipsisText {
+enum RichTextLayoutMode {
+    Wrapped(Vec<WrappedLine>),
+    Spaced(Vec<SpacedLine>),
+}
+
+struct CanvasRichTextLayout {
+    mode: RichTextLayoutMode,
+    available_width: Pixels,
+}
+
+impl CanvasRichText {
+    fn build_full_text_and_runs(&self, flatten_newlines: bool) -> (SharedString, Vec<TextRun>) {
+        let mut full = String::new();
+        let mut runs = Vec::with_capacity(self.segments.len());
+        for seg in &self.segments {
+            let chunk = if flatten_newlines {
+                seg.text.replace("\r\n", " ").replace(['\r', '\n'], " ")
+            } else {
+                seg.text.clone()
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            let mut f = font(seg.font_family.clone());
+            f.weight = seg.weight;
+            runs.push(TextRun {
+                len: chunk.len(),
+                font: f,
+                color: seg.color,
+                background_color: seg.bg,
+                underline: seg.underline.then_some(UnderlineStyle {
+                    thickness: px((f32::from(self.font_size) * 0.075).clamp(1.0, 2.5)),
+                    color: Some(seg.color),
+                    wavy: false,
+                }),
+                strikethrough: seg.strikethrough.then_some(StrikethroughStyle {
+                    thickness: px((f32::from(self.font_size) * 0.075).clamp(1.0, 2.5)),
+                    color: Some(seg.color),
+                }),
+            });
+            full.push_str(&chunk);
+        }
+        (SharedString::from(full), runs)
+    }
+
+    fn layout_spaced_lines(&self, max_width: Option<Pixels>, window: &Window) -> Vec<SpacedLine> {
+        let ls = f32::from(self.letter_spacing);
+        let limit = max_width.map(f32::from).unwrap_or(f32::INFINITY);
+        let mut lines: Vec<SpacedLine> = vec![SpacedLine {
+            glyphs: Vec::new(),
+            width: px(0.0),
+        }];
+        let mut cur_x = 0.0_f32;
+        for seg in &self.segments {
+            let mut f = font(seg.font_family.clone());
+            f.weight = seg.weight;
+            for ch in seg.text.chars() {
+                if ch == '\r' {
+                    continue;
+                }
+                if ch == '\n' {
+                    if self.allow_wrap {
+                        lines.push(SpacedLine {
+                            glyphs: Vec::new(),
+                            width: px(0.0),
+                        });
+                        cur_x = 0.0;
+                    }
+                    continue;
+                }
+                let s = SharedString::from(ch.to_string());
+                let run = TextRun {
+                    len: s.len(),
+                    font: f.clone(),
+                    color: seg.color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(s, self.font_size, &[run], None);
+                let gw = f32::from(shaped.width);
+                if self.allow_wrap && cur_x > 0.0 && cur_x + gw > limit {
+                    lines.push(SpacedLine {
+                        glyphs: Vec::new(),
+                        width: px(0.0),
+                    });
+                    cur_x = 0.0;
+                }
+                let line = lines.last_mut().unwrap();
+                line.glyphs.push(SpacedGlyph {
+                    shaped,
+                    x: px(cur_x),
+                    width: px(gw),
+                    color: seg.color,
+                    bg: seg.bg,
+                    underline: seg.underline,
+                    strikethrough: seg.strikethrough,
+                });
+                cur_x += gw + ls;
+                line.width = px((cur_x - ls).max(0.0));
+            }
+        }
+        if let Some(max_l) = self.max_lines
+            && lines.len() > max_l
+        {
+            lines.truncate(max_l);
+            if let Some(last_line) = lines.last_mut()
+                && let Some(first_seg) = self.segments.first()
+            {
+                let mut f = font(first_seg.font_family.clone());
+                f.weight = first_seg.weight;
+                let ell = SharedString::from("…");
+                let run = TextRun {
+                    len: ell.len(),
+                    font: f,
+                    color: first_seg.color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(ell, self.font_size, &[run], None);
+                let ew = f32::from(shaped.width);
+                while let Some(prev) = last_line.glyphs.last() {
+                    if f32::from(prev.x) + f32::from(prev.width) + ew <= limit {
+                        break;
+                    }
+                    last_line.glyphs.pop();
+                }
+                let ex = last_line
+                    .glyphs
+                    .last()
+                    .map(|g| f32::from(g.x) + f32::from(g.width))
+                    .unwrap_or(0.0);
+                last_line.glyphs.push(SpacedGlyph {
+                    shaped,
+                    x: px(ex),
+                    width: px(ew),
+                    color: first_seg.color,
+                    bg: None,
+                    underline: false,
+                    strikethrough: false,
+                });
+                last_line.width = px(ex + ew);
+            }
+        }
+        lines
+    }
+}
+
+impl IntoElement for CanvasRichText {
     type Element = Self;
 
     fn into_element(self) -> Self::Element {
@@ -3183,8 +3801,8 @@ impl IntoElement for CanvasEllipsisText {
     }
 }
 
-impl Element for CanvasEllipsisText {
-    type RequestLayoutState = Option<CanvasEllipsisLayout>;
+impl Element for CanvasRichText {
+    type RequestLayoutState = Option<CanvasRichTextLayout>;
     type PrepaintState = ();
 
     fn id(&self) -> Option<ElementId> {
@@ -3202,33 +3820,157 @@ impl Element for CanvasEllipsisText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let natural_width = if self.text.is_empty() {
-            px(0.0)
+        let use_spaced = f32::from(self.letter_spacing).abs() > 0.01;
+        let single_line_ellipsis = self.max_lines == Some(1);
+        let (natural_width, natural_lines) = if use_spaced {
+            let lines = self.layout_spaced_lines(None, window);
+            let max_w = lines
+                .iter()
+                .map(|l| f32::from(l.width))
+                .fold(0.0_f32, f32::max);
+            (px(max_w), lines.len().max(1))
         } else {
-            let font = window.text_style().font();
-            let runs = vec![TextRun {
-                len: self.text.len(),
-                font,
-                color: self.color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }];
-            window
-                .text_system()
-                .shape_text(self.text.clone(), self.font_size, &runs, None, None)
-                .ok()
-                .and_then(|lines| lines.first().map(|line| line.unwrapped_layout.width))
-                .unwrap_or(px(0.0))
+            let (full_text, runs) = self.build_full_text_and_runs(single_line_ellipsis);
+            if full_text.is_empty() {
+                (px(0.0), 1)
+            } else {
+                let shaped = window
+                    .text_system()
+                    .shape_text(full_text, self.font_size, &runs, None, self.max_lines)
+                    .ok();
+                let max_w = shaped
+                    .as_ref()
+                    .map(|ls| {
+                        ls.iter()
+                            .map(|l| f32::from(l.unwrapped_layout.width))
+                            .fold(0.0_f32, f32::max)
+                    })
+                    .unwrap_or(0.0);
+                let count = shaped
+                    .as_ref()
+                    .map(|ls| {
+                        ls.iter()
+                            .map(|l| l.wrap_boundaries.len() + 1)
+                            .sum::<usize>()
+                            .max(1)
+                    })
+                    .unwrap_or(1);
+                (px(max_w), count)
+            }
         };
+
         let mut style = Style::default();
-        style.size.width = natural_width.into();
-        style.size.height = self.line_height.into();
-        style.min_size.width = px(0.0).into();
+        if self.allow_wrap {
+            style.size.width = natural_width.into();
+            style.min_size.width = px(0.0).into();
+            style.flex_grow = 0.0;
+            style.flex_shrink = 1.0;
+        } else {
+            style.size.width = natural_width.into();
+            style.min_size.width = natural_width.into();
+            style.flex_shrink = 0.0;
+        }
+        let clamp_count = self
+            .max_lines
+            .map(|m| natural_lines.min(m))
+            .unwrap_or(natural_lines);
+        let height = px(f32::from(self.line_height) * clamp_count as f32);
+        style.size.height = height.into();
         style.min_size.height = self.line_height.into();
-        style.flex_grow = 1.0;
-        style.flex_shrink = 1.0;
-        let layout_id = window.request_layout(style, [], cx);
+
+        // Use a dynamic measure callback when wrapping so multi-line height adapts to actual width!
+        let layout_id = if self.allow_wrap && !single_line_ellipsis {
+            let segments_clone: Vec<(String, SharedString, FontWeight, Hsla, Option<Hsla>, bool, bool)> = self
+                .segments
+                .iter()
+                .map(|s| {
+                    (
+                        s.text.clone(),
+                        s.font_family.clone(),
+                        s.weight,
+                        s.color,
+                        s.bg,
+                        s.underline,
+                        s.strikethrough,
+                    )
+                })
+                .collect();
+            let font_size = self.font_size;
+            let line_height = self.line_height;
+            let letter_spacing = self.letter_spacing;
+            let max_lines = self.max_lines;
+            let allow_wrap = self.allow_wrap;
+            let align = self.align;
+            window.request_measured_layout(style, move |known, available, window, _cx| {
+                let wrap_w = match known.width {
+                    Some(w) => Some(w),
+                    None => match available.width {
+                        AvailableSpace::Definite(w) => Some(w),
+                        AvailableSpace::MinContent => Some(px(1.0)),
+                        AvailableSpace::MaxContent => None,
+                    },
+                };
+                let probe = CanvasRichText {
+                    segments: segments_clone
+                        .iter()
+                        .map(|(t, ff, wt, col, bg, ul, st)| RichTextSegment {
+                            text: t.clone(),
+                            font_family: ff.clone(),
+                            weight: *wt,
+                            color: *col,
+                            bg: *bg,
+                            underline: *ul,
+                            strikethrough: *st,
+                        })
+                        .collect(),
+                    font_size,
+                    line_height,
+                    letter_spacing,
+                    align,
+                    allow_wrap,
+                    max_lines,
+                    hidden: false,
+                };
+                if f32::from(letter_spacing).abs() > 0.01 {
+                    let lines = probe.layout_spaced_lines(wrap_w, window);
+                    let w = lines
+                        .iter()
+                        .map(|l| f32::from(l.width))
+                        .fold(0.0_f32, f32::max);
+                    let count = lines.len().max(1);
+                    size(px(w).min(wrap_w.unwrap_or(px(w))), px(f32::from(line_height) * count as f32))
+                } else {
+                    let (full_text, runs) = probe.build_full_text_and_runs(false);
+                    if full_text.is_empty() {
+                        return size(px(0.0), line_height);
+                    }
+                    let shaped = window
+                        .text_system()
+                        .shape_text(full_text, font_size, &runs, wrap_w, max_lines)
+                        .ok();
+                    let (w, count) = shaped
+                        .as_ref()
+                        .map(|ls| {
+                            let mut total_lines = 0usize;
+                            let mut max_w = 0.0_f32;
+                            for l in ls {
+                                let sz = l.size(line_height);
+                                max_w = max_w.max(f32::from(sz.width));
+                                total_lines += l.wrap_boundaries.len() + 1;
+                            }
+                            (max_w, total_lines.max(1))
+                        })
+                        .unwrap_or((0.0, 1));
+                    let clamped_lines = max_lines.map(|m| count.min(m)).unwrap_or(count);
+                    size(
+                        px(w).min(wrap_w.unwrap_or(px(w))),
+                        px(f32::from(line_height) * clamped_lines as f32),
+                    )
+                }
+            })
+        } else {
+            window.request_layout(style, [], cx)
+        };
         (layout_id, None)
     }
 
@@ -3241,35 +3983,50 @@ impl Element for CanvasEllipsisText {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        let max_width = (bounds.size.width - px(1.0)).max(px(1.0));
-        let line = if self.text.is_empty() {
-            None
-        } else {
-            let font = window.text_style().font();
-            let mut runs = vec![TextRun {
-                len: self.text.len(),
-                font: font.clone(),
-                color: self.color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            }];
-            let mut line_wrapper = window.text_system().line_wrapper(font, self.font_size);
-            let truncated = line_wrapper.truncate_line(
-                self.text.clone(),
-                max_width,
-                "…",
-                &mut runs,
-            );
+        let max_width = (bounds.size.width).max(px(1.0));
+        let use_spaced = f32::from(self.letter_spacing).abs() > 0.01;
+        if use_spaced {
+            let wrap_w = if self.allow_wrap { Some(max_width) } else { None };
+            let lines = self.layout_spaced_lines(wrap_w, window);
+            *state = Some(CanvasRichTextLayout {
+                mode: RichTextLayoutMode::Spaced(lines),
+                available_width: max_width,
+            });
+            return;
+        }
+        let single_line_ellipsis = self.max_lines == Some(1);
+        let (full_text, mut runs) = self.build_full_text_and_runs(single_line_ellipsis);
+        if full_text.is_empty() {
+            *state = Some(CanvasRichTextLayout {
+                mode: RichTextLayoutMode::Wrapped(Vec::new()),
+                available_width: max_width,
+            });
+            return;
+        }
+        let lines = if single_line_ellipsis {
+            let base_font = runs
+                .first()
+                .map(|r| r.font.clone())
+                .unwrap_or_else(|| window.text_style().font());
+            let mut wrapper = window.text_system().line_wrapper(base_font, self.font_size);
+            let truncated =
+                wrapper.truncate_line(full_text, (max_width - px(1.0)).max(px(1.0)), "…", &mut runs);
             window
                 .text_system()
-                .shape_text(truncated, self.font_size, &runs, None, None)
-                .ok()
-                .and_then(|lines| lines.into_iter().next())
+                .shape_text(truncated, self.font_size, &runs, None, Some(1))
+                .map(|sv| sv.into_iter().collect())
+                .unwrap_or_default()
+        } else {
+            let wrap_w = if self.allow_wrap { Some(max_width) } else { None };
+            window
+                .text_system()
+                .shape_text(full_text, self.font_size, &runs, wrap_w, self.max_lines)
+                .map(|sv| sv.into_iter().collect())
+                .unwrap_or_default()
         };
-        *state = Some(CanvasEllipsisLayout {
-            line,
-            width: max_width,
+        *state = Some(CanvasRichTextLayout {
+            mode: RichTextLayoutMode::Wrapped(lines),
+            available_width: max_width,
         });
     }
 
@@ -3289,26 +4046,74 @@ impl Element for CanvasEllipsisText {
         let Some(layout) = state.as_ref() else {
             return;
         };
-        let Some(line) = layout.line.as_ref() else {
-            return;
-        };
-        let line_width = line.unwrapped_layout.width;
-        let available = bounds.size.width.min(layout.width);
-        let x = match self.align {
-            TextAlign::Center => {
-                bounds.origin.x + (available - line_width).max(px(0.0)) * 0.5
+        match &layout.mode {
+            RichTextLayoutMode::Wrapped(lines) => {
+                let mut y = bounds.origin.y;
+                let mut remaining = self.max_lines.unwrap_or(usize::MAX);
+                for line in lines {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let visual_lines = line.wrap_boundaries.len() + 1;
+                    let draw_lines = visual_lines.min(remaining);
+                    let clip_h = px(f32::from(self.line_height) * draw_lines as f32);
+                    let clip_bounds = Bounds::new(
+                        point(bounds.origin.x, y),
+                        size(bounds.size.width, clip_h),
+                    );
+                    let _ = line.paint(
+                        point(bounds.origin.x, y),
+                        self.line_height,
+                        self.align,
+                        Some(clip_bounds),
+                        window,
+                        cx,
+                    );
+                    y += clip_h;
+                    remaining = remaining.saturating_sub(draw_lines);
+                }
             }
-            TextAlign::Right => bounds.origin.x + (available - line_width).max(px(0.0)),
-            _ => bounds.origin.x,
-        };
-        let _ = line.paint(
-            point(x, bounds.origin.y),
-            self.line_height,
-            TextAlign::Left,
-            Some(bounds),
-            window,
-            cx,
-        );
+            RichTextLayoutMode::Spaced(lines) => {
+                let mut y = bounds.origin.y;
+                let lh = f32::from(self.line_height);
+                let fs = f32::from(self.font_size);
+                let deco_h = (fs * 0.075).clamp(1.0, 2.5);
+                for line in lines {
+                    let x_offset = match self.align {
+                        TextAlign::Center => {
+                            (layout.available_width - line.width).max(px(0.0)) * 0.5
+                        }
+                        TextAlign::Right => (layout.available_width - line.width).max(px(0.0)),
+                        _ => px(0.0),
+                    };
+                    for g in &line.glyphs {
+                        let gx = bounds.origin.x + x_offset + g.x;
+                        if let Some(bg) = g.bg {
+                            window.paint_quad(fill(
+                                Bounds::new(point(gx, y), size(g.width + self.letter_spacing.max(px(0.0)), self.line_height)),
+                                bg,
+                            ));
+                        }
+                        let _ = g.shaped.paint(point(gx, y), self.line_height, window, cx);
+                        if g.underline {
+                            let uy = y + px((lh + fs) * 0.5 - deco_h);
+                            window.paint_quad(fill(
+                                Bounds::new(point(gx, uy), size(g.width, px(deco_h))),
+                                g.color,
+                            ));
+                        }
+                        if g.strikethrough {
+                            let sy = y + px(lh * 0.5);
+                            window.paint_quad(fill(
+                                Bounds::new(point(gx, sy), size(g.width, px(deco_h))),
+                                g.color,
+                            ));
+                        }
+                    }
+                    y += self.line_height;
+                }
+            }
+        }
     }
 }
 
@@ -3340,7 +4145,9 @@ pub fn string_val(val: Option<&ResolvedPropValue>) -> Option<String> {
         ResolvedPropValue::Icon { name } => Some(format!(":icon/{name}")),
         ResolvedPropValue::Asset { name, .. } => Some(format!(":asset/{name}")),
         ResolvedPropValue::StringList { values } => Some(values.join(", ")),
-        ResolvedPropValue::Color { .. } | ResolvedPropValue::Action { .. } => None,
+        ResolvedPropValue::Color { .. }
+        | ResolvedPropValue::LinearGradient { .. }
+        | ResolvedPropValue::Action { .. } => None,
     }
 }
 
@@ -3433,7 +4240,7 @@ pub fn state_bind_val(val: Option<&ResolvedPropValue>) -> Option<(String, String
 /// Returns the literal text property that can be edited directly on the canvas for a node.
 /// Dynamic expressions and icon-bearing nodes stay inspector-editable only.
 pub fn inline_editable_text_prop(node: &RenderNode) -> Option<&'static str> {
-    if node.kind == "button" && !node.children.is_empty() {
+    if (node.kind == "button" || node.kind == "text") && !node.children.is_empty() {
         return None;
     }
     let prop = match node.kind.as_str() {

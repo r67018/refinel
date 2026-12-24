@@ -648,6 +648,8 @@ fn emit_logic_file(app: &App) -> Result<String, CompileError> {
             screen: None,
             auto_await: false,
             shared_store_prefix: None,
+            current_view_id_expr: None,
+            loop_entries: &[],
         };
         for f in &app.functions {
             emit_pure_fn(&mut out, f, &ctx, "public static ", 1)?;
@@ -1073,6 +1075,8 @@ fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
         screen: None,
         auto_await: false,
         shared_store_prefix: None,
+        current_view_id_expr: None,
+        loop_entries: &[],
     };
     let mut out = String::new();
     out.push_str("import SwiftUI\nimport Combine\n\n");
@@ -1152,6 +1156,8 @@ fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
             screen: None,
             auto_await: true,
             shared_store_prefix: None,
+            current_view_id_expr: None,
+            loop_entries: &[],
         };
         for action in &app.actions {
             out.push('\n');
@@ -1248,6 +1254,8 @@ struct EmitCtx<'a> {
     screen: Option<&'a Screen>,
     auto_await: bool,
     shared_store_prefix: Option<&'static str>,
+    current_view_id_expr: Option<&'a str>,
+    loop_entries: &'a [String],
 }
 
 fn emit_screen_file(
@@ -1279,6 +1287,8 @@ fn emit_screen_file(
         screen: Some(screen),
         auto_await: false,
         shared_store_prefix: None,
+        current_view_id_expr: None,
+        loop_entries: &[],
     };
 
     let mut out = String::new();
@@ -1286,6 +1296,7 @@ fn emit_screen_file(
     let _ = writeln!(out, "public struct {view_name}: View {{");
     let uses_animation_triggers = screen.actions.iter().any(|a| a.body.contains_animate())
         || refinel_core::view_has_animation_trigger(&screen.view);
+    let interaction_targets = refinel_core::collect_view_interaction_targets(&screen.view);
 
     if use_app_store {
         out.push_str("    @ObservedObject private var refinelStore: RefinelAppStore\n");
@@ -1315,6 +1326,15 @@ fn emit_screen_file(
     if uses_animation_triggers {
         out.push_str("    @State private var __refinelMotionReplay: [String: Int] = [:]\n");
     }
+    if !interaction_targets.hovered.is_empty() {
+        out.push_str("    @State private var __refinelHovered: Set<String> = []\n");
+    }
+    if !interaction_targets.pressed.is_empty() {
+        out.push_str("    @State private var __refinelPressed: Set<String> = []\n");
+    }
+    if !interaction_targets.focused.is_empty() {
+        out.push_str("    @FocusState private var __refinelFocused: String?\n");
+    }
 
     if use_app_store && !app.states.is_empty() {
         out.push('\n');
@@ -1328,7 +1348,11 @@ fn emit_screen_file(
         }
     }
 
-    if use_app_store || !screen.states.is_empty() || uses_animation_triggers {
+    if use_app_store
+        || !screen.states.is_empty()
+        || uses_animation_triggers
+        || !interaction_targets.is_empty()
+    {
         out.push('\n');
     }
 
@@ -1359,6 +1383,8 @@ fn emit_screen_file(
             screen: Some(screen),
             auto_await: false,
             shared_store_prefix: Some("store."),
+            current_view_id_expr: None,
+            loop_entries: &[],
         };
         for st in &screen.states {
             let ident = swift_ident(&st.name);
@@ -1395,6 +1421,8 @@ fn emit_screen_file(
         screen: Some(screen),
         auto_await: true,
         shared_store_prefix: None,
+        current_view_id_expr: None,
+        loop_entries: &[],
     };
     for action in &screen.actions {
         out.push('\n');
@@ -1684,15 +1712,53 @@ fn emit_view_node(
     let pad = "    ".repeat(indent);
     let node_id = node.id.as_deref().unwrap_or("");
     let view_id_expr = emit_swift_view_id(node_id, loop_entries);
+    let node_ctx = EmitCtx {
+        current_view_id_expr: Some(&view_id_expr),
+        loop_entries,
+        ..*ctx
+    };
+    let ctx = &node_ctx;
+    let interaction_targets = ctx
+        .screen
+        .map(|screen| refinel_core::collect_view_interaction_targets(&screen.view))
+        .unwrap_or_default();
+    let tracks_hover = interaction_targets.hovered.contains(node_id);
+    let tracks_press = interaction_targets.pressed.contains(node_id);
+    let tracks_focus = interaction_targets.focused.contains(node_id);
     let replay_animations = ctx.screen.is_some_and(|screen| {
         screen.actions.iter().any(|a| a.body.contains_animate())
             || refinel_core::view_has_animation_trigger(&screen.view)
     });
     let anim_suffix = swift_animation_modifier(node, replay_animations);
-    let emit_anim = |out: &mut String, pad: &str| {
+    let emit_anim = |out: &mut String, pad: &str| -> Result<(), CompileError> {
+        emit_visual_effects_modifiers(out, ctx, node, env, pad)?;
+        if tracks_focus {
+            if matches!(
+                node.kind,
+                ViewKind::TextField | ViewKind::TextArea | ViewKind::PasswordField
+            ) {
+                let _ = writeln!(out, "{pad}.focused($__refinelFocused, equals: {view_id_expr})");
+            } else {
+                let _ = writeln!(out, "{pad}.focusable()");
+                let _ = writeln!(out, "{pad}.focused($__refinelFocused, equals: {view_id_expr})");
+            }
+        }
+        if tracks_hover {
+            let _ = writeln!(
+                out,
+                "{pad}.onHover {{ hovering in if hovering {{ __refinelHovered.insert({view_id_expr}) }} else {{ __refinelHovered.remove({view_id_expr}) }} }}"
+            );
+        }
+        if tracks_press {
+            let _ = writeln!(
+                out,
+                "{pad}.simultaneousGesture(DragGesture(minimumDistance: 0).onChanged {{ _ in __refinelPressed.insert({view_id_expr}) }}.onEnded {{ _ in __refinelPressed.remove({view_id_expr}) }})"
+            );
+        }
         if !anim_suffix.is_empty() {
             let _ = writeln!(out, "{pad}{anim_suffix}");
         }
+        Ok(())
     };
 
     match node.kind {
@@ -1737,7 +1803,7 @@ fn emit_view_node(
             }
             emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
-            emit_anim(out, &pad);
+            emit_anim(out, &pad)?;
         }
         ViewKind::HStack => {
             let anchor = AlignAnchor::from_keyword_for_kind(
@@ -1785,7 +1851,7 @@ fn emit_view_node(
             }
             emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
-            emit_anim(out, &pad);
+            emit_anim(out, &pad)?;
         }
         ViewKind::Box | ViewKind::ZStack => {
             let align = swift_alignment(AlignAnchor::from_keyword_for_kind(
@@ -1825,50 +1891,65 @@ fn emit_view_node(
             }
             emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
-            emit_anim(out, &pad);
+            emit_anim(out, &pad)?;
         }
         ViewKind::Text => {
-            let val_prop = node
-                .prop("value")
-                .ok_or_else(|| CompileError::Internal("text node missing :value".to_string()))?;
-            let text_expr = emit_string_prop(ctx, &val_prop.value, env)?;
-            let size = match node.prop("size") {
-                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
-                None => "16".to_string(),
-            };
+            let has_spans = !node.children.is_empty();
+            let val_prop = node.prop("value");
+            if val_prop.is_none() && !has_spans {
+                return Err(CompileError::Internal(
+                    "text node missing :value or span children".to_string(),
+                ));
+            }
+            let size = emit_stateful_dimension_prop(ctx, node, "size", env, "16")?;
             let font_expr = emit_font_expr(node, &size, "regular");
-            let fg = match node.prop("color") {
-                Some(p) => emit_color_prop(app, &p.value)?,
-                None => ".primary".to_string(),
-            };
+            let fg = emit_stateful_color_prop(ctx, node, "color", env, ".primary")?;
 
-            if let Some(icon_name) = prop_icon(node) {
-                let icon_expr = swift_icon_expr(icon_name, &size);
-                match &val_prop.value {
-                    PropValue::Literal(LiteralValue::Str(s)) if s.is_empty() => {
-                        let _ = writeln!(out, "{pad}{icon_expr}");
-                    }
-                    PropValue::Literal(_) => {
-                        let _ = writeln!(out, "{pad}HStack(spacing: 6) {{");
-                        let _ = writeln!(out, "{pad}    {icon_expr}");
-                        let _ = writeln!(out, "{pad}    Text({text_expr})");
-                        let _ = writeln!(out, "{pad}}}");
-                    }
-                    _ => {
-                        let _ = writeln!(out, "{pad}HStack(spacing: 6) {{");
-                        let _ = writeln!(out, "{pad}    let __refinelText = {text_expr}");
-                        let _ = writeln!(out, "{pad}    {icon_expr}");
-                        let _ = writeln!(out, "{pad}    if !__refinelText.isEmpty {{");
-                        let _ = writeln!(out, "{pad}        Text(__refinelText)");
-                        let _ = writeln!(out, "{pad}    }}");
-                        let _ = writeln!(out, "{pad}}}");
-                    }
+            if has_spans {
+                let attr_expr = emit_swift_rich_text_expr(ctx, node, env, &size, &fg)?;
+                if let Some(icon_name) = prop_icon(node) {
+                    let icon_expr = swift_icon_expr(icon_name, &size);
+                    let _ = writeln!(out, "{pad}HStack(spacing: 6) {{");
+                    let _ = writeln!(out, "{pad}    {icon_expr}");
+                    let _ = writeln!(out, "{pad}    Text({attr_expr})");
+                    let _ = writeln!(out, "{pad}}}");
+                } else {
+                    let _ = writeln!(out, "{pad}Text({attr_expr})");
                 }
             } else {
-                let _ = writeln!(out, "{pad}Text({text_expr})");
+                let val_prop = val_prop.unwrap();
+                let text_expr = emit_stateful_string_prop(ctx, node, "value", env, "\"\"")?;
+                if let Some(icon_name) = prop_icon(node) {
+                    let icon_expr = swift_icon_expr(icon_name, &size);
+                    match &val_prop.value {
+                        PropValue::Literal(LiteralValue::Str(s))
+                            if s.is_empty() && node.states.is_empty() =>
+                        {
+                            let _ = writeln!(out, "{pad}{icon_expr}");
+                        }
+                        PropValue::Literal(_) if node.states.is_empty() => {
+                            let _ = writeln!(out, "{pad}HStack(spacing: 6) {{");
+                            let _ = writeln!(out, "{pad}    {icon_expr}");
+                            let _ = writeln!(out, "{pad}    Text({text_expr})");
+                            let _ = writeln!(out, "{pad}}}");
+                        }
+                        _ => {
+                            let _ = writeln!(out, "{pad}HStack(spacing: 6) {{");
+                            let _ = writeln!(out, "{pad}    let __refinelText = {text_expr}");
+                            let _ = writeln!(out, "{pad}    {icon_expr}");
+                            let _ = writeln!(out, "{pad}    if !__refinelText.isEmpty {{");
+                            let _ = writeln!(out, "{pad}        Text(__refinelText)");
+                            let _ = writeln!(out, "{pad}    }}");
+                            let _ = writeln!(out, "{pad}}}");
+                        }
+                    }
+                } else {
+                    let _ = writeln!(out, "{pad}Text({text_expr})");
+                }
             }
             let _ = writeln!(out, "{pad}    .font({font_expr})");
             let _ = writeln!(out, "{pad}    .foregroundStyle({fg})");
+            emit_swift_typography_modifiers(out, ctx, node, env, &format!("{pad}    "), &size)?;
 
             if let Some(align_kw) = prop_keyword(node, "align") {
                 let text_align = match align_kw {
@@ -1878,38 +1959,39 @@ fn emit_view_node(
                 };
                 let _ = writeln!(out, "{pad}    .multilineTextAlignment({text_align})");
             }
-            match TextWrap::from_node(node) {
-                TextWrap::Wrap => {}
-                TextWrap::NoWrap => {
-                    let _ = writeln!(out, "{pad}    .lineLimit(1)");
-                    let _ = writeln!(out, "{pad}    .fixedSize(horizontal: true, vertical: false)");
-                }
-                TextWrap::Ellipsis => {
-                    let _ = writeln!(out, "{pad}    .lineLimit(1)");
-                    let _ = writeln!(out, "{pad}    .truncationMode(.tail)");
+            let has_max_lines = node_has_prop_or_state(node, "max-lines");
+            if has_max_lines {
+                let max_lines_expr = emit_stateful_int_prop(ctx, node, "max-lines", env, "1")?;
+                let _ = writeln!(out, "{pad}    .lineLimit(Swift.max(1, Int({max_lines_expr})))");
+                let _ = writeln!(out, "{pad}    .truncationMode(.tail)");
+            } else {
+                match TextWrap::from_node(node) {
+                    TextWrap::Wrap => {}
+                    TextWrap::NoWrap => {
+                        let _ = writeln!(out, "{pad}    .lineLimit(1)");
+                        let _ = writeln!(
+                            out,
+                            "{pad}    .fixedSize(horizontal: true, vertical: false)"
+                        );
+                    }
+                    TextWrap::Ellipsis => {
+                        let _ = writeln!(out, "{pad}    .lineLimit(1)");
+                        let _ = writeln!(out, "{pad}    .truncationMode(.tail)");
+                    }
                 }
             }
             emit_swift_padding_modifiers(out, ctx, node, env, &format!("{pad}    "), None)?;
             emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
-            if let Some(bg) = node.prop("bg") {
-                let bg_val = emit_color_prop(app, &bg.value)?;
-                let _ = writeln!(out, "{pad}    .background({bg_val})");
-            }
-            let rad_val = match node.prop("radius") {
-                Some(rad) => emit_dimension_prop(ctx, &rad.value, env)?,
-                None => "0".to_string(),
-            };
-            if node.prop("radius").is_some() {
-                let _ = writeln!(
-                    out,
-                    "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
-                );
-            }
+            emit_background_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
+            emit_clip_shape_modifier(out, ctx, node, env, &format!("{pad}    "), false, "0")?;
             emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
-            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
+            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "));
+            emit_anim(out, &format!("{pad}    "))?;
+        }
+        ViewKind::Span => {
+            let _ = writeln!(out, "{pad}EmptyView()");
         }
         ViewKind::Button => {
             let has_children = !node.children.is_empty();
@@ -1928,10 +2010,7 @@ fn emit_view_node(
                 None => "16".to_string(),
             };
             let font_expr = emit_font_expr(node, &size, "medium");
-            let fg = match node.prop("color") {
-                Some(p) => emit_color_prop(app, &p.value)?,
-                None => ".primary".to_string(),
-            };
+            let fg = emit_stateful_color_prop(ctx, node, "color", env, ".primary")?;
 
             let tap_targets = ctx
                 .screen
@@ -2029,6 +2108,7 @@ fn emit_view_node(
             if !has_children {
                 let _ = writeln!(out, "{mod_pad}.font({font_expr})");
                 let _ = writeln!(out, "{mod_pad}.foregroundStyle({fg})");
+                emit_swift_typography_modifiers(out, ctx, node, env, &mod_pad, &size)?;
             }
             let is_icon_only = !has_children
                 && prop_icon(node).is_some()
@@ -2044,25 +2124,15 @@ fn emit_view_node(
             };
             emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, default_btn_pad)?;
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
-            if let Some(bg) = node.prop("bg") {
-                let bg_val = emit_color_prop(app, &bg.value)?;
-                let _ = writeln!(out, "{mod_pad}.background({bg_val})");
-            }
-            let rad_val = match node.prop("radius") {
-                Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
-                None => "0".to_string(),
-            };
-            let _ = writeln!(
-                out,
-                "{mod_pad}.clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
-            );
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, true, "0")?;
             emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
-            emit_border_overlay(out, ctx, node, env, &mod_pad, &rad_val)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             let _ = writeln!(out, "{pad}}}");
             let _ = writeln!(out, "{pad}.buttonStyle(.plain)");
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
-            emit_anim(out, &pad);
+            emit_anim(out, &pad)?;
         }
         ViewKind::TextField => {
             let placeholder_expr = match node.prop("placeholder") {
@@ -2092,10 +2162,7 @@ fn emit_view_node(
                 None => "16".to_string(),
             };
             let font_expr = emit_font_expr(node, &size, "regular");
-            let fg = match node.prop("color") {
-                Some(p) => emit_color_prop(app, &p.value)?,
-                None => ".primary".to_string(),
-            };
+            let fg = emit_stateful_color_prop(ctx, node, "color", env, ".primary")?;
 
             let _ = writeln!(
                 out,
@@ -2123,20 +2190,10 @@ fn emit_view_node(
                 );
             }
             emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
-            if let Some(bg) = node.prop("bg") {
-                let bg_val = emit_color_prop(app, &bg.value)?;
-                let _ = writeln!(out, "{pad}    .background({bg_val})");
-            }
-            let rad_val = match node.prop("radius") {
-                Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
-                None => "0".to_string(),
-            };
-            let _ = writeln!(
-                out,
-                "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
-            );
+            emit_background_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
+            emit_clip_shape_modifier(out, ctx, node, env, &format!("{pad}    "), true, "0")?;
             emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
-            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
+            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), "0")?;
             if let Some(m) = node.prop("margin") {
                 let m_val = emit_dimension_prop(ctx, &m.value, env)?;
                 let _ = writeln!(out, "{pad}    .padding({m_val})");
@@ -2193,7 +2250,7 @@ fn emit_view_node(
                 let _ = writeln!(out, "{pad}    }}");
             }
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "));
+            emit_anim(out, &format!("{pad}    "))?;
         }
         ViewKind::TextArea => {
             let placeholder_expr = match node.prop("placeholder") {
@@ -2228,14 +2285,7 @@ fn emit_view_node(
                 None => "15".to_string(),
             };
             let font_expr = emit_font_expr(node, &size, "regular");
-            let fg = match node.prop("color") {
-                Some(p) => emit_color_prop(app, &p.value)?,
-                None => ".primary".to_string(),
-            };
-            let rad_val = match node.prop("radius") {
-                Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
-                None => "8".to_string(),
-            };
+            let fg = emit_stateful_color_prop(ctx, node, "color", env, ".primary")?;
             let min_h = rows.max(1) * 22 + 16;
             let _ = writeln!(out, "{pad}ZStack(alignment: .topLeading) {{");
             let _ = writeln!(out, "{pad}    TextEditor(text: {binding_expr})");
@@ -2254,18 +2304,12 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}}}");
             let _ = writeln!(out, "{pad}    .padding(8)");
             emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
-            if let Some(bg) = node.prop("bg") {
-                let bg_val = emit_color_prop(app, &bg.value)?;
-                let _ = writeln!(out, "{pad}    .background({bg_val})");
-            }
-            let _ = writeln!(
-                out,
-                "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
-            );
+            emit_background_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
+            emit_clip_shape_modifier(out, ctx, node, env, &format!("{pad}    "), true, "8")?;
             emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
-            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
+            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), "8")?;
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "));
+            emit_anim(out, &format!("{pad}    "))?;
         }
         ViewKind::PasswordField => {
             let placeholder_expr = match node.prop("placeholder") {
@@ -2295,14 +2339,7 @@ fn emit_view_node(
                 None => "16".to_string(),
             };
             let font_expr = emit_font_expr(node, &size, "regular");
-            let fg = match node.prop("color") {
-                Some(p) => emit_color_prop(app, &p.value)?,
-                None => ".primary".to_string(),
-            };
-            let rad_val = match node.prop("radius") {
-                Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
-                None => "8".to_string(),
-            };
+            let fg = emit_stateful_color_prop(ctx, node, "color", env, ".primary")?;
             let _ = writeln!(
                 out,
                 "{pad}SecureField({placeholder_expr}, text: {binding_expr})"
@@ -2315,18 +2352,12 @@ fn emit_view_node(
                 "{pad}    .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))"
             );
             emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
-            if let Some(bg) = node.prop("bg") {
-                let bg_val = emit_color_prop(app, &bg.value)?;
-                let _ = writeln!(out, "{pad}    .background({bg_val})");
-            }
-            let _ = writeln!(
-                out,
-                "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
-            );
+            emit_background_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
+            emit_clip_shape_modifier(out, ctx, node, env, &format!("{pad}    "), true, "8")?;
             emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
-            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), &rad_val)?;
+            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), "8")?;
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "));
+            emit_anim(out, &format!("{pad}    "))?;
         }
         ViewKind::Image => {
             let src_val = match node.prop("src").map(|p| &p.value) {
@@ -2341,10 +2372,6 @@ fn emit_view_node(
                 Some("contain") => ".scaledToFit()",
                 Some("fill") => "",
                 _ => ".scaledToFill()",
-            };
-            let rad_val = match node.prop("radius") {
-                Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
-                None => "0".to_string(),
             };
             if src_val.starts_with("http://") || src_val.starts_with("https://") {
                 let _ = writeln!(
@@ -2373,13 +2400,12 @@ fn emit_view_node(
             }
             emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
             let _ = writeln!(out, "{pad}    .clipped()");
-            let _ = writeln!(
-                out,
-                "{pad}    .clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
-            );
+            emit_background_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
+            emit_clip_shape_modifier(out, ctx, node, env, &format!("{pad}    "), true, "0")?;
             emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
+            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), "0")?;
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "));
+            emit_anim(out, &format!("{pad}    "))?;
         }
         ViewKind::Toggle => {
             let label_expr = match node.prop("label") {
@@ -2422,7 +2448,7 @@ fn emit_view_node(
             }
             emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "));
+            emit_anim(out, &format!("{pad}    "))?;
         }
         ViewKind::Checkbox => {
             let label_expr = match node.prop("label") {
@@ -2440,10 +2466,7 @@ fn emit_view_node(
                 Some(p) => emit_color_prop(app, &p.value)?,
                 None => "Color.accentColor".to_string(),
             };
-            let fg = match node.prop("color") {
-                Some(p) => emit_color_prop(app, &p.value)?,
-                None => ".primary".to_string(),
-            };
+            let fg = emit_stateful_color_prop(ctx, node, "color", env, ".primary")?;
             let _ = writeln!(out, "{pad}Button(action: {{");
             let _ = writeln!(out, "{pad}    {state_ident}.toggle()");
             if let Some(change) = node.prop("on-change")
@@ -2471,7 +2494,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}}}");
             let _ = writeln!(out, "{pad}    .buttonStyle(.plain)");
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "));
+            emit_anim(out, &format!("{pad}    "))?;
         }
         ViewKind::Slider => {
             let bind_prop = node.prop("bind").ok_or_else(|| {
@@ -2517,7 +2540,7 @@ fn emit_view_node(
             }
             emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "));
+            emit_anim(out, &format!("{pad}    "))?;
         }
         ViewKind::Select => {
             let bind_prop = node.prop("bind").ok_or_else(|| {
@@ -2552,7 +2575,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    .pickerStyle(.menu)");
             emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "));
+            emit_anim(out, &format!("{pad}    "))?;
         }
         ViewKind::DatePicker => {
             let bind_prop = node.prop("bind").ok_or_else(|| {
@@ -2577,7 +2600,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    .labelsHidden()");
             emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "));
+            emit_anim(out, &format!("{pad}    "))?;
         }
         ViewKind::Spinner => {
             let size = match node.prop("size") {
@@ -2592,7 +2615,7 @@ fn emit_view_node(
             }
             let _ = writeln!(out, "{pad}    .frame(width: {size}, height: {size})");
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "));
+            emit_anim(out, &format!("{pad}    "))?;
         }
         ViewKind::Divider => {
             let vertical = prop_keyword(node, "orientation") == Some("vertical");
@@ -2612,7 +2635,7 @@ fn emit_view_node(
                 let _ = writeln!(out, "{pad}    .frame(height: {thickness})");
             }
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "));
+            emit_anim(out, &format!("{pad}    "))?;
         }
         ViewKind::Spacer => {
             let _ = writeln!(out, "{pad}Spacer(minLength: 0)");
@@ -2659,7 +2682,7 @@ fn emit_view_node(
             let _ = writeln!(out, "{pad}    }}");
             let _ = writeln!(out, "{pad}}}");
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
-            emit_anim(out, &pad);
+            emit_anim(out, &pad)?;
         }
         ViewKind::For => {
             let for_loop = node.for_loop.as_ref().ok_or_else(|| {
@@ -2900,24 +2923,10 @@ fn emit_container_modifiers(
     emit_swift_padding_modifiers(out, ctx, node, env, pad, Some("0"))?;
 
     emit_frame_modifier(out, ctx, node, env, pad, is_root)?;
-
-    if let Some(bg) = node.prop("bg") {
-        let bg_val = emit_color_prop(ctx.app, &bg.value)?;
-        let _ = writeln!(out, "{pad}.background({bg_val})");
-    }
-
-    let rad_val = match node.prop("radius") {
-        Some(rad) => emit_dimension_prop(ctx, &rad.value, env)?,
-        None => "0".to_string(),
-    };
-    if node.prop("radius").is_some() {
-        let _ = writeln!(
-            out,
-            "{pad}.clipShape(RoundedRectangle(cornerRadius: {rad_val}, style: .continuous))"
-        );
-    }
+    emit_background_modifiers(out, ctx, node, env, pad)?;
+    emit_clip_shape_modifier(out, ctx, node, env, pad, false, "0")?;
     emit_shadow_modifier(out, ctx, node, env, pad)?;
-    emit_border_overlay(out, ctx, node, env, pad, &rad_val)?;
+    emit_border_overlay(out, ctx, node, env, pad, "0")?;
     let tap_targets = ctx
         .screen
         .map(|screen| refinel_core::collect_animation_trigger_targets(&screen.view, "tap", node_id))
@@ -2969,27 +2978,675 @@ fn emit_container_modifiers(
     Ok(())
 }
 
+fn node_has_prop_or_state(node: &ViewNode, name: &str) -> bool {
+    node.prop(name).is_some() || node.states.iter().any(|s| s.prop(name).is_some())
+}
+
+fn emit_stateful_expr<F>(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    prop_name: &str,
+    env: &HashMap<&str, ValueType>,
+    base_expr: String,
+    mut emit_val: F,
+) -> Result<String, CompileError>
+where
+    F: FnMut(&PropValue) -> Result<String, CompileError>,
+{
+    let mut acc = base_expr;
+    for st in &node.states {
+        if let Some(p) = st.prop(prop_name) {
+            let cond = emit_expr(&st.condition, env, Some(&ValueType::Bool), false, ctx)?;
+            let val = emit_val(&p.value)?;
+            acc = format!("({cond} ? {val} : {acc})");
+        }
+    }
+    Ok(acc)
+}
+
+fn emit_stateful_color_prop(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    prop_name: &str,
+    env: &HashMap<&str, ValueType>,
+    default_expr: &str,
+) -> Result<String, CompileError> {
+    let base = match node.prop(prop_name) {
+        Some(p) => emit_color_prop(ctx.app, &p.value)?,
+        None => default_expr.to_string(),
+    };
+    emit_stateful_expr(ctx, node, prop_name, env, base, |v| {
+        emit_color_prop(ctx.app, v)
+    })
+}
+
+fn emit_stateful_dimension_prop(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    prop_name: &str,
+    env: &HashMap<&str, ValueType>,
+    default_expr: &str,
+) -> Result<String, CompileError> {
+    let base = match node.prop(prop_name) {
+        Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+        None => default_expr.to_string(),
+    };
+    emit_stateful_expr(ctx, node, prop_name, env, base, |v| {
+        emit_dimension_prop(ctx, v, env)
+    })
+}
+
+fn emit_stateful_string_prop(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    prop_name: &str,
+    env: &HashMap<&str, ValueType>,
+    default_expr: &str,
+) -> Result<String, CompileError> {
+    let base = match node.prop(prop_name) {
+        Some(p) => emit_string_prop(ctx, &p.value, env)?,
+        None => default_expr.to_string(),
+    };
+    emit_stateful_expr(ctx, node, prop_name, env, base, |v| {
+        emit_string_prop(ctx, v, env)
+    })
+}
+
+fn emit_stateful_bool_prop(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    prop_name: &str,
+    env: &HashMap<&str, ValueType>,
+    default_val: bool,
+) -> Result<String, CompileError> {
+    let emit_b = |v: &PropValue| -> Result<String, CompileError> {
+        match v {
+            PropValue::Literal(LiteralValue::Bool(b)) => {
+                Ok(if *b { "true" } else { "false" }.to_string())
+            }
+            PropValue::Expr { expr, .. } => {
+                emit_expr(expr, env, Some(&ValueType::Bool), false, ctx)
+            }
+            _ => Ok(if default_val { "true" } else { "false" }.to_string()),
+        }
+    };
+    let base = match node.prop(prop_name) {
+        Some(p) => emit_b(&p.value)?,
+        None => if default_val { "true" } else { "false" }.to_string(),
+    };
+    emit_stateful_expr(ctx, node, prop_name, env, base, emit_b)
+}
+
+fn emit_stateful_int_prop(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    prop_name: &str,
+    env: &HashMap<&str, ValueType>,
+    default_expr: &str,
+) -> Result<String, CompileError> {
+    let emit_i = |v: &PropValue| -> Result<String, CompileError> {
+        match v {
+            PropValue::Literal(LiteralValue::Int(i)) => Ok(i.to_string()),
+            PropValue::Expr { expr, .. } => {
+                emit_expr(expr, env, Some(&ValueType::Int), false, ctx)
+            }
+            _ => Ok(default_expr.to_string()),
+        }
+    };
+    let base = match node.prop(prop_name) {
+        Some(p) => emit_i(&p.value)?,
+        None => default_expr.to_string(),
+    };
+    emit_stateful_expr(ctx, node, prop_name, env, base, emit_i)
+}
+
+fn emit_opacity_value_swift(
+    ctx: &EmitCtx<'_>,
+    val: &PropValue,
+    env: &HashMap<&str, ValueType>,
+) -> Result<String, CompileError> {
+    match val {
+        PropValue::Literal(LiteralValue::Int(i)) => {
+            Ok(format_number((*i as f64).clamp(0.0, 1.0)))
+        }
+        PropValue::Literal(LiteralValue::Float(f)) => Ok(format_number(f.clamp(0.0, 1.0))),
+        PropValue::Literal(LiteralValue::Percent(p)) => {
+            Ok(format_number((p / 100.0).clamp(0.0, 1.0)))
+        }
+        PropValue::Expr { expr, .. } => {
+            let code = emit_expr(expr, env, None, true, ctx)?;
+            Ok(format!("Swift.min(Swift.max(Double({code}), 0.0), 1.0)"))
+        }
+        _ => Ok("1.0".to_string()),
+    }
+}
+
+fn emit_scale_value_swift(
+    ctx: &EmitCtx<'_>,
+    val: &PropValue,
+    env: &HashMap<&str, ValueType>,
+) -> Result<String, CompileError> {
+    match val {
+        PropValue::Literal(LiteralValue::Int(i)) => Ok(format_number((*i as f64).max(0.0))),
+        PropValue::Literal(LiteralValue::Float(f)) => Ok(format_number(f.max(0.0))),
+        PropValue::Literal(LiteralValue::Percent(p)) => Ok(format_number((p / 100.0).max(0.0))),
+        PropValue::Expr { expr, .. } => {
+            let code = emit_expr(expr, env, None, true, ctx)?;
+            Ok(format!("Swift.max(CGFloat({code}), 0.0)"))
+        }
+        _ => Ok("1.0".to_string()),
+    }
+}
+
+fn emit_double_value_swift(
+    ctx: &EmitCtx<'_>,
+    val: &PropValue,
+    env: &HashMap<&str, ValueType>,
+) -> Result<String, CompileError> {
+    match val {
+        PropValue::Literal(LiteralValue::Int(i)) => Ok(format_number(*i as f64)),
+        PropValue::Literal(LiteralValue::Float(f)) => Ok(format_number(*f)),
+        PropValue::Expr { expr, .. } => {
+            let code = emit_expr(expr, env, None, true, ctx)?;
+            Ok(format!("Double({code})"))
+        }
+        _ => Ok("0.0".to_string()),
+    }
+}
+
+fn emit_linear_gradient_swift(
+    app: &App,
+    grad: &refinel_core::LinearGradient,
+) -> Result<String, CompileError> {
+    let positions = grad.resolved_positions();
+    let mut stops = Vec::with_capacity(grad.stops.len());
+    for (stop, pos) in grad.stops.iter().zip(positions) {
+        let color_expr = match &stop.color {
+            refinel_core::GradientColor::Hex(hex) => {
+                format!("RefinelTokens.hexColor({})", swift_string_literal(hex))
+            }
+            refinel_core::GradientColor::Token { name, .. } => {
+                if app.tokens.find_color(name).is_none() {
+                    return Err(CompileError::Internal(format!(
+                        "unknown color token ':color/{name}'"
+                    )));
+                }
+                format!("RefinelTokens.{}", token_ident(TokenCategory::Color, name))
+            }
+        };
+        stops.push(format!(
+            "Gradient.Stop(color: {color_expr}, location: {})",
+            format_number(pos)
+        ));
+    }
+    let ((sx, sy), (ex, ey)) = refinel_core::gradient_unit_points(grad.angle);
+    Ok(format!(
+        "LinearGradient(stops: [{}], startPoint: UnitPoint(x: {}, y: {}), endPoint: UnitPoint(x: {}, y: {}))",
+        stops.join(", "),
+        format_number(sx),
+        format_number(sy),
+        format_number(ex),
+        format_number(ey)
+    ))
+}
+
+fn emit_bg_fill_swift(app: &App, val: &PropValue, wrap_any: bool) -> Result<String, CompileError> {
+    let expr = match val {
+        PropValue::LinearGradient(grad) => emit_linear_gradient_swift(app, grad)?,
+        _ => emit_color_prop(app, val)?,
+    };
+    if wrap_any {
+        Ok(format!("AnyShapeStyle({expr})"))
+    } else {
+        Ok(expr)
+    }
+}
+
+fn emit_background_modifiers(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    if node_has_prop_or_state(node, "backdrop-blur") {
+        let blur_val = emit_stateful_dimension_prop(ctx, node, "backdrop-blur", env, "0")?;
+        let static_r = node.prop("backdrop-blur").and_then(|p| match &p.value {
+            PropValue::Literal(LiteralValue::Int(i)) if node.states.is_empty() => Some(*i as f64),
+            PropValue::Literal(LiteralValue::Float(f)) if node.states.is_empty() => Some(*f),
+            _ => None,
+        });
+        if let Some(r) = static_r {
+            if r > 0.0 {
+                let mat = if r <= 8.0 {
+                    ".ultraThinMaterial"
+                } else if r <= 16.0 {
+                    ".thinMaterial"
+                } else if r <= 28.0 {
+                    ".regularMaterial"
+                } else {
+                    ".thickMaterial"
+                };
+                let _ = writeln!(out, "{pad}.background({mat})");
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "{pad}.background({blur_val} > 0 ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.clear))"
+            );
+        }
+    }
+
+    if !node_has_prop_or_state(node, "bg") {
+        return Ok(());
+    }
+    let has_gradient = matches!(
+        node.prop("bg").map(|p| &p.value),
+        Some(PropValue::LinearGradient(_))
+    ) || node.states.iter().any(|s| {
+        matches!(
+            s.prop("bg").map(|p| &p.value),
+            Some(PropValue::LinearGradient(_))
+        )
+    });
+    let has_state_bg = node.states.iter().any(|s| s.prop("bg").is_some());
+    let wrap_any = has_gradient && has_state_bg;
+    let base = match node.prop("bg") {
+        Some(bg) => emit_bg_fill_swift(ctx.app, &bg.value, wrap_any)?,
+        None => {
+            if wrap_any {
+                "AnyShapeStyle(Color.clear)".to_string()
+            } else {
+                "Color.clear".to_string()
+            }
+        }
+    };
+    let bg_expr = emit_stateful_expr(ctx, node, "bg", env, base, |v| {
+        emit_bg_fill_swift(ctx.app, v, wrap_any)
+    })?;
+    let _ = writeln!(out, "{pad}.background({bg_expr})");
+    Ok(())
+}
+
+fn node_has_uneven_radius(node: &ViewNode) -> bool {
+    [
+        "radius-top",
+        "radius-bottom",
+        "radius-top-left",
+        "radius-top-right",
+        "radius-bottom-right",
+        "radius-bottom-left",
+    ]
+    .iter()
+    .any(|name| node_has_prop_or_state(node, name))
+}
+
+fn emit_corner_shape_swift(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    default_radius: &str,
+) -> Result<String, CompileError> {
+    if !node_has_uneven_radius(node) {
+        let rad = emit_stateful_dimension_prop(ctx, node, "radius", env, default_radius)?;
+        return Ok(format!(
+            "RoundedRectangle(cornerRadius: {rad}, style: .continuous)"
+        ));
+    }
+    let base_r = emit_stateful_dimension_prop(ctx, node, "radius", env, default_radius)?;
+    let top_r = if node_has_prop_or_state(node, "radius-top") {
+        emit_stateful_dimension_prop(ctx, node, "radius-top", env, &base_r)?
+    } else {
+        base_r.clone()
+    };
+    let bottom_r = if node_has_prop_or_state(node, "radius-bottom") {
+        emit_stateful_dimension_prop(ctx, node, "radius-bottom", env, &base_r)?
+    } else {
+        base_r
+    };
+    let tl = if node_has_prop_or_state(node, "radius-top-left") {
+        emit_stateful_dimension_prop(ctx, node, "radius-top-left", env, &top_r)?
+    } else {
+        top_r.clone()
+    };
+    let tr = if node_has_prop_or_state(node, "radius-top-right") {
+        emit_stateful_dimension_prop(ctx, node, "radius-top-right", env, &top_r)?
+    } else {
+        top_r
+    };
+    let br = if node_has_prop_or_state(node, "radius-bottom-right") {
+        emit_stateful_dimension_prop(ctx, node, "radius-bottom-right", env, &bottom_r)?
+    } else {
+        bottom_r.clone()
+    };
+    let bl = if node_has_prop_or_state(node, "radius-bottom-left") {
+        emit_stateful_dimension_prop(ctx, node, "radius-bottom-left", env, &bottom_r)?
+    } else {
+        bottom_r
+    };
+    Ok(format!(
+        "UnevenRoundedRectangle(topLeadingRadius: {tl}, bottomLeadingRadius: {bl}, bottomTrailingRadius: {br}, topTrailingRadius: {tr}, style: .continuous)"
+    ))
+}
+
+fn emit_clip_shape_modifier(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+    always_clip: bool,
+    default_radius: &str,
+) -> Result<(), CompileError> {
+    let has_any_radius = node_has_prop_or_state(node, "radius") || node_has_uneven_radius(node);
+    if !has_any_radius && !always_clip {
+        return Ok(());
+    }
+    let shape = emit_corner_shape_swift(ctx, node, env, default_radius)?;
+    let _ = writeln!(out, "{pad}.clipShape({shape})");
+    Ok(())
+}
+
 fn emit_border_overlay(
     out: &mut String,
     ctx: &EmitCtx<'_>,
     node: &ViewNode,
     env: &HashMap<&str, ValueType>,
     pad: &str,
-    radius_expr: &str,
+    default_radius: &str,
 ) -> Result<(), CompileError> {
-    let Some(border) = node.prop("border") else {
+    let has_per_side = [
+        "border-top",
+        "border-right",
+        "border-bottom",
+        "border-left",
+    ]
+    .iter()
+    .any(|name| node_has_prop_or_state(node, name));
+    let has_uniform = node_has_prop_or_state(node, "border");
+    if !has_uniform && !has_per_side {
         return Ok(());
+    }
+    let color = emit_stateful_color_prop(ctx, node, "border-color", env, ".primary")?;
+    if !has_per_side {
+        let width = emit_stateful_dimension_prop(ctx, node, "border", env, "0")?;
+        let shape = emit_corner_shape_swift(ctx, node, env, default_radius)?;
+        let _ = writeln!(
+            out,
+            "{pad}.overlay({shape}.strokeBorder({color}, lineWidth: {width}))"
+        );
+        return Ok(());
+    }
+    let base_w = if has_uniform {
+        emit_stateful_dimension_prop(ctx, node, "border", env, "0")?
+    } else {
+        "0".to_string()
     };
-    let width = emit_dimension_prop(ctx, &border.value, env)?;
-    let color = match node.prop("border-color") {
-        Some(c) => emit_color_prop(ctx.app, &c.value)?,
-        None => ".primary".to_string(),
+    let side_expr = |side: &str| -> Result<String, CompileError> {
+        if node_has_prop_or_state(node, side) {
+            emit_stateful_dimension_prop(ctx, node, side, env, &base_w)
+        } else {
+            Ok(base_w.clone())
+        }
     };
-    let _ = writeln!(
-        out,
-        "{pad}.overlay(RoundedRectangle(cornerRadius: {radius_expr}, style: .continuous).strokeBorder({color}, lineWidth: {width}))"
-    );
+    let top_w = side_expr("border-top")?;
+    let right_w = side_expr("border-right")?;
+    let bottom_w = side_expr("border-bottom")?;
+    let left_w = side_expr("border-left")?;
+    if top_w != "0" {
+        let _ = writeln!(
+            out,
+            "{pad}.overlay(alignment: .top) {{ Rectangle().fill({color}).frame(height: {top_w}) }}"
+        );
+    }
+    if bottom_w != "0" {
+        let _ = writeln!(
+            out,
+            "{pad}.overlay(alignment: .bottom) {{ Rectangle().fill({color}).frame(height: {bottom_w}) }}"
+        );
+    }
+    if left_w != "0" {
+        let _ = writeln!(
+            out,
+            "{pad}.overlay(alignment: .leading) {{ Rectangle().fill({color}).frame(width: {left_w}) }}"
+        );
+    }
+    if right_w != "0" {
+        let _ = writeln!(
+            out,
+            "{pad}.overlay(alignment: .trailing) {{ Rectangle().fill({color}).frame(width: {right_w}) }}"
+        );
+    }
     Ok(())
+}
+
+fn emit_visual_effects_modifiers(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    if node_has_prop_or_state(node, "blur") {
+        let blur = emit_stateful_dimension_prop(ctx, node, "blur", env, "0")?;
+        let _ = writeln!(out, "{pad}.blur(radius: {blur})");
+    }
+    if node_has_prop_or_state(node, "opacity") {
+        let base = match node.prop("opacity") {
+            Some(p) => emit_opacity_value_swift(ctx, &p.value, env)?,
+            None => "1.0".to_string(),
+        };
+        let op = emit_stateful_expr(ctx, node, "opacity", env, base, |v| {
+            emit_opacity_value_swift(ctx, v, env)
+        })?;
+        let _ = writeln!(out, "{pad}.opacity({op})");
+    }
+    if node_has_prop_or_state(node, "scale") {
+        let base = match node.prop("scale") {
+            Some(p) => emit_scale_value_swift(ctx, &p.value, env)?,
+            None => "1.0".to_string(),
+        };
+        let sc = emit_stateful_expr(ctx, node, "scale", env, base, |v| {
+            emit_scale_value_swift(ctx, v, env)
+        })?;
+        let _ = writeln!(out, "{pad}.scaleEffect({sc})");
+    }
+    if node_has_prop_or_state(node, "rotate") {
+        let base = match node.prop("rotate") {
+            Some(p) => emit_double_value_swift(ctx, &p.value, env)?,
+            None => "0.0".to_string(),
+        };
+        let rot = emit_stateful_expr(ctx, node, "rotate", env, base, |v| {
+            emit_double_value_swift(ctx, v, env)
+        })?;
+        let _ = writeln!(out, "{pad}.rotationEffect(.degrees({rot}))");
+    }
+    Ok(())
+}
+
+fn emit_swift_typography_modifiers(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+    size_expr: &str,
+) -> Result<(), CompileError> {
+    if node_has_prop_or_state(node, "line-height") {
+        let emit_lh = |v: &PropValue| -> Result<String, CompileError> {
+            match v {
+                PropValue::Literal(LiteralValue::Percent(p)) => {
+                    Ok(format!("(CGFloat({size_expr}) * {})", format_number(p / 100.0)))
+                }
+                _ => emit_dimension_prop(ctx, v, env),
+            }
+        };
+        let base = match node.prop("line-height") {
+            Some(p) => emit_lh(&p.value)?,
+            None => format!("(CGFloat({size_expr}) * 1.2)"),
+        };
+        let lh = emit_stateful_expr(ctx, node, "line-height", env, base, emit_lh)?;
+        let _ = writeln!(
+            out,
+            "{pad}.lineSpacing(Swift.max(0, CGFloat({lh}) - CGFloat({size_expr}) * 1.2))"
+        );
+    }
+    if node_has_prop_or_state(node, "letter-spacing") {
+        let base = match node.prop("letter-spacing") {
+            Some(p) => emit_double_value_swift(ctx, &p.value, env)?,
+            None => "0.0".to_string(),
+        };
+        let ls = emit_stateful_expr(ctx, node, "letter-spacing", env, base, |v| {
+            emit_double_value_swift(ctx, v, env)
+        })?;
+        let _ = writeln!(out, "{pad}.tracking(CGFloat({ls}))");
+    }
+    if node_has_prop_or_state(node, "underline") {
+        let ul = emit_stateful_bool_prop(ctx, node, "underline", env, false)?;
+        let _ = writeln!(out, "{pad}.underline({ul})");
+    }
+    if node_has_prop_or_state(node, "strikethrough") {
+        let st = emit_stateful_bool_prop(ctx, node, "strikethrough", env, false)?;
+        let _ = writeln!(out, "{pad}.strikethrough({st})");
+    }
+    Ok(())
+}
+
+fn emit_swift_span_append(
+    buf: &mut String,
+    ctx: &EmitCtx<'_>,
+    parent: &ViewNode,
+    child: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    parent_size: &str,
+    parent_fg: &str,
+) -> Result<(), CompileError> {
+    match child.kind {
+        ViewKind::Span => {
+            let text_expr = emit_stateful_string_prop(ctx, child, "value", env, "\"\"")?;
+            buf.push_str("do { ");
+            let _ = write!(buf, "var __seg = AttributedString({text_expr}); ");
+            let span_size = if node_has_prop_or_state(child, "size") {
+                emit_stateful_dimension_prop(ctx, child, "size", env, parent_size)?
+            } else {
+                parent_size.to_string()
+            };
+            if child.prop("font").is_some()
+                || child.prop("weight").is_some()
+                || child.prop("size").is_some()
+            {
+                let mut merged = child.clone();
+                if merged.prop("font").is_none()
+                    && let Some(pf) = parent.prop("font")
+                {
+                    merged.props.push(pf.clone());
+                }
+                if merged.prop("weight").is_none()
+                    && let Some(pw) = parent.prop("weight")
+                {
+                    merged.props.push(pw.clone());
+                }
+                let f_expr = emit_font_expr(&merged, &span_size, "regular");
+                let _ = write!(buf, "__seg.font = {f_expr}; ");
+            }
+            if node_has_prop_or_state(child, "color") || node_has_prop_or_state(child, "opacity") {
+                let mut col = if node_has_prop_or_state(child, "color") {
+                    emit_stateful_color_prop(ctx, child, "color", env, parent_fg)?
+                } else {
+                    parent_fg.to_string()
+                };
+                if node_has_prop_or_state(child, "opacity") {
+                    let base = match child.prop("opacity") {
+                        Some(p) => emit_opacity_value_swift(ctx, &p.value, env)?,
+                        None => "1.0".to_string(),
+                    };
+                    let op = emit_stateful_expr(ctx, child, "opacity", env, base, |v| {
+                        emit_opacity_value_swift(ctx, v, env)
+                    })?;
+                    col = format!("({col}).opacity({op})");
+                }
+                let _ = write!(buf, "__seg.foregroundColor = {col}; ");
+            }
+            if node_has_prop_or_state(child, "bg") {
+                let bg = emit_stateful_color_prop(ctx, child, "bg", env, ".clear")?;
+                let _ = write!(buf, "__seg.backgroundColor = {bg}; ");
+            }
+            if node_has_prop_or_state(child, "letter-spacing") {
+                let base = match child.prop("letter-spacing") {
+                    Some(p) => emit_double_value_swift(ctx, &p.value, env)?,
+                    None => "0.0".to_string(),
+                };
+                let ls = emit_stateful_expr(ctx, child, "letter-spacing", env, base, |v| {
+                    emit_double_value_swift(ctx, v, env)
+                })?;
+                let _ = write!(buf, "__seg.kern = CGFloat({ls}); ");
+            }
+            if node_has_prop_or_state(child, "underline") {
+                let ul = emit_stateful_bool_prop(ctx, child, "underline", env, false)?;
+                let _ = write!(buf, "if {ul} {{ __seg.underlineStyle = .single }}; ");
+            }
+            if node_has_prop_or_state(child, "strikethrough") {
+                let st = emit_stateful_bool_prop(ctx, child, "strikethrough", env, false)?;
+                let _ = write!(buf, "if {st} {{ __seg.strikethroughStyle = .single }}; ");
+            }
+            buf.push_str("__out.append(__seg) }; ");
+            Ok(())
+        }
+        ViewKind::If => {
+            if let Some(cond) = &child.condition {
+                let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), false, ctx)?;
+                let _ = write!(buf, "if {cond_code} {{ ");
+                if let Some(then_child) = child.children.first() {
+                    emit_swift_span_append(buf, ctx, parent, then_child, env, parent_size, parent_fg)?;
+                }
+                buf.push_str("} ");
+                if let Some(else_child) = child.children.get(1) {
+                    buf.push_str("else { ");
+                    emit_swift_span_append(buf, ctx, parent, else_child, env, parent_size, parent_fg)?;
+                    buf.push_str("}; ");
+                }
+            }
+            Ok(())
+        }
+        ViewKind::For => {
+            if let Some(fl) = &child.for_loop
+                && let Some(body) = child.children.first()
+            {
+                let items_code = emit_expr(&fl.items, env, None, true, ctx)?;
+                let item_ident = swift_ident(&fl.item_name);
+                let mut loop_env = env.clone();
+                if let Some(ValueType::List(elem_ty)) =
+                    infer_expr_type(ctx.app, ctx.screen, &fl.items, env, None)
+                {
+                    loop_env.insert(fl.item_name.as_str(), *elem_ty);
+                }
+                let _ = write!(buf, "for {item_ident} in {items_code} {{ ");
+                emit_swift_span_append(buf, ctx, parent, body, &loop_env, parent_size, parent_fg)?;
+                buf.push_str("}; ");
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn emit_swift_rich_text_expr(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    parent_size: &str,
+    parent_fg: &str,
+) -> Result<String, CompileError> {
+    let mut buf = String::from("{ () -> AttributedString in var __out = AttributedString(); ");
+    if let Some(val_prop) = node.prop("value") {
+        let val_code = emit_string_prop(ctx, &val_prop.value, env)?;
+        let _ = write!(buf, "__out.append(AttributedString({val_code})); ");
+    }
+    for child in &node.children {
+        emit_swift_span_append(&mut buf, ctx, node, child, env, parent_size, parent_fg)?;
+    }
+    buf.push_str("return __out }()");
+    Ok(buf)
 }
 
 fn emit_shadow_modifier(
@@ -3620,6 +4277,29 @@ fn emit_expr(
             }
             out.push('"');
             Ok(out)
+        }
+        Expr::InteractionQuery {
+            kind, target_id, ..
+        } => {
+            let target_expr = match target_id {
+                Some(tid) => emit_swift_view_id(tid, ctx.loop_entries),
+                None => ctx
+                    .current_view_id_expr
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| "\"\"".to_string()),
+            };
+            let s = match kind {
+                refinel_core::InteractionQueryKind::Hovered => {
+                    format!("__refinelHovered.contains({target_expr})")
+                }
+                refinel_core::InteractionQueryKind::Pressed => {
+                    format!("__refinelPressed.contains({target_expr})")
+                }
+                refinel_core::InteractionQueryKind::Focused => {
+                    format!("(__refinelFocused == {target_expr})")
+                }
+            };
+            Ok(s)
         }
         Expr::If {
             cond,

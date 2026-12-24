@@ -202,11 +202,13 @@ impl StudioView {
             }
         }
 
+        let mut focused_input_node: Option<String> = None;
         for mut spec in specs {
             if spec.is_password {
                 spec.style.masked = !self.revealed_passwords.contains(&spec.node_id);
             }
             let key = spec.key;
+            let spec_node_id = spec.node_id.clone();
             let variant_id = key
                 .strip_prefix("tf:variant:")
                 .and_then(|rest| rest.split(':').next())
@@ -217,12 +219,15 @@ impl StudioView {
                     state_name: spec.state_name,
                     source_id: spec.source_id,
                     on_submit: spec.on_submit,
-                    variant_id,
+                    variant_id: variant_id.clone(),
                 },
             );
 
             if let Some(entity) = self.canvas_text_inputs.get(&key) {
                 let is_focused = entity.read(cx).focus_handle(cx).is_focused(window);
+                if is_focused && variant_id.is_none() {
+                    focused_input_node = Some(spec_node_id);
+                }
                 entity.update(cx, |inp, _| {
                     inp.sync_external(&spec.external_value, &spec.placeholder, spec.style, is_focused);
                 });
@@ -284,6 +289,15 @@ impl StudioView {
                 self.canvas_text_inputs.insert(key.clone(), entity);
                 self.canvas_input_subs.insert(key, sub);
             }
+        }
+        if !self.client.is_edit_mode()
+            && !self.client.is_comparing_variants()
+            && self.bounds_reg.borrow().has_focus_tracking()
+            && focused_input_node.is_some()
+            && self.runtime_interaction.focused != focused_input_node
+        {
+            self.runtime_interaction.focused = focused_input_node;
+            self.sync_runtime_interaction_state();
         }
 
         // Keep the active on-canvas text editor's appearance aligned with theme/prop updates.
@@ -524,16 +538,31 @@ impl StudioView {
         if !parsed.is_finite() {
             return None;
         }
-        let is_percent = explicit_percent || (percent_mode && matches!(prop, "width" | "height"));
+        let is_percent = explicit_percent
+            || (percent_mode
+                && matches!(prop, "width" | "height" | "opacity" | "scale" | "line-height"));
         if is_percent {
-            if !matches!(prop, "width" | "height") {
+            if !matches!(prop, "width" | "height" | "opacity" | "scale" | "line-height") {
                 return None;
             }
-            let clamped = parsed.clamp(0.0, 100.0);
+            let (p_lo, p_hi) = match prop {
+                "opacity" => (0.0, 100.0),
+                "scale" => (0.0, 1000.0),
+                "line-height" => (10.0, 500.0),
+                _ => (0.0, 100.0),
+            };
+            let clamped = parsed.clamp(p_lo, p_hi);
             return Some((clamped, LiteralValue::Percent(clamped)));
         }
         let (lo, hi) = match prop {
             "size" => (1.0, 240.0),
+            "line-height" => (1.0, 300.0),
+            "letter-spacing" => (-20.0, 100.0),
+            "max-lines" => (1.0, 100.0),
+            "opacity" => (0.0, 1.0),
+            "scale" => (0.0, 10.0),
+            "rotate" => (-360.0, 360.0),
+            "backdrop-blur" | "blur" => (0.0, 120.0),
             "thickness" => (0.5, 32.0),
             "rows" => (1.0, 24.0),
             "step" => (0.01, 1000.0),
@@ -543,7 +572,11 @@ impl StudioView {
             "shadow" => (0.0, 100.0),
             _ => (0.0, 1200.0),
         };
-        let clamped = parsed.clamp(lo, hi);
+        let clamped = if prop == "max-lines" {
+            parsed.round().clamp(lo, hi)
+        } else {
+            parsed.clamp(lo, hi)
+        };
         let lit = if (clamped - clamped.round()).abs() < 1e-6 {
             LiteralValue::Int(clamped.round() as i64)
         } else {
@@ -1276,7 +1309,12 @@ impl StudioView {
                 max,
                 percent,
             } => {
-                let val = (min + frac * (max - min)).round().clamp(*min, *max);
+                let raw = min + frac * (max - min);
+                let val = if matches!(prop.as_str(), "opacity" | "scale" | "letter-spacing" | "step") {
+                    ((raw * 100.0).round() / 100.0).clamp(*min, *max)
+                } else {
+                    raw.round().clamp(*min, *max)
+                };
                 let live_value = if *percent {
                     ResolvedPropValue::Percent { value: val }
                 } else {
@@ -1354,6 +1392,13 @@ impl StudioView {
             } => {
                 let value = if percent {
                     LiteralValue::Percent(final_value.clamp(0.0, 100.0))
+                } else if matches!(prop.as_str(), "opacity" | "scale" | "letter-spacing" | "step") {
+                    let snapped = (final_value * 100.0).round() / 100.0;
+                    if (snapped - snapped.round()).abs() < 1e-6 {
+                        LiteralValue::Int(snapped.round() as i64)
+                    } else {
+                        LiteralValue::Float(snapped)
+                    }
                 } else {
                     LiteralValue::Int(final_value.round() as i64)
                 };
@@ -1701,7 +1746,7 @@ impl StudioView {
             }
         }
 
-        // Hover tracking in Edit Mode
+        // Hover tracking in Edit Mode / Run Mode
         if self.client.is_edit_mode() && !self.client.is_comparing_variants() {
             let (hit_handle, hit_node) = {
                 let reg = self.bounds_reg.borrow();
@@ -1718,10 +1763,85 @@ impl StudioView {
                 self.hovered_canvas_node = hit_node;
                 cx.notify();
             }
-        } else if self.hovered_canvas_node.is_some() || self.hovered_spacing_handle.is_some() {
-            self.hovered_canvas_node = None;
-            self.hovered_spacing_handle = None;
-            cx.notify();
+            self.clear_runtime_interaction_state();
+        } else {
+            if self.hovered_canvas_node.is_some() || self.hovered_spacing_handle.is_some() {
+                self.hovered_canvas_node = None;
+                self.hovered_spacing_handle = None;
+                cx.notify();
+            }
+            if !self.client.is_comparing_variants() {
+                let next_hovered = {
+                    let reg = self.bounds_reg.borrow();
+                    if reg.has_hover_tracking() {
+                        reg.hit_test_hovered_tracked(event.position)
+                    } else {
+                        std::collections::BTreeSet::new()
+                    }
+                };
+                if self.runtime_interaction.hovered != next_hovered {
+                    self.runtime_interaction.hovered = next_hovered;
+                    self.sync_runtime_interaction_state();
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_root_capture_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.client.is_edit_mode() || self.client.is_comparing_variants() {
+            return;
+        }
+        let (next_pressed, next_focus) = {
+            let reg = self.bounds_reg.borrow();
+            let pressed = if reg.has_press_tracking() {
+                reg.hit_test_pressed_tracked(event.position)
+            } else {
+                std::collections::BTreeSet::new()
+            };
+            let focused = if reg.has_focus_tracking() {
+                reg.hit_test_deepest_focus_tracked(event.position)
+            } else {
+                None
+            };
+            (pressed, focused)
+        };
+        let mut changed = false;
+        if self.runtime_interaction.pressed != next_pressed {
+            self.runtime_interaction.pressed = next_pressed;
+            changed = true;
+        }
+        if self.bounds_reg.borrow().has_focus_tracking()
+            && self.runtime_interaction.focused != next_focus
+        {
+            self.runtime_interaction.focused = next_focus;
+            changed = true;
+        }
+        if changed {
+            self.sync_runtime_interaction_state();
+        }
+    }
+
+    pub(super) fn sync_runtime_interaction_state(&mut self) {
+        if self.runtime_interaction != self.sent_runtime_interaction {
+            self.sent_runtime_interaction = self.runtime_interaction.clone();
+            self.backend.send(ClientMessage::SetInteractionState {
+                interaction: self.runtime_interaction.clone(),
+            });
+        }
+    }
+
+    pub(super) fn clear_runtime_interaction_state(&mut self) {
+        if !self.runtime_interaction.hovered.is_empty()
+            || !self.runtime_interaction.pressed.is_empty()
+            || self.runtime_interaction.focused.is_some()
+        {
+            self.runtime_interaction = refinel_core::InteractionState::default();
+            self.sync_runtime_interaction_state();
         }
     }
 
@@ -1732,6 +1852,10 @@ impl StudioView {
         cx: &mut Context<Self>,
     ) {
         self.sync_option_modifier(window, cx);
+        if !self.runtime_interaction.pressed.is_empty() {
+            self.runtime_interaction.pressed.clear();
+            self.sync_runtime_interaction_state();
+        }
 
         let Some(drag) = self.active_drag.take() else {
             return;

@@ -294,6 +294,18 @@ public struct TokensSnapshot: Codable, Sendable, Equatable {
 
 // MARK: - Resolved Props & Provenance
 
+public struct ResolvedGradientStop: Codable, Sendable, Equatable {
+    public let light: String
+    public let dark: String
+    public let position: Double
+
+    public init(light: String, dark: String, position: Double) {
+        self.light = light
+        self.dark = dark
+        self.position = position
+    }
+}
+
 public enum ResolvedPropValue: Codable, Sendable, Equatable {
     case string(value: String)
     case stringList(values: [String])
@@ -301,6 +313,7 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
     case percent(value: Double)
     case bool(value: Bool)
     case color(light: String, dark: String)
+    case linearGradient(angle: Double, stops: [ResolvedGradientStop])
     case keyword(value: String)
     case action(name: String, args: [RuntimeValue] = [])
     case stateBind(stateName: String, value: String)
@@ -313,6 +326,8 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
         case values
         case light
         case dark
+        case angle
+        case stops
         case name
         case path
         case args
@@ -337,6 +352,11 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
             self = .color(
                 light: try container.decode(String.self, forKey: .light),
                 dark: try container.decode(String.self, forKey: .dark)
+            )
+        case "linear_gradient":
+            self = .linearGradient(
+                angle: try container.decode(Double.self, forKey: .angle),
+                stops: try container.decode([ResolvedGradientStop].self, forKey: .stops)
             )
         case "keyword":
             self = .keyword(value: try container.decode(String.self, forKey: .value))
@@ -388,6 +408,10 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
             try container.encode("color", forKey: .type)
             try container.encode(light, forKey: .light)
             try container.encode(dark, forKey: .dark)
+        case .linearGradient(let angle, let stops):
+            try container.encode("linear_gradient", forKey: .type)
+            try container.encode(angle, forKey: .angle)
+            try container.encode(stops, forKey: .stops)
         case .keyword(let value):
             try container.encode("keyword", forKey: .type)
             try container.encode(value, forKey: .value)
@@ -486,6 +510,9 @@ public struct RenderNode: Codable, Sendable, Equatable, Identifiable {
     public let sourceId: String?
     public let kind: String
     public let props: [ResolvedProp]
+    public let tracksHover: Bool
+    public let tracksPress: Bool
+    public let tracksFocus: Bool
     public let activeBranch: Bool?
     public let children: [RenderNode]
 
@@ -498,6 +525,9 @@ public struct RenderNode: Codable, Sendable, Equatable, Identifiable {
         case sourceId = "source_id"
         case kind
         case props
+        case tracksHover = "tracks_hover"
+        case tracksPress = "tracks_press"
+        case tracksFocus = "tracks_focus"
         case activeBranch = "active_branch"
         case children
     }
@@ -508,14 +538,33 @@ public struct RenderNode: Codable, Sendable, Equatable, Identifiable {
         props: [ResolvedProp] = [],
         activeBranch: Bool? = nil,
         children: [RenderNode] = [],
-        sourceId: String? = nil
+        sourceId: String? = nil,
+        tracksHover: Bool = false,
+        tracksPress: Bool = false,
+        tracksFocus: Bool = false
     ) {
         self.id = id
         self.sourceId = sourceId
         self.kind = kind
         self.props = props
+        self.tracksHover = tracksHover
+        self.tracksPress = tracksPress
+        self.tracksFocus = tracksFocus
         self.activeBranch = activeBranch
         self.children = children
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.sourceId = try container.decodeIfPresent(String.self, forKey: .sourceId)
+        self.kind = try container.decode(String.self, forKey: .kind)
+        self.props = try container.decode([ResolvedProp].self, forKey: .props)
+        self.tracksHover = try container.decodeIfPresent(Bool.self, forKey: .tracksHover) ?? false
+        self.tracksPress = try container.decodeIfPresent(Bool.self, forKey: .tracksPress) ?? false
+        self.tracksFocus = try container.decodeIfPresent(Bool.self, forKey: .tracksFocus) ?? false
+        self.activeBranch = try container.decodeIfPresent(Bool.self, forKey: .activeBranch)
+        self.children = try container.decode([RenderNode].self, forKey: .children)
     }
 
     public func prop(named name: String) -> ResolvedProp? {
@@ -550,7 +599,10 @@ public struct RenderNode: Codable, Sendable, Equatable, Identifiable {
             props: updatedProps,
             activeBranch: updatedActiveBranch,
             children: children.map { $0.applyingPatches(patches) },
-            sourceId: sourceId
+            sourceId: sourceId,
+            tracksHover: tracksHover,
+            tracksPress: tracksPress,
+            tracksFocus: tracksFocus
         )
     }
 
@@ -1231,6 +1283,7 @@ public enum ClientMessage: Codable, Sendable, Equatable {
     case invokeAction(action: String, args: [RuntimeValue])
     case invokeEvent(event: String, sourceId: String)
     case setState(name: String, value: RuntimeValue)
+    case setInteractionState(hovered: [String], pressed: [String], focused: String?)
     case selectNode(nodeId: String?, property: String?, aiRequest: String?)
     case commitEdit(ops: [RewriteOp])
     case undo
@@ -1252,6 +1305,9 @@ public enum ClientMessage: Codable, Sendable, Equatable {
         case event
         case sourceId = "source_id"
         case name
+        case hovered
+        case pressed
+        case focused
         case nodeId = "node_id"
         case property
         case aiRequest = "ai_request"
@@ -1286,6 +1342,12 @@ public enum ClientMessage: Codable, Sendable, Equatable {
             self = .setState(
                 name: try container.decode(String.self, forKey: .name),
                 value: try container.decode(RuntimeValue.self, forKey: .value)
+            )
+        case "set_interaction_state":
+            self = .setInteractionState(
+                hovered: try container.decodeIfPresent([String].self, forKey: .hovered) ?? [],
+                pressed: try container.decodeIfPresent([String].self, forKey: .pressed) ?? [],
+                focused: try container.decodeIfPresent(String.self, forKey: .focused)
             )
         case "select_node":
             self = .selectNode(
@@ -1359,6 +1421,11 @@ public enum ClientMessage: Codable, Sendable, Equatable {
             try container.encode("set_state", forKey: .type)
             try container.encode(name, forKey: .name)
             try container.encode(value, forKey: .value)
+        case .setInteractionState(let hovered, let pressed, let focused):
+            try container.encode("set_interaction_state", forKey: .type)
+            try container.encode(hovered, forKey: .hovered)
+            try container.encode(pressed, forKey: .pressed)
+            try container.encodeIfPresent(focused, forKey: .focused)
         case .selectNode(let nodeId, let property, let aiRequest):
             try container.encode("select_node", forKey: .type)
             try container.encode(nodeId, forKey: .nodeId)

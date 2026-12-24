@@ -700,6 +700,17 @@ fn fmt_expr(expr: &ExprSpec, indent: usize) -> String {
             let rendered: Vec<String> = args.iter().map(|a| fmt_expr(a, indent)).collect();
             format!("{}({})", to_camel_case(name), rendered.join(", "))
         }
+        ExprSpec::InteractionQuery { kind, target } => {
+            let fn_name = match kind {
+                refinel_core::ast::InteractionQueryKind::Hovered => "isHovered",
+                refinel_core::ast::InteractionQueryKind::Pressed => "isPressed",
+                refinel_core::ast::InteractionQueryKind::Focused => "isFocused",
+            };
+            match target {
+                Some(id) => format!("{fn_name}({})", escape_double_quoted(id)),
+                None => format!("{fn_name}()"),
+            }
+        }
     }
 }
 
@@ -893,6 +904,28 @@ fn fmt_prop_expr_value(prop_kebab: &str, prop: &PropValueSpec) -> String {
             }
         }
         PropValueSpec::Expr(expr) => fmt_expr(expr, 0),
+        PropValueSpec::LinearGradient { angle, stops } => {
+            let rendered_stops: Vec<String> = stops
+                .iter()
+                .map(|s| {
+                    let c = match &s.color {
+                        refinel_core::ast::GradientColor::Token { name, .. } => {
+                            format!("color.{}", to_camel_case(name))
+                        }
+                        refinel_core::ast::GradientColor::Hex(hex) => escape_double_quoted(hex),
+                    };
+                    match s.position {
+                        Some(p) => format!("[{c}, {}]", format_number(p)),
+                        None => c,
+                    }
+                })
+                .collect();
+            format!(
+                "linearGradient({}, [{}])",
+                format_number(*angle),
+                rendered_stops.join(", ")
+            )
+        }
     }
 }
 

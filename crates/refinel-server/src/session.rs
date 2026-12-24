@@ -2238,6 +2238,26 @@ impl DevSession {
         Ok(diff)
     }
 
+    pub async fn set_interaction_state(
+        &self,
+        interaction: refinel_core::InteractionState,
+    ) -> Result<Option<RenderDiff>, SessionError> {
+        let mut doc = self.doc.lock().await;
+        let Some(diff) = doc.runtime.set_interaction_state(interaction)? else {
+            return Ok(None);
+        };
+        self.refresh_cached_view(&doc.runtime);
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff: diff.clone(),
+            source: None,
+            can_undo,
+            can_redo,
+        });
+        Ok(Some(diff))
+    }
+
     pub async fn select_screen(&self, screen: &str) -> Result<RenderDiff, SessionError> {
         let mut doc = self.doc.lock().await;
         let diff = doc.runtime.select_screen(screen)?;

@@ -460,6 +460,55 @@ final class RefinelDevKitTests: XCTestCase {
         XCTAssertEqual(decodedLiteral, .percent(33.5))
     }
 
+    func testVisualAndInteractionProtocolRoundtrip() throws {
+        let grad = ResolvedPropValue.linearGradient(
+            angle: 135.0,
+            stops: [
+                ResolvedGradientStop(light: "#2563EB", dark: "#60A5FA", position: 0.0),
+                ResolvedGradientStop(light: "#7C3AED", dark: "#A78BFA", position: 1.0),
+            ]
+        )
+        let gradObj = try jsonObject(for: grad)
+        XCTAssertEqual(gradObj["type"] as? String, "linear_gradient")
+        XCTAssertEqual(gradObj["angle"] as? Double, 135.0)
+        let decodedGrad = try decoder.decode(
+            ResolvedPropValue.self,
+            from: try encoder.encode(grad)
+        )
+        XCTAssertEqual(decodedGrad, grad)
+
+        let rawNodeJSON = """
+        {
+            "id": "hover_card",
+            "kind": "box",
+            "props": [],
+            "tracks_hover": true,
+            "tracks_press": true,
+            "tracks_focus": false,
+            "children": []
+        }
+        """
+        let trackedNode = try decoder.decode(RenderNode.self, from: Data(rawNodeJSON.utf8))
+        XCTAssertTrue(trackedNode.tracksHover)
+        XCTAssertTrue(trackedNode.tracksPress)
+        XCTAssertFalse(trackedNode.tracksFocus)
+
+        let interactionMsg = ClientMessage.setInteractionState(
+            hovered: ["hover_card"],
+            pressed: [],
+            focused: "search_input"
+        )
+        let msgObj = try jsonObject(for: interactionMsg)
+        XCTAssertEqual(msgObj["type"] as? String, "set_interaction_state")
+        XCTAssertEqual(msgObj["hovered"] as? [String], ["hover_card"])
+        XCTAssertEqual(msgObj["focused"] as? String, "search_input")
+        let decodedMsg = try decoder.decode(
+            ClientMessage.self,
+            from: try encoder.encode(interactionMsg)
+        )
+        XCTAssertEqual(decodedMsg, interactionMsg)
+    }
+
     func testTextFieldStateBindDecodingAndRoundtrip() throws {
         let rawJSON = """
         {

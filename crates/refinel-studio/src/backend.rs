@@ -3263,6 +3263,15 @@ async fn dispatch_in_process_message(
                 )));
             }
         }
+        ClientMessage::SetInteractionState { interaction } => {
+            if let Err(err) = session.set_interaction_state(interaction).await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
         ClientMessage::SelectScreen { screen } => {
             if let Err(err) = session.select_screen(&screen).await {
                 let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(

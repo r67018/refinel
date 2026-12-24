@@ -8079,3 +8079,204 @@ fn platform_standard_layout_primitives_parse_verify_print_and_run() {
     let if_node_on = runtime.tree().find_by_id("optional_banner").expect("if node");
     assert_eq!(if_node_on.children.len(), 1);
 }
+
+#[test]
+fn appearance_and_interaction_features_parse_verify_roundtrip_and_evaluate() {
+    let source = r##"
+(app VisualShowcase
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :accent :light "#7C3AED" :dark "#A78BFA")
+    (color :border :light "#CBD5E1" :dark "#334155")
+    (space :md 16)
+    (radius :lg 20))
+  (styles
+    (style :glass-card
+      :backdrop-blur 16
+      :radius-top :radius/lg
+      :border-bottom 2
+      :border-color :color/border))
+  (screen Home
+    (state query :string "")
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md :gap 12
+        (box :id "hero" :width :fill :padding 20 :radius 16
+             :bg (linear-gradient 135 :color/primary (stop :color/accent 60%) "#EC4899")
+          (vstack :id "glass" :style :style/glass-card :padding 14 :bg "#FFFFFF" :opacity 0.88
+            (text :id "rotated_icon" :value "Star" :icon :icon/star :rotate 15 :scale 1.15 :color :color/text)
+            (text :id "blurred_hint" :value "Soft" :blur 2 :opacity 50% :color :color/text)))
+        (text :id "rich_copy" :size 16 :line-height 26 :letter-spacing 0.8 :max-lines 3 :color :color/text
+          (span :id "s1" :value "Normal ")
+          (span :id "s2" :value "Bold Accent" :weight :bold :color :color/primary :underline true)
+          (span :id "s3" :value " Old" :strikethrough true))
+        (box :id "sheet_header" :width :fill :padding 12 :bg :color/surface
+             :radius-top-left 16 :radius-top-right 16 :radius-bottom 4
+             :border-top 1 :border-bottom 3 :border-color :color/primary
+          (text :id "sheet_title" :value "Top Rounded" :color :color/text))
+        (box :id "hover_card" :width :fill :padding 14 :radius 12 :bg :color/surface
+             :border 1 :border-color :color/border
+          (when :hovered (hovered?)
+            :bg :color/primary
+            :scale 1.03)
+          (when :pressed (pressed?)
+            :opacity 0.85
+            :scale 0.98)
+          (text :id "hover_status" :color :color/text
+                :value (if (hovered? "hover_card") "Hovered!" "Idle")))
+        (text-field :id "search_input" :placeholder "Search..." :bind query
+                    :bg :color/surface :color :color/text :radius 10
+                    :border 1 :border-color :color/border
+          (when :focused (focused?)
+            :border 2
+            :border-color :color/primary))))))
+"##;
+
+    let report = verify_source(source);
+    assert!(
+        report.valid,
+        "expected valid source, diagnostics: {:?}",
+        report.diagnostics
+    );
+
+    let app = parse_app(source).expect("parse");
+    let doc = refinel_core::document::DocumentSpec::from_app(&app);
+    let printed = refinel_core::printer::render_screen_document(&doc.screens[0]).expect("print");
+    assert!(printed.contains("linear-gradient"));
+    assert!(printed.contains("(hovered?)"));
+    assert!(printed.contains("(hovered? \"hover_card\")"));
+    assert!(printed.contains("(span :id \"s2\""));
+
+    let mut runtime = Runtime::new(app).expect("runtime");
+
+    // Check gradient resolved stops and token light/dark resolution
+    let hero = runtime.find_rendered_node("hero").expect("hero");
+    let bg = hero.props.iter().find(|p| p.name == "bg").expect("bg");
+    match &bg.value {
+        ResolvedPropValue::LinearGradient { angle, stops } => {
+            assert!((angle - 135.0).abs() < 1e-6);
+            assert_eq!(stops.len(), 3);
+            assert_eq!(stops[0].light, "#2563EB");
+            assert_eq!(stops[0].dark, "#60A5FA");
+            assert!((stops[1].position - 0.6).abs() < 1e-6);
+            assert_eq!(stops[2].light, "#EC4899");
+        }
+        other => panic!("expected LinearGradient, got {other:?}"),
+    }
+
+    // Check rich text spans preserved as children
+    let rich = runtime.find_rendered_node("rich_copy").expect("rich_copy");
+    assert_eq!(rich.children.len(), 3);
+    assert_eq!(rich.children[1].kind, "span");
+
+    // Check interaction tracking flags
+    let hover_card = runtime.find_rendered_node("hover_card").expect("hover_card");
+    assert!(hover_card.tracks_hover);
+    assert!(hover_card.tracks_press);
+    assert!(!hover_card.tracks_focus);
+
+    let search = runtime
+        .find_rendered_node("search_input")
+        .expect("search_input");
+    assert!(search.tracks_focus);
+
+    // Initially idle
+    let status = runtime
+        .find_rendered_node("hover_status")
+        .expect("hover_status");
+    assert_eq!(
+        status.props.iter().find(|p| p.name == "value").map(|p| &p.value),
+        Some(&ResolvedPropValue::String {
+            value: "Idle".to_string()
+        })
+    );
+
+    // Hovering hover_card updates both hover_card (when :hovered) and cross-node hover_status
+    let mut istate = refinel_core::InteractionState::default();
+    istate.hovered.insert("hover_card".to_string());
+    let diff = runtime
+        .set_interaction_state(istate.clone())
+        .expect("set_interaction_state");
+    assert!(diff.is_some());
+    let status_hovered = runtime
+        .find_rendered_node("hover_status")
+        .expect("hover_status");
+    assert_eq!(
+        status_hovered
+            .props
+            .iter()
+            .find(|p| p.name == "value")
+            .map(|p| &p.value),
+        Some(&ResolvedPropValue::String {
+            value: "Hovered!".to_string()
+        })
+    );
+    let card_hovered = runtime.find_rendered_node("hover_card").expect("hover_card");
+    assert_eq!(
+        card_hovered
+            .props
+            .iter()
+            .find(|p| p.name == "scale")
+            .map(|p| &p.value),
+        Some(&ResolvedPropValue::Number { value: 1.03 })
+    );
+
+    // Focusing search_input activates border override
+    istate.focused = Some("search_input".to_string());
+    let _ = runtime.set_interaction_state(istate);
+    let search_focused = runtime
+        .find_rendered_node("search_input")
+        .expect("search_input");
+    assert_eq!(
+        search_focused
+            .props
+            .iter()
+            .find(|p| p.name == "border")
+            .map(|p| &p.value),
+        Some(&ResolvedPropValue::Number { value: 2.0 })
+    );
+}
+
+#[test]
+fn appearance_and_interaction_verification_rejects_invalid_usage() {
+    let invalid_cases = [
+        (
+            "opacity out of range",
+            r##"(app Bad (screen Home (view (box :id "b" :opacity 1.5))))"##,
+        ),
+        (
+            "negative scale",
+            r##"(app Bad (screen Home (view (box :id "b" :scale -0.5))))"##,
+        ),
+        (
+            "zero max-lines",
+            r##"(app Bad (screen Home (view (text :id "t" :value "Hi" :max-lines 0))))"##,
+        ),
+        (
+            "span outside text",
+            r##"(app Bad (screen Home (view (vstack :id "v" (span :id "s" :value "Oops")))))"##,
+        ),
+        (
+            "single stop gradient",
+            r##"(app Bad (screen Home (view (box :id "b" :bg (linear-gradient 90 "#FFFFFF")))))"##,
+        ),
+        (
+            "interaction query in action",
+            r##"(app Bad (screen Home (state f :bool false) (action act [] (set! f (hovered?))) (view (box :id "b"))))"##,
+        ),
+        (
+            "interaction query unknown target",
+            r##"(app Bad (screen Home (view (text :id "t" :value (if (hovered? "ghost") "A" "B")))))"##,
+        ),
+    ];
+
+    for (label, src) in invalid_cases {
+        let report = verify_source(src);
+        assert!(
+            !report.valid,
+            "expected '{label}' to fail verification, but it passed"
+        );
+    }
+}

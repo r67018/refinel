@@ -2156,6 +2156,7 @@ impl Render for StudioView {
             .on_key_down(cx.listener(Self::on_root_key_down))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
+            .capture_any_mouse_down(cx.listener(Self::on_root_capture_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_action(cx.listener(Self::action_toggle_edit_mode))

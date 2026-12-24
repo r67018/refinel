@@ -53,9 +53,9 @@ use refinel_server::{
 };
 use gpui::{
     App, Application, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
-    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollHandle, SharedString, Subscription, TitlebarOptions, Window, WindowAppearance,
-    WindowBounds, WindowOptions, actions, div, point, prelude::*, px, size,
+    KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, ScrollHandle, SharedString, Subscription, TitlebarOptions, Window,
+    WindowAppearance, WindowBounds, WindowOptions, actions, div, point, prelude::*, px, size,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -339,6 +339,8 @@ pub struct StudioView {
     last_selected_property: Option<String>,
     hovered_canvas_node: Option<String>,
     hovered_spacing_handle: Option<SpacingHandleKind>,
+    runtime_interaction: refinel_core::InteractionState,
+    sent_runtime_interaction: refinel_core::InteractionState,
     active_drag: Option<ActivePointerDrag>,
     open_select_id: Option<String>,
     open_date_picker: Option<(String, i32, u32)>,
@@ -935,6 +937,8 @@ impl StudioView {
             last_selected_property: None,
             hovered_canvas_node: None,
             hovered_spacing_handle: None,
+            runtime_interaction: refinel_core::InteractionState::default(),
+            sent_runtime_interaction: refinel_core::InteractionState::default(),
             active_drag: None,
             open_select_id: None,
             open_date_picker: None,

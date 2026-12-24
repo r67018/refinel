@@ -18,6 +18,9 @@ fn computes_vertical_and_horizontal_drop_targets() {
             is_root: true,
             is_container: true,
             is_hstack: false,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
         },
     );
     reg.nodes.insert(
@@ -32,6 +35,9 @@ fn computes_vertical_and_horizontal_drop_targets() {
             is_root: false,
             is_container: false,
             is_hstack: false,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
         },
     );
     reg.nodes.insert(
@@ -46,6 +52,9 @@ fn computes_vertical_and_horizontal_drop_targets() {
             is_root: false,
             is_container: false,
             is_hstack: false,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
         },
     );
 
@@ -239,6 +248,9 @@ fn hit_test_deepest_respects_canvas_bounds_when_scrolled() {
             is_root: false,
             is_container: true,
             is_hstack: true,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
         },
     );
 
@@ -260,6 +272,9 @@ fn selection_outline_rect_outsets_children_concentrically_and_insets_root() {
         is_root: false,
         is_container: false,
         is_hstack: false,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
     };
     let (btn_rect, btn_r) = selection_outline_rect(&btn, canvas_b);
     assert!((f32::from(btn_rect.origin.x) - 96.5).abs() < 1e-3);
@@ -278,6 +293,9 @@ fn selection_outline_rect_outsets_children_concentrically_and_insets_root() {
         is_root: true,
         is_container: true,
         is_hstack: false,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
     };
     let (root_rect, root_r) = selection_outline_rect(&root, canvas_b);
     assert!((f32::from(root_rect.origin.x) - 4.0).abs() < 1e-3);
@@ -334,6 +352,9 @@ fn padding_handle_centers_in_right_padding_and_clears_content() {
         is_root: false,
         is_container: true,
         is_hstack: true,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
     };
     let logo_t = NodeGeometry {
         id: "logo_t".into(),
@@ -345,6 +366,9 @@ fn padding_handle_centers_in_right_padding_and_clears_content() {
         is_root: false,
         is_container: false,
         is_hstack: false,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
     };
     let logo_a = NodeGeometry {
         id: "logo_a".into(),
@@ -356,6 +380,9 @@ fn padding_handle_centers_in_right_padding_and_clears_content() {
         is_root: false,
         is_container: false,
         is_hstack: false,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
     };
     let logo_s2 = NodeGeometry {
         id: "logo_s2".into(),
@@ -367,6 +394,9 @@ fn padding_handle_centers_in_right_padding_and_clears_content() {
         is_root: false,
         is_container: false,
         is_hstack: false,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
     };
     reg.nodes.insert("logo_row".into(), logo_row.clone());
     reg.nodes.insert("logo_t".into(), logo_t);
@@ -445,6 +475,9 @@ fn root_padding_handle_stays_inside_outline_and_vstack_skips_zero_spacers() {
         is_root: true,
         is_container: true,
         is_hstack: false,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
     };
     reg.nodes.insert("home".into(), root.clone());
     reg.nodes.insert(
@@ -459,6 +492,9 @@ fn root_padding_handle_stays_inside_outline_and_vstack_skips_zero_spacers() {
             is_root: false,
             is_container: true,
             is_hstack: false,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
         },
     );
     // Leading-aligned narrow children near the left side of the 800px root
@@ -474,6 +510,9 @@ fn root_padding_handle_stays_inside_outline_and_vstack_skips_zero_spacers() {
             is_root: false,
             is_container: false,
             is_hstack: false,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
         },
     );
     reg.nodes.insert(
@@ -488,6 +527,9 @@ fn root_padding_handle_stays_inside_outline_and_vstack_skips_zero_spacers() {
             is_root: false,
             is_container: false,
             is_hstack: false,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
         },
     );
 
@@ -537,6 +579,9 @@ fn spacing_handles_hide_zero_height_containers_and_pick_visible_scrolled_gap() {
         is_root: false,
         is_container: true,
         is_hstack: false,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
     };
     reg.nodes.insert("error_spacer".into(), zero_box.clone());
     let zero_handles =
@@ -555,6 +600,9 @@ fn spacing_handles_hide_zero_height_containers_and_pick_visible_scrolled_gap() {
         is_root: true,
         is_container: true,
         is_hstack: false,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
     };
     reg.nodes.insert("list".into(), list.clone());
     reg.nodes.insert(
@@ -569,6 +617,9 @@ fn spacing_handles_hide_zero_height_containers_and_pick_visible_scrolled_gap() {
             is_root: false,
             is_container: true,
             is_hstack: false,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
         },
     );
     reg.nodes.insert(
@@ -583,6 +634,9 @@ fn spacing_handles_hide_zero_height_containers_and_pick_visible_scrolled_gap() {
             is_root: false,
             is_container: true,
             is_hstack: false,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
         },
     );
     reg.nodes.insert(
@@ -597,6 +651,9 @@ fn spacing_handles_hide_zero_height_containers_and_pick_visible_scrolled_gap() {
             is_root: false,
             is_container: true,
             is_hstack: false,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
         },
     );
 
@@ -676,6 +733,9 @@ fn motion_test_node(id: &str) -> RenderNode {
         base_props: Vec::new(),
         states: Vec::new(),
         active_branch: None,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
         children: Vec::new(),
     }
 }
@@ -822,6 +882,9 @@ fn inline_test_node(
         active_branch: None,
         base_props: Vec::new(),
         states: Vec::new(),
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
         children: Vec::new(),
     }
 }

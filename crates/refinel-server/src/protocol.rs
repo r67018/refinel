@@ -1,8 +1,8 @@
 use crate::ai_chat::{ChatSnapshot, NodeAiSnapshot};
 use crate::ai_config::{AiConfig, AvailableModel, SecretUpdate};
 use refinel_core::{
-    ColorPair, RenderDiff, ResolvedProp, ResolvedPropValue, RewriteOp, RuntimeSnapshot,
-    RuntimeValue,
+    ColorPair, InteractionState, RenderDiff, ResolvedProp, ResolvedPropValue, RewriteOp,
+    RuntimeSnapshot, RuntimeValue,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -163,6 +163,10 @@ pub enum ClientMessage {
     SetState {
         name: String,
         value: RuntimeValue,
+    },
+    SetInteractionState {
+        #[serde(flatten)]
+        interaction: InteractionState,
     },
     SelectScreen {
         screen: String,

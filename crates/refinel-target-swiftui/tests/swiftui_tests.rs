@@ -1332,3 +1332,69 @@ fn compile_swiftui_supports_platform_standard_layout_primitives_and_typecheck() 
 
     swiftc_typecheck_bundle(&bundle.files, "platform_standard_layout");
 }
+
+#[test]
+fn compile_swiftui_visual_and_interaction_expression_and_typecheck() {
+    let source = r##"
+(app VisualSwiftShowcase
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :accent :light "#7C3AED" :dark "#A78BFA")
+    (color :border :light "#CBD5E1" :dark "#334155")
+    (space :md 16)
+    (radius :lg 20))
+  (screen Home
+    (state query :string "")
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md :gap 12
+        (box :id "hero" :width :fill :padding 20 :radius 16
+             :bg (linear-gradient 135 :color/primary (stop :color/accent 60%) "#EC4899")
+          (vstack :id "glass" :padding 14 :backdrop-blur 16 :opacity 0.92 :radius-top :radius/lg
+            (text :id "rotated_icon" :value "Star" :icon :icon/star :rotate 15 :scale 1.15 :color :color/text)
+            (text :id "blurred_hint" :value "Soft" :blur 3 :opacity 60% :color :color/text)))
+        (text :id "rich_copy" :size 16 :line-height 26 :letter-spacing 0.8 :max-lines 3 :color :color/text
+          (span :id "s1" :value "Normal ")
+          (span :id "s2" :value "Bold Accent" :weight :bold :color :color/primary :underline true)
+          (span :id "s3" :value " Old" :strikethrough true))
+        (box :id "sheet_header" :width :fill :padding 12 :bg :color/surface
+             :radius-top-left 16 :radius-top-right 16 :radius-bottom 4
+             :border-top 1 :border-bottom 3 :border-color :color/primary
+          (text :id "sheet_title" :value "Top Rounded" :color :color/text))
+        (box :id "hover_card" :width :fill :padding 14 :radius 12 :bg :color/surface
+             :border 1 :border-color :color/border
+          (when :hovered (hovered?)
+            :bg :color/primary
+            :scale 1.03)
+          (when :pressed (pressed?)
+            :opacity 0.85)
+          (text :id "hover_status" :color :color/text
+                :value (if (hovered? "hover_card") "Hovered!" "Idle")))
+        (text-field :id "search_input" :placeholder "Search..." :bind query
+                    :bg :color/surface :color :color/text :radius 10
+                    :border 1 :border-color :color/border
+          (when :focused (focused?)
+            :border 2
+            :border-color :color/primary))))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui");
+    let home = &bundle.files["HomeView.swift"];
+
+    assert!(home.contains("LinearGradient("), "missing LinearGradient:\n{home}");
+    assert!(home.contains(".regularMaterial") || home.contains(".thinMaterial"), "missing backdrop blur:\n{home}");
+    assert!(home.contains(".blur(radius: 3)"), "missing blur:\n{home}");
+    assert!(home.contains(".rotationEffect(.degrees(15))"), "missing rotationEffect:\n{home}");
+    assert!(home.contains(".scaleEffect(1.15)"), "missing scaleEffect:\n{home}");
+    assert!(home.contains("AttributedString"), "missing rich text AttributedString:\n{home}");
+    assert!(home.contains(".tracking(CGFloat(0.8))"), "missing letter-spacing tracking:\n{home}");
+    assert!(home.contains(".lineLimit(Swift.max(1, Int(3)))"), "missing max-lines lineLimit:\n{home}");
+    assert!(home.contains("UnevenRoundedRectangle("), "missing per-corner UnevenRoundedRectangle:\n{home}");
+    assert!(home.contains("__refinelHovered"), "missing hover tracking:\n{home}");
+    assert!(home.contains("__refinelPressed"), "missing press tracking:\n{home}");
+    assert!(home.contains("__refinelFocused"), "missing focus tracking:\n{home}");
+
+    swiftc_typecheck_bundle(&bundle.files, "visual_and_interaction_expression");
+}

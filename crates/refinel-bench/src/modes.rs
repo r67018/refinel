@@ -320,6 +320,29 @@ fn prop_spec_to_hybrid_json(prop: &PropValueSpec) -> Result<Value, String> {
             map.insert("expr".to_string(), Value::String(render_expr(expr)?));
             Ok(Value::Object(map))
         }
+        PropValueSpec::LinearGradient { angle, stops } => {
+            let mut map = Map::new();
+            map.insert("angle".to_string(), Value::from(*angle));
+            let stop_vals: Vec<Value> = stops
+                .iter()
+                .map(|s| {
+                    let mut sm = Map::new();
+                    let col_str = match &s.color {
+                        refinel_core::ast::GradientColor::Hex(hex) => hex.clone(),
+                        refinel_core::ast::GradientColor::Token { name, .. } => {
+                            format!(":color/{name}")
+                        }
+                    };
+                    sm.insert("color".to_string(), Value::String(col_str));
+                    if let Some(pos) = s.position {
+                        sm.insert("position".to_string(), Value::from(pos));
+                    }
+                    Value::Object(sm)
+                })
+                .collect();
+            map.insert("linear_gradient".to_string(), Value::Array(stop_vals));
+            Ok(Value::Object(map))
+        }
     }
 }
 

@@ -347,9 +347,12 @@ fn stmt_needs_logic_support(stmt: &Stmt) -> bool {
 
 fn expr_needs_logic_support(expr: &Expr) -> bool {
     match expr {
-        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) | Expr::Var(_, _) => {
-            false
-        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::InteractionQuery { .. } => false,
         Expr::Unary { expr, .. } => expr_needs_logic_support(expr),
         Expr::Binary {
             op, left, right, ..
@@ -1162,12 +1165,242 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    InteractionQuery {
+        kind: InteractionQueryKind,
+        target_id: Option<String>,
+        target_span: Option<Span>,
+        span: Span,
+    },
     If {
         cond: Box<Expr>,
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
         span: Span,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionQueryKind {
+    Hovered,
+    Pressed,
+    Focused,
+}
+
+impl InteractionQueryKind {
+    pub fn as_fn_name(self) -> &'static str {
+        match self {
+            InteractionQueryKind::Hovered => "hovered?",
+            InteractionQueryKind::Pressed => "pressed?",
+            InteractionQueryKind::Focused => "focused?",
+        }
+    }
+
+    pub fn from_fn_name(name: &str) -> Option<Self> {
+        match name {
+            "hovered?" => Some(InteractionQueryKind::Hovered),
+            "pressed?" => Some(InteractionQueryKind::Pressed),
+            "focused?" => Some(InteractionQueryKind::Focused),
+            _ => None,
+        }
+    }
+}
+
+/// Returns true if `expr` references `(hovered?)`, `(pressed?)`, or `(focused?)`.
+pub fn expr_uses_interaction_query(expr: &Expr) -> bool {
+    match expr {
+        Expr::InteractionQuery { .. } => true,
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::None { .. } => false,
+        Expr::Unary { expr, .. }
+        | Expr::Some(expr, _)
+        | Expr::Ok(expr, _)
+        | Expr::Err(expr, _)
+        | Expr::FieldAccess { target: expr, .. }
+        | Expr::Lambda { body: expr, .. } => expr_uses_interaction_query(expr),
+        Expr::Binary { left, right, .. } => {
+            expr_uses_interaction_query(left) || expr_uses_interaction_query(right)
+        }
+        Expr::ListLiteral { items, .. }
+        | Expr::StrConcat { args: items, .. }
+        | Expr::CallCapability { args: items, .. }
+        | Expr::Call { args: items, .. } => items.iter().any(expr_uses_interaction_query),
+        Expr::RecordConstruct { fields, .. } => fields
+            .iter()
+            .any(|f| expr_uses_interaction_query(&f.value)),
+        Expr::RecordUpdate { base, updates, .. } => {
+            expr_uses_interaction_query(base)
+                || updates
+                    .iter()
+                    .any(|f| expr_uses_interaction_query(&f.value))
+        }
+        Expr::EnumConstruct { payload, .. } => payload
+            .as_deref()
+            .is_some_and(expr_uses_interaction_query),
+        Expr::Let { bindings, body, .. } => {
+            bindings
+                .iter()
+                .any(|b| expr_uses_interaction_query(&b.value))
+                || expr_uses_interaction_query(body)
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_uses_interaction_query(scrutinee)
+                || arms.iter().any(|a| expr_uses_interaction_query(&a.body))
+        }
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_uses_interaction_query(cond)
+                || expr_uses_interaction_query(then_expr)
+                || expr_uses_interaction_query(else_expr)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionTargetSet {
+    pub hovered: HashSet<String>,
+    pub pressed: HashSet<String>,
+    pub focused: HashSet<String>,
+}
+
+impl InteractionTargetSet {
+    pub fn is_empty(&self) -> bool {
+        self.hovered.is_empty() && self.pressed.is_empty() && self.focused.is_empty()
+    }
+
+    pub fn insert(&mut self, kind: InteractionQueryKind, id: String) {
+        match kind {
+            InteractionQueryKind::Hovered => {
+                self.hovered.insert(id);
+            }
+            InteractionQueryKind::Pressed => {
+                self.pressed.insert(id);
+            }
+            InteractionQueryKind::Focused => {
+                self.focused.insert(id);
+            }
+        }
+    }
+}
+
+pub fn collect_expr_interaction_targets(
+    expr: &Expr,
+    current_node_id: Option<&str>,
+    out: &mut InteractionTargetSet,
+) {
+    match expr {
+        Expr::InteractionQuery {
+            kind, target_id, ..
+        } => {
+            if let Some(id) = target_id.as_deref().or(current_node_id) {
+                out.insert(*kind, id.to_string());
+            }
+        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Var(_, _)
+        | Expr::None { .. } => {}
+        Expr::Unary { expr, .. }
+        | Expr::Some(expr, _)
+        | Expr::Ok(expr, _)
+        | Expr::Err(expr, _)
+        | Expr::FieldAccess { target: expr, .. }
+        | Expr::Lambda { body: expr, .. } => {
+            collect_expr_interaction_targets(expr, current_node_id, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_interaction_targets(left, current_node_id, out);
+            collect_expr_interaction_targets(right, current_node_id, out);
+        }
+        Expr::ListLiteral { items, .. }
+        | Expr::StrConcat { args: items, .. }
+        | Expr::CallCapability { args: items, .. }
+        | Expr::Call { args: items, .. } => {
+            for item in items {
+                collect_expr_interaction_targets(item, current_node_id, out);
+            }
+        }
+        Expr::RecordConstruct { fields, .. } => {
+            for f in fields {
+                collect_expr_interaction_targets(&f.value, current_node_id, out);
+            }
+        }
+        Expr::RecordUpdate { base, updates, .. } => {
+            collect_expr_interaction_targets(base, current_node_id, out);
+            for f in updates {
+                collect_expr_interaction_targets(&f.value, current_node_id, out);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(p) = payload.as_deref() {
+                collect_expr_interaction_targets(p, current_node_id, out);
+            }
+        }
+        Expr::Let { bindings, body, .. } => {
+            for b in bindings {
+                collect_expr_interaction_targets(&b.value, current_node_id, out);
+            }
+            collect_expr_interaction_targets(body, current_node_id, out);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_expr_interaction_targets(scrutinee, current_node_id, out);
+            for a in arms {
+                collect_expr_interaction_targets(&a.body, current_node_id, out);
+            }
+        }
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_expr_interaction_targets(cond, current_node_id, out);
+            collect_expr_interaction_targets(then_expr, current_node_id, out);
+            collect_expr_interaction_targets(else_expr, current_node_id, out);
+        }
+    }
+}
+
+pub fn collect_view_interaction_targets(node: &ViewNode) -> InteractionTargetSet {
+    let mut out = InteractionTargetSet::default();
+    fn visit(node: &ViewNode, out: &mut InteractionTargetSet) {
+        let cur = node.id.as_deref();
+        if let Some(cond) = &node.condition {
+            collect_expr_interaction_targets(cond, cur, out);
+        }
+        for prop in &node.props {
+            if let PropValue::Expr { expr, .. } = &prop.value {
+                collect_expr_interaction_targets(expr, cur, out);
+            }
+        }
+        for st in &node.states {
+            collect_expr_interaction_targets(&st.condition, cur, out);
+            for prop in &st.props {
+                if let PropValue::Expr { expr, .. } = &prop.value {
+                    collect_expr_interaction_targets(expr, cur, out);
+                }
+            }
+        }
+        for child in &node.children {
+            visit(child, out);
+        }
+    }
+    visit(node, &mut out);
+    out
 }
 
 impl Expr {
@@ -1195,6 +1428,7 @@ impl Expr {
             | Expr::StrConcat { span: s, .. }
             | Expr::CallCapability { span: s, .. }
             | Expr::Call { span: s, .. }
+            | Expr::InteractionQuery { span: s, .. }
             | Expr::If { span: s, .. } => *s,
         }
     }
@@ -1208,6 +1442,7 @@ pub enum ViewKind {
     ZStack,
     Box,
     Text,
+    Span,
     Button,
     TextField,
     TextArea,
@@ -1486,12 +1721,13 @@ impl ScrollAxis {
 }
 
 impl ViewKind {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::VStack,
         Self::HStack,
         Self::ZStack,
         Self::Box,
         Self::Text,
+        Self::Span,
         Self::Button,
         Self::TextField,
         Self::TextArea,
@@ -1516,6 +1752,7 @@ impl ViewKind {
             ViewKind::ZStack => "zstack",
             ViewKind::Box => "box",
             ViewKind::Text => "text",
+            ViewKind::Span => "span",
             ViewKind::Button => "button",
             ViewKind::TextField => "text-field",
             ViewKind::TextArea => "text-area",
@@ -1541,6 +1778,7 @@ impl ViewKind {
             "zstack" => Some(ViewKind::ZStack),
             "box" => Some(ViewKind::Box),
             "text" => Some(ViewKind::Text),
+            "span" => Some(ViewKind::Span),
             "button" => Some(ViewKind::Button),
             "text-field" => Some(ViewKind::TextField),
             "text-area" => Some(ViewKind::TextArea),
@@ -1609,6 +1847,115 @@ impl LiteralValue {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GradientColor {
+    Hex(String),
+    Token { name: String, raw: String },
+}
+
+impl GradientColor {
+    pub fn to_sexpr_string(&self) -> String {
+        match self {
+            GradientColor::Hex(hex) => escape_string(hex),
+            GradientColor::Token { raw, .. } => raw.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GradientStop {
+    pub color: GradientColor,
+    pub position: Option<f64>,
+    pub color_span: Span,
+    pub position_span: Option<Span>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinearGradient {
+    pub angle: f64,
+    pub angle_span: Span,
+    pub stops: Vec<GradientStop>,
+    pub span: Span,
+}
+
+impl LinearGradient {
+    /// Returns normalized stop positions in `0.0..=1.0`, filling omitted positions evenly.
+    pub fn resolved_positions(&self) -> Vec<f64> {
+        let len = self.stops.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        if len == 1 {
+            return vec![self.stops[0].position.unwrap_or(0.0).clamp(0.0, 1.0)];
+        }
+        let mut out: Vec<Option<f64>> = self
+            .stops
+            .iter()
+            .map(|s| s.position.map(|p| p.clamp(0.0, 1.0)))
+            .collect();
+        if out[0].is_none() {
+            out[0] = Some(0.0);
+        }
+        if out[len - 1].is_none() {
+            out[len - 1] = Some(1.0);
+        }
+        let mut i = 0;
+        while i < len {
+            if out[i].is_some() {
+                i += 1;
+                continue;
+            }
+            let start_idx = i - 1;
+            let start_val = out[start_idx].unwrap_or(0.0);
+            let mut end_idx = i + 1;
+            while end_idx < len && out[end_idx].is_none() {
+                end_idx += 1;
+            }
+            let end_val = out[end_idx].unwrap_or(1.0);
+            let span = (end_idx - start_idx) as f64;
+            for (k, slot) in out.iter_mut().enumerate().take(end_idx).skip(start_idx + 1) {
+                let t = (k - start_idx) as f64 / span;
+                *slot = Some(start_val + (end_val - start_val) * t);
+            }
+            i = end_idx + 1;
+        }
+        out.into_iter().map(|v| v.unwrap_or(0.0)).collect()
+    }
+
+    pub fn to_sexpr_string(&self) -> String {
+        let mut parts = Vec::with_capacity(self.stops.len() + 2);
+        parts.push("linear-gradient".to_string());
+        parts.push(format_number(self.angle));
+        for stop in &self.stops {
+            if let Some(pos) = stop.position {
+                parts.push(format!(
+                    "(stop {} {}%)",
+                    stop.color.to_sexpr_string(),
+                    format_number(pos * 100.0)
+                ));
+            } else {
+                parts.push(stop.color.to_sexpr_string());
+            }
+        }
+        format!("({})", parts.join(" "))
+    }
+}
+
+/// Converts a CSS/Refinel linear gradient angle in degrees (0=top, 90=right, 180=bottom)
+/// into normalized `(start_x, start_y)` and `(end_x, end_y)` unit points in `[0, 1]`.
+pub fn gradient_unit_points(angle_deg: f64) -> ((f64, f64), (f64, f64)) {
+    let rad = angle_deg.to_radians();
+    let dx = rad.sin();
+    let dy = -rad.cos();
+    let sx = (0.5 - 0.5 * dx).clamp(0.0, 1.0);
+    let sy = (0.5 - 0.5 * dy).clamp(0.0, 1.0);
+    let ex = (0.5 + 0.5 * dx).clamp(0.0, 1.0);
+    let ey = (0.5 + 0.5 * dy).clamp(0.0, 1.0);
+    ((sx, sy), (ex, ey))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum PropValue {
     Literal(LiteralValue),
@@ -1629,6 +1976,7 @@ pub enum PropValue {
         name: String,
         raw: String,
     },
+    LinearGradient(LinearGradient),
     ActionCall {
         name: String,
         args: Vec<Expr>,
@@ -2474,7 +2822,12 @@ fn lower_view_states(
         .map(|child| lower_view_states(child, animated_expansions))
         .collect();
 
-    if node.states.is_empty() {
+    if node.states.is_empty()
+        || node
+            .states
+            .iter()
+            .any(|s| expr_uses_interaction_query(&s.condition))
+    {
         let mut out = node.clone();
         out.children = lowered_children;
         return out;
@@ -4134,6 +4487,41 @@ pub(crate) fn parse_expr(source: &str, expr: &SExpr) -> Result<Expr, ParseError>
                     }
                     Ok(acc)
                 }
+                "hovered?" | "pressed?" | "focused?" => {
+                    let kind = InteractionQueryKind::from_fn_name(head).unwrap();
+                    match items.len() {
+                        1 => Ok(Expr::InteractionQuery {
+                            kind,
+                            target_id: None,
+                            target_span: None,
+                            span: expr.span,
+                        }),
+                        2 => {
+                            let target = items[1].as_str().ok_or_else(|| {
+                                ParseError::ast(
+                                    source,
+                                    format!(
+                                        "{head} target argument must be a node id string literal"
+                                    ),
+                                    items[1].span,
+                                )
+                            })?;
+                            Ok(Expr::InteractionQuery {
+                                kind,
+                                target_id: Some(target.to_string()),
+                                target_span: Some(items[1].span),
+                                span: expr.span,
+                            })
+                        }
+                        _ => Err(ParseError::ast(
+                            source,
+                            format!(
+                                "{head} takes 0 arguments (current node) or 1 target node id string"
+                            ),
+                            expr.span,
+                        )),
+                    }
+                }
                 "not" => {
                     if items.len() != 2 {
                         return Err(ParseError::ast(
@@ -4878,6 +5266,12 @@ pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Re
         });
     }
 
+    if let Some(items) = val.as_list()
+        && items.first().and_then(SExpr::as_symbol) == Some("linear-gradient")
+    {
+        return parse_linear_gradient(source, val, items).map(PropValue::LinearGradient);
+    }
+
     match &val.kind {
         SExprKind::Str(s) => Ok(PropValue::Literal(LiteralValue::Str(s.clone()))),
         SExprKind::Int(i) => Ok(PropValue::Literal(LiteralValue::Int(*i))),
@@ -4939,4 +5333,212 @@ pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Re
             })
         }
     }
+}
+
+fn parse_gradient_direction_keyword(kw: &str) -> Option<f64> {
+    match kw.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
+        "to-top" | "top" => Some(0.0),
+        "to-top-right" | "top-right" => Some(45.0),
+        "to-right" | "right" => Some(90.0),
+        "to-bottom-right" | "bottom-right" => Some(135.0),
+        "to-bottom" | "bottom" => Some(180.0),
+        "to-bottom-left" | "bottom-left" => Some(225.0),
+        "to-left" | "left" => Some(270.0),
+        "to-top-left" | "top-left" => Some(315.0),
+        _ => None,
+    }
+}
+
+fn parse_gradient_color(source: &str, expr: &SExpr) -> Result<GradientColor, ParseError> {
+    match &expr.kind {
+        SExprKind::Str(hex) => Ok(GradientColor::Hex(hex.clone())),
+        SExprKind::Keyword(kw) => {
+            if let Some((cat, name)) = kw.split_once('/')
+                && cat == "color"
+                && !name.is_empty()
+            {
+                return Ok(GradientColor::Token {
+                    name: name.to_string(),
+                    raw: format!(":{kw}"),
+                });
+            }
+            Err(ParseError::ast(
+                source,
+                format!("gradient stop color must be a hex string or :color/* token, got ':{kw}'"),
+                expr.span,
+            ))
+        }
+        _ => Err(ParseError::ast(
+            source,
+            "gradient stop color must be a hex string or :color/* token",
+            expr.span,
+        )),
+    }
+}
+
+fn parse_gradient_stop(source: &str, expr: &SExpr) -> Result<GradientStop, ParseError> {
+    if let Some(items) = expr.as_list() {
+        if items.len() != 3 || items[0].as_symbol() != Some("stop") {
+            return Err(ParseError::ast(
+                source,
+                "gradient stop list must have form (stop <color> <position>)",
+                expr.span,
+            ));
+        }
+        let color = parse_gradient_color(source, &items[1])?;
+        let position = match &items[2].kind {
+            SExprKind::Int(i) => *i as f64,
+            SExprKind::Float(f) => *f,
+            SExprKind::Symbol(sym) if sym.ends_with('%') => {
+                let num = sym[..sym.len() - 1].trim().parse::<f64>().map_err(|_| {
+                    ParseError::ast(
+                        source,
+                        format!("gradient stop position '{sym}' must be a valid percentage"),
+                        items[2].span,
+                    )
+                })?;
+                num / 100.0
+            }
+            _ => {
+                return Err(ParseError::ast(
+                    source,
+                    "gradient stop position must be a percentage (0%..100%) or number (0..1)",
+                    items[2].span,
+                ));
+            }
+        };
+        if !position.is_finite() || !(0.0..=1.0).contains(&position) {
+            return Err(ParseError::ast(
+                source,
+                "gradient stop position must be between 0% and 100% (or 0 and 1)",
+                items[2].span,
+            ));
+        }
+        return Ok(GradientStop {
+            color,
+            position: Some(position),
+            color_span: items[1].span,
+            position_span: Some(items[2].span),
+            span: expr.span,
+        });
+    }
+    let color = parse_gradient_color(source, expr)?;
+    Ok(GradientStop {
+        color,
+        position: None,
+        color_span: expr.span,
+        position_span: None,
+        span: expr.span,
+    })
+}
+
+fn parse_linear_gradient(
+    source: &str,
+    expr: &SExpr,
+    items: &[SExpr],
+) -> Result<LinearGradient, ParseError> {
+    if items.len() < 3 {
+        return Err(ParseError::ast(
+            source,
+            "linear-gradient requires at least 2 color stops: (linear-gradient [angle] <color1> <color2> ...)",
+            expr.span,
+        ));
+    }
+    let mut idx = 1usize;
+    let mut angle = 180.0_f64;
+    let mut angle_span = items[0].span;
+
+    if items[idx].as_keyword() == Some("angle") {
+        if idx + 1 >= items.len() {
+            return Err(ParseError::ast(
+                source,
+                "linear-gradient :angle is missing a value",
+                items[idx].span,
+            ));
+        }
+        let angle_expr = &items[idx + 1];
+        angle = match &angle_expr.kind {
+            SExprKind::Int(i) => *i as f64,
+            SExprKind::Float(f) if f.is_finite() => *f,
+            SExprKind::Keyword(kw) => parse_gradient_direction_keyword(kw).ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    format!("unknown linear-gradient direction ':{kw}'"),
+                    angle_expr.span,
+                )
+            })?,
+            _ => {
+                return Err(ParseError::ast(
+                    source,
+                    "linear-gradient :angle must be degrees or a direction keyword like :to-bottom-right",
+                    angle_expr.span,
+                ));
+            }
+        };
+        angle_span = angle_expr.span;
+        idx += 2;
+    } else {
+        match &items[idx].kind {
+            SExprKind::Int(i) => {
+                angle = *i as f64;
+                angle_span = items[idx].span;
+                idx += 1;
+            }
+            SExprKind::Float(f) if f.is_finite() => {
+                angle = *f;
+                angle_span = items[idx].span;
+                idx += 1;
+            }
+            SExprKind::Keyword(kw) => {
+                if let Some(dir_angle) = parse_gradient_direction_keyword(kw) {
+                    angle = dir_angle;
+                    angle_span = items[idx].span;
+                    idx += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut stops = Vec::new();
+    while idx < items.len() {
+        if items[idx].as_keyword() == Some("stops") {
+            if idx + 1 >= items.len() {
+                return Err(ParseError::ast(
+                    source,
+                    "linear-gradient :stops is missing a vector of color stops",
+                    items[idx].span,
+                ));
+            }
+            let stop_vec = items[idx + 1].as_vector().ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    "linear-gradient :stops must be a vector of color stops",
+                    items[idx + 1].span,
+                )
+            })?;
+            for s in stop_vec {
+                stops.push(parse_gradient_stop(source, s)?);
+            }
+            idx += 2;
+            continue;
+        }
+        stops.push(parse_gradient_stop(source, &items[idx])?);
+        idx += 1;
+    }
+
+    if stops.len() < 2 {
+        return Err(ParseError::ast(
+            source,
+            "linear-gradient requires at least 2 color stops",
+            expr.span,
+        ));
+    }
+
+    Ok(LinearGradient {
+        angle,
+        angle_span,
+        stops,
+        span: expr.span,
+    })
 }

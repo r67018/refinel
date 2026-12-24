@@ -259,6 +259,10 @@ pub enum ExprSpec {
         name: String,
         args: Vec<ExprSpec>,
     },
+    InteractionQuery {
+        kind: crate::ast::InteractionQueryKind,
+        target: Option<String>,
+    },
     If {
         cond: Box<ExprSpec>,
         then_expr: Box<ExprSpec>,
@@ -411,6 +415,12 @@ impl ExprSpec {
             Expr::Call { name, args, .. } => ExprSpec::Call {
                 name: name.clone(),
                 args: args.iter().map(ExprSpec::from_ast).collect(),
+            },
+            Expr::InteractionQuery {
+                kind, target_id, ..
+            } => ExprSpec::InteractionQuery {
+                kind: *kind,
+                target: target_id.clone(),
             },
             Expr::If {
                 cond,
@@ -599,6 +609,23 @@ impl ExprSpec {
                 );
                 Value::Object(map)
             }
+            ExprSpec::InteractionQuery { kind, target } => {
+                let mut map = Map::new();
+                map.insert(
+                    "kind".to_string(),
+                    Value::String("interaction_query".to_string()),
+                );
+                let q = match kind {
+                    crate::ast::InteractionQueryKind::Hovered => "hovered",
+                    crate::ast::InteractionQueryKind::Pressed => "pressed",
+                    crate::ast::InteractionQueryKind::Focused => "focused",
+                };
+                map.insert("query".to_string(), Value::String(q.to_string()));
+                if let Some(target) = target {
+                    map.insert("target".to_string(), Value::String(target.clone()));
+                }
+                Value::Object(map)
+            }
             ExprSpec::If {
                 cond,
                 then_expr,
@@ -777,6 +804,27 @@ impl ExprSpec {
                             _ => Vec::new(),
                         },
                     }),
+                    "interaction_query" => {
+                        let query = expect_string(value, "query")?;
+                        let kind = match query {
+                            "hovered" | "hovered?" => crate::ast::InteractionQueryKind::Hovered,
+                            "pressed" | "pressed?" => crate::ast::InteractionQueryKind::Pressed,
+                            "focused" | "focused?" => crate::ast::InteractionQueryKind::Focused,
+                            other => {
+                                return Err(format!(
+                                    "unknown interaction query '{other}' (expected 'hovered', 'pressed', or 'focused')"
+                                ));
+                            }
+                        };
+                        let target = match map.get("target") {
+                            Some(Value::String(s)) => Some(s.clone()),
+                            Some(Value::Null) | None => None,
+                            Some(_) => {
+                                return Err("'target' must be a node id string".to_string());
+                            }
+                        };
+                        Ok(ExprSpec::InteractionQuery { kind, target })
+                    }
                     "if" => Ok(ExprSpec::If {
                         cond: Box::new(ExprSpec::from_json_value(
                             map.get("cond")
@@ -1461,6 +1509,12 @@ impl_value_serde!(StmtSpec);
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct GradientStopSpec {
+    pub color: crate::ast::GradientColor,
+    pub position: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum PropValueSpec {
     Literal(crate::ast::LiteralValue),
     TokenRef {
@@ -1470,6 +1524,10 @@ pub enum PropValueSpec {
     StyleRef(String),
     IconRef(String),
     AssetRef(String),
+    LinearGradient {
+        angle: f64,
+        stops: Vec<GradientStopSpec>,
+    },
     ActionCall {
         name: String,
         args: Vec<ExprSpec>,
@@ -1497,6 +1555,17 @@ impl PropValueSpec {
             PropValue::StyleRef { name, .. } => PropValueSpec::StyleRef(name.clone()),
             PropValue::IconRef { name, .. } => PropValueSpec::IconRef(name.clone()),
             PropValue::AssetRef { name, .. } => PropValueSpec::AssetRef(name.clone()),
+            PropValue::LinearGradient(grad) => PropValueSpec::LinearGradient {
+                angle: grad.angle,
+                stops: grad
+                    .stops
+                    .iter()
+                    .map(|s| GradientStopSpec {
+                        color: s.color.clone(),
+                        position: s.position,
+                    })
+                    .collect(),
+            },
             PropValue::ActionCall { name, args } => PropValueSpec::ActionCall {
                 name: name.clone(),
                 args: args.iter().map(ExprSpec::from_ast).collect(),
@@ -1549,6 +1618,33 @@ impl PropValueSpec {
             PropValueSpec::AssetRef(name) => {
                 let name = name.trim_start_matches(':').trim_start_matches("asset/");
                 Value::String(format!(":asset/{name}"))
+            }
+            PropValueSpec::LinearGradient { angle, stops } => {
+                let mut map = Map::new();
+                map.insert(
+                    "kind".to_string(),
+                    Value::String("linear_gradient".to_string()),
+                );
+                map.insert("angle".to_string(), number_value(*angle));
+                let stop_vals: Vec<Value> = stops
+                    .iter()
+                    .map(|s| {
+                        let color_str = match &s.color {
+                            crate::ast::GradientColor::Hex(hex) => hex.clone(),
+                            crate::ast::GradientColor::Token { raw, .. } => raw.clone(),
+                        };
+                        if let Some(pos) = s.position {
+                            let mut sm = Map::new();
+                            sm.insert("color".to_string(), Value::String(color_str));
+                            sm.insert("position".to_string(), number_value(pos));
+                            Value::Object(sm)
+                        } else {
+                            Value::String(color_str)
+                        }
+                    })
+                    .collect();
+                map.insert("stops".to_string(), Value::Array(stop_vals));
+                Value::Object(map)
             }
             PropValueSpec::ActionCall { name, args } => {
                 let mut map = Map::new();
@@ -1631,6 +1727,48 @@ impl PropValueSpec {
                 }
             }
             Value::Object(map) => {
+                if map.get("kind").and_then(Value::as_str) == Some("linear_gradient") {
+                    let angle = map
+                        .get("angle")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(180.0);
+                    let stops_arr = map
+                        .get("stops")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| "'linear_gradient' requires 'stops' array".to_string())?;
+                    let mut stops = Vec::with_capacity(stops_arr.len());
+                    for item in stops_arr {
+                        let (color_str, position) = match item {
+                            Value::String(s) => (s.as_str(), None),
+                            Value::Object(sm) => {
+                                let c = sm
+                                    .get("color")
+                                    .and_then(Value::as_str)
+                                    .ok_or_else(|| {
+                                        "gradient stop object requires string 'color'".to_string()
+                                    })?;
+                                let p = sm.get("position").and_then(Value::as_f64);
+                                (c, p)
+                            }
+                            _ => {
+                                return Err(
+                                    "gradient stop must be a color string or {color, position} object"
+                                        .to_string(),
+                                );
+                            }
+                        };
+                        let color = if let Some(rest) = color_str.strip_prefix(":color/") {
+                            crate::ast::GradientColor::Token {
+                                name: rest.to_string(),
+                                raw: color_str.to_string(),
+                            }
+                        } else {
+                            crate::ast::GradientColor::Hex(color_str.to_string())
+                        };
+                        stops.push(GradientStopSpec { color, position });
+                    }
+                    return Ok(PropValueSpec::LinearGradient { angle, stops });
+                }
                 if let Some(bind) = map.get("bind") {
                     let name = bind
                         .as_str()

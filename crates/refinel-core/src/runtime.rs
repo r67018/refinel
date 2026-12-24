@@ -1,12 +1,14 @@
 use crate::ast::{
-    App, AssetDecl, BinaryOp, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, Screen,
-    Stmt, StyleDef, TextWrap, TickMode, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind,
-    ViewNode, is_builtin_pure_fn,
+    App, AssetDecl, BinaryOp, Expr, FnDecl, GradientColor, InteractionQueryKind,
+    InteractionTargetSet, LiteralValue, Pattern, PropEntry, PropValue, Screen, Stmt, StyleDef,
+    TextWrap, TickMode, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind, ViewNode,
+    collect_view_interaction_targets, is_builtin_pure_fn,
 };
 use crate::sexpr::{escape_string, format_number};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -811,6 +813,14 @@ fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usi
                 let key = format!(":asset/{name}");
                 *counts.entry(key).or_insert(0) += 1;
             }
+            PropValue::LinearGradient(grad) => {
+                for stop in &grad.stops {
+                    if let GradientColor::Token { name, .. } = &stop.color {
+                        let key = format!(":color/{name}");
+                        *counts.entry(key).or_insert(0) += 1;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -827,12 +837,47 @@ fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usi
                     let key = format!(":asset/{name}");
                     *counts.entry(key).or_insert(0) += 1;
                 }
+                PropValue::LinearGradient(grad) => {
+                    for stop in &grad.stops {
+                        if let GradientColor::Token { name, .. } = &stop.color {
+                            let key = format!(":color/{name}");
+                            *counts.entry(key).or_insert(0) += 1;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
     }
     for child in &node.children {
         collect_token_usage_counts(child, counts);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedGradientStop {
+    pub light: String,
+    pub dark: String,
+    pub position: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractionState {
+    #[serde(default)]
+    pub hovered: BTreeSet<String>,
+    #[serde(default)]
+    pub pressed: BTreeSet<String>,
+    #[serde(default)]
+    pub focused: Option<String>,
+}
+
+impl InteractionState {
+    pub fn matches(&self, kind: InteractionQueryKind, id: &str) -> bool {
+        match kind {
+            InteractionQueryKind::Hovered => self.hovered.contains(id),
+            InteractionQueryKind::Pressed => self.pressed.contains(id),
+            InteractionQueryKind::Focused => self.focused.as_deref() == Some(id),
+        }
     }
 }
 
@@ -845,6 +890,10 @@ pub enum ResolvedPropValue {
     Percent { value: f64 },
     Bool { value: bool },
     Color { light: String, dark: String },
+    LinearGradient {
+        angle: f64,
+        stops: Vec<ResolvedGradientStop>,
+    },
     Keyword { value: String },
     Icon { name: String },
     Asset { name: String, path: String },
@@ -915,6 +964,12 @@ pub struct RenderNode {
     pub base_props: Vec<ResolvedProp>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<RenderNodeState>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tracks_hover: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tracks_press: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tracks_focus: bool,
     pub active_branch: Option<bool>,
     pub children: Vec<RenderNode>,
 }
@@ -1283,6 +1338,7 @@ pub struct Runtime {
     screen_stack: Vec<ScreenInstance>,
     last_screen_params: HashMap<String, BTreeMap<String, RuntimeValue>>,
     state: BTreeMap<String, RuntimeValue>,
+    interaction: InteractionState,
     tokens: TokensSnapshot,
     tree: RenderNode,
     revision: u64,
@@ -1300,8 +1356,9 @@ impl Runtime {
         let params = default_screen_params(&app, screen);
         let local_state = init_screen_state(&app, screen, &shared_state, &params)?;
         let state = combine_state(&shared_state, &params, &local_state);
+        let interaction = InteractionState::default();
         let tokens = TokensSnapshot::from_app(&app, &screen.view);
-        let tree = render_view(&app, screen, &state)?;
+        let tree = render_view(&app, screen, &state, &interaction)?;
         let tick_states = vec![TickRuntimeState::default(); screen.ticks.len()];
         let screen_stack = vec![ScreenInstance {
             screen_name: screen.name.clone(),
@@ -1315,6 +1372,7 @@ impl Runtime {
             screen_stack,
             last_screen_params: HashMap::new(),
             state,
+            interaction,
             tokens,
             tree,
             revision: 0,
@@ -1322,6 +1380,61 @@ impl Runtime {
         };
         runtime.sync_tick_states();
         Ok(runtime)
+    }
+
+    pub fn interaction_state(&self) -> &InteractionState {
+        &self.interaction
+    }
+
+    /// Updates pointer hover/press and keyboard focus interaction state, returning a `RenderDiff`
+    /// only if the rendered view tree actually changed.
+    pub fn set_interaction_state(
+        &mut self,
+        interaction: InteractionState,
+    ) -> Result<Option<RenderDiff>, RuntimeError> {
+        if self.interaction == interaction {
+            return Ok(None);
+        }
+        let top = self.screen_stack.last().unwrap().clone();
+        let active_screen = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == top.screen_name)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(top.screen_name.clone()))?
+            .clone();
+        let new_tree = render_view(&self.app, &active_screen, &self.state, &interaction)?;
+        self.interaction = interaction;
+
+        let mut node_patches = Vec::new();
+        let structure_changed = diff_trees(&self.tree, &new_tree, &mut node_patches);
+        if !structure_changed && node_patches.is_empty() {
+            return Ok(None);
+        }
+        let full_tree = if structure_changed {
+            node_patches.clear();
+            Some(new_tree.clone())
+        } else {
+            None
+        };
+        self.revision += 1;
+        self.tree = new_tree;
+        Ok(Some(RenderDiff {
+            revision: self.revision,
+            app_name: None,
+            screen: None,
+            screens: None,
+            can_go_back: None,
+            replace_state: false,
+            state_changes: BTreeMap::new(),
+            shared_state: None,
+            tokens_changed: false,
+            tokens: None,
+            node_patches,
+            full_tree,
+            animations: Vec::new(),
+            component_prop_links: BTreeMap::new(),
+        }))
     }
 
     fn resolve_screen_params(&self, screen: &Screen) -> BTreeMap<String, RuntimeValue> {
@@ -1363,7 +1476,8 @@ impl Runtime {
         };
 
         let tokens = TokensSnapshot::from_app(&self.app, &target_screen.view);
-        let tree = render_view(&self.app, target_screen, &preview_state)?;
+        let empty_interaction = InteractionState::default();
+        let tree = render_view(&self.app, target_screen, &preview_state, &empty_interaction)?;
 
         Ok(RuntimeSnapshot {
             app_name: self.app.name.clone(),
@@ -1527,7 +1641,8 @@ impl Runtime {
         let new_state = combine_state(&self.shared_state, &top.params, &top.local_state);
         let new_tokens = TokensSnapshot::from_app(&self.app, &target_screen.view);
         let tokens_changed = new_tokens != self.tokens;
-        let new_tree = render_view(&self.app, &target_screen, &new_state)?;
+        self.interaction = InteractionState::default();
+        let new_tree = render_view(&self.app, &target_screen, &new_state, &self.interaction)?;
 
         self.revision += 1;
         self.state = new_state.clone();
@@ -1573,7 +1688,8 @@ impl Runtime {
         let new_state = combine_state(&self.shared_state, &top.params, &top.local_state);
         let new_tokens = TokensSnapshot::from_app(&self.app, &target_screen.view);
         let tokens_changed = new_tokens != self.tokens;
-        let new_tree = render_view(&self.app, &target_screen, &new_state)?;
+        self.interaction = InteractionState::default();
+        let new_tree = render_view(&self.app, &target_screen, &new_state, &self.interaction)?;
 
         self.revision += 1;
         self.state = new_state.clone();
@@ -1703,9 +1819,11 @@ impl Runtime {
 
         let new_state = combine_state(&new_shared, &top.params, &top.local_state);
         let new_tokens = TokensSnapshot::from_app(&new_app, &screen.view);
-        let new_tree = render_view(&new_app, screen, &new_state)?;
-
         let screen_changed = next_screen_name != prev_screen;
+        if screen_changed {
+            self.interaction = InteractionState::default();
+        }
+        let new_tree = render_view(&new_app, screen, &new_state, &self.interaction)?;
         let state_keys_removed = self.state.keys().any(|k| !new_state.contains_key(k));
         let replace_state = screen_changed || state_keys_removed;
         let state_changes = if replace_state {
@@ -1976,7 +2094,10 @@ impl Runtime {
             .clone();
 
         let next_state = combine_state(&self.shared_state, &top.params, &top.local_state);
-        let new_tree = render_view(&self.app, &active_screen, &next_state)?;
+        if navigated {
+            self.interaction = InteractionState::default();
+        }
+        let new_tree = render_view(&self.app, &active_screen, &next_state, &self.interaction)?;
         let next_can_go_back = self.can_go_back();
 
         let (tokens_changed, new_tokens) = if navigated {
@@ -2560,6 +2681,9 @@ fn diff_trees(old: &RenderNode, new: &RenderNode, patches: &mut Vec<NodePatch>) 
         || old.source_id != new.source_id
         || old.component_name != new.component_name
         || old.kind != new.kind
+        || old.tracks_hover != new.tracks_hover
+        || old.tracks_press != new.tracks_press
+        || old.tracks_focus != new.tracks_focus
         || old.active_branch != new.active_branch
         || old.children.len() != new.children.len()
     {
@@ -2585,28 +2709,95 @@ fn diff_trees(old: &RenderNode, new: &RenderNode, patches: &mut Vec<NodePatch>) 
     false
 }
 
+#[derive(Debug, Clone)]
+struct InteractionEvalCtx {
+    interaction: InteractionState,
+    current_node_id: String,
+    id_suffix: String,
+}
+
+thread_local! {
+    static ACTIVE_INTERACTION_CTX: RefCell<Option<InteractionEvalCtx>> = const { RefCell::new(None) };
+}
+
+struct InteractionCtxGuard {
+    previous: Option<InteractionEvalCtx>,
+}
+
+impl InteractionCtxGuard {
+    fn enter(interaction: &InteractionState, current_node_id: &str, id_suffix: &str) -> Self {
+        let next = Some(InteractionEvalCtx {
+            interaction: interaction.clone(),
+            current_node_id: current_node_id.to_string(),
+            id_suffix: id_suffix.to_string(),
+        });
+        let previous = ACTIVE_INTERACTION_CTX.with(|cell| cell.replace(next));
+        Self { previous }
+    }
+}
+
+impl Drop for InteractionCtxGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        ACTIVE_INTERACTION_CTX.with(|cell| {
+            cell.replace(prev);
+        });
+    }
+}
+
+fn eval_interaction_query(kind: InteractionQueryKind, target_id: Option<&str>) -> bool {
+    ACTIVE_INTERACTION_CTX.with(|cell| {
+        let borrowed = cell.borrow();
+        let Some(ctx) = borrowed.as_ref() else {
+            return false;
+        };
+        match target_id {
+            None => ctx.interaction.matches(kind, &ctx.current_node_id),
+            Some(tid) => {
+                if !ctx.id_suffix.is_empty() {
+                    let scoped = format!("{tid}{}", ctx.id_suffix);
+                    if ctx.interaction.matches(kind, &scoped) {
+                        return true;
+                    }
+                }
+                ctx.interaction.matches(kind, tid)
+            }
+        }
+    })
+}
+
 fn render_view(
     app: &App,
     screen: &Screen,
     state: &BTreeMap<String, RuntimeValue>,
+    interaction: &InteractionState,
 ) -> Result<RenderNode, RuntimeError> {
-    render_node(app, screen, &screen.view, state, state, "")
+    let targets = collect_view_interaction_targets(&screen.view);
+    render_node(app, screen, &screen.view, state, state, interaction, &targets, "")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_node(
     app: &App,
     screen: &Screen,
     node: &ViewNode,
     env: &BTreeMap<String, RuntimeValue>,
     state: &BTreeMap<String, RuntimeValue>,
+    interaction: &InteractionState,
+    targets: &InteractionTargetSet,
     id_suffix: &str,
 ) -> Result<RenderNode, RuntimeError> {
     let raw_id = node.id.clone().unwrap_or_default();
+    let tracks_hover = targets.hovered.contains(&raw_id);
+    let tracks_press = targets.pressed.contains(&raw_id);
+    let tracks_focus = targets.focused.contains(&raw_id);
     let (id, source_id) = if id_suffix.is_empty() {
         (raw_id, None)
     } else {
         (format!("{raw_id}{id_suffix}"), Some(raw_id))
     };
+
+    let _interaction_guard = InteractionCtxGuard::enter(interaction, &id, id_suffix);
 
     let mut base_resolved_props = Vec::with_capacity(node.props.len());
     for prop in &node.props {
@@ -2667,7 +2858,16 @@ fn render_node(
             node.children.get(1)
         };
         let children = match branch {
-            Some(b) => vec![render_node(app, screen, b, env, state, id_suffix)?],
+            Some(b) => vec![render_node(
+                app,
+                screen,
+                b,
+                env,
+                state,
+                interaction,
+                targets,
+                id_suffix,
+            )?],
             None => Vec::new(),
         };
         let component_name = node
@@ -2683,6 +2883,9 @@ fn render_node(
             props: effective_props,
             base_props: stored_base_props,
             states: rendered_states,
+            tracks_hover,
+            tracks_press,
+            tracks_focus,
             active_branch: Some(cond_val),
             children,
         });
@@ -2736,6 +2939,8 @@ fn render_node(
                 body,
                 &item_env,
                 state,
+                interaction,
+                targets,
                 &child_suffix,
             )?);
         }
@@ -2753,6 +2958,9 @@ fn render_node(
             props: effective_props,
             base_props: stored_base_props,
             states: rendered_states,
+            tracks_hover,
+            tracks_press,
+            tracks_focus,
             active_branch: None,
             children,
         });
@@ -2760,7 +2968,16 @@ fn render_node(
 
     let mut children = Vec::with_capacity(node.children.len());
     for child in &node.children {
-        children.push(render_node(app, screen, child, env, state, id_suffix)?);
+        children.push(render_node(
+            app,
+            screen,
+            child,
+            env,
+            state,
+            interaction,
+            targets,
+            id_suffix,
+        )?);
     }
 
     let component_name = node
@@ -2776,6 +2993,9 @@ fn render_node(
         props: effective_props,
         base_props: stored_base_props,
         states: rendered_states,
+        tracks_hover,
+        tracks_press,
+        tracks_focus,
         active_branch: None,
         children,
     })
@@ -2877,6 +3097,36 @@ fn resolve_prop(
                     token_ref: raw.clone(),
                     category: "asset".to_string(),
                     token_name: name.clone(),
+                },
+            )
+        }
+        PropValue::LinearGradient(grad) => {
+            let positions = grad.resolved_positions();
+            let mut stops = Vec::with_capacity(grad.stops.len());
+            for (stop, pos) in grad.stops.iter().zip(positions) {
+                let (light, dark) = match &stop.color {
+                    GradientColor::Hex(hex) => (hex.clone(), hex.clone()),
+                    GradientColor::Token { name, raw } => {
+                        let c = app
+                            .tokens
+                            .find_color(name)
+                            .ok_or_else(|| RuntimeError::UnknownToken(raw.clone()))?;
+                        (c.light.clone(), c.dark.clone())
+                    }
+                };
+                stops.push(ResolvedGradientStop {
+                    light,
+                    dark,
+                    position: pos,
+                });
+            }
+            (
+                ResolvedPropValue::LinearGradient {
+                    angle: grad.angle,
+                    stops,
+                },
+                PropProvenance::Literal {
+                    source: grad.to_sexpr_string(),
                 },
             )
         }
@@ -3503,6 +3753,12 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 }
                 Ok(RuntimeValue::Str(out))
             }
+            Expr::InteractionQuery {
+                kind, target_id, ..
+            } => Ok(RuntimeValue::Bool(eval_interaction_query(
+                *kind,
+                target_id.as_deref(),
+            ))),
             Expr::If {
                 cond,
                 then_expr,
@@ -4659,6 +4915,12 @@ fn eval_expr_pure(
             }
             Ok(RuntimeValue::Str(out))
         }
+        Expr::InteractionQuery {
+            kind, target_id, ..
+        } => Ok(RuntimeValue::Bool(eval_interaction_query(
+            *kind,
+            target_id.as_deref(),
+        ))),
         Expr::If {
             cond,
             then_expr,

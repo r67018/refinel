@@ -4234,6 +4234,7 @@ fn collect_expr_var_renames<'a>(
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::Var(_, _)
+        | Expr::InteractionQuery { .. }
         | Expr::EnumConstruct { payload: None, .. }
         | Expr::None { .. } => {}
     }
@@ -4591,6 +4592,7 @@ fn collect_expr_fn_call_renames(
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::Var(_, _)
+        | Expr::InteractionQuery { .. }
         | Expr::EnumConstruct { payload: None, .. }
         | Expr::None { .. } => {}
     }
@@ -5146,6 +5148,7 @@ fn collect_expr_type_renames(
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::Var(_, _)
+        | Expr::InteractionQuery { .. }
         | Expr::None { ty: None, .. } => {}
     }
 }

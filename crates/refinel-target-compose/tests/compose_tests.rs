@@ -1149,3 +1149,70 @@ fn compile_compose_supports_platform_standard_layout_primitives() {
     assert!(screen.contains(".padding(horizontal = 14.dp, vertical = 10.dp)"));
     assert!(!screen.contains("} else {"));
 }
+
+#[test]
+fn compile_compose_visual_and_interaction_expression() {
+    let source = r##"
+(app VisualComposeShowcase
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :accent :light "#7C3AED" :dark "#A78BFA")
+    (color :border :light "#CBD5E1" :dark "#334155")
+    (space :md 16)
+    (radius :lg 20))
+  (screen Home
+    (state query :string "")
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md :gap 12
+        (box :id "hero" :width :fill :padding 20 :radius 16
+             :bg (linear-gradient 135 :color/primary (stop :color/accent 60%) "#EC4899")
+          (vstack :id "glass" :padding 14 :backdrop-blur 16 :opacity 0.92 :radius-top :radius/lg
+            (text :id "rotated_icon" :value "Star" :icon :icon/star :rotate 15 :scale 1.15 :color :color/text)
+            (text :id "blurred_hint" :value "Soft" :blur 3 :opacity 60% :color :color/text)))
+        (text :id "rich_copy" :size 16 :line-height 26 :letter-spacing 0.8 :max-lines 3 :color :color/text
+          (span :id "s1" :value "Normal ")
+          (span :id "s2" :value "Bold Accent" :weight :bold :color :color/primary :underline true)
+          (span :id "s3" :value " Old" :strikethrough true))
+        (box :id "sheet_header" :width :fill :padding 12 :bg :color/surface
+             :radius-top-left 16 :radius-top-right 16 :radius-bottom 4
+             :border-top 1 :border-bottom 3 :border-color :color/primary
+          (text :id "sheet_title" :value "Top Rounded" :color :color/text))
+        (box :id "hover_card" :width :fill :padding 14 :radius 12 :bg :color/surface
+             :border 1 :border-color :color/border
+          (when :hovered (hovered?)
+            :bg :color/primary
+            :scale 1.03)
+          (when :pressed (pressed?)
+            :opacity 0.85)
+          (text :id "hover_status" :color :color/text
+                :value (if (hovered? "hover_card") "Hovered!" "Idle")))
+        (text-field :id "search_input" :placeholder "Search..." :bind query
+                    :bg :color/surface :color :color/text :radius 10
+                    :border 1 :border-color :color/border
+          (when :focused (focused?)
+            :border 2
+            :border-color :color/primary))))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_compose(&app).expect("compile_compose");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("Brush.linearGradient("), "missing linearGradient:\n{screen}");
+    assert!(screen.contains(".blur(3.dp)"), "missing blur:\n{screen}");
+    assert!(screen.contains("rotationZ = 15f"), "missing rotationZ:\n{screen}");
+    assert!(screen.contains("scaleX = 1.15f"), "missing scaleX:\n{screen}");
+    assert!(screen.contains("buildAnnotatedString"), "missing rich text AnnotatedString:\n{screen}");
+    assert!(screen.contains("lineHeight = 26.sp"), "missing lineHeight:\n{screen}");
+    assert!(screen.contains("letterSpacing = (0.8f).sp"), "missing letterSpacing:\n{screen}");
+    assert!(screen.contains("maxLines = (3).toInt().coerceAtLeast(1)"), "missing maxLines:\n{screen}");
+    assert!(screen.contains("TextDecoration.Underline"), "missing Underline:\n{screen}");
+    assert!(screen.contains("TextDecoration.LineThrough"), "missing LineThrough:\n{screen}");
+    assert!(screen.contains("RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomEnd = 4.dp, bottomStart = 4.dp)"), "missing per-corner RoundedCornerShape:\n{screen}");
+    assert!(screen.contains("drawWithContent"), "missing per-side border drawWithContent:\n{screen}");
+    assert!(screen.contains("__refinelHovered"), "missing hover tracking:\n{screen}");
+    assert!(screen.contains("__refinelPressed"), "missing press tracking:\n{screen}");
+    assert!(screen.contains("__refinelFocused"), "missing focus tracking:\n{screen}");
+}

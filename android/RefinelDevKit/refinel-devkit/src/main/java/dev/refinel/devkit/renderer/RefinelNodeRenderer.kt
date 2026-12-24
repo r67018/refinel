@@ -89,21 +89,35 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 import dev.refinel.devkit.protocol.RefinelRgba
 import dev.refinel.devkit.protocol.RenderNode
 import dev.refinel.devkit.protocol.ResolvedPropValue
@@ -456,12 +470,23 @@ fun RefinelNodeRenderer(
             val fontFamily = RefinelTypography.fontFamily(props["font"])
             val fg = colorValue(props["color"], isDark) ?: defaultForeground
             val alignKw = keywordValue(props["align"])
-            val wrap = textWrapSpec(props["wrap"])
+            val maxLinesProp = numberValue(props["max-lines"])?.toInt()?.coerceAtLeast(1)
+            val wrap = if (maxLinesProp != null) {
+                RefinelTextWrapSpec(true, maxLinesProp, TextOverflow.Ellipsis)
+            } else {
+                textWrapSpec(props["wrap"])
+            }
+            val lineHeightSp = resolvedLineHeightSp(props["line-height"], sizeNum)
+            val letterSpacingSp = numberValue(props["letter-spacing"])?.sp ?: TextUnit.Unspecified
+            val textDecoration = resolvedTextDecoration(props)
             val style = TextStyle(
                 fontSize = sizeNum.sp,
                 fontWeight = fontWeight,
                 fontFamily = fontFamily,
                 color = fg,
+                lineHeight = lineHeightSp,
+                letterSpacing = letterSpacingSp,
+                textDecoration = textDecoration,
                 textAlign = if (alignKw != null) RefinelTypography.textAlign(alignKw) else TextAlign.Unspecified,
             )
             val modifier = buildLeafModifier(
@@ -474,7 +499,46 @@ fun RefinelNodeRenderer(
                 defaultVerticalPadding = null,
                 alwaysClip = false,
             )
-            if (iconName != null) {
+            val hasSpans = node.children.isNotEmpty()
+            if (hasSpans) {
+                val annotated = buildRichAnnotatedString(
+                    children = node.children,
+                    uiState = uiState,
+                    isDark = isDark,
+                    baseText = textValue,
+                    parentFg = fg,
+                )
+                if (iconName != null) {
+                    Row(
+                        modifier = modifier,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = RefinelIcons.vectorFor(iconName),
+                            contentDescription = null,
+                            tint = fg,
+                            modifier = Modifier.size(sizeNum.dp),
+                        )
+                        BasicText(
+                            text = annotated,
+                            style = style,
+                            softWrap = wrap.softWrap,
+                            maxLines = wrap.maxLines,
+                            overflow = wrap.overflow,
+                        )
+                    }
+                } else {
+                    BasicText(
+                        text = annotated,
+                        style = style,
+                        modifier = modifier,
+                        softWrap = wrap.softWrap,
+                        maxLines = wrap.maxLines,
+                        overflow = wrap.overflow,
+                    )
+                }
+            } else if (iconName != null) {
                 if (textValue.isEmpty()) {
                     Box(
                         modifier = modifier,
@@ -519,6 +583,8 @@ fun RefinelNodeRenderer(
                 )
             }
         }
+
+        "span" -> Unit
 
         "button" -> {
             val labelText = stringValue(props["label"]) ?: ""
@@ -956,20 +1022,17 @@ private fun buildContainerModifier(
     replayKey: Int,
     onInvokeAction: (String, List<RuntimeValue>) -> Unit = { _, _ -> },
 ): Modifier {
-    val radius = numberValue(props["radius"])
-    val shapeRadius = (radius ?: 0.0).dp
+    val shape = resolvedCornerShape(props)
+    val hasCorners = hasAnyCornerRadius(props)
     var modifier = Modifier
         .refinelMotion(props, replayKey)
         .applySizeModifiers(props, isRoot)
         .refinelShadow(props)
-    if (radius != null) {
-        modifier = modifier.clip(RoundedCornerShape(radius.dp))
+    if (hasCorners) {
+        modifier = modifier.clip(shape)
     }
-    val bg = colorValue(props["bg"], isDark)
-    if (bg != null) {
-        modifier = modifier.background(bg)
-    }
-    modifier = modifier.refinelBorder(props, isDark, shapeRadius)
+    modifier = modifier.refinelBackground(props, isDark)
+    modifier = modifier.refinelBorder(props, isDark, shape)
     val tapAction = actionValue(props["on-tap"])
     if (tapAction != null) {
         modifier = modifier.clickable { onInvokeAction(tapAction.first, tapAction.second) }
@@ -997,7 +1060,7 @@ private fun buildContainerModifier(
     if (marginX > 0.0 || marginY > 0.0) {
         modifier = modifier.padding(horizontal = marginX.dp, vertical = marginY.dp)
     }
-    return modifier.testTag(nodeId)
+    return modifier.refinelVisualEffects(props).testTag(nodeId)
 }
 
 @Composable
@@ -1011,21 +1074,18 @@ private fun buildLeafModifier(
     defaultVerticalPadding: Dp?,
     alwaysClip: Boolean,
 ): Modifier {
-    val radius = numberValue(props["radius"])
-    val shapeRadius = (radius ?: 0.0).dp
+    val shape = resolvedCornerShape(props)
+    val hasCorners = hasAnyCornerRadius(props)
     var modifier = Modifier
         .refinelMotion(props, replayKey)
         .applySizeModifiers(props, isRoot)
         .refinelShadow(props)
     when {
-        radius != null -> modifier = modifier.clip(RoundedCornerShape(radius.dp))
+        hasCorners -> modifier = modifier.clip(shape)
         alwaysClip -> modifier = modifier.clip(RoundedCornerShape(0.dp))
     }
-    val bg = colorValue(props["bg"], isDark)
-    if (bg != null) {
-        modifier = modifier.background(bg)
-    }
-    modifier = modifier.refinelBorder(props, isDark, shapeRadius)
+    modifier = modifier.refinelBackground(props, isDark)
+    modifier = modifier.refinelBorder(props, isDark, shape)
     if (isRoot) {
         modifier = modifier.safeDrawingPadding()
     }
@@ -1040,7 +1100,7 @@ private fun buildLeafModifier(
     if (marginVal != null && marginVal > 0.0) {
         modifier = modifier.padding(marginVal.dp)
     }
-    return modifier.testTag(nodeId)
+    return modifier.refinelVisualEffects(props).testTag(nodeId)
 }
 
 private fun stringValue(value: ResolvedPropValue?): String? = when (value) {
@@ -1053,7 +1113,7 @@ private fun stringValue(value: ResolvedPropValue?): String? = when (value) {
     is ResolvedPropValue.Icon -> value.name
     is ResolvedPropValue.Asset -> value.path
     is ResolvedPropValue.StringList -> value.values.joinToString(", ")
-    is ResolvedPropValue.Color, is ResolvedPropValue.Action, null -> null
+    is ResolvedPropValue.Color, is ResolvedPropValue.LinearGradient, is ResolvedPropValue.Action, null -> null
 }
 
 private fun numberValue(value: ResolvedPropValue?): Double? =
@@ -1109,16 +1169,188 @@ private fun colorValue(value: ResolvedPropValue?, isDark: Boolean): Color? = whe
     else -> null
 }
 
+private fun hasAnyCornerRadius(props: Map<String, ResolvedPropValue>): Boolean =
+    listOf(
+        "radius",
+        "radius-top",
+        "radius-bottom",
+        "radius-top-left",
+        "radius-top-right",
+        "radius-bottom-right",
+        "radius-bottom-left",
+    ).any { numberValue(props[it]) != null }
+
+private fun resolvedCornerShape(props: Map<String, ResolvedPropValue>): RoundedCornerShape {
+    val base = numberValue(props["radius"]) ?: 0.0
+    val top = numberValue(props["radius-top"]) ?: base
+    val bottom = numberValue(props["radius-bottom"]) ?: base
+    val tl = (numberValue(props["radius-top-left"]) ?: top).dp
+    val tr = (numberValue(props["radius-top-right"]) ?: top).dp
+    val br = (numberValue(props["radius-bottom-right"]) ?: bottom).dp
+    val bl = (numberValue(props["radius-bottom-left"]) ?: bottom).dp
+    return RoundedCornerShape(topStart = tl, topEnd = tr, bottomEnd = br, bottomStart = bl)
+}
+
+private fun Modifier.refinelBackground(
+    props: Map<String, ResolvedPropValue>,
+    isDark: Boolean,
+): Modifier {
+    var out = this
+    val backdropBlur = numberValue(props["backdrop-blur"]) ?: 0.0
+    if (backdropBlur > 0.0) {
+        out = out.background(if (isDark) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.45f))
+    }
+    return when (val bg = props["bg"]) {
+        is ResolvedPropValue.LinearGradient -> {
+            if (bg.stops.size < 2) return out
+            val rad = bg.angle * PI / 180.0
+            val dx = sin(rad)
+            val dy = -cos(rad)
+            val sx = (0.5 - 0.5 * dx).coerceIn(0.0, 1.0).toFloat()
+            val sy = (0.5 - 0.5 * dy).coerceIn(0.0, 1.0).toFloat()
+            val ex = (0.5 + 0.5 * dx).coerceIn(0.0, 1.0).toFloat()
+            val ey = (0.5 + 0.5 * dy).coerceIn(0.0, 1.0).toFloat()
+            val stops = bg.stops.map { stop ->
+                val hex = if (isDark) stop.dark else stop.light
+                stop.position.toFloat() to (parseRefinelHexColor(hex) ?: Color.Transparent)
+            }.toTypedArray()
+            out.drawBehind {
+                drawRect(
+                    brush = Brush.linearGradient(
+                        colorStops = stops,
+                        start = Offset(size.width * sx, size.height * sy),
+                        end = Offset(size.width * ex, size.height * ey),
+                    ),
+                )
+            }
+        }
+        else -> {
+            val c = colorValue(bg, isDark)
+            if (c != null) out.background(c) else out
+        }
+    }
+}
+
 private fun Modifier.refinelBorder(
     props: Map<String, ResolvedPropValue>,
     isDark: Boolean,
-    radius: Dp,
+    shape: RoundedCornerShape,
 ): Modifier {
-    val width = numberValue(props["border"]) ?: return this
-    if (width <= 0.0) return this
+    val base = numberValue(props["border"]) ?: 0.0
+    val top = numberValue(props["border-top"]) ?: base
+    val right = numberValue(props["border-right"]) ?: base
+    val bottom = numberValue(props["border-bottom"]) ?: base
+    val left = numberValue(props["border-left"]) ?: base
+    if (top <= 0.0 && right <= 0.0 && bottom <= 0.0 && left <= 0.0) return this
     val defaultColor = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A)
     val color = colorValue(props["border-color"], isDark) ?: defaultColor
-    return this.border(width.dp, color, RoundedCornerShape(radius))
+    if (top == right && top == bottom && top == left) {
+        return this.border(top.dp, color, shape)
+    }
+    return this.drawWithContent {
+        drawContent()
+        val t = top.dp.toPx()
+        val r = right.dp.toPx()
+        val b = bottom.dp.toPx()
+        val l = left.dp.toPx()
+        if (t > 0f) drawLine(color, Offset(0f, t / 2f), Offset(size.width, t / 2f), strokeWidth = t)
+        if (b > 0f) drawLine(color, Offset(0f, size.height - b / 2f), Offset(size.width, size.height - b / 2f), strokeWidth = b)
+        if (l > 0f) drawLine(color, Offset(l / 2f, 0f), Offset(l / 2f, size.height), strokeWidth = l)
+        if (r > 0f) drawLine(color, Offset(size.width - r / 2f, 0f), Offset(size.width - r / 2f, size.height), strokeWidth = r)
+    }
+}
+
+private fun Modifier.refinelVisualEffects(props: Map<String, ResolvedPropValue>): Modifier {
+    var out = this
+    val blurVal = numberValue(props["blur"]) ?: 0.0
+    if (blurVal > 0.0) {
+        out = out.blur(blurVal.dp)
+    }
+    val opacityVal = when (val v = props["opacity"]) {
+        is ResolvedPropValue.Number -> v.value.coerceIn(0.0, 1.0).toFloat()
+        is ResolvedPropValue.Percent -> (v.value / 100.0).coerceIn(0.0, 1.0).toFloat()
+        else -> 1f
+    }
+    val scaleVal = when (val v = props["scale"]) {
+        is ResolvedPropValue.Number -> v.value.coerceAtLeast(0.0).toFloat()
+        is ResolvedPropValue.Percent -> (v.value / 100.0).coerceAtLeast(0.0).toFloat()
+        else -> 1f
+    }
+    val rotateVal = numberValue(props["rotate"])?.toFloat() ?: 0f
+    if (opacityVal != 1f || scaleVal != 1f || rotateVal != 0f) {
+        out = out.graphicsLayer(
+            alpha = opacityVal,
+            scaleX = scaleVal,
+            scaleY = scaleVal,
+            rotationZ = rotateVal,
+        )
+    }
+    return out
+}
+
+private fun resolvedLineHeightSp(value: ResolvedPropValue?, fontSize: Double): TextUnit = when (value) {
+    is ResolvedPropValue.Number -> if (value.value > 0.0) value.value.sp else TextUnit.Unspecified
+    is ResolvedPropValue.Percent -> if (value.value > 0.0) (fontSize * value.value / 100.0).sp else TextUnit.Unspecified
+    else -> TextUnit.Unspecified
+}
+
+private fun resolvedTextDecoration(props: Map<String, ResolvedPropValue>): TextDecoration {
+    val ul = (props["underline"] as? ResolvedPropValue.Bool)?.value == true
+    val st = (props["strikethrough"] as? ResolvedPropValue.Bool)?.value == true
+    return when {
+        ul && st -> TextDecoration.combine(listOf(TextDecoration.Underline, TextDecoration.LineThrough))
+        ul -> TextDecoration.Underline
+        st -> TextDecoration.LineThrough
+        else -> TextDecoration.None
+    }
+}
+
+private fun buildRichAnnotatedString(
+    children: List<RenderNode>,
+    uiState: RefinelUiState,
+    isDark: Boolean,
+    baseText: String,
+    parentFg: Color,
+) = buildAnnotatedString {
+    if (baseText.isNotEmpty()) append(baseText)
+    fun visit(nodes: List<RenderNode>) {
+        for (child in nodes) {
+            if (child.kind == "if" || child.kind == "for") {
+                visit(child.children)
+                continue
+            }
+            if (child.kind != "span") continue
+            val sp = uiState.effectiveProps(child)
+            val txt = stringValue(sp["value"]) ?: ""
+            var col = colorValue(sp["color"], isDark) ?: parentFg
+            val op = when (val v = sp["opacity"]) {
+                is ResolvedPropValue.Number -> v.value.coerceIn(0.0, 1.0).toFloat()
+                is ResolvedPropValue.Percent -> (v.value / 100.0).coerceIn(0.0, 1.0).toFloat()
+                else -> 1f
+            }
+            if (op < 1f) col = col.copy(alpha = col.alpha * op)
+            val bg = colorValue(sp["bg"], isDark) ?: Color.Unspecified
+            val fontSize = numberValue(sp["size"])?.sp ?: TextUnit.Unspecified
+            val fontWeight = keywordValue(sp["weight"])?.let { RefinelTypography.fontWeight(it) }
+            val fontFamily = sp["font"]?.let { RefinelTypography.fontFamily(it) }
+            val letterSpacing = numberValue(sp["letter-spacing"])?.sp ?: TextUnit.Unspecified
+            val decoration = resolvedTextDecoration(sp)
+            withStyle(
+                SpanStyle(
+                    color = col,
+                    background = bg,
+                    fontSize = fontSize,
+                    fontWeight = fontWeight,
+                    fontFamily = fontFamily,
+                    letterSpacing = letterSpacing,
+                    textDecoration = decoration,
+                ),
+            ) {
+                append(txt)
+            }
+        }
+    }
+    visit(children)
 }
 
 private fun actionValue(value: ResolvedPropValue?): ResolvedPropValue.Action? =
