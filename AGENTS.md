@@ -29,3 +29,12 @@
 ## Performance
 
 - Whenever making changes to improve performance, always run benchmarks before and after and adopt the change only after confirming an actual improvement.
+
+## Capabilities
+
+- Name capabilities in the `<target>/<action>` format, such as `clipboard/copy` and `haptics/impact`.
+
+## Rendering Engine
+
+- Follow established conventions from SwiftUI, Compose, and the Web when defining or changing rendering engine specifications.
+  - Prefer standard behavior, property names, and default values over Refinel-specific inventions so the engine matches familiar mental models and maps cleanly to native targets.
