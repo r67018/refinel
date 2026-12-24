@@ -40,10 +40,23 @@ pub(super) fn render_literal_editor(
             card_inner_w,
             callbacks,
         ),
-        "bg" if matches!(effective, ResolvedPropValue::LinearGradient { .. }) => {
-            render_expression_editor(effective, theme, preview_is_dark, fonts)
-        }
-        "bg" | "color" | "border-color" | "accent" => render_literal_color_editor(
+        "bg" => render_background_editor(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            tokens,
+            None,
+            ui_state,
+            theme,
+            preview_is_dark,
+            fonts,
+            motion,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        "color" | "border-color" | "accent" => render_literal_color_editor(
             node,
             prop_name,
             effective,
@@ -820,9 +833,13 @@ pub(super) fn render_numeric_editor(
     } else {
         slider_range(prop_name)
     };
-    let current = match effective {
-        ResolvedPropValue::Number { value } | ResolvedPropValue::Percent { value } => *value,
-        _ => 0.0,
+    let current = match prop_name {
+        "opacity" => opacity_as_ui_percent(effective),
+        "scale" => scale_as_ui_percent(effective),
+        _ => match effective {
+            ResolvedPropValue::Number { value } | ResolvedPropValue::Percent { value } => *value,
+            _ => 0.0,
+        },
     };
     let clamped = current.clamp(min_v, max_v);
     let key = format!("{ui_id}:{prop_name}");
@@ -876,18 +893,14 @@ pub(super) fn render_numeric_editor(
                 .child(format_number(current)),
         );
     }
-    if !is_auto || prop_name == "shadow" {
+    if !is_auto || matches!(prop_name, "shadow" | "opacity" | "scale") {
         let unit = if matches!(prop_name, "duration" | "delay") {
             "ms"
         } else if prop_name == "rotate" {
             "°"
-        } else if prop_name == "scale" {
-            "×"
         } else if prop_name == "max-lines" {
             "行"
-        } else if prop_name == "opacity" && !is_percent_dimension {
-            ""
-        } else if prop_name == "shadow" || is_percent_dimension {
+        } else if matches!(prop_name, "shadow" | "opacity" | "scale") || is_percent_dimension {
             "%"
         } else {
             "pt"
@@ -1891,10 +1904,10 @@ pub(super) fn render_token_picker_strip(
         .id(SharedString::from(format!("tok_strip:{ui_id}:{prop_name}")))
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap(px(5.0))
-        .w_full()
-        .overflow_x_scroll();
+        .w_full();
 
     match category {
         TokenCategory::Color => {

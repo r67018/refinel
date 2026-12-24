@@ -784,6 +784,7 @@ impl StudioView {
                     driver.advance();
                 }
                 TestStep::SelectNode { node_id } => {
+                    self.finish_inline_text_edit(cx);
                     self.select_node(node_id, None, None);
                     self.last_selected_node = self.client.selected_node_id.clone();
                     self.last_selected_property = self.client.selected_property.clone();

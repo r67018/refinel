@@ -2,6 +2,7 @@ mod motion_editor;
 mod prop_editors;
 mod specs;
 mod style_theme;
+mod visual_editors;
 #[cfg(test)]
 mod tests;
 
@@ -17,6 +18,8 @@ pub use specs::{
 };
 use specs::*;
 use style_theme::*;
+pub(crate) use visual_editors::gradient_to_prop_value_spec;
+use visual_editors::*;
 
 use crate::backend::{
     InspectorPresentation, LeftDrawerKind, StudioClientState, display_node_label, editable_node_id,
@@ -316,11 +319,11 @@ impl InspectorCategory {
             "color" | "bg" | "border-color" | "accent" | "radius" | "radius-top"
             | "radius-bottom" | "radius-top-left" | "radius-top-right" | "radius-bottom-right"
             | "radius-bottom-left" | "shadow" | "border" | "border-top" | "border-right"
-            | "border-bottom" | "border-left" | "opacity" | "scale" | "rotate"
-            | "backdrop-blur" | "blur" | "src" | "alt" | "fit" | "orientation" | "thickness"
-            | "min" | "max" | "step" | "disabled" => Self::Appearance,
+            | "border-bottom" | "border-left" | "opacity" | "backdrop-blur" | "blur" | "src"
+            | "alt" | "fit" | "orientation" | "thickness" | "min" | "max" | "step"
+            | "disabled" => Self::Appearance,
             "width" | "height" | "padding" | "margin" | "gap" | "offset-x" | "offset-y"
-            | "clip" | "rows" => Self::Layout,
+            | "scale" | "rotate" | "clip" | "rows" => Self::Layout,
             "animate" | "animate-on" | "duration" | "delay" | "loop" | "easing"
             | "keyframes" => Self::Motion,
             "align" => {
@@ -377,6 +380,17 @@ pub struct InspectorUiState {
     pub armed_state_overrides: HashSet<(String, String, String)>,
     /// Whether the inline `+ 項目を追加` picker is open on a component state tab.
     pub state_prop_menu_open: bool,
+    /// Whether the `+` interaction state menu in the node header is open.
+    pub add_state_menu_open: bool,
+    /// Selected gradient stop index per `"{node_id}:{prop}"` key.
+    pub selected_gradient_stop: HashMap<String, usize>,
+    /// Last gradient cached per `"{node_id}:{prop}"` key for solid <-> gradient toggling.
+    pub last_gradients: HashMap<String, (f64, Vec<refinel_core::ResolvedGradientStop>)>,
+    /// Manual individual-mode override for radius / border cards before first edit.
+    pub individual_radius_nodes: HashMap<String, bool>,
+    pub individual_border_nodes: HashMap<String, bool>,
+    /// Most recently focused individual edge/corner prop name (for token strip targeting).
+    pub focused_edge_prop: Option<String>,
     /// Whether the overflow state picker dropdown is open when a node has many states.
     pub state_menu_open: bool,
     pub state_drawer_scroll: ScrollHandle,
@@ -406,6 +420,8 @@ impl InspectorUiState {
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.state_menu_open = false;
         self.state_prop_menu_open = false;
+        self.add_state_menu_open = false;
+        self.focused_edge_prop = None;
         self.state_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.armed_state_overrides.clear();
@@ -462,6 +478,8 @@ impl InspectorUiState {
             .insert(node_id.to_string(), state_name);
         self.state_menu_open = false;
         self.state_prop_menu_open = false;
+        self.add_state_menu_open = false;
+        self.focused_edge_prop = None;
         self.state_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.armed_state_overrides.clear();
@@ -638,6 +656,20 @@ pub enum SliderTarget {
         min: f64,
         max: f64,
     },
+    BgAlpha {
+        node_id: String,
+        prop: String,
+        base_hex: String,
+    },
+    GradientAngle {
+        node_id: String,
+        prop: String,
+    },
+    GradientStopPosition {
+        node_id: String,
+        prop: String,
+        stop_index: usize,
+    },
 }
 
 /// HSV color picker drag targets handled at root window level.
@@ -654,6 +686,12 @@ pub enum ColorTarget {
         is_dark: bool,
         other_hex: String,
     },
+    GradientStop {
+        picker_key: String,
+        node_id: String,
+        prop: String,
+        stop_index: usize,
+    },
 }
 
 pub struct InspectorCallbacks {
@@ -661,6 +699,16 @@ pub struct InspectorCallbacks {
     pub on_start_popover_drag: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)>,
     pub on_select_category: Rc<dyn Fn(InspectorCategory, &mut Window, &mut gpui::App)>,
     pub on_select_node_state: Rc<dyn Fn(String, Option<String>, &mut Window, &mut gpui::App)>,
+    pub on_toggle_add_state_menu: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
+    pub on_add_interaction_state:
+        Rc<dyn Fn(String, refinel_core::InteractionQueryKind, &mut Window, &mut gpui::App)>,
+    pub on_remove_node_state: Rc<dyn Fn(String, String, &mut Window, &mut gpui::App)>,
+    pub on_select_gradient_stop: Rc<dyn Fn(String, usize, &mut Window, &mut gpui::App)>,
+    pub on_cache_gradient: Rc<
+        dyn Fn(String, f64, Vec<refinel_core::ResolvedGradientStop>, &mut Window, &mut gpui::App),
+    >,
+    pub on_set_individual_mode: Rc<dyn Fn(String, bool, bool, &mut Window, &mut gpui::App)>,
+    pub on_set_focused_edge_prop: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_toggle_prop_state_override:
         Rc<dyn Fn(String, String, String, bool, &mut Window, &mut gpui::App)>,
     pub on_toggle_state_prop_menu: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
@@ -1005,13 +1053,27 @@ pub fn render_inspector(
         (None, None)
     };
 
+    let is_root = !client.is_component_tab_active() && client.is_root_node(&node.id);
+    let addable_states = addable_interaction_states(node, is_root);
     root = root.child(render_selected_node_header(
         node,
         client,
+        !addable_states.is_empty(),
+        ui_state.add_state_menu_open,
         theme,
         is_popover,
         callbacks,
     ));
+
+    if ui_state.add_state_menu_open && !addable_states.is_empty() {
+        root = root.child(render_add_interaction_state_menu(
+            &base_edit_id,
+            &addable_states,
+            card_outer_w,
+            theme,
+            callbacks,
+        ));
+    }
 
     if !matches!(node.kind.as_str(), "if" | "for") && !node.states.is_empty() {
         root = root.child(render_node_state_bar(
@@ -1113,6 +1175,37 @@ pub fn render_inspector(
                 callbacks,
             ));
         }
+
+        // Remove state button at bottom of state override tab
+        let on_rm_state = Rc::clone(&callbacks.on_remove_node_state);
+        let bid_rm = base_edit_id.clone();
+        let st_rm = sname.to_string();
+        cards_inner = cards_inner.child(
+            div()
+                .id(SharedString::from(format!(
+                    "remove_state_btn:{base_edit_id}:{sname}"
+                )))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .w(px(card_outer_w))
+                .h(px(28.0))
+                .rounded(px(8.0))
+                .text_color(theme.text_tertiary)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_rm_state(bid_rm.clone(), st_rm.clone(), window, cx);
+                })
+                .child(lucide_icon(Icon::Trash, 12.0, theme.text_tertiary))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .child("この状態を削除"),
+                ),
+        );
 
         let cards_col = div()
             .id("refinel_inspector_scroll")
@@ -1217,10 +1310,16 @@ pub fn render_inspector(
     } else {
         let is_root = !client.is_component_tab_active() && client.is_root_node(&node.id);
         let slots = category_prop_slots_for_node(&base_edit_node, active_category, is_root);
-        if slots.is_empty()
-            && !(active_category == InspectorCategory::Layout
-                && (node.kind == "vstack" || node.kind == "hstack"))
-        {
+        let has_composite_extras = match active_category {
+            InspectorCategory::Appearance => node_supports_effects(&base_edit_node.kind),
+            InspectorCategory::Layout => {
+                (!is_root && node_supports_transform(&base_edit_node.kind))
+                    || (node.kind == "vstack" || node.kind == "hstack")
+            }
+            InspectorCategory::Text => node_supports_typography_details(&base_edit_node.kind),
+            InspectorCategory::Motion => false,
+        };
+        if slots.is_empty() && !has_composite_extras {
             cards_inner = cards_inner.child(inspector_card(theme, card_outer_w, false, |d| {
                 d.child(
                     div()
@@ -1230,8 +1329,126 @@ pub fn render_inspector(
                 )
             }));
         } else {
+            let unified_border = active_category == InspectorCategory::Appearance
+                && node_supports_individual_border(&base_edit_node.kind);
+            let unified_radius = active_category == InspectorCategory::Appearance
+                && node_supports_individual_radius(&base_edit_node.kind);
+            let unified_effects = active_category == InspectorCategory::Appearance
+                && node_supports_effects(&base_edit_node.kind);
+            let unified_transform = active_category == InspectorCategory::Layout
+                && !is_root
+                && node_supports_transform(&base_edit_node.kind);
+            let unified_typo = active_category == InspectorCategory::Text
+                && node_supports_typography_details(&base_edit_node.kind);
+            let mut rendered_typo_card = false;
+
             for slot in &slots {
-                let focused = client.selected_property.as_deref() == Some(slot.name.as_str());
+                let pname = slot.name.as_str();
+                if unified_border
+                    && matches!(
+                        pname,
+                        "border-color"
+                            | "border-top"
+                            | "border-right"
+                            | "border-bottom"
+                            | "border-left"
+                    )
+                {
+                    continue;
+                }
+                if unified_radius
+                    && matches!(
+                        pname,
+                        "radius-top"
+                            | "radius-bottom"
+                            | "radius-top-left"
+                            | "radius-top-right"
+                            | "radius-bottom-right"
+                            | "radius-bottom-left"
+                    )
+                {
+                    continue;
+                }
+                if unified_effects && matches!(pname, "opacity" | "backdrop-blur" | "blur") {
+                    continue;
+                }
+                if unified_transform && matches!(pname, "scale" | "rotate") {
+                    continue;
+                }
+                if unified_typo
+                    && matches!(
+                        pname,
+                        "line-height" | "letter-spacing" | "underline" | "strikethrough"
+                    )
+                {
+                    continue;
+                }
+                if active_category == InspectorCategory::Text
+                    && base_edit_node.kind == "text"
+                    && pname == "max-lines"
+                {
+                    continue;
+                }
+
+                let focused = client.selected_property.as_deref() == Some(pname);
+                if unified_border && pname == "border" {
+                    let border_focused = focused
+                        || matches!(
+                            client.selected_property.as_deref(),
+                            Some(
+                                "border-color"
+                                    | "border-top"
+                                    | "border-right"
+                                    | "border-bottom"
+                                    | "border-left"
+                            )
+                        );
+                    cards_inner = cards_inner.child(render_unified_border_card(
+                        &base_edit_node,
+                        &snapshot.tokens,
+                        client,
+                        ui_state,
+                        theme,
+                        preview_is_dark,
+                        fonts,
+                        card_outer_w,
+                        card_inner_w,
+                        border_focused,
+                        inputs,
+                        callbacks,
+                    ));
+                    continue;
+                }
+                if unified_radius && pname == "radius" {
+                    let radius_focused = focused
+                        || matches!(
+                            client.selected_property.as_deref(),
+                            Some(
+                                "radius-top"
+                                    | "radius-bottom"
+                                    | "radius-top-left"
+                                    | "radius-top-right"
+                                    | "radius-bottom-right"
+                                    | "radius-bottom-left"
+                            )
+                        );
+                    cards_inner = cards_inner.child(render_unified_radius_card(
+                        &base_edit_node,
+                        &snapshot.tokens,
+                        client,
+                        ui_state,
+                        theme,
+                        preview_is_dark,
+                        fonts,
+                        card_outer_w,
+                        card_inner_w,
+                        radius_focused,
+                        inputs,
+                        callbacks,
+                    ));
+                    continue;
+                }
+
                 cards_inner = cards_inner.child(render_property_card(
                     &base_edit_node,
                     &base_edit_id,
@@ -1247,6 +1464,59 @@ pub fn render_inspector(
                     card_outer_w,
                     card_inner_w,
                     focused,
+                    inputs,
+                    callbacks,
+                ));
+
+                if unified_typo && pname == "size" && !rendered_typo_card {
+                    rendered_typo_card = true;
+                    cards_inner = cards_inner.child(render_typography_details_card(
+                        &base_edit_node,
+                        client,
+                        theme,
+                        preview_is_dark,
+                        fonts,
+                        card_outer_w,
+                        inputs,
+                        callbacks,
+                    ));
+                }
+            }
+
+            if unified_typo && !rendered_typo_card {
+                cards_inner = cards_inner.child(render_typography_details_card(
+                    &base_edit_node,
+                    client,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    card_outer_w,
+                    inputs,
+                    callbacks,
+                ));
+            }
+            if unified_effects {
+                cards_inner = cards_inner.child(render_effects_card(
+                    &base_edit_node,
+                    client,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    card_outer_w,
+                    card_inner_w,
+                    inputs,
+                    callbacks,
+                ));
+            }
+            if unified_transform {
+                cards_inner = cards_inner.child(render_transform_card(
+                    &base_edit_node,
+                    client,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    card_outer_w,
+                    card_inner_w,
                     inputs,
                     callbacks,
                 ));
@@ -1397,9 +1667,121 @@ fn render_component_preview_header(
     col.child(row).into_any_element()
 }
 
+fn addable_interaction_states(
+    node: &RenderNode,
+    is_root: bool,
+) -> Vec<refinel_core::InteractionQueryKind> {
+    use refinel_core::InteractionQueryKind;
+    if is_root
+        || matches!(
+            node.kind.as_str(),
+            "if" | "for" | "divider" | "spacer" | "span" | "spinner"
+        )
+    {
+        return Vec::new();
+    }
+    let has_tap = node.props.iter().any(|p| p.name == "on-tap");
+    let can_hover_press = matches!(
+        node.kind.as_str(),
+        "button"
+            | "text-field"
+            | "text-area"
+            | "password-field"
+            | "toggle"
+            | "checkbox"
+            | "slider"
+            | "select"
+            | "date-picker"
+            | "box"
+            | "vstack"
+            | "hstack"
+            | "zstack"
+    ) || has_tap;
+    let can_focus = matches!(
+        node.kind.as_str(),
+        "text-field" | "text-area" | "password-field"
+    );
+    let has_cond = |cond: &str| {
+        node.states
+            .iter()
+            .any(|s| s.condition_source.trim() == cond)
+    };
+    let mut out = Vec::new();
+    if can_hover_press && !has_cond("(pressed?)") {
+        out.push(InteractionQueryKind::Pressed);
+    }
+    if can_hover_press && !has_cond("(hovered?)") {
+        out.push(InteractionQueryKind::Hovered);
+    }
+    if can_focus && !has_cond("(focused?)") {
+        out.push(InteractionQueryKind::Focused);
+    }
+    out
+}
+
+fn render_add_interaction_state_menu(
+    base_edit_id: &str,
+    kinds: &[refinel_core::InteractionQueryKind],
+    card_outer_w: f32,
+    theme: &ResolvedTheme,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let mut row = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
+    for &kind in kinds {
+        let state_id = match kind {
+            refinel_core::InteractionQueryKind::Hovered => "hovered",
+            refinel_core::InteractionQueryKind::Pressed => "pressed",
+            refinel_core::InteractionQueryKind::Focused => "focused",
+        };
+        let label = display_node_state_label(state_id);
+        let on_add = Rc::clone(&callbacks.on_add_interaction_state);
+        let bid = base_edit_id.to_string();
+        row = row.child(
+            div()
+                .id(SharedString::from(format!(
+                    "add_istate:{base_edit_id}:{state_id}"
+                )))
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(28.0))
+                .px(px(10.0))
+                .rounded(px(8.0))
+                .bg(theme.control_fill)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_primary)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_add(bid.clone(), kind, window, cx);
+                })
+                .child(label),
+        );
+    }
+    div()
+        .w_full()
+        .px(px(12.0))
+        .pb(px(8.0))
+        .flex_shrink_0()
+        .child(inspector_card(theme, card_outer_w, false, |card| {
+            card.child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_secondary)
+                    .child("状態を追加"),
+            )
+            .child(row)
+        }))
+        .into_any_element()
+}
+
 fn render_selected_node_header(
     node: &RenderNode,
     client: &StudioClientState,
+    can_add_state: bool,
+    add_state_open: bool,
     theme: &ResolvedTheme,
     is_popover: bool,
     callbacks: &InspectorCallbacks,
@@ -1488,6 +1870,19 @@ fn render_selected_node_header(
                         .child(format!("{comp_name} を編集")),
                 ),
         );
+    }
+
+    if can_add_state {
+        let on_toggle_add = Rc::clone(&callbacks.on_toggle_add_state_menu);
+        row = row.child(widgets::icon_circle_button(
+            format!("insp_add_state:{}", node.id),
+            Icon::Plus,
+            26.0,
+            add_state_open,
+            true,
+            theme,
+            move |window, cx| on_toggle_add(window, cx),
+        ));
     }
 
     row = row.child(render_presentation_toggle_button(
@@ -2063,6 +2458,21 @@ pub fn available_state_override_groups(
             .is_some_and(|p| matches!(p.provenance, PropProvenance::Expression { .. }))
     };
     let mut groups: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
+    let allowed_from_schema: Option<&'static [&'static str]> =
+        refinel_core::ast::ViewKind::from_tag(&base_node.kind)
+            .map(refinel_core::schema::allowed_props_for_view);
+    const EXTRA_STATE_PROPS: [(&str, InspectorCategory); 10] = [
+        ("opacity", InspectorCategory::Appearance),
+        ("backdrop-blur", InspectorCategory::Appearance),
+        ("blur", InspectorCategory::Appearance),
+        ("scale", InspectorCategory::Layout),
+        ("rotate", InspectorCategory::Layout),
+        ("line-height", InspectorCategory::Text),
+        ("letter-spacing", InspectorCategory::Text),
+        ("max-lines", InspectorCategory::Text),
+        ("underline", InspectorCategory::Text),
+        ("strikethrough", InspectorCategory::Text),
+    ];
     for (label, category) in [
         ("見た目", InspectorCategory::Appearance),
         ("テキスト", InspectorCategory::Text),
@@ -2096,6 +2506,27 @@ pub fn available_state_override_groups(
                 name,
             ) {
                 names.push(name);
+            }
+        }
+        for &(extra, extra_cat) in &EXTRA_STATE_PROPS {
+            if extra_cat != category {
+                continue;
+            }
+            if is_root && matches!(extra, "scale" | "rotate") {
+                continue;
+            }
+            let allowed = allowed_from_schema.is_some_and(|list| list.contains(&extra));
+            if !allowed || names.contains(&extra) || is_expression_prop(extra) {
+                continue;
+            }
+            if !state_prop_is_active(
+                state_overridden_props,
+                armed_state_overrides,
+                base_edit_id,
+                state_name,
+                extra,
+            ) {
+                names.push(extra);
             }
         }
         if !names.is_empty() {
@@ -2772,7 +3203,47 @@ fn render_property_card(
 
         card = card.child(header);
 
-        let body = match slot.prop.as_ref() {
+        let body = if slot.name == "wrap" && node.kind == "text" && selected_state.is_none() {
+            render_unified_wrap_editor(
+                node,
+                &effective,
+                client,
+                theme,
+                fonts,
+                motion,
+                card_inner_w,
+                callbacks,
+            )
+        } else if slot.name == "bg"
+            && let Some(ResolvedProp {
+                provenance:
+                    PropProvenance::Token {
+                        category,
+                        token_name,
+                        ..
+                    },
+                ..
+            }) = slot.prop.as_ref()
+            && category == "color"
+        {
+            render_background_editor(
+                node,
+                &slot.name,
+                &effective,
+                is_set_or_live,
+                tokens,
+                Some(token_name.as_str()),
+                ui_state,
+                theme,
+                preview_is_dark,
+                fonts,
+                motion,
+                card_inner_w,
+                inputs,
+                callbacks,
+            )
+        } else {
+            match slot.prop.as_ref() {
             None => render_literal_editor(
                 node,
                 &slot.name,
@@ -2855,6 +3326,7 @@ fn render_property_card(
                 provenance: PropProvenance::Expression { .. },
                 ..
             }) => render_expression_editor(&effective, theme, preview_is_dark, fonts),
+        }
         };
         card.child(body)
     })

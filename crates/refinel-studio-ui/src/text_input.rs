@@ -197,6 +197,10 @@ impl StudioTextInput {
         self.content.as_ref()
     }
 
+    pub fn selected_range(&self) -> Range<usize> {
+        self.selected_range.clone()
+    }
+
     pub fn set_text(&mut self, next: impl Into<String>, cx: &mut Context<Self>) {
         let s: String = next.into();
         self.content = SharedString::from(s.clone());
