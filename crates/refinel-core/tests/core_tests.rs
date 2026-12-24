@@ -5082,6 +5082,9 @@ mod structured_editing_tests {
             functions: Vec::new(),
             actions: Vec::new(),
             ticks: Vec::new(),
+            on_appear: Vec::new(),
+            on_disappear: Vec::new(),
+            on_change: Vec::new(),
             view: NodeSpec {
                 id: Some("second_root".to_string()),
                 kind: "vstack".to_string(),
@@ -8279,4 +8282,524 @@ fn appearance_and_interaction_verification_rejects_invalid_usage() {
             "expected '{label}' to fail verification, but it passed"
         );
     }
+}
+
+#[test]
+fn screen_lifecycle_hooks_parse_verify_print_and_rewrite() {
+    use refinel_core::document::{DocumentSpec, ExprSpec, ScreenHookSpec, ScreenSpec};
+    use refinel_core::{RemoveTarget, RenameTarget, UpsertTarget};
+
+    let source = r##"
+(app LifecycleDocApp
+  (state shared-log :string "")
+  (action record-event [label :string]
+    (set! shared-log (str shared-log label ";")))
+  (screen Home
+    (state tag :string "init")
+    (fn format-tag [s :string] :string (str "home:" s))
+    (action load [prefix :string]
+      (set! shared-log (str shared-log prefix ";")))
+    (action cleanup []
+      (set! shared-log (str shared-log "bye;")))
+    (on-appear (call load (format-tag tag)))
+    (on-appear (call record-event "entered"))
+    (on-disappear (call cleanup))
+    (view
+      (vstack :id "root"
+        (text :id "log" :value shared-log)))))
+"##;
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let app = parse_app(source).expect("parse");
+    assert_eq!(app.screens[0].on_appear.len(), 2);
+    assert_eq!(app.screens[0].on_appear[0].action, "load");
+    assert_eq!(app.screens[0].on_appear[1].action, "record-event");
+    assert_eq!(app.screens[0].on_disappear.len(), 1);
+    assert_eq!(app.screens[0].on_disappear[0].action, "cleanup");
+
+    // Document JSON round-trip & shorthand deserialization
+    let doc = DocumentSpec::from_app(&app);
+    assert_eq!(doc.screens[0].on_appear.len(), 2);
+    assert_eq!(doc.screens[0].on_disappear.len(), 1);
+    let printed = refinel_core::printer::render_screen_document(&doc.screens[0]).expect("print");
+    assert!(printed.contains("(on-appear (call load (format-tag tag)))"));
+    assert!(printed.contains("(on-appear (call record-event \"entered\"))"));
+    assert!(printed.contains("(on-disappear (call cleanup))"));
+
+    let shorthand_screen: ScreenSpec = serde_json::from_value(json!({
+        "name": "Quick",
+        "on_appear": "load",
+        "on_disappear": { "action": "cleanup" },
+        "view": { "id": "root", "kind": "vstack" }
+    }))
+    .expect("deserialize shorthand hooks");
+    assert_eq!(shorthand_screen.on_appear.len(), 1);
+    assert_eq!(shorthand_screen.on_appear[0].action, "load");
+    assert_eq!(shorthand_screen.on_disappear.len(), 1);
+    assert_eq!(shorthand_screen.on_disappear[0].action, "cleanup");
+
+    // Verification catches unknown action, wrong arity, wrong argument type
+    let bad_source = r##"
+(app BadLifecycle
+  (screen Home
+    (action load [id :int] (set! x id))
+    (state x :int 0)
+    (on-appear (call missing-action))
+    (on-appear (call load))
+    (on-disappear (call load "not-an-int"))
+    (view (vstack :id "root"))))
+"##;
+    let bad_report = verify_source(bad_source);
+    assert!(!bad_report.valid);
+    assert!(bad_report.diagnostics.iter().any(|d| d.code == "unknown_action"));
+    assert!(bad_report.diagnostics.iter().any(|d| d.code == "action_arity_mismatch"));
+    assert!(bad_report.diagnostics.iter().any(|d| d.code == "type_mismatch"));
+
+    // Rewrite: rename action, state, function updates on-appear / on-disappear references
+    let (renamed, renamed_app) = apply_and_verify(
+        source,
+        &[
+            RewriteOp::Rename {
+                target: RenameTarget::Action,
+                from: Some("load".to_string()),
+                to: "fetch-home".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::State,
+                from: Some("tag".to_string()),
+                to: "label-tag".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Function,
+                from: Some("format-tag".to_string()),
+                to: "fmt-tag".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+        ],
+    )
+    .expect("renames");
+    assert!(renamed.contains("(on-appear (call fetch-home (fmt-tag label-tag)))"));
+    assert_eq!(renamed_app.screens[0].on_appear[0].action, "fetch-home");
+
+    // Rewrite: upsert and remove hooks
+    let (updated, updated_app) = apply_and_verify(
+        &renamed,
+        &[
+            RewriteOp::Upsert {
+                spec: UpsertTarget::OnAppear {
+                    screen_name: Some("Home".to_string()),
+                    hook: ScreenHookSpec {
+                        action: "fetch-home".to_string(),
+                        args: vec![ExprSpec::Str("override".to_string())],
+                    },
+                },
+            },
+            RewriteOp::Remove {
+                target: RemoveTarget::OnDisappear,
+                name: "cleanup".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+                shared: false,
+            },
+        ],
+    )
+    .expect("upsert and remove hooks");
+    assert!(updated.contains("(on-appear (call fetch-home \"override\"))"));
+    assert!(updated_app.screens[0].on_disappear.is_empty());
+}
+
+#[test]
+fn runtime_screen_lifecycle_hooks_initial_navigate_replace_back_and_redirect() {
+    let source = r##"
+(app LifecycleRuntimeApp
+  (capabilities
+    (use http/get))
+  (state trace :string "")
+  (state authed :bool false)
+
+  (action log-step [entry :string]
+    (set! trace (str trace entry "|")))
+
+  (screen Home
+    (state visits :int 0)
+    (state left-count :int 0)
+    (state fetched-status :int 0)
+
+    (action on-home-open []
+      (do
+        (set! visits (+ visits 1))
+        (set! trace (str trace "home:appear:" visits "|"))
+        (match (http/get "https://example.test/home")
+          (case (ok res) (set! fetched-status (. res status)))
+          (case (err e) (set! fetched-status -1)))))
+
+    (action on-home-leave []
+      (do
+        (set! left-count (+ left-count 1))
+        (set! trace (str trace "home:disappear:" left-count "|"))))
+
+    (action go-detail [item-id :int]
+      (navigate Detail item-id))
+
+    (action go-protected []
+      (replace Protected))
+
+    (on-appear (call on-home-open))
+    (on-disappear (call on-home-leave))
+
+    (view
+      (vstack :id "home_root"
+        (text :id "home_trace" :value trace)
+        (text :id "home_visits" :value (str visits))
+        (text :id "home_status" :value (str fetched-status)))))
+
+  (screen Detail [item-id :int]
+    (state loaded-id :int 0)
+
+    (action load-detail [id :int]
+      (do
+        (set! loaded-id id)
+        (set! trace (str trace "detail:appear:" id "|"))))
+
+    (action cleanup-detail []
+      (set! trace (str trace "detail:disappear:" loaded-id "|")))
+
+    (action go-back [] (back))
+
+    (on-appear (call load-detail item-id))
+    (on-disappear (call cleanup-detail))
+
+    (view
+      (vstack :id "detail_root"
+        (text :id "detail_id" :value (str loaded-id)))))
+
+  (screen Protected
+    (action check-auth []
+      (do
+        (set! trace (str trace "protected:appear|"))
+        (if (not authed)
+          (replace Login))))
+    (action leave-protected []
+      (set! trace (str trace "protected:disappear|")))
+    (on-appear (call check-auth))
+    (on-disappear (call leave-protected))
+    (view (vstack :id "protected_root")))
+
+  (screen Login
+    (on-appear (call log-step "login:appear"))
+    (on-disappear (call log-step "login:disappear"))
+    (view (vstack :id "login_root"))))
+"##;
+
+    let app = parse_app(source).expect("parse");
+    let report = refinel_core::verify_app(source, &app);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let host = MockCapabilityHost::new();
+    let mut runtime = Runtime::new(app).expect("runtime");
+
+    assert!(runtime.has_pending_initial_appear());
+    let init_diff = rt
+        .block_on(runtime.dispatch_initial_appear(&host))
+        .expect("initial appear")
+        .expect("initial appear diff");
+    assert_eq!(init_diff.state_changes.get("visits"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(
+        runtime.state().get("fetched-status"),
+        Some(&RuntimeValue::Int(200))
+    );
+    assert_eq!(
+        runtime.shared_state().get("trace"),
+        Some(&RuntimeValue::Str("home:appear:1|".to_string()))
+    );
+    assert!(!runtime.has_pending_initial_appear());
+    // Second call is a no-op
+    assert!(
+        rt.block_on(runtime.dispatch_initial_appear(&host))
+            .expect("second initial appear")
+            .is_none()
+    );
+
+    // Navigate Home -> Detail(42): fires Home.on-disappear then Detail.on-appear(42)
+    let nav_diff = rt
+        .block_on(runtime.dispatch_action("go-detail", &[RuntimeValue::Int(42)], &host))
+        .expect("go-detail");
+    assert_eq!(nav_diff.screen.as_deref(), Some("Detail"));
+    assert_eq!(runtime.state().get("loaded-id"), Some(&RuntimeValue::Int(42)));
+    assert_eq!(
+        runtime.shared_state().get("trace"),
+        Some(&RuntimeValue::Str(
+            "home:appear:1|home:disappear:1|detail:appear:42|".to_string()
+        ))
+    );
+
+    // Back Detail -> Home: fires Detail.on-disappear, restores Home state (including left-count=1), fires Home.on-appear
+    let back_diff = rt
+        .block_on(runtime.dispatch_action("go-back", &[], &host))
+        .expect("go-back");
+    assert_eq!(back_diff.screen.as_deref(), Some("Home"));
+    assert_eq!(runtime.state().get("visits"), Some(&RuntimeValue::Int(2)));
+    assert_eq!(runtime.state().get("left-count"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(
+        runtime.shared_state().get("trace"),
+        Some(&RuntimeValue::Str(
+            "home:appear:1|home:disappear:1|detail:appear:42|detail:disappear:42|home:appear:2|"
+                .to_string()
+        ))
+    );
+
+    // Replace Home -> Protected -> chained auth redirect to Login
+    let redirect_diff = rt
+        .block_on(runtime.dispatch_action("go-protected", &[], &host))
+        .expect("go-protected");
+    assert_eq!(redirect_diff.screen.as_deref(), Some("Login"));
+    assert_eq!(
+        runtime.shared_state().get("trace"),
+        Some(&RuntimeValue::Str(
+            "home:appear:1|home:disappear:1|detail:appear:42|detail:disappear:42|home:appear:2|home:disappear:2|protected:appear|protected:disappear|login:appear|"
+                .to_string()
+        ))
+    );
+
+    // select_screen_with_hooks fires Login.on-disappear and Detail.on-appear
+    let select_diff = rt
+        .block_on(runtime.select_screen_with_hooks("Detail", &host))
+        .expect("select_screen_with_hooks");
+    assert_eq!(select_diff.screen.as_deref(), Some("Detail"));
+    assert!(
+        runtime
+            .shared_state()
+            .get("trace")
+            .and_then(RuntimeValue::as_str)
+            .unwrap()
+            .ends_with("login:disappear|detail:appear:42|")
+    );
+
+    // Infinite lifecycle redirect loop is caught cleanly
+    let loop_src = r##"
+(app LoopApp
+  (screen A
+    (action to-b [] (replace B))
+    (on-appear (call to-b))
+    (view (vstack :id "a")))
+  (screen B
+    (action to-a [] (replace A))
+    (on-appear (call to-a))
+    (view (vstack :id "b"))))
+"##;
+    let loop_app = parse_app(loop_src).expect("parse loop");
+    let mut loop_rt = Runtime::new(loop_app).expect("loop runtime");
+    let err = rt
+        .block_on(loop_rt.dispatch_initial_appear(&host))
+        .expect_err("expected depth error");
+    assert_eq!(err, refinel_core::RuntimeError::LifecycleDepthExceeded);
+}
+
+#[test]
+fn on_change_hooks_for_text_inputs_and_screens_parse_verify_rewrite_and_run() {
+    use refinel_core::document::{DocumentSpec, ExprSpec, ScreenChangeHookSpec, ScreenSpec};
+    use refinel_core::{RemoveTarget, RenameTarget, UpsertTarget};
+
+    let source = r##"
+(app SearchApp
+  (state current-user :string "alice")
+  (screen Home
+    (state query :string "")
+    (state notes :string "")
+    (state secret :string "")
+    (state category :string "all")
+    (state unrelated :int 0)
+    (state search-log :string "")
+    (state input-events :int 0)
+
+    (fn make-key [q :string c :string] :string (str q "|" c))
+
+    (action run-search [q :string]
+      (set! search-log (str search-log q ";")))
+
+    (action on-input-edited []
+      (set! input-events (+ input-events 1)))
+
+    (action set-category [next :string]
+      (set! category next))
+
+    (action bump-unrelated []
+      (set! unrelated (+ unrelated 1)))
+
+    (action open-settings []
+      (navigate Settings))
+
+    (on-change (make-key query category) (call run-search (make-key query category)))
+    (on-change current-user (call run-search current-user))
+
+    (view
+      (vstack :id "root"
+        (text-field :id "search_input" :bind query :on-change (call on-input-edited))
+        (text-area :id "notes_input" :bind notes :on-change (call on-input-edited))
+        (password-field :id "pw_input" :bind secret :on-change (call on-input-edited))
+        (text :id "log" :value search-log))))
+
+  (screen Settings
+    (action switch-user []
+      (do (set! current-user "bob")
+          (back)))
+    (view (vstack :id "settings_root"))))
+"##;
+
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let app = parse_app(source).expect("parse");
+    assert_eq!(app.screens[0].on_change.len(), 2);
+
+    // Document JSON round-trip & printer
+    let doc = DocumentSpec::from_app(&app);
+    assert_eq!(doc.screens[0].on_change.len(), 2);
+    let printed = refinel_core::printer::render_screen_document(&doc.screens[0]).expect("print");
+    assert!(printed.contains("(on-change (make-key query category) (call run-search (make-key query category)))"));
+    assert!(printed.contains(":on-change (call on-input-edited)"));
+
+    let single_obj_screen: ScreenSpec = serde_json::from_value(json!({
+        "name": "Quick",
+        "on_change": { "watch": { "kind": "var", "name": "q" }, "action": "search" },
+        "view": { "id": "root", "kind": "vstack" }
+    }))
+    .expect("single object on_change");
+    assert_eq!(single_obj_screen.on_change.len(), 1);
+
+    // Rename state, action, function updates on-change watch & args
+    let (renamed, _) = apply_and_verify(
+        source,
+        &[
+            RewriteOp::Rename {
+                target: RenameTarget::State,
+                from: Some("query".to_string()),
+                to: "search-term".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Action,
+                from: Some("run-search".to_string()),
+                to: "do-search".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Function,
+                from: Some("make-key".to_string()),
+                to: "build-key".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+        ],
+    )
+    .expect("renames");
+    assert!(renamed.contains("(on-change (build-key search-term category) (call do-search (build-key search-term category)))"));
+
+    // Upsert & remove screen on-change hook
+    let (updated, updated_app) = apply_and_verify(
+        &renamed,
+        &[
+            RewriteOp::Upsert {
+                spec: UpsertTarget::OnChange {
+                    screen_name: Some("Home".to_string()),
+                    hook: ScreenChangeHookSpec {
+                        watch: ExprSpec::Var("search-term".to_string()),
+                        action: "do-search".to_string(),
+                        args: vec![ExprSpec::Var("search-term".to_string())],
+                    },
+                },
+            },
+            RewriteOp::Remove {
+                target: RemoveTarget::OnChange,
+                name: "do-search".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+                shared: false,
+            },
+        ],
+    )
+    .expect("upsert and remove on-change");
+    assert_eq!(updated_app.screens[0].on_change.len(), 1);
+    assert!(updated.contains("(on-change current-user"));
+
+    // Runtime behavior: does not fire on mount; fires on set_state_with_hooks, action, and back with shared state change
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let host = MockCapabilityHost::new();
+    let mut runtime = Runtime::new(app).expect("runtime");
+    assert_eq!(
+        runtime.state().get("search-log"),
+        Some(&RuntimeValue::Str(String::new()))
+    );
+
+    // Unrelated state change does NOT trigger on-change
+    rt.block_on(runtime.dispatch_action("bump-unrelated", &[], &host))
+        .expect("bump-unrelated");
+    assert_eq!(
+        runtime.state().get("search-log"),
+        Some(&RuntimeValue::Str(String::new()))
+    );
+
+    // set_state_with_hooks on `query` triggers on-change
+    rt.block_on(runtime.set_state_with_hooks("query", RuntimeValue::Str("rust".to_string()), &host))
+        .expect("set query");
+    assert_eq!(
+        runtime.state().get("search-log"),
+        Some(&RuntimeValue::Str("rust|all;".to_string()))
+    );
+
+    // Setting same value again does NOT re-trigger
+    rt.block_on(runtime.set_state_with_hooks("query", RuntimeValue::Str("rust".to_string()), &host))
+        .expect("set query same");
+    assert_eq!(
+        runtime.state().get("search-log"),
+        Some(&RuntimeValue::Str("rust|all;".to_string()))
+    );
+
+    // Changing `category` via action triggers compound watch expression
+    rt.block_on(runtime.dispatch_action(
+        "set-category",
+        &[RuntimeValue::Str("books".to_string())],
+        &host,
+    ))
+    .expect("set-category");
+    assert_eq!(
+        runtime.state().get("search-log"),
+        Some(&RuntimeValue::Str("rust|all;rust|books;".to_string()))
+    );
+
+    // Navigate to Settings, update shared `current-user`, return via back -> Home's on-change detects shared change!
+    rt.block_on(runtime.dispatch_action("open-settings", &[], &host))
+        .expect("open-settings");
+    rt.block_on(runtime.dispatch_action("switch-user", &[], &host))
+        .expect("switch-user");
+    assert_eq!(runtime.active_screen(), "Home");
+    assert_eq!(
+        runtime.state().get("search-log"),
+        Some(&RuntimeValue::Str("rust|all;rust|books;bob;".to_string()))
+    );
+
+    // Infinite self-mutating on-change loop is caught cleanly
+    let loop_src = r##"
+(app ChangeLoopApp
+  (screen Home
+    (state n :int 0)
+    (action inc [] (set! n (+ n 1)))
+    (on-change n (call inc))
+    (view (vstack :id "root"))))
+"##;
+    let loop_app = parse_app(loop_src).expect("parse loop");
+    let mut loop_rt = Runtime::new(loop_app).expect("loop runtime");
+    let err = rt
+        .block_on(loop_rt.set_state_with_hooks("n", RuntimeValue::Int(1), &host))
+        .expect_err("expected depth error");
+    assert_eq!(err, refinel_core::RuntimeError::LifecycleDepthExceeded);
 }

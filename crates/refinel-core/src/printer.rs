@@ -1,10 +1,11 @@
 //! Canonical S-expression rendering for structured document specs.
 
-use crate::ast::{LiteralValue, TokenCategory, ViewKind};
+use crate::ast::{LiteralValue, ScreenHookKind, TokenCategory, ViewKind};
 use crate::document::{
     ActionSpec, AssetSpec, BindingSpec, ComponentParamSpec, ComponentSpec, DocumentSpec, EnumSpec,
     ExprSpec, FnSpec, NodeSpec, NodeStateSpec, ParamSpec, PatternSpec, PayloadPatternSpec,
-    PropValueSpec, RecordSpec, ScreenSpec, StateSpec, StmtSpec, StyleSpec, TickSpec, TypeSpec,
+    PropValueSpec, RecordSpec, ScreenChangeHookSpec, ScreenHookSpec, ScreenSpec, StateSpec,
+    StmtSpec, StyleSpec, TickSpec, TypeSpec,
 };
 use crate::schema::all_view_kind_tags;
 use crate::sexpr::{escape_string, format_number};
@@ -935,6 +936,18 @@ pub fn render_tick(tick: &TickSpec) -> Result<String, String> {
     Ok(out)
 }
 
+pub fn render_screen_hook(kind: ScreenHookKind, hook: &ScreenHookSpec) -> Result<String, String> {
+    let form = kind.form_name();
+    let call = render_action_call(&hook.action, &hook.args)?;
+    Ok(format!("({form} {call})"))
+}
+
+pub fn render_screen_change_hook(hook: &ScreenChangeHookSpec) -> Result<String, String> {
+    let watch = render_expr(&hook.watch)?;
+    let call = render_action_call(&hook.action, &hook.args)?;
+    Ok(format!("(on-change {watch} {call})"))
+}
+
 pub fn render_screen(screen: &ScreenSpec, indent: usize) -> Result<String, String> {
     let name = validate_ident(&screen.name, "screen name")?;
     let mut out = if screen.params.is_empty() {
@@ -962,6 +975,21 @@ pub fn render_screen(screen: &ScreenSpec, indent: usize) -> Result<String, Strin
         out.push('\n');
         out.push_str(&spaces(indent + 2));
         out.push_str(&render_tick(tick)?);
+    }
+    for hook in &screen.on_appear {
+        out.push('\n');
+        out.push_str(&spaces(indent + 2));
+        out.push_str(&render_screen_hook(ScreenHookKind::Appear, hook)?);
+    }
+    for hook in &screen.on_disappear {
+        out.push('\n');
+        out.push_str(&spaces(indent + 2));
+        out.push_str(&render_screen_hook(ScreenHookKind::Disappear, hook)?);
+    }
+    for hook in &screen.on_change {
+        out.push('\n');
+        out.push_str(&spaces(indent + 2));
+        out.push_str(&render_screen_change_hook(hook)?);
     }
     out.push('\n');
     out.push_str(&spaces(indent + 2));

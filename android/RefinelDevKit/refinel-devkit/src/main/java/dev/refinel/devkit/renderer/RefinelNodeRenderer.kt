@@ -690,6 +690,7 @@ fun RefinelNodeRenderer(
             val fg = colorValue(props["color"], isDark) ?: defaultForeground
             val alignKw = keywordValue(props["align"])
             val submitAction = actionValue(props["on-submit"])
+            val changeAction = actionValue(props["on-change"])
             val sourceId = node.editableNodeId
             val hasSubmitTrigger = uiState.hasAnimationTrigger("submit", sourceId)
 
@@ -715,7 +716,12 @@ fun RefinelNodeRenderer(
                     fontFamily = fontFamily,
                     color = fg.copy(alpha = 0.5f),
                 ),
-                onSetState = onSetState,
+                onSetState = { name, value ->
+                    onSetState(name, value)
+                    if (changeAction != null) {
+                        onInvokeAction(changeAction.name, changeAction.args)
+                    }
+                },
                 onSubmit = if (submitAction != null || hasSubmitTrigger) {
                     {
                         if (submitAction != null) {

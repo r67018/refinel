@@ -1,7 +1,7 @@
 use refinel_core::ast::{
     ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, FunctionScope, LiteralValue, Pattern,
-    PropValue, RecordDecl, Screen, Stmt, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
-    is_builtin_pure_fn,
+    PropValue, RecordDecl, Screen, ScreenChangeHookDecl, ScreenHookDecl, Stmt, TokenCategory,
+    UnaryOp, ValueType, ViewKind, ViewNode, is_builtin_pure_fn,
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
@@ -1175,6 +1175,10 @@ fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
     Ok(out)
 }
 
+fn screen_has_lifecycle_hooks(screen: &Screen) -> bool {
+    !screen.on_appear.is_empty() || !screen.on_disappear.is_empty()
+}
+
 fn emit_app_entry_file(
     app: &App,
     app_type_name: &str,
@@ -1187,6 +1191,7 @@ fn emit_app_entry_file(
         ));
     }
 
+    let any_lifecycle = app.screens.iter().any(screen_has_lifecycle_hooks);
     let mut out = String::new();
     out.push_str("import SwiftUI\n\n");
     out.push_str("public struct RefinelRootView: View {\n");
@@ -1196,7 +1201,11 @@ fn emit_app_entry_file(
     out.push_str("        ZStack {\n");
     out.push_str("            ForEach(Array(store.routeStack.enumerated()), id: \\.element.id) { index, entry in\n");
     out.push_str("                let isTop = index == store.routeStack.count - 1\n");
-    out.push_str("                routeView(for: entry.route)\n");
+    if any_lifecycle {
+        out.push_str("                routeView(for: entry.route, isActive: isTop)\n");
+    } else {
+        out.push_str("                routeView(for: entry.route)\n");
+    }
     out.push_str("                    .opacity(isTop ? 1 : 0)\n");
     out.push_str("                    .allowsHitTesting(isTop)\n");
     out.push_str("                    .accessibilityHidden(!isTop)\n");
@@ -1204,21 +1213,36 @@ fn emit_app_entry_file(
     out.push_str("        }\n");
     out.push_str("    }\n\n");
     out.push_str("    @ViewBuilder\n");
-    out.push_str("    private func routeView(for route: RefinelRoute) -> some View {\n");
+    if any_lifecycle {
+        out.push_str(
+            "    private func routeView(for route: RefinelRoute, isActive: Bool) -> some View {\n",
+        );
+    } else {
+        out.push_str("    private func routeView(for route: RefinelRoute) -> some View {\n");
+    }
     out.push_str("        switch route {\n");
     for screen in &app.screens {
         let case_name = route_case_name(&screen.name);
         let view_name = screen_view_name(&screen.name)?;
+        let active_arg = if screen_has_lifecycle_hooks(screen) {
+            Some("isActive: isActive")
+        } else {
+            None
+        };
         if screen.params.is_empty() {
             let _ = writeln!(out, "        case .{case_name}:");
-            let _ = writeln!(out, "            {view_name}(store: store)");
+            if let Some(active_arg) = active_arg {
+                let _ = writeln!(out, "            {view_name}(store: store, {active_arg})");
+            } else {
+                let _ = writeln!(out, "            {view_name}(store: store)");
+            }
         } else {
             let bindings: Vec<String> = screen
                 .params
                 .iter()
                 .map(|p| format!("let {}", swift_ident(&p.name)))
                 .collect();
-            let args: Vec<String> = screen
+            let mut args: Vec<String> = screen
                 .params
                 .iter()
                 .map(|p| {
@@ -1226,6 +1250,9 @@ fn emit_app_entry_file(
                     format!("{ident}: {ident}")
                 })
                 .collect();
+            if let Some(active_arg) = active_arg {
+                args.push(active_arg.to_string());
+            }
             let _ = writeln!(out, "        case .{case_name}({}):", bindings.join(", "));
             let _ = writeln!(
                 out,
@@ -1297,9 +1324,13 @@ fn emit_screen_file(
     let uses_animation_triggers = screen.actions.iter().any(|a| a.body.contains_animate())
         || refinel_core::view_has_animation_trigger(&screen.view);
     let interaction_targets = refinel_core::collect_view_interaction_targets(&screen.view);
+    let has_lifecycle_hooks = screen_has_lifecycle_hooks(screen);
 
     if use_app_store {
         out.push_str("    @ObservedObject private var refinelStore: RefinelAppStore\n");
+        if has_lifecycle_hooks {
+            out.push_str("    private let isActive: Bool\n");
+        }
     }
 
     for param in &screen.params {
@@ -1365,8 +1396,14 @@ fn emit_screen_file(
                 swift_type(&param.ty)
             ));
         }
+        if has_lifecycle_hooks {
+            init_params.push("isActive: Bool = true".to_string());
+        }
         let _ = writeln!(out, "    public init({}) {{", init_params.join(", "));
         out.push_str("        self._refinelStore = ObservedObject(wrappedValue: store)\n");
+        if has_lifecycle_hooks {
+            out.push_str("        self.isActive = isActive\n");
+        }
         for param in &screen.params {
             let ident = swift_ident(&param.name);
             let _ = writeln!(out, "        self.{ident} = {ident}");
@@ -1398,17 +1435,45 @@ fn emit_screen_file(
 
     out.push_str("    public var body: some View {\n");
     let mut loop_counter = 0usize;
+    let has_change_hooks = !screen.on_change.is_empty();
+    let needs_lifecycle_group =
+        (has_lifecycle_hooks || has_change_hooks) && matches!(screen.view.kind, ViewKind::If | ViewKind::For);
+    if needs_lifecycle_group {
+        out.push_str("        Group {\n");
+    }
     emit_view_node(
         &mut out,
         &pure_ctx,
         &screen.view,
         &state_types,
         &actions_map,
-        2,
+        if needs_lifecycle_group { 3 } else { 2 },
         true,
         &mut loop_counter,
         &[],
     )?;
+    if needs_lifecycle_group {
+        out.push_str("        }\n");
+    }
+    if has_lifecycle_hooks {
+        emit_swift_lifecycle_modifiers(
+            &mut out,
+            screen,
+            use_app_store,
+            &actions_map,
+            &state_types,
+            &pure_ctx,
+        )?;
+    }
+    if has_change_hooks {
+        emit_swift_change_modifiers(
+            &mut out,
+            &screen.on_change,
+            &actions_map,
+            &state_types,
+            &pure_ctx,
+        )?;
+    }
     out.push_str("    }\n");
 
     for f in &screen.functions {
@@ -1431,6 +1496,166 @@ fn emit_screen_file(
 
     out.push_str("}\n");
     Ok(out)
+}
+
+fn emit_swift_hook_calls(
+    out: &mut String,
+    hooks: &[ScreenHookDecl],
+    actions: &HashMap<&str, &ActionDecl>,
+    env: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
+    indent: usize,
+) -> Result<(), CompileError> {
+    let pad = "    ".repeat(indent);
+    let mut calls: Vec<(String, bool)> = Vec::with_capacity(hooks.len());
+    let mut any_async = false;
+    for hook in hooks {
+        let action_decl = actions.get(hook.action.as_str()).copied();
+        let is_async =
+            action_decl.is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
+        any_async |= is_async;
+        let method = swift_action_call_target(ctx.app, ctx.screen, &hook.action);
+        let mut call_args = Vec::with_capacity(hook.args.len());
+        for (idx, arg) in hook.args.iter().enumerate() {
+            let expected = action_decl
+                .and_then(|a| a.params.get(idx))
+                .and_then(|p| p.ty.as_ref());
+            call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
+        }
+        calls.push((format!("{method}({})", call_args.join(", ")), is_async));
+    }
+    if any_async {
+        let task_ctor = if swift_shadows_concurrency_task(ctx.app) {
+            "_Concurrency.Task"
+        } else {
+            "Task"
+        };
+        let _ = writeln!(out, "{pad}{task_ctor} {{");
+        for (call, is_async) in calls {
+            if is_async {
+                let _ = writeln!(out, "{pad}    await {call}");
+            } else {
+                let _ = writeln!(out, "{pad}    {call}");
+            }
+        }
+        let _ = writeln!(out, "{pad}}}");
+    } else {
+        for (call, _) in calls {
+            let _ = writeln!(out, "{pad}{call}");
+        }
+    }
+    Ok(())
+}
+
+fn emit_swift_lifecycle_modifiers(
+    out: &mut String,
+    screen: &Screen,
+    use_app_store: bool,
+    actions: &HashMap<&str, &ActionDecl>,
+    state_types: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
+) -> Result<(), CompileError> {
+    let has_appear = !screen.on_appear.is_empty();
+    let has_disappear = !screen.on_disappear.is_empty();
+    if !use_app_store {
+        if has_appear {
+            out.push_str("        .onAppear {\n");
+            emit_swift_hook_calls(out, &screen.on_appear, actions, state_types, ctx, 3)?;
+            out.push_str("        }\n");
+        }
+        if has_disappear {
+            out.push_str("        .onDisappear {\n");
+            emit_swift_hook_calls(out, &screen.on_disappear, actions, state_types, ctx, 3)?;
+            out.push_str("        }\n");
+        }
+        return Ok(());
+    }
+
+    if has_appear {
+        out.push_str("        .onAppear {\n");
+        out.push_str("            if isActive {\n");
+        emit_swift_hook_calls(out, &screen.on_appear, actions, state_types, ctx, 4)?;
+        out.push_str("            }\n");
+        out.push_str("        }\n");
+    }
+    out.push_str("        .onChange(of: isActive) { _, active in\n");
+    if has_appear && has_disappear {
+        out.push_str("            if active {\n");
+        emit_swift_hook_calls(out, &screen.on_appear, actions, state_types, ctx, 4)?;
+        out.push_str("            } else {\n");
+        emit_swift_hook_calls(out, &screen.on_disappear, actions, state_types, ctx, 4)?;
+        out.push_str("            }\n");
+    } else if has_appear {
+        out.push_str("            if active {\n");
+        emit_swift_hook_calls(out, &screen.on_appear, actions, state_types, ctx, 4)?;
+        out.push_str("            }\n");
+    } else if has_disappear {
+        out.push_str("            if !active {\n");
+        emit_swift_hook_calls(out, &screen.on_disappear, actions, state_types, ctx, 4)?;
+        out.push_str("            }\n");
+    }
+    out.push_str("        }\n");
+    if has_disappear {
+        out.push_str("        .onDisappear {\n");
+        out.push_str("            if isActive {\n");
+        emit_swift_hook_calls(out, &screen.on_disappear, actions, state_types, ctx, 4)?;
+        out.push_str("            }\n");
+        out.push_str("        }\n");
+    }
+    Ok(())
+}
+
+fn emit_swift_single_action_call(
+    out: &mut String,
+    action_name: &str,
+    args: &[Expr],
+    actions: &HashMap<&str, &ActionDecl>,
+    env: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
+    indent: usize,
+) -> Result<(), CompileError> {
+    let pad = "    ".repeat(indent);
+    let action_decl = actions.get(action_name).copied();
+    let is_async =
+        action_decl.is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
+    let method = swift_action_call_target(ctx.app, ctx.screen, action_name);
+    let mut call_args = Vec::with_capacity(args.len());
+    for (idx, arg) in args.iter().enumerate() {
+        let expected = action_decl
+            .and_then(|a| a.params.get(idx))
+            .and_then(|p| p.ty.as_ref());
+        call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
+    }
+    let call = format!("{method}({})", call_args.join(", "));
+    if is_async {
+        let task_ctor = if swift_shadows_concurrency_task(ctx.app) {
+            "_Concurrency.Task"
+        } else {
+            "Task"
+        };
+        let _ = writeln!(out, "{pad}{task_ctor} {{");
+        let _ = writeln!(out, "{pad}    await {call}");
+        let _ = writeln!(out, "{pad}}}");
+    } else {
+        let _ = writeln!(out, "{pad}{call}");
+    }
+    Ok(())
+}
+
+fn emit_swift_change_modifiers(
+    out: &mut String,
+    hooks: &[ScreenChangeHookDecl],
+    actions: &HashMap<&str, &ActionDecl>,
+    state_types: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
+) -> Result<(), CompileError> {
+    for hook in hooks {
+        let watch_code = emit_expr(&hook.watch, state_types, None, true, ctx)?;
+        let _ = writeln!(out, "        .onChange(of: {watch_code}) {{ _, _ in");
+        emit_swift_single_action_call(out, &hook.action, &hook.args, actions, state_types, ctx, 3)?;
+        out.push_str("        }\n");
+    }
+    Ok(())
 }
 
 fn emit_action_method(
@@ -2142,14 +2367,15 @@ fn emit_view_node(
             let bind_prop = node.prop("bind").ok_or_else(|| {
                 CompileError::Internal("text-field node missing :bind".to_string())
             })?;
-            let binding_expr = match &bind_prop.value {
+            let (state_ident, binding_expr) = match &bind_prop.value {
                 PropValue::StateBind { name } => {
                     let ident = swift_ident(name);
-                    if app.find_state(name).is_some() {
+                    let binding = if app.find_state(name).is_some() {
                         format!("$refinelStore.{ident}")
                     } else {
                         format!("${ident}")
-                    }
+                    };
+                    (ident, binding)
                 }
                 _ => {
                     return Err(CompileError::Internal(
@@ -2249,6 +2475,13 @@ fn emit_view_node(
                 }
                 let _ = writeln!(out, "{pad}    }}");
             }
+            if let Some(change) = node.prop("on-change")
+                && let PropValue::ActionCall { name, args } = &change.value
+            {
+                let _ = writeln!(out, "{pad}    .onChange(of: {state_ident}) {{ _, _ in");
+                emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 2)?;
+                let _ = writeln!(out, "{pad}    }}");
+            }
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
             emit_anim(out, &format!("{pad}    "))?;
         }
@@ -2308,6 +2541,13 @@ fn emit_view_node(
             emit_clip_shape_modifier(out, ctx, node, env, &format!("{pad}    "), true, "8")?;
             emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
             emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), "8")?;
+            if let Some(change) = node.prop("on-change")
+                && let PropValue::ActionCall { name, args } = &change.value
+            {
+                let _ = writeln!(out, "{pad}    .onChange(of: {state_ident}) {{ _, _ in");
+                emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 2)?;
+                let _ = writeln!(out, "{pad}    }}");
+            }
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
             emit_anim(out, &format!("{pad}    "))?;
         }
@@ -2319,14 +2559,15 @@ fn emit_view_node(
             let bind_prop = node.prop("bind").ok_or_else(|| {
                 CompileError::Internal("password-field node missing :bind".to_string())
             })?;
-            let binding_expr = match &bind_prop.value {
+            let (state_ident, binding_expr) = match &bind_prop.value {
                 PropValue::StateBind { name } => {
                     let ident = swift_ident(name);
-                    if app.find_state(name).is_some() {
+                    let binding = if app.find_state(name).is_some() {
                         format!("$refinelStore.{ident}")
                     } else {
                         format!("${ident}")
-                    }
+                    };
+                    (ident, binding)
                 }
                 _ => {
                     return Err(CompileError::Internal(
@@ -2356,6 +2597,13 @@ fn emit_view_node(
             emit_clip_shape_modifier(out, ctx, node, env, &format!("{pad}    "), true, "8")?;
             emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
             emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), "8")?;
+            if let Some(change) = node.prop("on-change")
+                && let PropValue::ActionCall { name, args } = &change.value
+            {
+                let _ = writeln!(out, "{pad}    .onChange(of: {state_ident}) {{ _, _ in");
+                emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 2)?;
+                let _ = writeln!(out, "{pad}    }}");
+            }
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
             emit_anim(out, &format!("{pad}    "))?;
         }

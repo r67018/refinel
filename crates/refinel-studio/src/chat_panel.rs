@@ -1440,7 +1440,16 @@ fn designer_label_for_tool_name(name: &str) -> Option<&'static str> {
         }
         "upsert_function" | "remove_function" => Some("処理を変更"),
         "upsert_state" | "remove_state" => Some("状態を変更"),
-        "upsert_action" | "remove_action" | "upsert_tick" | "remove_tick" => Some("動きを変更"),
+        "upsert_action"
+        | "remove_action"
+        | "upsert_tick"
+        | "remove_tick"
+        | "upsert_on_appear"
+        | "remove_on_appear"
+        | "upsert_on_disappear"
+        | "remove_on_disappear"
+        | "upsert_on_change"
+        | "remove_on_change" => Some("動きを変更"),
         "set_capabilities" => Some("機能を更新"),
         "rename" | "rename_app" => Some("名前を変更"),
         "remove" => Some("削除"),
@@ -1477,6 +1486,12 @@ const STRUCTURED_TOOL_NAMES: &[&str] = &[
     "remove_action",
     "upsert_tick",
     "remove_tick",
+    "upsert_on_appear",
+    "remove_on_appear",
+    "upsert_on_disappear",
+    "remove_on_disappear",
+    "upsert_on_change",
+    "remove_on_change",
     "rename_app",
 ];
 

@@ -311,6 +311,18 @@ impl App {
                     return true;
                 }
             }
+            for hook in screen.on_appear.iter().chain(screen.on_disappear.iter()) {
+                if hook.args.iter().any(expr_needs_logic_support) {
+                    return true;
+                }
+            }
+            for hook in &screen.on_change {
+                if expr_needs_logic_support(&hook.watch)
+                    || hook.args.iter().any(expr_needs_logic_support)
+                {
+                    return true;
+                }
+            }
             if view_needs_logic_support(&screen.view) {
                 return true;
             }
@@ -660,6 +672,39 @@ pub struct ComponentInstance {
     pub call_span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenHookKind {
+    Appear,
+    Disappear,
+}
+
+impl ScreenHookKind {
+    pub fn form_name(self) -> &'static str {
+        match self {
+            ScreenHookKind::Appear => "on-appear",
+            ScreenHookKind::Disappear => "on-disappear",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenHookDecl {
+    pub action: String,
+    pub args: Vec<Expr>,
+    pub call_span: Span,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenChangeHookDecl {
+    pub watch: Expr,
+    pub action: String,
+    pub args: Vec<Expr>,
+    pub call_span: Span,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TickDecl {
     pub mode: TickMode,
@@ -682,6 +727,9 @@ pub struct Screen {
     pub functions: Vec<FnDecl>,
     pub actions: Vec<ActionDecl>,
     pub ticks: Vec<TickDecl>,
+    pub on_appear: Vec<ScreenHookDecl>,
+    pub on_disappear: Vec<ScreenHookDecl>,
+    pub on_change: Vec<ScreenChangeHookDecl>,
     pub view: ViewNode,
     pub span: Span,
 }
@@ -3543,21 +3591,32 @@ fn parse_screen(source: &str, expr: &SExpr, ctx: &ViewCtx) -> Result<Screen, Par
     let mut functions = Vec::new();
     let mut actions = Vec::new();
     let mut ticks = Vec::new();
+    let mut on_appear = Vec::new();
+    let mut on_disappear = Vec::new();
+    let mut on_change = Vec::new();
     let mut view: Option<ViewNode> = None;
 
     for item in body_items {
         let sub = item
             .as_list()
             .ok_or_else(|| ParseError::ast(source, "screen body entry must be a list", item.span))?;
-        let head = sub
-            .first()
-            .and_then(SExpr::as_symbol)
-            .ok_or_else(|| ParseError::ast(source, "expected state/fn/action/on-tick/view", item.span))?;
+        let head = sub.first().and_then(SExpr::as_symbol).ok_or_else(|| {
+            ParseError::ast(
+                source,
+                "expected state/fn/action/on-tick/on-appear/on-disappear/on-change/view",
+                item.span,
+            )
+        })?;
         match head {
             "state" => states.push(parse_state(source, item)?),
             "fn" => functions.push(parse_fn_decl(source, item)?),
             "action" => actions.push(parse_action(source, item)?),
             "on-tick" => ticks.push(parse_tick(source, item)?),
+            "on-appear" => on_appear.push(parse_screen_hook(source, item, ScreenHookKind::Appear)?),
+            "on-disappear" => {
+                on_disappear.push(parse_screen_hook(source, item, ScreenHookKind::Disappear)?)
+            }
+            "on-change" => on_change.push(parse_screen_change_hook(source, item)?),
             "view" => {
                 if sub.len() != 2 {
                     return Err(ParseError::ast(
@@ -3597,7 +3656,100 @@ fn parse_screen(source: &str, expr: &SExpr, ctx: &ViewCtx) -> Result<Screen, Par
         functions,
         actions,
         ticks,
+        on_appear,
+        on_disappear,
+        on_change,
         view,
+        span: expr.span,
+    })
+}
+
+fn parse_screen_change_hook(
+    source: &str,
+    expr: &SExpr,
+) -> Result<ScreenChangeHookDecl, ParseError> {
+    let items = expr.as_list().unwrap();
+    if items.len() != 3 {
+        return Err(ParseError::ast(
+            source,
+            "on-change must have form (on-change <expr> (call <action> ...))",
+            expr.span,
+        ));
+    }
+    let watch = parse_expr(source, &items[1])?;
+    let call_sexpr = &items[2];
+    let call_items = call_sexpr.as_list().ok_or_else(|| {
+        ParseError::ast(
+            source,
+            "on-change action must be (call <action> ...)",
+            call_sexpr.span,
+        )
+    })?;
+    if call_items.len() < 2 || call_items[0].as_symbol() != Some("call") {
+        return Err(ParseError::ast(
+            source,
+            "on-change action must be (call <action> ...)",
+            call_sexpr.span,
+        ));
+    }
+    let action = call_items[1]
+        .as_symbol()
+        .ok_or_else(|| ParseError::ast(source, "action name must be a symbol", call_items[1].span))?
+        .to_string();
+    let mut args = Vec::with_capacity(call_items.len().saturating_sub(2));
+    for arg in &call_items[2..] {
+        args.push(parse_expr(source, arg)?);
+    }
+    Ok(ScreenChangeHookDecl {
+        watch,
+        action,
+        args,
+        call_span: call_sexpr.span,
+        span: expr.span,
+    })
+}
+
+fn parse_screen_hook(
+    source: &str,
+    expr: &SExpr,
+    kind: ScreenHookKind,
+) -> Result<ScreenHookDecl, ParseError> {
+    let form = kind.form_name();
+    let items = expr.as_list().unwrap();
+    if items.len() != 2 {
+        return Err(ParseError::ast(
+            source,
+            format!("{form} must have form ({form} (call <action> ...))"),
+            expr.span,
+        ));
+    }
+    let call_sexpr = &items[1];
+    let call_items = call_sexpr.as_list().ok_or_else(|| {
+        ParseError::ast(
+            source,
+            format!("{form} action must be (call <action> ...)"),
+            call_sexpr.span,
+        )
+    })?;
+    if call_items.len() < 2 || call_items[0].as_symbol() != Some("call") {
+        return Err(ParseError::ast(
+            source,
+            format!("{form} action must be (call <action> ...)"),
+            call_sexpr.span,
+        ));
+    }
+    let action = call_items[1]
+        .as_symbol()
+        .ok_or_else(|| ParseError::ast(source, "action name must be a symbol", call_items[1].span))?
+        .to_string();
+    let mut args = Vec::with_capacity(call_items.len().saturating_sub(2));
+    for arg in &call_items[2..] {
+        args.push(parse_expr(source, arg)?);
+    }
+    Ok(ScreenHookDecl {
+        action,
+        args,
+        call_span: call_sexpr.span,
         span: expr.span,
     })
 }

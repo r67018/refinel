@@ -219,6 +219,7 @@ impl StudioView {
                     state_name: spec.state_name,
                     source_id: spec.source_id,
                     on_submit: spec.on_submit,
+                    on_change: spec.on_change,
                     variant_id: variant_id.clone(),
                 },
             );
@@ -244,7 +245,7 @@ impl StudioView {
                     match ev {
                         TextInputEvent::Changed(next_text) => {
                             if let Some(name) = meta.state_name {
-                                if let Some(vid) = meta.variant_id {
+                                if let Some(vid) = meta.variant_id.clone() {
                                     this.backend.send(ClientMessage::SetVariantState {
                                         variant_id: vid,
                                         name,
@@ -255,6 +256,21 @@ impl StudioView {
                                         name,
                                         value: RuntimeValue::Str(next_text.clone()),
                                     });
+                                }
+                            }
+                            let allow_change =
+                                meta.variant_id.is_some() || !this.client.is_edit_mode();
+                            if allow_change
+                                && let Some((action, args)) = meta.on_change.clone()
+                            {
+                                if let Some(vid) = meta.variant_id.clone() {
+                                    this.backend.send(ClientMessage::InvokeVariantAction {
+                                        variant_id: vid,
+                                        action,
+                                        args,
+                                    });
+                                } else {
+                                    this.backend.send(ClientMessage::InvokeAction { action, args });
                                 }
                             }
                         }

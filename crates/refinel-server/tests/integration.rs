@@ -8134,3 +8134,288 @@ async fn preview_target_snapshot_is_non_destructive_for_screens_and_components()
     assert_eq!(after.revision, before.revision);
     assert_eq!(after.state, before.state);
 }
+
+#[tokio::test]
+async fn mcp_and_session_support_screen_lifecycle_hooks_and_initial_http_fetch() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Start a tiny local HTTP server that returns initial data for on-appear.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_task = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let body = "Hello from API";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let source = format!(
+        r##"(app FeedApp
+  (capabilities
+    (use http/get))
+  (state trace :string "")
+  (screen Home
+    (state message :string "Loading...")
+    (action load-feed []
+      (match (http/get "http://{addr}/feed")
+        (case (ok res)
+          (do (set! message (. res body))
+              (set! trace (str trace "home:in;"))))
+        (case (err e)
+          (set! message "Error"))))
+    (action leave-home []
+      (set! trace (str trace "home:out;")))
+    (action open-detail []
+      (navigate Detail))
+    (on-appear (call load-feed))
+    (on-disappear (call leave-home))
+    (view
+      (vstack :id "home_root"
+        (text :id "msg" :value message)
+        (button :id "open_btn" :label "Open" :on-tap (call open-detail)))))
+  (screen Detail
+    (action enter-detail []
+      (set! trace (str trace "detail:in;")))
+    (action leave-detail []
+      (set! trace (str trace "detail:out;")))
+    (on-appear (call enter-detail))
+    (on-disappear (call leave-detail))
+    (view
+      (vstack :id "detail_root"
+        (text :id "detail_trace" :value trace)))))
+"##
+    );
+
+    let session = DevSession::from_source(source, None).expect("session");
+    let tick_handle = session.spawn_tick_loop();
+
+    // Wait for initial on-appear HTTP fetch to complete and update state.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let state = session.get_state().await;
+        if state.state.get("message") == Some(&RuntimeValue::Str("Hello from API".to_string())) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for initial on-appear fetch; state = {:?}",
+            state.state
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Navigate Home -> Detail via action
+    session
+        .invoke_action("open-detail", vec![])
+        .await
+        .expect("open-detail");
+    let detail_state = session.get_state().await;
+    assert_eq!(detail_state.screen, "Detail");
+    assert_eq!(
+        detail_state.shared_state.get("trace"),
+        Some(&RuntimeValue::Str("home:in;home:out;detail:in;".to_string()))
+    );
+
+    // Navigate back via session.navigate_back()
+    session
+        .navigate_back()
+        .await
+        .expect("navigate_back")
+        .expect("back diff");
+    let back_state = session.get_state().await;
+    assert_eq!(back_state.screen, "Home");
+    assert_eq!(
+        back_state.shared_state.get("trace"),
+        Some(&RuntimeValue::Str(
+            "home:in;home:out;detail:in;detail:out;home:in;".to_string()
+        ))
+    );
+
+    // While paused in Edit Mode, select_screen does not fire lifecycle hooks.
+    session.set_ticks_paused(true);
+    session.select_screen("Detail").await.expect("select paused");
+    let paused_state = session.get_state().await;
+    assert_eq!(paused_state.screen, "Detail");
+    assert_eq!(
+        paused_state.shared_state.get("trace"),
+        Some(&RuntimeValue::Str(
+            "home:in;home:out;detail:in;detail:out;home:in;".to_string()
+        ))
+    );
+    session.set_ticks_paused(false);
+
+    // MCP: get_language_reference(lifecycle) + upsert/remove on_appear/on_disappear
+    let server = McpServer::new(McpBackend::Local(session.clone()));
+    let ref_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_language_reference",
+                "arguments": { "topic": "lifecycle" }
+            }
+        }))
+        .await
+        .expect("lifecycle reference");
+    assert_eq!(
+        ref_resp["result"]["structuredContent"]["topic"],
+        json!("lifecycle")
+    );
+
+    let edit_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "apply_edits",
+                "arguments": {
+                    "edits": [
+                        {
+                            "op": "remove",
+                            "target": "on_disappear",
+                            "screen": "Detail",
+                            "name": "leave-detail"
+                        },
+                        {
+                            "op": "upsert",
+                            "target": "on_disappear",
+                            "screen": "Detail",
+                            "action": "leave-detail"
+                        }
+                    ]
+                }
+            }
+        }))
+        .await
+        .expect("apply_edits lifecycle");
+    assert_eq!(edit_resp["result"]["structuredContent"]["ok"], json!(true));
+
+    let doc_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "get_document",
+                "arguments": { "screen": "Detail" }
+            }
+        }))
+        .await
+        .expect("get_document");
+    assert_eq!(
+        doc_resp["result"]["structuredContent"]["document"]["screens"][0]["on_appear"][0]["action"],
+        json!("enter-detail")
+    );
+    assert_eq!(
+        doc_resp["result"]["structuredContent"]["document"]["screens"][0]["on_disappear"][0]["action"],
+        json!("leave-detail")
+    );
+
+    tick_handle.abort();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn session_set_state_triggers_screen_on_change_and_mcp_supports_on_change_edits() {
+    let source = r##"(app WatchSessionApp
+  (screen Home
+    (state query :string "")
+    (state result :string "idle")
+    (action search [q :string]
+      (set! result (str "results:" q)))
+    (on-change query (call search query))
+    (view
+      (vstack :id "root"
+        (text-field :id "q" :bind query :on-change (call search query))
+        (text :id "res" :value result)))))
+"##;
+
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    // Initial state does not trigger on-change
+    assert_eq!(
+        session.get_state().await.state.get("result"),
+        Some(&RuntimeValue::Str("idle".to_string()))
+    );
+
+    // Updating bound state triggers screen-level on-change
+    session
+        .set_state("query", RuntimeValue::Str("coffee".to_string()))
+        .await
+        .expect("set_state");
+    assert_eq!(
+        session.get_state().await.state.get("result"),
+        Some(&RuntimeValue::Str("results:coffee".to_string()))
+    );
+
+    // While paused in Edit Mode, set_state does not trigger screen-level on-change
+    session.set_ticks_paused(true);
+    session
+        .set_state("query", RuntimeValue::Str("tea".to_string()))
+        .await
+        .expect("set_state paused");
+    assert_eq!(
+        session.get_state().await.state.get("result"),
+        Some(&RuntimeValue::Str("results:coffee".to_string()))
+    );
+    session.set_ticks_paused(false);
+
+    // MCP upsert/remove for target: "on_change"
+    let server = McpServer::new(McpBackend::Local(session.clone()));
+    let edit_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "apply_edits",
+                "arguments": {
+                    "edits": [
+                        {
+                            "op": "remove",
+                            "target": "on_change",
+                            "screen": "Home",
+                            "name": "search"
+                        },
+                        {
+                            "op": "upsert",
+                            "target": "on_change",
+                            "screen": "Home",
+                            "watch": { "kind": "var", "name": "query" },
+                            "action": "search",
+                            "args": [{ "kind": "var", "name": "query" }]
+                        }
+                    ]
+                }
+            }
+        }))
+        .await
+        .expect("apply_edits on_change");
+    assert_eq!(edit_resp["result"]["structuredContent"]["ok"], json!(true));
+
+    let doc_resp = server
+        .handle_json_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "get_document", "arguments": {} }
+        }))
+        .await
+        .expect("get_document");
+    assert_eq!(
+        doc_resp["result"]["structuredContent"]["document"]["screens"][0]["on_change"][0]["action"],
+        json!("search")
+    );
+}

@@ -258,6 +258,7 @@ struct CanvasTextInputMeta {
     state_name: Option<String>,
     source_id: String,
     on_submit: Option<(String, Vec<RuntimeValue>)>,
+    on_change: Option<(String, Vec<RuntimeValue>)>,
     variant_id: Option<String>,
 }
 

@@ -2059,6 +2059,9 @@ impl Parser {
             functions,
             actions,
             ticks,
+            on_appear: Vec::new(),
+            on_disappear: Vec::new(),
+            on_change: Vec::new(),
             view,
         })
     }

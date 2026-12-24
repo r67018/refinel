@@ -194,6 +194,9 @@ const RESERVED_FORMS: &[&str] = &[
     "state",
     "action",
     "on-tick",
+    "on-appear",
+    "on-disappear",
+    "on-change",
     "view",
     "do",
     "set!",
@@ -379,6 +382,9 @@ fn component_check_app(app: &App, comp: &ComponentDecl) -> App {
         functions: Vec::new(),
         actions,
         ticks: Vec::new(),
+        on_appear: Vec::new(),
+        on_disappear: Vec::new(),
+        on_change: Vec::new(),
         view: component_check_view(comp),
         span: comp.span,
     }];
@@ -2397,6 +2403,105 @@ impl<'a> Verifier<'a> {
                         exp,
                         arg.span(),
                         &format!("argument {} of action '{}'", idx + 1, tick.action),
+                    );
+                }
+            }
+        }
+
+        // 5c. Validate on-appear and on-disappear lifecycle hooks
+        for (kind_label, hooks) in [
+            ("on-appear", &screen.on_appear),
+            ("on-disappear", &screen.on_disappear),
+        ] {
+            for hook in hooks {
+                let Some(action) = actions_by_name.get(hook.action.as_str()) else {
+                    self.error(
+                        "unknown_action",
+                        format!(
+                            "{kind_label} references unknown action '{}' in screen '{}'",
+                            hook.action, screen.name
+                        ),
+                        hook.call_span,
+                    );
+                    continue;
+                };
+                if hook.args.len() != action.params.len() {
+                    self.error(
+                        "action_arity_mismatch",
+                        format!(
+                            "action '{}' expects {} argument(s), got {}",
+                            hook.action,
+                            action.params.len(),
+                            hook.args.len()
+                        ),
+                        hook.call_span,
+                    );
+                }
+                for (idx, arg) in hook.args.iter().enumerate() {
+                    let expected_ty = action.params.get(idx).and_then(|p| p.ty.as_ref());
+                    let actual = self.check_expr(arg, &base_env, &pure_ctx, expected_ty);
+                    if let Some(exp) = expected_ty {
+                        self.expect_assignable(
+                            &actual,
+                            exp,
+                            arg.span(),
+                            &format!(
+                                "argument {} of action '{}' in {kind_label}",
+                                idx + 1,
+                                hook.action
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5d. Validate on-change hooks
+        for hook in &screen.on_change {
+            let watch_ty = self.check_expr(&hook.watch, &base_env, &pure_ctx, None);
+            if matches!(watch_ty, InferredType::Known(ValueType::Unit)) {
+                self.error(
+                    "type_mismatch",
+                    "on-change watch expression cannot have type :unit",
+                    hook.watch.span(),
+                );
+            }
+            let Some(action) = actions_by_name.get(hook.action.as_str()) else {
+                self.error(
+                    "unknown_action",
+                    format!(
+                        "on-change references unknown action '{}' in screen '{}'",
+                        hook.action, screen.name
+                    ),
+                    hook.call_span,
+                );
+                continue;
+            };
+            if hook.args.len() != action.params.len() {
+                self.error(
+                    "action_arity_mismatch",
+                    format!(
+                        "action '{}' expects {} argument(s), got {}",
+                        hook.action,
+                        action.params.len(),
+                        hook.args.len()
+                    ),
+                    hook.call_span,
+                );
+            }
+            for (idx, arg) in hook.args.iter().enumerate() {
+                let expected_ty = action.params.get(idx).and_then(|p| p.ty.as_ref());
+                let actual = self.check_expr(arg, &base_env, &pure_ctx, expected_ty);
+                if let Some(exp) = expected_ty {
+                    self.expect_assignable(
+                        &actual,
+                        exp,
+                        arg.span(),
+                        &format!(
+                            "argument {} of action '{}' in on-change",
+                            idx + 1,
+                            hook.action
+                        ),
                     );
                 }
             }
@@ -5665,7 +5770,7 @@ impl<'a> Verifier<'a> {
                         .to_string()
                 }
                 "on-submit" => " (only text-field and password-field nodes support :on-submit)".to_string(),
-                "on-change" => " (only toggle, checkbox, slider, select, and date-picker nodes support :on-change)".to_string(),
+                "on-change" => " (only text-field, text-area, password-field, toggle, checkbox, slider, select, and date-picker nodes support :on-change)".to_string(),
                 "bind" => " (only interactive input nodes support :bind)".to_string(),
                 name if name.contains("animate") || name.contains("tick") => format!(
                     " (for UI transitions use :animate, :animate-on, :duration, :delay, :loop, :easing, :keyframes, or (animate \"<node-id>\"); for continuous motion/loops use screen on-tick with :offset-x/:offset-y; allowed on '{}': {})",

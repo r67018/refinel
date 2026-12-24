@@ -1,19 +1,19 @@
 use crate::ast::{
-    AlignAnchor, App, Expr, LiteralValue, ParseError, Pattern, PropEntry, PropValue, Screen, Stmt,
-    TokenCategory, ViewKind, ViewNode, is_builtin_pure_fn, parse_animation_trigger_keyword,
-    parse_app,
+    AlignAnchor, App, Expr, LiteralValue, ParseError, Pattern, PropEntry, PropValue, Screen,
+    ScreenHookKind, Stmt, TokenCategory, ViewKind, ViewNode, is_builtin_pure_fn,
+    parse_animation_trigger_keyword, parse_app,
 };
 use crate::components::{ResolvedApp, normalize_import_path};
 use std::collections::HashSet;
 use crate::document::{
     ActionSpec, AssetSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, NodeStateSpec, PropValueSpec,
-    RecordSpec, ScreenSpec, StateSpec, StyleSpec, TickSpec,
+    RecordSpec, ScreenChangeHookSpec, ScreenHookSpec, ScreenSpec, StateSpec, StyleSpec, TickSpec,
 };
 use crate::printer::{
     render_action, render_asset, render_assets_section, render_capabilities, render_color_token,
     render_enum, render_expr, render_function, render_node, render_node_state, render_number_token,
-    render_prop_value, render_record, render_screen, render_state, render_style,
-    render_styles_section, render_tick, render_tokens_section,
+    render_prop_value, render_record, render_screen, render_screen_change_hook, render_screen_hook,
+    render_state, render_style, render_styles_section, render_tick, render_tokens_section,
 };
 use crate::sexpr::{SExpr, SExprKind, escape_string, format_number, parse_sexpr};
 use crate::span::Span;
@@ -101,6 +101,9 @@ pub enum RemoveTarget {
     Record,
     Enum,
     Tick,
+    OnAppear,
+    OnDisappear,
+    OnChange,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -155,10 +158,26 @@ pub enum UpsertTarget {
         screen_name: Option<String>,
         tick: TickSpec,
     },
+    OnAppear {
+        #[serde(default)]
+        screen_name: Option<String>,
+        hook: ScreenHookSpec,
+    },
+    OnDisappear {
+        #[serde(default)]
+        screen_name: Option<String>,
+        hook: ScreenHookSpec,
+    },
+    OnChange {
+        #[serde(default)]
+        screen_name: Option<String>,
+        hook: ScreenChangeHookSpec,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum RewriteOp {
     SetNodePropLiteral {
         node_id: String,
@@ -1752,6 +1771,9 @@ fn apply_structural_op_in_component(
         functions: Vec::new(),
         actions: Vec::new(),
         ticks: Vec::new(),
+        on_appear: Vec::new(),
+        on_disappear: Vec::new(),
+        on_change: Vec::new(),
         view: local_view,
         span: zero_span,
     }];
@@ -3539,6 +3561,84 @@ fn apply_remove_tick(
     Ok(remove_prop_span_cleanly(source, existing.span))
 }
 
+fn apply_upsert_screen_hook(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    kind: ScreenHookKind,
+    hook: &ScreenHookSpec,
+) -> Result<String, RewriteError> {
+    let rendered = render_screen_hook(kind, hook).map_err(invalid_op)?;
+    let screen = find_screen(app, screen_name)?;
+    let hooks = match kind {
+        ScreenHookKind::Appear => &screen.on_appear,
+        ScreenHookKind::Disappear => &screen.on_disappear,
+    };
+    if let Some(existing) = hooks.iter().find(|item| item.action == hook.action) {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    append_screen_form(source, screen, &rendered)
+}
+
+fn apply_remove_screen_hook(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    kind: ScreenHookKind,
+    action: &str,
+) -> Result<String, RewriteError> {
+    let screen = find_screen(app, screen_name)?;
+    let hooks = match kind {
+        ScreenHookKind::Appear => &screen.on_appear,
+        ScreenHookKind::Disappear => &screen.on_disappear,
+    };
+    let existing = hooks
+        .iter()
+        .find(|item| item.action == action)
+        .ok_or_else(|| {
+            invalid_op(format!(
+                "{} calling action '{action}' not found in screen '{}'",
+                kind.form_name(),
+                screen.name
+            ))
+        })?;
+    Ok(remove_prop_span_cleanly(source, existing.span))
+}
+
+fn apply_upsert_screen_change_hook(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    hook: &ScreenChangeHookSpec,
+) -> Result<String, RewriteError> {
+    let rendered = render_screen_change_hook(hook).map_err(invalid_op)?;
+    let screen = find_screen(app, screen_name)?;
+    if let Some(existing) = screen.on_change.iter().find(|item| item.action == hook.action) {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    append_screen_form(source, screen, &rendered)
+}
+
+fn apply_remove_screen_change_hook(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    action: &str,
+) -> Result<String, RewriteError> {
+    let screen = find_screen(app, screen_name)?;
+    let existing = screen
+        .on_change
+        .iter()
+        .find(|item| item.action == action)
+        .ok_or_else(|| {
+            invalid_op(format!(
+                "on-change calling action '{action}' not found in screen '{}'",
+                screen.name
+            ))
+        })?;
+    Ok(remove_prop_span_cleanly(source, existing.span))
+}
+
 fn apply_upsert(source: &str, app: &App, spec: &UpsertTarget) -> Result<String, RewriteError> {
     match spec {
         UpsertTarget::ColorToken { name, light, dark } => {
@@ -3569,6 +3669,19 @@ fn apply_upsert(source: &str, app: &App, spec: &UpsertTarget) -> Result<String, 
         } => apply_upsert_action(source, app, screen_name.as_deref(), *shared, action),
         UpsertTarget::Tick { screen_name, tick } => {
             apply_upsert_tick(source, app, screen_name.as_deref(), tick)
+        }
+        UpsertTarget::OnAppear { screen_name, hook } => {
+            apply_upsert_screen_hook(source, app, screen_name.as_deref(), ScreenHookKind::Appear, hook)
+        }
+        UpsertTarget::OnDisappear { screen_name, hook } => apply_upsert_screen_hook(
+            source,
+            app,
+            screen_name.as_deref(),
+            ScreenHookKind::Disappear,
+            hook,
+        ),
+        UpsertTarget::OnChange { screen_name, hook } => {
+            apply_upsert_screen_change_hook(source, app, screen_name.as_deref(), hook)
         }
     }
 }
@@ -3609,6 +3722,13 @@ fn apply_remove(
         RemoveTarget::Record => apply_remove_record(source, app, name),
         RemoveTarget::Enum => apply_remove_enum(source, app, name),
         RemoveTarget::Tick => apply_remove_tick(source, app, screen_name, name),
+        RemoveTarget::OnAppear => {
+            apply_remove_screen_hook(source, app, screen_name, ScreenHookKind::Appear, name)
+        }
+        RemoveTarget::OnDisappear => {
+            apply_remove_screen_hook(source, app, screen_name, ScreenHookKind::Disappear, name)
+        }
+        RemoveTarget::OnChange => apply_remove_screen_change_hook(source, app, screen_name, name),
     }
 }
 
@@ -4055,6 +4175,17 @@ fn apply_rename_state(
             collect_expr_var_renames(arg, old_name, new_name, &empty_shadow, &mut edits);
         }
     }
+    for hook in screen.on_appear.iter().chain(screen.on_disappear.iter()) {
+        for arg in &hook.args {
+            collect_expr_var_renames(arg, old_name, new_name, &empty_shadow, &mut edits);
+        }
+    }
+    for hook in &screen.on_change {
+        collect_expr_var_renames(&hook.watch, old_name, new_name, &empty_shadow, &mut edits);
+        for arg in &hook.args {
+            collect_expr_var_renames(arg, old_name, new_name, &empty_shadow, &mut edits);
+        }
+    }
     collect_view_state_renames(&screen.view, old_name, new_name, &empty_shadow, &mut edits);
     Ok(apply_span_edits(source, edits))
 }
@@ -4327,6 +4458,34 @@ fn apply_rename_action(
             ));
         }
     }
+    for hook in screen.on_appear.iter().chain(screen.on_disappear.iter()) {
+        if hook.action == old_name
+            && let Ok(sexpr) = parse_sexpr(hook.call_span.slice(source))
+            && let Some(item) = sexpr.as_list().and_then(|items| items.get(1))
+        {
+            edits.push((
+                Span::new(
+                    hook.call_span.start + item.span.start,
+                    hook.call_span.start + item.span.end,
+                ),
+                new_name.to_string(),
+            ));
+        }
+    }
+    for hook in &screen.on_change {
+        if hook.action == old_name
+            && let Ok(sexpr) = parse_sexpr(hook.call_span.slice(source))
+            && let Some(item) = sexpr.as_list().and_then(|items| items.get(1))
+        {
+            edits.push((
+                Span::new(
+                    hook.call_span.start + item.span.start,
+                    hook.call_span.start + item.span.end,
+                ),
+                new_name.to_string(),
+            ));
+        }
+    }
     collect_view_action_renames(source, &screen.view, old_name, new_name, &mut edits);
     Ok(apply_span_edits(source, edits))
 }
@@ -4443,6 +4602,17 @@ fn collect_screen_fn_call_renames(
             collect_expr_fn_call_renames(source, when, old_name, new_name, edits);
         }
         for arg in &tick.args {
+            collect_expr_fn_call_renames(source, arg, old_name, new_name, edits);
+        }
+    }
+    for hook in screen.on_appear.iter().chain(screen.on_disappear.iter()) {
+        for arg in &hook.args {
+            collect_expr_fn_call_renames(source, arg, old_name, new_name, edits);
+        }
+    }
+    for hook in &screen.on_change {
+        collect_expr_fn_call_renames(source, &hook.watch, old_name, new_name, edits);
+        for arg in &hook.args {
             collect_expr_fn_call_renames(source, arg, old_name, new_name, edits);
         }
     }
@@ -4846,6 +5016,23 @@ fn collect_app_type_renames(
                 );
             }
             for arg in &tick.args {
+                collect_expr_type_renames(
+                    source, arg, old_name, new_name, is_record, is_enum, edits,
+                );
+            }
+        }
+        for hook in screen.on_appear.iter().chain(screen.on_disappear.iter()) {
+            for arg in &hook.args {
+                collect_expr_type_renames(
+                    source, arg, old_name, new_name, is_record, is_enum, edits,
+                );
+            }
+        }
+        for hook in &screen.on_change {
+            collect_expr_type_renames(
+                source, &hook.watch, old_name, new_name, is_record, is_enum, edits,
+            );
+            for arg in &hook.args {
                 collect_expr_type_renames(
                     source, arg, old_name, new_name, is_record, is_enum, edits,
                 );

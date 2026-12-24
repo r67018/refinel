@@ -702,6 +702,9 @@ impl HybridDocumentSpec {
                 functions: s_fns,
                 actions,
                 ticks,
+                on_appear: Vec::new(),
+                on_disappear: Vec::new(),
+                on_change: Vec::new(),
                 view: hybrid_to_node(&s.view)?,
             });
         }

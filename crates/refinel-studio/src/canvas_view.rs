@@ -2954,6 +2954,8 @@ pub fn collect_text_field_specs(
             action_val(props.get("on-submit"))
                 .map(|(name, args)| (name.to_string(), args.to_vec()))
         };
+        let on_change = action_val(props.get("on-change"))
+            .map(|(name, args)| (name.to_string(), args.to_vec()));
         let size_pt = number_val(props.get("size"))
             .unwrap_or(if is_area { 15.0 } else { 16.0 })
             .clamp(6.0, 240.0);
@@ -2988,6 +2990,7 @@ pub fn collect_text_field_specs(
                 .unwrap_or_else(|| node.id.clone()),
             state_name: bound.as_ref().map(|(n, _)| n.clone()),
             on_submit,
+            on_change,
             external_value: bound.map(|(_, v)| v).unwrap_or_default(),
             placeholder,
             style: TextInputStyle {
@@ -3033,6 +3036,7 @@ pub struct TextFieldSyncSpec {
     pub source_id: String,
     pub state_name: Option<String>,
     pub on_submit: Option<(String, Vec<RuntimeValue>)>,
+    pub on_change: Option<(String, Vec<RuntimeValue>)>,
     pub external_value: String,
     pub placeholder: String,
     pub style: TextInputStyle,

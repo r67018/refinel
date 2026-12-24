@@ -4455,6 +4455,21 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .map(String::from)
             .unwrap_or_else(|| "定期処理".to_string()),
+        "upsert_on_appear" | "remove_on_appear" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| "表示時処理".to_string()),
+        "upsert_on_disappear" | "remove_on_disappear" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| "離脱時処理".to_string()),
+        "upsert_on_change" | "remove_on_change" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| "変更時処理".to_string()),
         "get_language_reference" => args
             .get("topic")
             .and_then(Value::as_str)
