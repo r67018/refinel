@@ -1,7 +1,8 @@
 use crate::backend::StudioClientState;
 use crate::canvas_view::{
     CanvasCallbacks, CanvasRenderOptions, CanvasSliderDragStart, IntrinsicWidthSpacer,
-    action_val, apply_border, apply_element_shadow, apply_motion_and_offset, bool_val, color_val,
+    action_val, apply_border, apply_element_shadow, apply_motion_and_offset,
+    apply_size_constraints, aspect_ratio_val, bool_val, color_val,
     default_text_field_content_width, is_fill_val, keyword_val, number_val, percent_val,
     should_prevent_flex_shrink, state_bind_val, string_val,
 };
@@ -111,7 +112,7 @@ pub(crate) fn apply_leaf_sizing(
     {
         d = d.flex_shrink_0();
     }
-    d
+    apply_size_constraints(d, props, is_root)
 }
 
 fn state_is_int(client: &StudioClientState, state_name: &str) -> bool {
@@ -224,10 +225,11 @@ pub(crate) fn render_extended_node(
                 .rounded(px(radius));
 
             d = apply_leaf_sizing(d, "image", props, is_root, parent_is_hstack, false);
-            if !is_root && !has_w {
+            let has_aspect_ratio = aspect_ratio_val(props.get("aspect-ratio")).is_some();
+            if !is_root && !has_w && (!has_aspect_ratio || !has_h) {
                 d = d.w(px(200.0));
             }
-            if !is_root && !has_h {
+            if !is_root && !has_h && !has_aspect_ratio {
                 d = d.h(px(140.0));
             }
             if let Some(fill_bg) = bg {
@@ -1340,6 +1342,7 @@ pub(crate) fn render_extended_node(
                 }
             }
 
+            d = apply_size_constraints(d, props, is_root);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
             d = apply_motion_and_offset(d, node, props, opts);

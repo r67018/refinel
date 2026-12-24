@@ -68,6 +68,9 @@ pub const STANDARD_NODE_STATES: &[StandardNodeStateSpec] = &[
     StandardNodeStateSpec { id: "locked", aliases: &[], label_ja: "ロック中", label_en: "Locked" },
     StandardNodeStateSpec { id: "online", aliases: &["connected"], label_ja: "オンライン", label_en: "Online" },
     StandardNodeStateSpec { id: "offline", aliases: &["disconnected"], label_ja: "オフライン", label_en: "Offline" },
+    StandardNodeStateSpec { id: "compact", aliases: &["mobile", "narrow"], label_ja: "狭い画面", label_en: "Compact" },
+    StandardNodeStateSpec { id: "medium", aliases: &["tablet"], label_ja: "中画面", label_en: "Medium" },
+    StandardNodeStateSpec { id: "wide", aliases: &["desktop", "large"], label_ja: "広い画面", label_en: "Wide" },
 ];
 
 pub fn standard_node_state_ids() -> Vec<&'static str> {
@@ -119,6 +122,8 @@ pub struct ViewKindSpec {
 }
 
 pub const STACK_PROPS: &[&str] = &[
+    "direction",
+    "visible",
     "gap",
     "padding",
     "padding-x",
@@ -138,6 +143,11 @@ pub const STACK_PROPS: &[&str] = &[
     "on-tap",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "clip",
@@ -152,6 +162,7 @@ pub const STACK_PROPS: &[&str] = &[
 ];
 
 pub const BOX_OR_ZSTACK_PROPS: &[&str] = &[
+    "visible",
     "padding",
     "padding-x",
     "padding-y",
@@ -168,6 +179,51 @@ pub const BOX_OR_ZSTACK_PROPS: &[&str] = &[
     "on-tap",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
+    "offset-x",
+    "offset-y",
+    "clip",
+    "animate",
+    "animate-on",
+    "duration",
+    "delay",
+    "loop",
+    "easing",
+    "keyframes",
+    "style",
+];
+
+pub const GRID_PROPS: &[&str] = &[
+    "visible",
+    "columns",
+    "gap",
+    "column-gap",
+    "row-gap",
+    "padding",
+    "padding-x",
+    "padding-y",
+    "margin",
+    "margin-x",
+    "margin-y",
+    "bg",
+    "border",
+    "border-color",
+    "radius",
+    "shadow",
+    "align",
+    "scroll",
+    "on-tap",
+    "width",
+    "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "clip",
@@ -182,6 +238,7 @@ pub const BOX_OR_ZSTACK_PROPS: &[&str] = &[
 ];
 
 pub const TEXT_PROPS: &[&str] = &[
+    "visible",
     "value",
     "icon",
     "size",
@@ -201,6 +258,11 @@ pub const TEXT_PROPS: &[&str] = &[
     "shadow",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "align",
@@ -216,6 +278,7 @@ pub const TEXT_PROPS: &[&str] = &[
 ];
 
 pub const BUTTON_PROPS: &[&str] = &[
+    "visible",
     "label",
     "icon",
     "on-tap",
@@ -236,6 +299,11 @@ pub const BUTTON_PROPS: &[&str] = &[
     "shadow",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "animate",
@@ -249,6 +317,7 @@ pub const BUTTON_PROPS: &[&str] = &[
 ];
 
 pub const TEXT_FIELD_PROPS: &[&str] = &[
+    "visible",
     "placeholder",
     "bind",
     "on-submit",
@@ -270,6 +339,11 @@ pub const TEXT_FIELD_PROPS: &[&str] = &[
     "shadow",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "align",
@@ -284,6 +358,7 @@ pub const TEXT_FIELD_PROPS: &[&str] = &[
 ];
 
 pub const TEXT_AREA_PROPS: &[&str] = &[
+    "visible",
     "placeholder",
     "bind",
     "rows",
@@ -305,6 +380,11 @@ pub const TEXT_AREA_PROPS: &[&str] = &[
     "shadow",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "align",
@@ -319,6 +399,7 @@ pub const TEXT_AREA_PROPS: &[&str] = &[
 ];
 
 pub const PASSWORD_FIELD_PROPS: &[&str] = &[
+    "visible",
     "placeholder",
     "bind",
     "on-submit",
@@ -340,6 +421,11 @@ pub const PASSWORD_FIELD_PROPS: &[&str] = &[
     "shadow",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "align",
@@ -354,6 +440,7 @@ pub const PASSWORD_FIELD_PROPS: &[&str] = &[
 ];
 
 pub const IMAGE_PROPS: &[&str] = &[
+    "visible",
     "src",
     "alt",
     "fit",
@@ -370,6 +457,11 @@ pub const IMAGE_PROPS: &[&str] = &[
     "shadow",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "clip",
@@ -384,6 +476,7 @@ pub const IMAGE_PROPS: &[&str] = &[
 ];
 
 pub const TOGGLE_PROPS: &[&str] = &[
+    "visible",
     "label",
     "bind",
     "on-change",
@@ -406,6 +499,11 @@ pub const TOGGLE_PROPS: &[&str] = &[
     "shadow",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "animate",
@@ -419,6 +517,7 @@ pub const TOGGLE_PROPS: &[&str] = &[
 ];
 
 pub const CHECKBOX_PROPS: &[&str] = &[
+    "visible",
     "label",
     "bind",
     "on-change",
@@ -441,6 +540,11 @@ pub const CHECKBOX_PROPS: &[&str] = &[
     "shadow",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "animate",
@@ -454,6 +558,7 @@ pub const CHECKBOX_PROPS: &[&str] = &[
 ];
 
 pub const SLIDER_PROPS: &[&str] = &[
+    "visible",
     "bind",
     "min",
     "max",
@@ -475,6 +580,11 @@ pub const SLIDER_PROPS: &[&str] = &[
     "shadow",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "animate",
@@ -488,6 +598,7 @@ pub const SLIDER_PROPS: &[&str] = &[
 ];
 
 pub const SELECT_PROPS: &[&str] = &[
+    "visible",
     "bind",
     "options",
     "placeholder",
@@ -511,6 +622,11 @@ pub const SELECT_PROPS: &[&str] = &[
     "shadow",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "align",
@@ -525,6 +641,7 @@ pub const SELECT_PROPS: &[&str] = &[
 ];
 
 pub const DATE_PICKER_PROPS: &[&str] = &[
+    "visible",
     "bind",
     "min",
     "max",
@@ -549,6 +666,11 @@ pub const DATE_PICKER_PROPS: &[&str] = &[
     "shadow",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "animate",
@@ -562,6 +684,7 @@ pub const DATE_PICKER_PROPS: &[&str] = &[
 ];
 
 pub const SPINNER_PROPS: &[&str] = &[
+    "visible",
     "size",
     "color",
     "bg",
@@ -577,6 +700,11 @@ pub const SPINNER_PROPS: &[&str] = &[
     "shadow",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "animate",
@@ -590,6 +718,7 @@ pub const SPINNER_PROPS: &[&str] = &[
 ];
 
 pub const DIVIDER_PROPS: &[&str] = &[
+    "visible",
     "orientation",
     "thickness",
     "color",
@@ -598,6 +727,11 @@ pub const DIVIDER_PROPS: &[&str] = &[
     "margin-y",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "offset-x",
     "offset-y",
     "animate",
@@ -610,10 +744,24 @@ pub const DIVIDER_PROPS: &[&str] = &[
     "style",
 ];
 
-pub const SPACER_PROPS: &[&str] = &["width", "height", "style"];
+pub const SPACER_PROPS: &[&str] = &[
+    "visible",
+    "width",
+    "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "style",
+];
 
 pub const STYLEABLE_PROPS: &[&str] = &[
+    "direction",
+    "visible",
+    "columns",
     "gap",
+    "column-gap",
+    "row-gap",
     "padding",
     "padding-x",
     "padding-y",
@@ -631,6 +779,11 @@ pub const STYLEABLE_PROPS: &[&str] = &[
     "scroll",
     "width",
     "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
     "color",
     "accent",
     "icon",
@@ -749,6 +902,13 @@ pub const fn view_kind_spec(kind: ViewKind) -> ViewKindSpec {
             description: "Single-surface container or rectangular visual shape (supports bg, radius, width, height, on-tap, scroll, offset-x/offset-y, clip).",
             is_container: true,
             allowed_props: BOX_OR_ZSTACK_PROPS,
+        },
+        ViewKind::Grid => ViewKindSpec {
+            kind,
+            tag: "grid",
+            description: "Equal-width multi-column grid container (CSS Grid / LazyVGrid) arranging children into fixed columns with optional dynamic :columns, :gap, :column-gap, and :row-gap.",
+            is_container: true,
+            allowed_props: GRID_PROPS,
         },
         ViewKind::Text => ViewKindSpec {
             kind,
@@ -875,7 +1035,7 @@ pub fn all_view_kind_tags() -> Vec<&'static str> {
 
 pub fn valid_align_keywords(kind: ViewKind) -> &'static [&'static str] {
     match kind {
-        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
+        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box | ViewKind::Grid => {
             CONTAINER_ALIGN_KEYWORDS
         }
         ViewKind::Text
@@ -922,7 +1082,10 @@ pub fn animation_easing_keywords() -> Vec<String> {
 
 pub fn prop_description(prop: &str) -> &'static str {
     match prop {
-        "gap" => "Spacing between stack children: non-negative number or ':space/<name>'.",
+        "columns" => "Number of equal-width columns for grid: positive integer (>= 1) or int expression (e.g. responsive on viewport-width). Defaults to 2.",
+        "gap" => "Spacing between stack or grid children: non-negative number or ':space/<name>'.",
+        "column-gap" => "Horizontal spacing between grid columns (overrides gap): non-negative number or ':space/<name>'.",
+        "row-gap" => "Vertical spacing between grid rows (overrides gap): non-negative number or ':space/<name>'.",
         "padding" => "Inner padding on all sides: non-negative number or ':space/<name>'.",
         "padding-x" => "Horizontal inner padding (overrides padding on left/right): non-negative number or ':space/<name>'.",
         "padding-y" => "Vertical inner padding (overrides padding on top/bottom): non-negative number or ':space/<name>'.",
@@ -940,9 +1103,16 @@ pub fn prop_description(prop: &str) -> &'static str {
         "scroll" => "Container scrolling mode for vstack/hstack/box: :none (false), :vertical (true), :horizontal, or :both.",
         "width" => "Explicit width (omitted hugs content except the root, which fills viewport width; use ':fill' on headers, cards, rows, and inputs that should span parent width): non-negative number, percentage string from '0%' to '100%' relative to parent, ':fill', or int/float expression.",
         "height" => "Explicit height (omitted hugs content except the root, which fills viewport height; use ':fill' to expand to parent height): non-negative number, percentage string from '0%' to '100%' relative to parent, ':fill', or int/float expression.",
+        "min-width" => "Minimum width constraint: non-negative number, percentage string ('0%' to '100%'), ':space/<name>', or int/float expression.",
+        "max-width" => "Maximum width constraint (e.g. 720 for readable prose width with :width :fill): non-negative number, percentage string ('0%' to '100%'), ':space/<name>', or int/float expression.",
+        "min-height" => "Minimum height constraint: non-negative number, percentage string ('0%' to '100%'), ':space/<name>', or int/float expression.",
+        "max-height" => "Maximum height constraint: non-negative number, percentage string ('0%' to '100%'), ':space/<name>', or int/float expression.",
+        "aspect-ratio" => "Width-to-height aspect ratio (e.g. \"16:9\", \"4:3\", \"1:1\", 1.5, or positive numeric expression).",
         "offset-x" => "Horizontal position offset in pixels: finite number or dynamic int/float expression (ideal for game sprites and animated elements inside zstack).",
         "offset-y" => "Vertical position offset in pixels: finite number or dynamic int/float expression (negative moves up from bottom-leading).",
         "clip" => "Clip children to container bounds: bool literal or bool expression.",
+        "visible" => "Whether the view is shown in layout (defaults to true): bool literal or bool expression. Ideal inside responsive (when ...) states to hide sidebars or panels on narrow screens.",
+        "direction" => "Stack layout axis override for vstack/hstack: ':vertical' or ':horizontal'. Useful inside responsive (when ...) states to switch horizontal rows to vertical stacks on narrow screens.",
         "value" => "Text content: string literal or string expression.",
         "label" => "Button label: string literal or string expression.",
         "placeholder" => "TextField placeholder: string literal or string expression.",
@@ -983,7 +1153,7 @@ pub fn prop_description(prop: &str) -> &'static str {
 pub fn prompt_language_summary() -> String {
     let view_kinds = all_view_kind_tags().join(", ");
     format!(
-        "要素: {view_kinds}。既定は左上揃え・中身サイズ、親幅に揃える要素は width :fill。共有: states/actions/components。画面: states/functions/actions/ticks/view。動きは ticks と offset、遷移は animate。必要時のみ get_language_reference。"
+        "要素: {view_kinds}。既定は左上揃え・中身サイズ、親幅は width :fill、幅分岐は viewport-width。共有: states/actions/components。画面: states/functions/actions/ticks/view。動きは ticks と offset、遷移は animate。必要時のみ get_language_reference。"
     )
 }
 
@@ -1131,7 +1301,8 @@ fn screen_reference() -> Value {
             "Node IDs are unique per screen; pass screen or 'ScreenName::node_id' when editing nodes across multiple screens.",
             "Screens can declare time-based loops in 'ticks' (on-tick) without needing any capability.",
             "Use upsert_tick / remove_tick for incremental timer edits, or pass 'ticks' inside replace_screen.",
-            "Prefer zstack with align ':bottom-leading' (or ':top-leading'), clip: true, and dynamic offset-x / offset-y for 2D stages, scrolling scenes, and games."
+            "Prefer zstack with align ':bottom-leading' (or ':top-leading'), clip: true, and dynamic offset-x / offset-y for 2D stages, scrolling scenes, and games.",
+            "Built-in read-only float variables 'viewport-width' and 'viewport-height' are available in screen views, components, actions, and ticks for responsive branching (e.g. switching 1-column vs 2-column grid or showing a sidebar when viewport-width >= 768)."
         ]
     })
 }
@@ -1281,6 +1452,10 @@ fn props_reference() -> Value {
 fn expressions_reference() -> Value {
     json!({
         "literals": "JSON int, float, bool, string directly (for literal strings that start with ':' use {\"kind\":\"string\",\"value\":\"...\"} in props).",
+        "builtin_vars": {
+            "viewport-width": "Read-only :float representing the current screen/viewport width in logical points/dp.",
+            "viewport-height": "Read-only :float representing the current screen/viewport height in logical points/dp."
+        },
         "kinds": {
             "var": { "kind": "var", "name": "state_or_param_name" },
             "binary": { "kind": "binary", "op": "+|-|*|/|mod|=|!=|<|<=|>|>=|and|or", "left": "expr", "right": "expr" },

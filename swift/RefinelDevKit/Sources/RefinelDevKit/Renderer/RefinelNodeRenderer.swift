@@ -44,6 +44,63 @@ private struct RefinelPercentSizeModifier: ViewModifier {
     }
 }
 
+private struct RefinelSizeConstraintsModifier: ViewModifier {
+    let minWidth: CGFloat?
+    let maxWidth: CGFloat?
+    let minHeight: CGFloat?
+    let maxHeight: CGFloat?
+    let minWidthPercent: Double?
+    let maxWidthPercent: Double?
+    let minHeightPercent: Double?
+    let maxHeightPercent: Double?
+    let widthFill: Bool
+    let heightFill: Bool
+    let aspectRatio: CGFloat?
+    let alignment: Alignment
+
+    @Environment(\.refinelParentSize) private var parentSize
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        let resolvedMinW = minWidth ?? minWidthPercent.map { parentSize.width * CGFloat($0) / 100.0 }
+        let resolvedMaxW = maxWidth ?? maxWidthPercent.map { parentSize.width * CGFloat($0) / 100.0 }
+        let resolvedMinH = minHeight ?? minHeightPercent.map { parentSize.height * CGFloat($0) / 100.0 }
+        let resolvedMaxH = maxHeight ?? maxHeightPercent.map { parentSize.height * CGFloat($0) / 100.0 }
+
+        let aspectApplied = Group {
+            if let aspectRatio, aspectRatio > 0 {
+                content
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                    .aspectRatio(aspectRatio, contentMode: .fit)
+            } else {
+                content
+            }
+        }
+        let filled = Group {
+            if widthFill || heightFill {
+                aspectApplied.frame(
+                    maxWidth: widthFill ? .infinity : nil,
+                    maxHeight: heightFill ? .infinity : nil,
+                    alignment: alignment
+                )
+            } else {
+                aspectApplied
+            }
+        }
+        if resolvedMinW != nil || resolvedMaxW != nil || resolvedMinH != nil || resolvedMaxH != nil {
+            filled.frame(
+                minWidth: resolvedMinW,
+                maxWidth: resolvedMaxW,
+                minHeight: resolvedMinH,
+                maxHeight: resolvedMaxH,
+                alignment: alignment
+            )
+        } else {
+            filled
+        }
+    }
+}
+
 extension View {
     fileprivate func refinelProvideParentSize(alignment: Alignment = .center) -> some View {
         modifier(RefinelProvideParentSizeModifier(alignment: alignment))
@@ -62,11 +119,44 @@ extension View {
             )
         )
     }
+
+    fileprivate func refinelSizeConstraints(
+        minWidth: CGFloat? = nil,
+        maxWidth: CGFloat? = nil,
+        minHeight: CGFloat? = nil,
+        maxHeight: CGFloat? = nil,
+        minWidthPercent: Double? = nil,
+        maxWidthPercent: Double? = nil,
+        minHeightPercent: Double? = nil,
+        maxHeightPercent: Double? = nil,
+        widthFill: Bool = false,
+        heightFill: Bool = false,
+        aspectRatio: CGFloat? = nil,
+        alignment: Alignment = .center
+    ) -> some View {
+        modifier(
+            RefinelSizeConstraintsModifier(
+                minWidth: minWidth,
+                maxWidth: maxWidth,
+                minHeight: minHeight,
+                maxHeight: maxHeight,
+                minWidthPercent: minWidthPercent,
+                maxWidthPercent: maxWidthPercent,
+                minHeightPercent: minHeightPercent,
+                maxHeightPercent: maxHeightPercent,
+                widthFill: widthFill,
+                heightFill: heightFill,
+                aspectRatio: aspectRatio,
+                alignment: alignment
+            )
+        )
+    }
 }
 
 private func subtreeHasPercentSize(_ node: RenderNode) -> Bool {
-    if case .percent = node.prop(named: "width")?.value { return true }
-    if case .percent = node.prop(named: "height")?.value { return true }
+    for propName in ["width", "height", "min-width", "max-width", "min-height", "max-height"] {
+        if case .percent = node.prop(named: propName)?.value { return true }
+    }
     return node.children.contains(where: subtreeHasPercentSize)
 }
 
@@ -357,6 +447,8 @@ public struct RefinelNodeRenderer: View {
             ForEach(node.children) { child in
                 childRenderer(for: child, isRoot: false)
             }
+        } else if case .bool(false) = resolvedProps["visible"] {
+            EmptyView()
         } else {
             renderedBody(props: resolvedProps).modifier(
                 RefinelNodeMotion(
@@ -369,7 +461,17 @@ public struct RefinelNodeRenderer: View {
 
     @ViewBuilder
     private func renderedBody(props: [String: ResolvedPropValue]) -> some View {
-        switch node.kind {
+        let effectiveKind: String = {
+            if node.kind == "vstack" || node.kind == "hstack" {
+                switch keywordValue(props["direction"])?.lowercased() {
+                case "horizontal": return "hstack"
+                case "vertical": return "vstack"
+                default: break
+                }
+            }
+            return node.kind
+        }()
+        switch effectiveKind {
         case "vstack":
             let alignment = horizontalAlignment(from: keywordValue(props["align"]))
             let spacing = numberValue(props["gap"]) ?? 0
@@ -431,11 +533,49 @@ public struct RefinelNodeRenderer: View {
                 alignment: alignment
             )
 
+        case "grid":
+            let alignment = boxAlignment(from: keywordValue(props["align"]))
+            let hAlign = horizontalAlignment(from: keywordValue(props["align"]))
+            let baseGap = numberValue(props["gap"]) ?? 0
+            let colGap = numberValue(props["column-gap"]) ?? baseGap
+            let rowGap = numberValue(props["row-gap"]) ?? baseGap
+            let cols = max(1, Int((numberValue(props["columns"]) ?? 2).rounded()))
+            let scrollAxis = scrollAxes(from: props["scroll"])
+            let gridColumns = Array(
+                repeating: GridItem(.flexible(), spacing: colGap, alignment: alignment),
+                count: cols
+            )
+            let flatChildren = flattenedGridChildren(node.children)
+            containerStyled(
+                wrapInScrollViewIfNeeded(
+                    LazyVGrid(columns: gridColumns, alignment: hAlign, spacing: rowGap) {
+                        ForEach(flatChildren) { child in
+                            childRenderer(for: child, isRoot: false)
+                                .frame(maxWidth: .infinity, alignment: alignment)
+                        }
+                    },
+                    axes: scrollAxis
+                ),
+                props: props,
+                alignment: alignment,
+                defaultFillWidth: true
+            )
+
         case "spacer":
             let widthVal = numberValue(props["width"])
             let heightVal = numberValue(props["height"])
             Spacer(minLength: 0)
                 .frame(width: widthVal, height: heightVal)
+                .refinelSizeConstraints(
+                    minWidth: isRoot ? nil : numberValue(props["min-width"]),
+                    maxWidth: isRoot ? nil : numberValue(props["max-width"]),
+                    minHeight: isRoot ? nil : numberValue(props["min-height"]),
+                    maxHeight: isRoot ? nil : numberValue(props["max-height"]),
+                    minWidthPercent: isRoot ? nil : percentValue(props["min-width"]),
+                    maxWidthPercent: isRoot ? nil : percentValue(props["max-width"]),
+                    minHeightPercent: isRoot ? nil : percentValue(props["min-height"]),
+                    maxHeightPercent: isRoot ? nil : percentValue(props["max-height"])
+                )
                 .id(node.id)
 
         case "text":
@@ -509,7 +649,8 @@ public struct RefinelNodeRenderer: View {
                 borderWidth: borderVal,
                 borderColor: borderColor,
                 shadow: shadowVal,
-                isRoot: isRoot
+                isRoot: isRoot,
+                props: props
             )
             .id(node.id)
 
@@ -572,7 +713,8 @@ public struct RefinelNodeRenderer: View {
                         radius: radiusVal,
                         borderWidth: borderVal,
                         borderColor: borderColor,
-                        shadow: shadowVal
+                        shadow: shadowVal,
+                        props: props
                     )
                 }
             }
@@ -650,10 +792,25 @@ public struct RefinelNodeRenderer: View {
                 default: return ""
                 }
             }()
-            let widthVal = numberValue(props["width"]) ?? 200
-            let heightVal = numberValue(props["height"]) ?? 140
+            let explicitW = numberValue(props["width"])
+            let explicitH = numberValue(props["height"])
+            let widthPercentVal = isRoot ? nil : percentValue(props["width"])
+            let heightPercentVal = isRoot ? nil : percentValue(props["height"])
+            let widthFill = !isRoot && isFillValue(props["width"])
+            let heightFill = !isRoot && isFillValue(props["height"])
+            let aspectRatioVal = positiveNumberValue(props["aspect-ratio"])
+            let hasW = explicitW != nil || widthPercentVal != nil || widthFill
+            let hasH = explicitH != nil || heightPercentVal != nil || heightFill
+            let widthVal: CGFloat? = (isRoot || hasW || (aspectRatioVal != nil && hasH)) ? explicitW : 200
+            let heightVal: CGFloat? = (isRoot || hasH || aspectRatioVal != nil) ? explicitH : 140
             let radiusVal = numberValue(props["radius"]) ?? 0
             let fitKw = keywordValue(props["fit"]) ?? "cover"
+            let bgColor = colorValue(props["bg"])
+            let borderVal = numberValue(props["border"]) ?? 0
+            let borderColor = colorValue(props["border-color"]) ?? Color.primary
+            let shadowVal = numberValue(props["shadow"])
+            let marginX = numberValue(props["margin-x"]) ?? numberValue(props["margin"]) ?? 0
+            let marginY = numberValue(props["margin-y"]) ?? numberValue(props["margin"]) ?? 0
             let imageURL: URL? = {
                 if srcStr.hasPrefix("http://") || srcStr.hasPrefix("https://") {
                     return URL(string: srcStr)
@@ -664,7 +821,7 @@ public struct RefinelNodeRenderer: View {
                     .replacingOccurrences(of: "/ws", with: "")
                 return URL(string: "\(base)/assets/\(srcStr)")
             }()
-            AsyncImage(url: imageURL) { phase in
+            let imageContent = AsyncImage(url: imageURL) { phase in
                 if let img = phase.image {
                     switch fitKw {
                     case "contain":
@@ -676,16 +833,65 @@ public struct RefinelNodeRenderer: View {
                     }
                 } else {
                     ZStack {
-                        Color.secondary.opacity(0.12)
+                        (bgColor ?? Color.secondary.opacity(0.12))
                         Image(systemName: "photo")
                             .foregroundStyle(.secondary)
                     }
                 }
             }
-            .frame(width: widthVal, height: heightVal)
+            let sizedImage = Group {
+                if let ratio = aspectRatioVal {
+                    Color.clear
+                        .aspectRatio(ratio, contentMode: .fit)
+                        .overlay(imageContent)
+                        .clipped()
+                } else {
+                    imageContent
+                }
+            }
+            let framedImage = Group {
+                if isRoot {
+                    sizedImage.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if widthVal != nil || heightVal != nil {
+                    sizedImage.frame(width: widthVal, height: heightVal)
+                } else {
+                    sizedImage
+                }
+            }
+            .refinelPercentSize(
+                widthPercent: widthPercentVal,
+                heightPercent: heightPercentVal
+            )
+            .refinelSizeConstraints(
+                minWidth: isRoot ? nil : numberValue(props["min-width"]),
+                maxWidth: isRoot ? nil : numberValue(props["max-width"]),
+                minHeight: isRoot ? nil : numberValue(props["min-height"]),
+                maxHeight: isRoot ? nil : numberValue(props["max-height"]),
+                minWidthPercent: isRoot ? nil : percentValue(props["min-width"]),
+                maxWidthPercent: isRoot ? nil : percentValue(props["max-width"]),
+                minHeightPercent: isRoot ? nil : percentValue(props["min-height"]),
+                maxHeightPercent: isRoot ? nil : percentValue(props["max-height"]),
+                widthFill: widthFill,
+                heightFill: heightFill,
+                aspectRatio: nil
+            )
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: radiusVal, style: .continuous))
-            .id(node.id)
+            .refinelElementShadow(shadowVal)
+            let borderedImage = Group {
+                if borderVal > 0 {
+                    framedImage.overlay(
+                        RoundedRectangle(cornerRadius: radiusVal, style: .continuous)
+                            .strokeBorder(borderColor, lineWidth: borderVal)
+                    )
+                } else {
+                    framedImage
+                }
+            }
+            borderedImage
+                .padding(.horizontal, marginX)
+                .padding(.vertical, marginY)
+                .id(node.id)
 
         case "toggle":
             let label = stringValue(props["label"]) ?? ""
@@ -1009,11 +1215,24 @@ public struct RefinelNodeRenderer: View {
         }
     }
 
+    private func flattenedGridChildren(_ children: [RenderNode]) -> [RenderNode] {
+        var result: [RenderNode] = []
+        for child in children {
+            if child.kind == "if" || child.kind == "for" {
+                result.append(contentsOf: flattenedGridChildren(child.children))
+            } else {
+                result.append(child)
+            }
+        }
+        return result
+    }
+
     @ViewBuilder
     private func containerStyled<Content: View>(
         _ content: Content,
         props: [String: ResolvedPropValue],
-        alignment: Alignment
+        alignment: Alignment,
+        defaultFillWidth: Bool = false
     ) -> some View {
         let basePadding = numberValue(props["padding"]) ?? 0
         let padX = numberValue(props["padding-x"]) ?? basePadding
@@ -1025,6 +1244,8 @@ public struct RefinelNodeRenderer: View {
         let heightVal = numberValue(props["height"])
         let widthPercentVal = isRoot ? nil : percentValue(props["width"])
         let heightPercentVal = isRoot ? nil : percentValue(props["height"])
+        let widthFill = !isRoot && (isFillValue(props["width"]) || (defaultFillWidth && widthVal == nil && widthPercentVal == nil))
+        let heightFill = !isRoot && isFillValue(props["height"])
         let bgColor = colorValue(props["bg"])
         let radiusVal = numberValue(props["radius"]) ?? 0
         let borderWidth = numberValue(props["border"]) ?? 0
@@ -1037,18 +1258,42 @@ public struct RefinelNodeRenderer: View {
         let padded = provideParentSizeIfNeeded(content, alignment: alignment)
             .padding(.horizontal, padX)
             .padding(.vertical, padY)
+        let aspectApplied = Group {
+            if !isRoot, let ratio = positiveNumberValue(props["aspect-ratio"]) {
+                padded
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+                    .aspectRatio(ratio, contentMode: .fit)
+            } else {
+                padded
+            }
+        }
         let framed = applyContainerFrame(
-            padded,
+            aspectApplied,
             width: widthVal,
             height: heightVal,
             alignment: alignment,
             isRoot: isRoot
         )
-        let percentFramed = framed.refinelPercentSize(
-            widthPercent: widthPercentVal,
-            heightPercent: heightPercentVal,
-            alignment: alignment
-        )
+        let percentFramed = framed
+            .refinelPercentSize(
+                widthPercent: widthPercentVal,
+                heightPercent: heightPercentVal,
+                alignment: alignment
+            )
+            .refinelSizeConstraints(
+                minWidth: isRoot ? nil : numberValue(props["min-width"]),
+                maxWidth: isRoot ? nil : numberValue(props["max-width"]),
+                minHeight: isRoot ? nil : numberValue(props["min-height"]),
+                maxHeight: isRoot ? nil : numberValue(props["max-height"]),
+                minWidthPercent: isRoot ? nil : percentValue(props["min-width"]),
+                maxWidthPercent: isRoot ? nil : percentValue(props["max-width"]),
+                minHeightPercent: isRoot ? nil : percentValue(props["min-height"]),
+                maxHeightPercent: isRoot ? nil : percentValue(props["max-height"]),
+                widthFill: widthFill,
+                heightFill: heightFill,
+                aspectRatio: nil,
+                alignment: alignment
+            )
         let backgrounded = percentFramed.background(bgColor ?? Color.clear)
         let decorated = Group {
             if radiusVal > 0 {
@@ -1135,7 +1380,8 @@ public struct RefinelNodeRenderer: View {
         borderWidth: CGFloat?,
         borderColor: Color?,
         shadow: CGFloat?,
-        isRoot: Bool
+        isRoot: Bool,
+        props: [String: ResolvedPropValue] = [:]
     ) -> some View {
         let step1 = Group {
             if let padding {
@@ -1153,10 +1399,24 @@ public struct RefinelNodeRenderer: View {
                 step1
             }
         }
-        let step2 = step2Fixed.refinelPercentSize(
-            widthPercent: widthPercent,
-            heightPercent: heightPercent
-        )
+        let step2 = step2Fixed
+            .refinelPercentSize(
+                widthPercent: widthPercent,
+                heightPercent: heightPercent
+            )
+            .refinelSizeConstraints(
+                minWidth: isRoot ? nil : numberValue(props["min-width"]),
+                maxWidth: isRoot ? nil : numberValue(props["max-width"]),
+                minHeight: isRoot ? nil : numberValue(props["min-height"]),
+                maxHeight: isRoot ? nil : numberValue(props["max-height"]),
+                minWidthPercent: isRoot ? nil : percentValue(props["min-width"]),
+                maxWidthPercent: isRoot ? nil : percentValue(props["max-width"]),
+                minHeightPercent: isRoot ? nil : percentValue(props["min-height"]),
+                maxHeightPercent: isRoot ? nil : percentValue(props["max-height"]),
+                widthFill: !isRoot && isFillValue(props["width"]),
+                heightFill: !isRoot && isFillValue(props["height"]),
+                aspectRatio: isRoot ? nil : positiveNumberValue(props["aspect-ratio"])
+            )
         let step3 = Group {
             if let bg {
                 step2.background(bg)
@@ -1205,7 +1465,8 @@ public struct RefinelNodeRenderer: View {
         radius: CGFloat,
         borderWidth: CGFloat?,
         borderColor: Color?,
-        shadow: CGFloat?
+        shadow: CGFloat?,
+        props: [String: ResolvedPropValue] = [:]
     ) -> some View {
         let base = Group {
             if let iconName {
@@ -1252,10 +1513,24 @@ public struct RefinelNodeRenderer: View {
                 padded
             }
         }
-        let framed = framedFixed.refinelPercentSize(
-            widthPercent: widthPercent,
-            heightPercent: heightPercent
-        )
+        let framed = framedFixed
+            .refinelPercentSize(
+                widthPercent: widthPercent,
+                heightPercent: heightPercent
+            )
+            .refinelSizeConstraints(
+                minWidth: isRoot ? nil : numberValue(props["min-width"]),
+                maxWidth: isRoot ? nil : numberValue(props["max-width"]),
+                minHeight: isRoot ? nil : numberValue(props["min-height"]),
+                maxHeight: isRoot ? nil : numberValue(props["max-height"]),
+                minWidthPercent: isRoot ? nil : percentValue(props["min-width"]),
+                maxWidthPercent: isRoot ? nil : percentValue(props["max-width"]),
+                minHeightPercent: isRoot ? nil : percentValue(props["min-height"]),
+                maxHeightPercent: isRoot ? nil : percentValue(props["max-height"]),
+                widthFill: !isRoot && isFillValue(props["width"]),
+                heightFill: !isRoot && isFillValue(props["height"]),
+                aspectRatio: isRoot ? nil : positiveNumberValue(props["aspect-ratio"])
+            )
 
         let styled = framed
             .background(bgColor ?? Color.clear)
@@ -1310,6 +1585,15 @@ public struct RefinelNodeRenderer: View {
     private func numberValue(_ value: ResolvedPropValue?) -> CGFloat? {
         guard case .number(let n) = value else { return nil }
         return CGFloat(n)
+    }
+
+    private func positiveNumberValue(_ value: ResolvedPropValue?) -> CGFloat? {
+        guard let n = numberValue(value), n.isFinite, n > 0 else { return nil }
+        return n
+    }
+
+    private func isFillValue(_ value: ResolvedPropValue?) -> Bool {
+        keywordValue(value)?.lowercased() == "fill"
     }
 
     private func percentValue(_ value: ResolvedPropValue?) -> Double? {

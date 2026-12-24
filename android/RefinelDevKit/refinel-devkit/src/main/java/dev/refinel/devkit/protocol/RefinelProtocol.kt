@@ -876,6 +876,13 @@ sealed interface ClientMessage {
     ) : ClientMessage
 
     @Serializable
+    @SerialName("set_viewport")
+    data class SetViewport(
+        val width: Double,
+        val height: Double,
+    ) : ClientMessage
+
+    @Serializable
     @SerialName("select_node")
     data class SelectNode(
         @SerialName("node_id")

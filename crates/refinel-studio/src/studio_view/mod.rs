@@ -20,9 +20,11 @@ use crate::fonts::{FontCatalog, ui_font_family};
 use crate::hud::{self, HudCallbacks};
 use crate::icons::{Icon, lucide_icon};
 use crate::inspector::{
-    self, ColorTarget, InspectorCallbacks, InspectorCategory, InspectorInputs,
-    InspectorUiState, KeyframeChannel, SliderTarget, default_custom_keyframes,
-    insert_keyframe_at_midpoint, parse_keyframe_input_key, remove_keyframe_at,
+    self, ColorTarget, InspectorCallbacks, InspectorCategory, InspectorInputs, InspectorUiState,
+    KeyframeChannel, PendingResponsiveState, SliderTarget, ViewportCondition,
+    build_upsert_responsive_state_op, clamp_breakpoint, default_custom_keyframes,
+    insert_keyframe_at_midpoint, parse_aspect_ratio_input, parse_keyframe_input_key,
+    remove_keyframe_at, slider_t_to_aspect_ratio, snap_aspect_ratio_slider_literal,
     update_keyframe_channel,
 };
 use crate::layout::{InsetWorkspaceLayout, LayoutRect, RefinelPopoverLayout};
@@ -277,6 +279,7 @@ pub struct StudioView {
     workspace_origin: Rc<RefCell<(f32, f32)>>,
     viewport_menu_open: bool,
     viewport_last_responsive_size: (u32, u32),
+    last_sent_viewport: Option<(u32, u32)>,
     viewport_stage_scroll: ScrollHandle,
     viewport_menu_scroll: ScrollHandle,
     viewport_width_input: Entity<StudioTextInput>,
@@ -873,6 +876,7 @@ impl StudioView {
             workspace_origin: Rc::new(RefCell::new((0.0, 0.0))),
             viewport_menu_open: false,
             viewport_last_responsive_size: initial_viewport_size,
+            last_sent_viewport: None,
             viewport_stage_scroll: ScrollHandle::new(),
             viewport_menu_scroll: ScrollHandle::new(),
             viewport_width_input,
@@ -1023,6 +1027,14 @@ impl StudioView {
                     // Extract ordered per-message string state transitions before folding into
                     // `self.client.snapshot` so same-frame `SetState` -> `InvokeAction` resets
                     // (e.g. typing then pressing Enter to clear) always reconcile every echo step.
+                    let is_snapshot_or_diff = matches!(
+                        &*msg,
+                        refinel_server::ServerMessage::Snapshot { .. }
+                            | refinel_server::ServerMessage::Diff { .. }
+                    );
+                    if matches!(&*msg, refinel_server::ServerMessage::Snapshot { .. }) {
+                        self.last_sent_viewport = None;
+                    }
                     let main_str_updates: Vec<(String, String)> = match &*msg {
                         refinel_server::ServerMessage::Diff { diff, .. } => diff
                             .state_changes
@@ -1060,11 +1072,40 @@ impl StudioView {
                         } else {
                             HashMap::new()
                         };
+                    let is_failed_edit_ack = matches!(
+                        &*msg,
+                        refinel_server::ServerMessage::EditAck { ok: false, .. }
+                    );
                     let is_variants =
                         matches!(&*msg, refinel_server::ServerMessage::Variants { .. });
 
                     if let Some(reply) = self.client.apply_server_message(*msg) {
                         self.backend.send(reply);
+                    }
+                    if is_failed_edit_ack
+                        && let Some(pending) = self.inspector_ui.pending_responsive_state.as_mut()
+                    {
+                        pending.upsert_sent = false;
+                    }
+                    if is_snapshot_or_diff {
+                        let dragging_bp = matches!(
+                            &self.active_drag,
+                            Some(ActivePointerDrag::Slider {
+                                target: SliderTarget::StateViewportBreakpoint { .. },
+                                ..
+                            })
+                        );
+                        if !dragging_bp {
+                            self.inspector_ui.live_state_bp.clear();
+                        }
+                        if let Some(pending) = self.inspector_ui.pending_responsive_state.as_ref()
+                            && self.client.selected_node().is_some_and(|n| {
+                                editable_node_id(n) == pending.node_id
+                                    && n.states.iter().any(|s| s.name == pending.state_name)
+                            })
+                        {
+                            self.inspector_ui.pending_responsive_state = None;
+                        }
                     }
                     for target in animation_triggers {
                         self.trigger_node_animations(&target);
@@ -1252,6 +1293,16 @@ impl StudioView {
                 .update(cx, |inp, cx| inp.set_text(w.to_string(), cx));
             self.viewport_height_input
                 .update(cx, |inp, cx| inp.set_text(h.to_string(), cx));
+            if self.client.snapshot.is_some() && !self.client.canvas_is_component_preview() {
+                self.last_sent_viewport = Some((w, h));
+                self.client.last_viewport_size = (f64::from(w), f64::from(h));
+                self.backend.send(ClientMessage::SetViewport {
+                    width: f64::from(w),
+                    height: f64::from(h),
+                });
+            }
+        } else {
+            self.last_sent_viewport = None;
         }
         self.client.viewport = sanitized;
         if size_changed {
@@ -1712,8 +1763,131 @@ impl StudioView {
         }
     }
 
+    fn sync_viewport_to_responsive_condition(&mut self, cond: ViewportCondition) {
+        if self.client.canvas_is_component_preview() {
+            return;
+        }
+        let cur_w = self
+            .last_sent_viewport
+            .map(|(w, _)| w as f64)
+            .unwrap_or(self.inspector_ui.preview_viewport_width.max(320.0));
+        let already_matches = match cond {
+            ViewportCondition::Below { width, inclusive } => {
+                if inclusive {
+                    cur_w <= width
+                } else {
+                    cur_w < width
+                }
+            }
+            ViewportCondition::AtLeast { width, exclusive } => {
+                if exclusive {
+                    cur_w > width
+                } else {
+                    cur_w >= width
+                }
+            }
+            ViewportCondition::Between {
+                min,
+                min_exclusive,
+                max,
+                max_inclusive,
+            } => {
+                let lo_ok = if min_exclusive { cur_w > min } else { cur_w >= min };
+                let hi_ok = if max_inclusive { cur_w <= max } else { cur_w < max };
+                lo_ok && hi_ok
+            }
+        };
+        if already_matches {
+            return;
+        }
+        let target_w = cond.representative_viewport_width().round() as u32;
+        let cur_h = self
+            .client
+            .viewport
+            .active_size()
+            .map(|(_, h)| h)
+            .or_else(|| self.last_sent_viewport.map(|(_, h)| h))
+            .unwrap_or(DEFAULT_RESPONSIVE_HEIGHT);
+        let next_vp = ViewportConfig::Responsive {
+            width: target_w,
+            height: cur_h,
+        }
+        .sanitized();
+        let size_changed = self.client.viewport.active_size() != next_vp.active_size();
+        self.client.viewport = next_vp;
+        if size_changed {
+            self.viewport_stage_scroll
+                .set_offset(point(px(0.0), px(0.0)));
+        }
+        if let Some((w, h)) = self.client.viewport.active_size() {
+            self.viewport_last_responsive_size = (w, h);
+            self.last_sent_viewport = Some((w, h));
+            self.client.last_viewport_size = (w as f64, h as f64);
+            self.inspector_ui.preview_viewport_width = w as f64;
+            self.backend.send(ClientMessage::SetViewport {
+                width: w as f64,
+                height: h as f64,
+            });
+        }
+    }
+
     fn send_commit_ops(&mut self, ops: Vec<RewriteOp>) {
-        let normalized = self.client.prepare_rewrite_ops(ops);
+        let mut normalized = self.client.prepare_rewrite_ops(ops);
+        if let Some(pending) = self.inspector_ui.pending_responsive_state.clone() {
+            let targets_pending = normalized.iter().any(|op| match op {
+                RewriteOp::SetNodeStatePropLiteral {
+                    node_id,
+                    state_name,
+                    ..
+                }
+                | RewriteOp::SetNodeStatePropToken {
+                    node_id,
+                    state_name,
+                    ..
+                }
+                | RewriteOp::SetNodeStatePropIcon {
+                    node_id,
+                    state_name,
+                    ..
+                }
+                | RewriteOp::SetNodeStatePropAsset {
+                    node_id,
+                    state_name,
+                    ..
+                }
+                | RewriteOp::SetNodeStatePropValue {
+                    node_id,
+                    state_name,
+                    ..
+                }
+                | RewriteOp::SetNodeStateCondition {
+                    node_id,
+                    state_name,
+                    ..
+                } => node_id == &pending.node_id && state_name == &pending.state_name,
+                _ => false,
+            });
+            let already_upserts = normalized.iter().any(|op| {
+                matches!(
+                    op,
+                    RewriteOp::UpsertNodeState { node_id, state }
+                        if node_id == &pending.node_id && state.name == pending.state_name
+                )
+            });
+            if targets_pending && !already_upserts && !pending.upsert_sent {
+                normalized.insert(
+                    0,
+                    build_upsert_responsive_state_op(
+                        &pending.node_id,
+                        &pending.state_name,
+                        pending.condition,
+                    ),
+                );
+                if let Some(cur) = self.inspector_ui.pending_responsive_state.as_mut() {
+                    cur.upsert_sent = true;
+                }
+            }
+        }
         let mut motion_nodes: Vec<String> = Vec::new();
         let mut trigger_nodes: Vec<String> = Vec::new();
         for op in &normalized {

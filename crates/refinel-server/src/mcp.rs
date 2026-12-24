@@ -207,7 +207,7 @@ fn node_schema() -> Value {
     let view_kinds = all_view_kind_tags();
     json!({
         "type": "object",
-        "description": format!("View node {{id,kind,props?,states?,condition?,for?,children?}}. kind: built-in ({}), imported component, or slot. states: [{{name,when,props?}}] overrides appearance/label. Non-root nodes hug content by default; use width ':fill' for full-width rows/cards. Default align: :top-leading (vstack/box/zstack), :leading (hstack/text). Use spacer or justify ':space-between', padding-x/padding-y, scroll, wrap, on-tap on containers, or children inside button. if: condition+1 or 2 children; for: {{item,items,key?}}+1 child.", view_kinds.join(", ")),
+        "description": format!("View node {{id,kind,props?,states?,condition?,for?,children?}}. kind: built-in ({}), imported component, or slot. states: [{{name,when,props?}}] overrides appearance/label. Non-root nodes hug content by default; use width ':fill' for full-width rows/cards. Default align: :top-leading (vstack/box/zstack/grid), :leading (hstack/text). Use grid (:columns, :gap, :column-gap, :row-gap) for equal-width multi-column layouts, min-width/max-width/min-height/max-height & aspect-ratio (e.g. \"16:9\") for sizing constraints, and viewport-width/viewport-height (:float) for responsive branching. Use spacer or justify ':space-between', padding-x/padding-y, scroll, wrap, on-tap on containers, or children inside button. if: condition+1 or 2 children; for: {{item,items,key?}}+1 child.", view_kinds.join(", ")),
         "properties": {
             "id": { "type": "string" },
             "kind": { "type": "string" },
@@ -1762,7 +1762,8 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             | RewriteOp::SetNodeStateCondition { node_id, .. }
             | RewriteOp::UpsertNodeState { node_id, .. }
             | RewriteOp::RemoveNodeState { node_id, .. }
-            | RewriteOp::ToggleStackAxis { node_id } => push_unique_node(&mut nodes, node_id),
+            | RewriteOp::ToggleStackAxis { node_id }
+            | RewriteOp::SetContainerLayout { node_id, .. } => push_unique_node(&mut nodes, node_id),
             RewriteOp::MoveNode {
                 node_id,
                 target_parent_id,
@@ -2538,7 +2539,10 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
             })
         }
         Value::String(s) => {
-            if matches!(prop.as_str(), "width" | "height")
+            if matches!(
+                prop.as_str(),
+                "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
+            )
                 && let Some(number) = s.trim().strip_suffix('%')
                 && let Ok(value) = number.trim().parse::<f64>()
                 && value.is_finite()
@@ -2637,13 +2641,24 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
 fn is_numeric_prop(prop: &str) -> bool {
     matches!(
         prop,
-        "size"
+        "columns"
+            | "size"
             | "radius"
             | "padding"
+            | "padding-x"
+            | "padding-y"
             | "margin"
+            | "margin-x"
+            | "margin-y"
             | "gap"
+            | "column-gap"
+            | "row-gap"
             | "width"
             | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
             | "border"
             | "shadow"
             | "offset-x"

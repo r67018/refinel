@@ -266,6 +266,10 @@ pub enum RewriteOp {
     ToggleStackAxis {
         node_id: String,
     },
+    SetContainerLayout {
+        node_id: String,
+        kind: String,
+    },
     MoveNode {
         node_id: String,
         target_parent_id: String,
@@ -398,6 +402,7 @@ impl RewriteOp {
             | RewriteOp::UpsertNodeState { node_id, .. }
             | RewriteOp::RemoveNodeState { node_id, .. }
             | RewriteOp::ToggleStackAxis { node_id }
+            | RewriteOp::SetContainerLayout { node_id, .. }
             | RewriteOp::SetNodePropValue { node_id, .. }
             | RewriteOp::ReplaceNodeTree { node_id, .. } => {
                 *node_id = scope_node_id(screen, node_id);
@@ -1014,6 +1019,16 @@ pub fn apply_rewrite_with_app_in_screen(
             }
             Ok(out)
         }
+        RewriteOp::SetContainerLayout { node_id, kind } => {
+            let node = find_node(app, node_id)?;
+            ensure_not_imported_internal(source, node, node_id)?;
+            let edits = compute_container_layout_edits(source, node, node_id, kind)?;
+            let mut out = source.to_string();
+            for (span, repl) in edits {
+                out = replace_span(&out, span, &repl);
+            }
+            Ok(out)
+        }
         RewriteOp::MoveNode {
             node_id,
             target_parent_id,
@@ -1371,6 +1386,12 @@ pub fn apply_rewrite_to_project_scoped(
                     edits.push((align_entry.value_span, format!(":{}", mapped.keyword())));
                 }
             }
+            patcher.apply_replacements(edits)?;
+        }
+        RewriteOp::SetContainerLayout { node_id, kind } => {
+            let node = find_target_node(node_id)?;
+            let edits =
+                compute_container_layout_edits(&resolved.virtual_source, node, node_id, kind)?;
             patcher.apply_replacements(edits)?;
         }
         RewriteOp::SetNodeStatePropLiteral {
@@ -2189,9 +2210,10 @@ fn apply_insert_node(
             | ViewKind::HStack
             | ViewKind::ZStack
             | ViewKind::Box
+            | ViewKind::Grid
     ) {
         return Err(RewriteError::InvalidOp(format!(
-            "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, or box)",
+            "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, box, or grid)",
             parent.kind.as_str()
         )));
     }
@@ -2261,9 +2283,10 @@ fn apply_move_node(
             | ViewKind::HStack
             | ViewKind::ZStack
             | ViewKind::Box
+            | ViewKind::Grid
     ) {
         return Err(RewriteError::InvalidMove(format!(
-            "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, or box)",
+            "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, box, or grid)",
             target_parent.kind.as_str()
         )));
     }
@@ -5346,6 +5369,112 @@ fn compute_prop_delete_span(source: &str, span: Span) -> Span {
     };
 
     Span::new(del_start, del_end)
+}
+
+fn compute_container_layout_edits(
+    source: &str,
+    node: &ViewNode,
+    node_id: &str,
+    raw_kind: &str,
+) -> Result<Vec<(Span, String)>, RewriteError> {
+    if !matches!(
+        node.kind,
+        ViewKind::VStack | ViewKind::HStack | ViewKind::Grid
+    ) {
+        return Err(RewriteError::InvalidOperation(format!(
+            "node '{node_id}' is '{}'; set_container_layout requires vstack, hstack, or grid",
+            node.kind.as_str()
+        )));
+    }
+    let target_kind = match raw_kind.trim().trim_start_matches(':') {
+        "vstack" => ViewKind::VStack,
+        "hstack" => ViewKind::HStack,
+        "grid" => ViewKind::Grid,
+        other => {
+            return Err(RewriteError::InvalidOperation(format!(
+                "invalid container layout '{other}'; expected vstack, hstack, or grid"
+            )));
+        }
+    };
+    if node.kind == target_kind {
+        return Ok(Vec::new());
+    }
+
+    let mut edits: Vec<(Span, String)> = vec![(node.tag_span, target_kind.as_str().to_string())];
+
+    let swap_stack_axes = matches!(
+        (node.kind, target_kind),
+        (ViewKind::VStack, ViewKind::HStack) | (ViewKind::HStack, ViewKind::VStack)
+    );
+    if swap_stack_axes
+        && let Some(align_entry) = node.prop("align")
+        && let PropValue::Literal(LiteralValue::Keyword(kw)) = &align_entry.value
+    {
+        let current = AlignAnchor::from_keyword(Some(kw.as_str()));
+        let mapped = current.swap_axes();
+        if mapped != current {
+            edits.push((align_entry.value_span, format!(":{}", mapped.keyword())));
+        }
+    }
+
+    let incompatible: &[&str] = match target_kind {
+        ViewKind::Grid => &["direction", "justify", "wrap"],
+        ViewKind::VStack | ViewKind::HStack => &["columns", "column-gap", "row-gap"],
+        _ => &[],
+    };
+    let migrate_gap_for = |props: &[PropEntry], insert_offset: usize, edits: &mut Vec<(Span, String)>| {
+        if node.kind == ViewKind::Grid
+            && matches!(target_kind, ViewKind::VStack | ViewKind::HStack)
+            && !props.iter().any(|p| p.name == "gap")
+        {
+            let preferred = if target_kind == ViewKind::VStack {
+                props
+                    .iter()
+                    .find(|p| p.name == "row-gap")
+                    .or_else(|| props.iter().find(|p| p.name == "column-gap"))
+            } else {
+                props
+                    .iter()
+                    .find(|p| p.name == "column-gap")
+                    .or_else(|| props.iter().find(|p| p.name == "row-gap"))
+            };
+            if let Some(src_gap) = preferred
+                && let Some(raw_val) = source.get(src_gap.value_span.start..src_gap.value_span.end)
+            {
+                edits.push((
+                    Span::new(insert_offset, insert_offset),
+                    format!(" :gap {raw_val}"),
+                ));
+            }
+        }
+    };
+
+    migrate_gap_for(&node.props, node.props_insert_offset, &mut edits);
+    for prop in &node.props {
+        if incompatible.contains(&prop.name.as_str())
+            || (swap_stack_axes && prop.name == "direction")
+        {
+            edits.push((compute_prop_delete_span(source, prop.full_span), String::new()));
+        }
+    }
+    for state in &node.states {
+        migrate_gap_for(&state.props, state.props_insert_offset, &mut edits);
+        for prop in &state.props {
+            if incompatible.contains(&prop.name.as_str()) {
+                edits.push((compute_prop_delete_span(source, prop.full_span), String::new()));
+            }
+        }
+    }
+
+    if target_kind == ViewKind::Grid && node.prop("columns").is_none() {
+        edits.push((
+            Span::new(node.props_insert_offset, node.props_insert_offset),
+            " :columns 2".to_string(),
+        ));
+    }
+
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0.start));
+    Ok(edits)
 }
 
 fn remove_prop_span_cleanly(source: &str, span: Span) -> String {

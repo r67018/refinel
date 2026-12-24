@@ -6,7 +6,8 @@ use crate::ast::{
     ActionDecl, App, BinaryOp, ComponentDecl, ComponentInstance, ComponentParamKind, EnumDecl,
     Expr, FieldInit, FnDecl, LiteralValue, MainAxisJustify, Pattern, PropEntry, PropValue,
     RecordDecl, Screen, ScrollAxis, StateDecl, Stmt, StyleDef, TextWrap, TokenCategory, UnaryOp,
-    ValueType, ViewKind, ViewNode, is_builtin_pure_fn, parse_app,
+    VIEWPORT_HEIGHT_VAR, VIEWPORT_WIDTH_VAR, ValueType, ViewKind, ViewNode, is_builtin_pure_fn,
+    is_viewport_var, parse_app, parse_aspect_ratio_str,
 };
 use crate::component::component_check_view;
 use crate::icons::is_known_icon;
@@ -467,10 +468,16 @@ pub fn infer_expr_type(
     let screen_fns: HashMap<&str, &FnDecl> = screen
         .map(|s| s.functions.iter().map(|f| (f.name.as_str(), f)).collect())
         .unwrap_or_default();
-    let inf_env: HashMap<&str, InferredType> = env
+    let mut inf_env: HashMap<&str, InferredType> = env
         .iter()
         .map(|(k, v)| (*k, InferredType::Known(v.clone())))
         .collect();
+    inf_env
+        .entry(VIEWPORT_WIDTH_VAR)
+        .or_insert(InferredType::Known(ValueType::Float));
+    inf_env
+        .entry(VIEWPORT_HEIGHT_VAR)
+        .or_insert(InferredType::Known(ValueType::Float));
     let ctx = CheckCtx {
         screen_fns: &screen_fns,
         allow_capabilities: true,
@@ -1247,7 +1254,34 @@ impl<'a> Verifier<'a> {
                     prop.value_span,
                 ),
             },
+            "columns" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i >= 1 => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':columns' in style ':style/{}' must be a positive integer (>= 1)",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "aspect-ratio" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f > 0.0 => {}
+                PropValue::Literal(LiteralValue::Str(s))
+                    if parse_aspect_ratio_str(s).is_some() => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':aspect-ratio' in style ':style/{}' must be a positive number or ratio like \"16:9\"",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
             "gap"
+            | "column-gap"
+            | "row-gap"
             | "padding"
             | "padding-x"
             | "padding-y"
@@ -1256,6 +1290,10 @@ impl<'a> Verifier<'a> {
             | "margin-y"
             | "width"
             | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
             | "radius"
             | "border"
             | "size" => {
@@ -1290,14 +1328,25 @@ impl<'a> Verifier<'a> {
                             );
                         }
                     }
+                    PropValue::Literal(LiteralValue::Keyword(kw))
+                        if matches!(prop.name.as_str(), "width" | "height")
+                            && kw.trim().trim_start_matches(':').eq_ignore_ascii_case("fill") => {}
                     PropValue::Literal(LiteralValue::Percent(p)) => {
-                        let allowed = matches!(prop.name.as_str(), "width" | "height");
+                        let allowed = matches!(
+                            prop.name.as_str(),
+                            "width"
+                                | "height"
+                                | "min-width"
+                                | "max-width"
+                                | "min-height"
+                                | "max-height"
+                        );
                         let valid = allowed && p.is_finite() && (0.0..=100.0).contains(p);
                         if !valid {
                             self.error(
                                 "invalid_style_value",
                                 format!(
-                                    "property ':{}' in style ':style/{}' must be a percentage from 0% to 100% for width or height",
+                                    "property ':{}' in style ':style/{}' must be a percentage from 0% to 100% for size properties",
                                     prop.name, style.name
                                 ),
                                 prop.value_span,
@@ -1351,6 +1400,29 @@ impl<'a> Verifier<'a> {
                     ),
                 }
             }
+            "visible" => match &prop.value {
+                PropValue::Literal(LiteralValue::Bool(_)) => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':visible' in style ':style/{}' must be a boolean literal",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "direction" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if matches!(kw.as_str(), "vertical" | "horizontal") => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':direction' in style ':style/{}' must be :vertical or :horizontal",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
             "shadow" => match &prop.value {
                 PropValue::Literal(LiteralValue::Int(i)) if (0..=100).contains(i) => {}
                 PropValue::Literal(LiteralValue::Float(f))
@@ -1710,6 +1782,16 @@ impl<'a> Verifier<'a> {
             forbidden_states: None,
         };
         for st in &self.app.states {
+            if is_viewport_var(&st.name) {
+                self.error(
+                    "reserved_state_name",
+                    format!(
+                        "shared state name '{}' is reserved for the built-in viewport variable",
+                        st.name
+                    ),
+                    st.name_span,
+                );
+            }
             if st.ty == ValueType::Unit {
                 self.error(
                     "invalid_state_type",
@@ -1964,10 +2046,16 @@ impl<'a> Verifier<'a> {
         let empty_param_names: HashSet<&'a str> = HashSet::new();
         let empty_animation_targets: HashMap<&'a str, bool> = HashMap::new();
         let state_types = self.app_states.clone();
-        let base_env: HashMap<&'a str, InferredType> = state_types
+        let mut base_env: HashMap<&'a str, InferredType> = state_types
             .iter()
             .map(|(k, v)| (*k, InferredType::Known(v.clone())))
             .collect();
+        base_env
+            .entry(VIEWPORT_WIDTH_VAR)
+            .or_insert(InferredType::Known(ValueType::Float));
+        base_env
+            .entry(VIEWPORT_HEIGHT_VAR)
+            .or_insert(InferredType::Known(ValueType::Float));
         let action_ctx = CheckCtx {
             screen_fns: &empty_screen_fns,
             allow_capabilities: true,
@@ -2061,6 +2149,8 @@ impl<'a> Verifier<'a> {
         for st in &screen.states {
             state_names_set.insert(st.name.as_str());
         }
+        state_names_set.insert(VIEWPORT_WIDTH_VAR);
+        state_names_set.insert(VIEWPORT_HEIGHT_VAR);
 
         // Verify screen-level pure function bodies (pure, no direct screen state access!)
         for f in &screen.functions {
@@ -2087,6 +2177,13 @@ impl<'a> Verifier<'a> {
             forbidden_states: None,
         };
         for st in &screen.states {
+            if is_viewport_var(&st.name) {
+                self.error(
+                    "reserved_state_name",
+                    format!("state name '{}' is reserved for the built-in viewport variable", st.name),
+                    st.name_span,
+                );
+            }
             if st.ty == ValueType::Unit {
                 self.error(
                     "invalid_state_type",
@@ -2173,6 +2270,12 @@ impl<'a> Verifier<'a> {
         for param in &screen.params {
             base_env.insert(param.name.as_str(), InferredType::Known(param.ty.clone()));
         }
+        base_env
+            .entry(VIEWPORT_WIDTH_VAR)
+            .or_insert(InferredType::Known(ValueType::Float));
+        base_env
+            .entry(VIEWPORT_HEIGHT_VAR)
+            .or_insert(InferredType::Known(ValueType::Float));
         let mut animation_targets: HashMap<&'a str, bool> = HashMap::new();
         collect_view_animation_targets(&screen.view, &mut animation_targets);
         let action_ctx = CheckCtx {
@@ -2354,6 +2457,7 @@ impl<'a> Verifier<'a> {
                                         | ViewKind::HStack
                                         | ViewKind::ZStack
                                         | ViewKind::Box
+                                        | ViewKind::Grid
                                 )
                                     | ("submit", ViewKind::TextField | ViewKind::PasswordField)
                                     | (
@@ -2449,7 +2553,13 @@ impl<'a> Verifier<'a> {
                 }
                 None => {
                     let _ = self.check_expr(value, env, ctx, None);
-                    if screen_params.contains(target.as_str()) {
+                    if is_viewport_var(target) {
+                        self.error(
+                            "immutable_viewport_var",
+                            format!("cannot mutate read-only viewport variable '{target}' with set!"),
+                            *target_span,
+                        );
+                    } else if screen_params.contains(target.as_str()) {
                         self.error(
                             "immutable_screen_param",
                             format!("cannot mutate read-only screen parameter '{target}' with set!"),
@@ -5324,6 +5434,7 @@ impl<'a> Verifier<'a> {
             | ViewKind::HStack
             | ViewKind::ZStack
             | ViewKind::Box
+            | ViewKind::Grid
             | ViewKind::Button => {}
         }
 
@@ -5376,7 +5487,7 @@ impl<'a> Verifier<'a> {
             let allowed = crate::schema::allowed_props_for_view(kind);
             let hint = match prop.name.as_str() {
                 "on-tap" => {
-                    " (only button and container nodes vstack/hstack/zstack/box support :on-tap)"
+                    " (only button and container nodes vstack/hstack/zstack/box/grid support :on-tap)"
                         .to_string()
                 }
                 "on-submit" => " (only text-field and password-field nodes support :on-submit)".to_string(),
@@ -5522,6 +5633,7 @@ impl<'a> Verifier<'a> {
                     prop,
                     TokenCategory::Space,
                     true,
+                    false,
                     false,
                     env,
                     pure_ctx,
@@ -5702,11 +5814,21 @@ impl<'a> Verifier<'a> {
                         }
                     }
                     None => {
-                        self.error(
-                            "unknown_state",
-                            format!("property ':bind' references undeclared state '{name}'"),
-                            prop.value_span,
-                        );
+                        if is_viewport_var(name) {
+                            self.error(
+                                "immutable_viewport_var",
+                                format!(
+                                    "cannot bind read-only viewport variable '{name}' with ':bind'"
+                                ),
+                                prop.value_span,
+                            );
+                        } else {
+                            self.error(
+                                "unknown_state",
+                                format!("property ':bind' references undeclared state '{name}'"),
+                                prop.value_span,
+                            );
+                        }
                     }
                 },
                 _ => {
@@ -5864,7 +5986,92 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
+            "columns" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) => {
+                    if *i < 1 {
+                        self.error(
+                            "invalid_prop_value",
+                            format!("property ':columns' must be a positive integer (>= 1), got {i}"),
+                            prop.value_span,
+                        );
+                    }
+                }
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Int));
+                    self.expect_assignable(
+                        &ty,
+                        &ValueType::Int,
+                        prop.value_span,
+                        "property ':columns'",
+                    );
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':columns' must be a positive integer (>= 1) or integer expression",
+                        prop.value_span,
+                    );
+                }
+            },
+            "aspect-ratio" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) => {
+                    if *i <= 0 {
+                        self.error(
+                            "invalid_prop_value",
+                            format!("property ':aspect-ratio' must be positive, got {i}"),
+                            prop.value_span,
+                        );
+                    }
+                }
+                PropValue::Literal(LiteralValue::Float(f)) => {
+                    if !f.is_finite() || *f <= 0.0 {
+                        self.error(
+                            "invalid_prop_value",
+                            format!("property ':aspect-ratio' must be a positive finite number, got {f}"),
+                            prop.value_span,
+                        );
+                    }
+                }
+                PropValue::Literal(LiteralValue::Str(s)) => {
+                    if parse_aspect_ratio_str(s).is_none() {
+                        self.error(
+                            "invalid_prop_value",
+                            format!(
+                                "invalid ':aspect-ratio' value '{s}' (use a positive ratio like \"16:9\", \"4:3\", or \"1.5\")"
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, None);
+                    match ty {
+                        InferredType::Known(ValueType::Int | ValueType::Float)
+                        | InferredType::Any
+                        | InferredType::Error => {}
+                        other => {
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "property ':aspect-ratio' expects a numeric value, got {}",
+                                    other.display()
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':aspect-ratio' must be a positive number, ratio string like \"16:9\", or numeric expression",
+                        prop.value_span,
+                    );
+                }
+            },
             "gap"
+            | "column-gap"
+            | "row-gap"
             | "padding"
             | "padding-x"
             | "padding-y"
@@ -5877,6 +6084,7 @@ impl<'a> Verifier<'a> {
                     TokenCategory::Space,
                     false,
                     false,
+                    false,
                     env,
                     pure_ctx,
                 );
@@ -5887,6 +6095,18 @@ impl<'a> Verifier<'a> {
                     TokenCategory::Space,
                     false,
                     true,
+                    true,
+                    env,
+                    pure_ctx,
+                );
+            }
+            "min-width" | "max-width" | "min-height" | "max-height" => {
+                self.verify_dimension_prop(
+                    prop,
+                    TokenCategory::Space,
+                    false,
+                    false,
+                    true,
                     env,
                     pure_ctx,
                 );
@@ -5894,7 +6114,7 @@ impl<'a> Verifier<'a> {
             "offset-x" | "offset-y" => {
                 self.verify_offset_prop(prop, env, pure_ctx);
             }
-            "clip" => match &prop.value {
+            "clip" | "visible" => match &prop.value {
                 PropValue::Literal(LiteralValue::Bool(_)) => {}
                 PropValue::Expr { expr, .. } => {
                     let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Bool));
@@ -5902,13 +6122,27 @@ impl<'a> Verifier<'a> {
                         &ty,
                         &ValueType::Bool,
                         prop.value_span,
-                        "property ':clip'",
+                        &format!("property ':{}'", prop.name),
                     );
                 }
                 _ => {
                     self.error(
                         "invalid_prop_value",
-                        "property ':clip' must be a boolean literal or boolean expression",
+                        format!(
+                            "property ':{}' must be a boolean literal or boolean expression",
+                            prop.name
+                        ),
+                        prop.value_span,
+                    );
+                }
+            },
+            "direction" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if matches!(kw.as_str(), "vertical" | "horizontal") => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':direction' must be :vertical or :horizontal",
                         prop.value_span,
                     );
                 }
@@ -5917,6 +6151,7 @@ impl<'a> Verifier<'a> {
                 self.verify_dimension_prop(
                     prop,
                     TokenCategory::Radius,
+                    false,
                     false,
                     false,
                     env,
@@ -5928,6 +6163,7 @@ impl<'a> Verifier<'a> {
                     prop,
                     TokenCategory::Space,
                     true,
+                    false,
                     false,
                     env,
                     pure_ctx,
@@ -6143,12 +6379,14 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn verify_dimension_prop(
         &mut self,
         prop: &'a PropEntry,
         expected_cat: TokenCategory,
         strictly_positive: bool,
         allow_fill: bool,
+        allow_percent: bool,
         env: &HashMap<&'a str, InferredType>,
         pure_ctx: &CheckCtx<'_, 'a>,
     ) {
@@ -6165,6 +6403,12 @@ impl<'a> Verifier<'a> {
                         prop.name,
                         expected_cat.as_str()
                     )
+                } else if allow_percent {
+                    format!(
+                        "property ':{}' must be a number, a percentage from 0% to 100%, or :{}/* token",
+                        prop.name,
+                        expected_cat.as_str()
+                    )
                 } else {
                     format!(
                         "property ':{}' must be a number or :{}/* token",
@@ -6177,12 +6421,12 @@ impl<'a> Verifier<'a> {
             return;
         }
         if let PropValue::Literal(LiteralValue::Percent(p)) = &prop.value {
-            if allow_fill && p.is_finite() && (0.0..=100.0).contains(p) {
+            if allow_percent && p.is_finite() && (0.0..=100.0).contains(p) {
                 return;
             }
             self.error(
                 "invalid_prop_value",
-                if allow_fill {
+                if allow_percent {
                     format!(
                         "property ':{}' must be a percentage from 0% to 100%, got {}%",
                         prop.name, p
@@ -6802,7 +7046,7 @@ pub fn validate_asset_path(raw: &str) -> Result<(), String> {
 
 fn align_choices(kind: ViewKind) -> &'static str {
     match kind {
-        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
+        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box | ViewKind::Grid => {
             ":center, :leading, :left, :trailing, :right, :top, :bottom, :top-leading, :left-top, :top-trailing, :right-top, :bottom-leading, :left-bottom, :bottom-trailing, :right-bottom"
         }
         ViewKind::Text

@@ -197,9 +197,15 @@ pub struct StudioClientState {
     pub active_tab_index: usize,
     pub selected_node_id: Option<String>,
     pub selected_property: Option<String>,
+    /// Fallback snapshot of the selected node when it still exists in the active screen/component
+    /// AST but is currently inside an inactive conditional branch (e.g. after switching viewport
+    /// width to edit `狭い画面` / `広い画面`).
+    selected_node_fallback: Option<RenderNode>,
     pub ai_request_note: String,
     pub color_scheme_pref: ColorSchemePreference,
     pub viewport: ViewportConfig,
+    /// Last logical viewport dimensions synced with the runtime.
+    pub last_viewport_size: (f64, f64),
     pub mock_mode: bool,
     pub chat_busy: bool,
     pub chat_messages: Vec<ChatMessage>,
@@ -274,9 +280,14 @@ impl StudioClientState {
             hover_preview_cache: HashMap::new(),
             selected_node_id: None,
             selected_property: None,
+            selected_node_fallback: None,
             ai_request_note: String::new(),
             color_scheme_pref: ColorSchemePreference::System,
             viewport: ViewportConfig::Full,
+            last_viewport_size: (
+                refinel_core::DEFAULT_VIEWPORT_WIDTH,
+                refinel_core::DEFAULT_VIEWPORT_HEIGHT,
+            ),
             open_tabs: Vec::new(),
             active_tab_index: 0,
             mock_mode: false,
@@ -470,6 +481,7 @@ impl StudioClientState {
         if let Some(tab) = self.open_tabs.get(self.active_tab_index) {
             self.selected_node_id = tab.selected_node_id.clone();
             self.selected_property = tab.selected_property.clone();
+            self.selected_node_fallback = None;
             self.is_pinned_edit_mode = tab.is_pinned_edit_mode;
             self.preview_node_state = None;
             self.clear_all_live_overrides();
@@ -624,8 +636,19 @@ impl StudioClientState {
         property: Option<String>,
         ai_request: Option<String>,
     ) -> ClientMessage {
+        if self.selected_node_id != node_id {
+            self.selected_node_fallback = None;
+        }
         self.selected_node_id = node_id.clone();
         self.selected_property = property.clone();
+        if let Some(ref id) = node_id
+            && let Some(snap) = self.snapshot.as_ref()
+            && snap.tree.find_by_id(id).is_none()
+        {
+            let prev = self.selected_node_fallback.clone();
+            self.selected_node_fallback =
+                self.resolve_inactive_selected_node(snap, id, prev.as_ref(), false);
+        }
         if let Some(ref note) = ai_request {
             self.ai_request_note = note.clone();
         } else if node_id.is_none() {
@@ -640,7 +663,97 @@ impl StudioClientState {
 
     pub fn selected_node(&self) -> Option<&RenderNode> {
         let id = self.selected_node_id.as_deref()?;
-        self.snapshot.as_ref()?.tree.find_by_id(id)
+        if let Some(live) = self.snapshot.as_ref().and_then(|s| s.tree.find_by_id(id)) {
+            return Some(live);
+        }
+        self.selected_node_fallback
+            .as_ref()
+            .filter(|node| node.id == id)
+    }
+
+    fn resolve_inactive_selected_node(
+        &self,
+        snapshot: &RuntimeSnapshot,
+        sel: &str,
+        previous: Option<&RenderNode>,
+        source_updated: bool,
+    ) -> Option<RenderNode> {
+        let (vp_w, vp_h) = self
+            .viewport
+            .active_size()
+            .map(|(w, h)| (f64::from(w), f64::from(h)))
+            .unwrap_or(self.last_viewport_size);
+        let comp_name = self.active_component_name();
+        let screen_name = if comp_name.is_none() {
+            Some(snapshot.screen.as_str())
+        } else {
+            None
+        };
+        if let Some((detached, enclosing_for)) = refinel_core::render_detached_node_from_source(
+            &self.source_code,
+            screen_name,
+            comp_name,
+            sel,
+            &snapshot.state,
+            vp_w,
+            vp_h,
+            previous,
+        ) {
+            if sel.contains('#')
+                && enclosing_for
+                    .as_deref()
+                    .is_some_and(|for_id| snapshot.tree.find_by_id(for_id).is_some())
+            {
+                return None;
+            }
+            return Some(detached);
+        }
+        if !source_updated && !sel.contains('#') {
+            return previous.filter(|n| n.id == sel).cloned();
+        }
+        if let Some((call_root, _)) = sel.split_once('/')
+            && !sel.contains('#')
+            && refinel_core::render_detached_node_from_source(
+                &self.source_code,
+                screen_name,
+                comp_name,
+                call_root,
+                &snapshot.state,
+                vp_w,
+                vp_h,
+                None,
+            )
+            .is_some()
+        {
+            return previous.filter(|n| n.id == sel).cloned();
+        }
+        None
+    }
+
+    fn reconcile_selection_with_snapshot(
+        &mut self,
+        snapshot: &RuntimeSnapshot,
+        source_updated: bool,
+        prev_selected: Option<RenderNode>,
+    ) {
+        let Some(sel) = self.selected_node_id.clone() else {
+            self.selected_node_fallback = None;
+            return;
+        };
+        if snapshot.tree.find_by_id(&sel).is_some() {
+            self.selected_node_fallback = None;
+            return;
+        }
+        let prev_ref = prev_selected.as_ref().filter(|n| n.id == sel);
+        if let Some(fallback) =
+            self.resolve_inactive_selected_node(snapshot, &sel, prev_ref, source_updated)
+        {
+            self.selected_node_fallback = Some(fallback);
+        } else {
+            self.selected_node_id = None;
+            self.selected_property = None;
+            self.selected_node_fallback = None;
+        }
     }
 
     /// Returns `true` when `node_id` is the screen's effective root node (including active
@@ -666,6 +779,11 @@ impl StudioClientState {
             .snapshot
             .as_ref()
             .and_then(|snap| snap.tree.find_by_id(node_id))
+            .or_else(|| {
+                self.selected_node_fallback
+                    .as_ref()
+                    .filter(|n| n.id == node_id)
+            })
         {
             return editable_node_id(node).to_string();
         }
@@ -682,6 +800,11 @@ impl StudioClientState {
             .snapshot
             .as_ref()
             .and_then(|snap| snap.tree.find_by_id(node_id))
+            .or_else(|| {
+                self.selected_node_fallback
+                    .as_ref()
+                    .filter(|n| n.id == node_id)
+            })
             .and_then(|n| n.source_id.as_deref());
         display_node_label(node_id, source_id)
     }
@@ -742,6 +865,10 @@ impl StudioClientState {
             },
             RewriteOp::ToggleStackAxis { node_id } => RewriteOp::ToggleStackAxis {
                 node_id: self.resolve_editable_node_id(&node_id),
+            },
+            RewriteOp::SetContainerLayout { node_id, kind } => RewriteOp::SetContainerLayout {
+                node_id: self.resolve_editable_node_id(&node_id),
+                kind,
             },
             RewriteOp::MoveNode {
                 node_id,
@@ -1399,7 +1526,12 @@ impl StudioClientState {
         if let Some((inner_id, state_name)) = parse_state_target_node_id(node_id) {
             let node = tree
                 .find_by_id(inner_id)
-                .or_else(|| find_node_by_source_id(tree, inner_id))?;
+                .or_else(|| find_node_by_source_id(tree, inner_id))
+                .or_else(|| {
+                    self.selected_node_fallback
+                        .as_ref()
+                        .filter(|n| n.id == inner_id || editable_node_id(n) == inner_id)
+                })?;
             return node
                 .states
                 .iter()
@@ -1409,10 +1541,8 @@ impl StudioClientState {
         let node = tree
             .find_by_id(node_id)
             .or_else(|| {
-                self.selected_node_id
-                    .as_deref()
-                    .and_then(|sel| tree.find_by_id(sel))
-                    .filter(|n| editable_node_id(n) == node_id)
+                self.selected_node()
+                    .filter(|n| n.id == node_id || editable_node_id(n) == node_id)
             })
             .or_else(|| find_node_by_source_id(tree, node_id))?;
         let props = if !node.base_props.is_empty() {
@@ -1737,6 +1867,19 @@ impl StudioClientState {
                         out.insert(k.clone(), v.clone());
                     }
                 }
+            } else {
+                // Keep active viewport-responsive states reflected on canvas even when
+                // viewing the base (`通常`) tab so WYSIWYG matches the current canvas width.
+                for st in &node.states {
+                    if st.active
+                        && (st.condition_source.contains(refinel_core::VIEWPORT_WIDTH_VAR)
+                            || st.condition_source.contains(refinel_core::VIEWPORT_HEIGHT_VAR))
+                    {
+                        for prop in &st.props {
+                            out.insert(prop.name.clone(), self.resolve_token_or_prop_value(prop));
+                        }
+                    }
+                }
             }
             out
         } else {
@@ -1855,12 +1998,8 @@ impl StudioClientState {
                         component_params: self.active_component_params(),
                     });
                 }
-                if let Some(ref sel) = self.selected_node_id
-                    && snapshot.tree.find_by_id(sel).is_none()
-                {
-                    self.selected_node_id = None;
-                    self.selected_property = None;
-                }
+                let prev_selected = self.selected_node().cloned();
+                self.reconcile_selection_with_snapshot(&snapshot, true, prev_selected);
                 let rev = snapshot.revision;
                 self.snapshot = Some(snapshot);
                 self.prune_hover_preview_cache(rev);
@@ -1914,12 +2053,8 @@ impl StudioClientState {
                     self.active_tab_index = self.open_tabs.len() - 1;
                     self.restore_active_tab_ui_state();
                 }
-                if let Some(ref sel) = self.selected_node_id
-                    && snapshot.tree.find_by_id(sel).is_none()
-                {
-                    self.selected_node_id = None;
-                    self.selected_property = None;
-                }
+                let prev_selected = self.selected_node().cloned();
+                self.reconcile_selection_with_snapshot(&snapshot, true, prev_selected);
                 let rev = snapshot.revision;
                 self.snapshot = Some(snapshot);
                 self.prune_hover_preview_cache(rev);
@@ -1933,6 +2068,7 @@ impl StudioClientState {
             } => {
                 self.can_undo = can_undo;
                 self.can_redo = can_redo;
+                let source_updated = source.is_some();
                 if let Some(source) = source {
                     self.source_code = source;
                     self.rebuild_style_token_refs();
@@ -1954,9 +2090,15 @@ impl StudioClientState {
                     || !diff.node_patches.is_empty()
                     || diff.tokens_changed
                     || diff.full_tree.is_some();
+                let prev_selected = if screen_changed {
+                    None
+                } else {
+                    self.selected_node().cloned()
+                };
                 if screen_changed {
                     self.selected_node_id = None;
                     self.selected_property = None;
+                    self.selected_node_fallback = None;
                     self.preview_node_state = None;
                     if let Some(next_screen) = diff.screen.as_ref()
                         && let Some(tab) = self.open_tabs.first_mut()
@@ -1967,14 +2109,10 @@ impl StudioClientState {
                         };
                     }
                 }
-                if let Some(ref mut current) = self.snapshot {
-                    apply_diff_to_snapshot(current, diff);
-                    if let Some(ref sel) = self.selected_node_id
-                        && current.tree.find_by_id(sel).is_none()
-                    {
-                        self.selected_node_id = None;
-                        self.selected_property = None;
-                    }
+                if let Some(mut current) = self.snapshot.take() {
+                    apply_diff_to_snapshot(&mut current, diff);
+                    self.reconcile_selection_with_snapshot(&current, source_updated, prev_selected);
+                    self.snapshot = Some(current);
                 }
                 let rev = self.current_revision();
                 self.prune_hover_preview_cache(rev);
@@ -2009,14 +2147,28 @@ impl StudioClientState {
                     return None;
                 }
                 if let Some(sel) = selection {
-                    self.selected_node_id = Some(sel.node_id);
+                    let prev_selected = self.selected_node().cloned();
+                    self.selected_node_id = Some(sel.node_id.clone());
                     self.selected_property = sel.property;
                     if let Some(note) = sel.ai_request {
                         self.ai_request_note = note;
                     }
+                    if let Some(snap) = self.snapshot.as_ref() {
+                        if snap.tree.find_by_id(&sel.node_id).is_some() {
+                            self.selected_node_fallback = None;
+                        } else {
+                            self.selected_node_fallback = self.resolve_inactive_selected_node(
+                                snap,
+                                &sel.node_id,
+                                prev_selected.as_ref().filter(|n| n.id == sel.node_id),
+                                false,
+                            );
+                        }
+                    }
                 } else {
                     self.selected_node_id = None;
                     self.selected_property = None;
+                    self.selected_node_fallback = None;
                 }
                 None
             }
@@ -3219,6 +3371,15 @@ async fn dispatch_in_process_message(
         }
         ClientMessage::SetState { name, value } => {
             if let Err(err) = session.set_state(&name, value).await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
+        ClientMessage::SetViewport { width, height } => {
+            if let Err(err) = session.set_viewport(width, height).await {
                 let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
                     ServerMessage::Error {
                         message: err.to_string(),

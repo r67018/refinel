@@ -6,8 +6,10 @@ use refinel_core::ast::{
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     AlignAnchor, AxisAlign, CompileError, CompiledBundle, MainAxisJustify, ScrollAxis,
-    TargetCompiler, TargetId, TextWrap, capability_supported_on, format_decimal, infer_expr_type,
-    stmt_contains_async_capability, verify_app_for_target,
+    TargetCompiler, TargetId, TextWrap, VIEWPORT_HEIGHT_VAR, VIEWPORT_WIDTH_VAR,
+    capability_supported_on, format_decimal, infer_expr_type, parse_aspect_ratio_str,
+    screen_actions_or_ticks_use_viewport, screen_uses_viewport, stmt_contains_async_capability,
+    stmt_uses_viewport, verify_app_for_target,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -146,6 +148,31 @@ private struct RefinelPercentSizeModifier: ViewModifier {
     }
 }
 
+private struct RefinelSizeConstraintsModifier: ViewModifier {
+    let minWidthPercent: Double?
+    let maxWidthPercent: Double?
+    let minHeightPercent: Double?
+    let maxHeightPercent: Double?
+    let alignment: Alignment
+
+    @Environment(\.refinelParentSize) private var parentSize
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if minWidthPercent == nil && maxWidthPercent == nil && minHeightPercent == nil && maxHeightPercent == nil {
+            content
+        } else {
+            content.frame(
+                minWidth: minWidthPercent.map { parentSize.width * CGFloat($0) / 100.0 },
+                maxWidth: maxWidthPercent.map { parentSize.width * CGFloat($0) / 100.0 },
+                minHeight: minHeightPercent.map { parentSize.height * CGFloat($0) / 100.0 },
+                maxHeight: maxHeightPercent.map { parentSize.height * CGFloat($0) / 100.0 },
+                alignment: alignment
+            )
+        }
+    }
+}
+
 extension View {
     func refinelProvideParentSize(alignment: Alignment = .center) -> some View {
         modifier(RefinelProvideParentSizeModifier(alignment: alignment))
@@ -160,6 +187,24 @@ extension View {
             RefinelPercentSizeModifier(
                 widthPercent: widthPercent,
                 heightPercent: heightPercent,
+                alignment: alignment
+            )
+        )
+    }
+
+    func refinelSizeConstraints(
+        minWidthPercent: Double? = nil,
+        maxWidthPercent: Double? = nil,
+        minHeightPercent: Double? = nil,
+        maxHeightPercent: Double? = nil,
+        alignment: Alignment = .center
+    ) -> some View {
+        modifier(
+            RefinelSizeConstraintsModifier(
+                minWidthPercent: minWidthPercent,
+                maxWidthPercent: maxWidthPercent,
+                minHeightPercent: minHeightPercent,
+                maxHeightPercent: maxHeightPercent,
                 alignment: alignment
             )
         )
@@ -1266,6 +1311,12 @@ fn emit_screen_file(
     for st in &screen.states {
         state_types.insert(st.name.as_str(), st.ty.clone());
     }
+    state_types
+        .entry(VIEWPORT_WIDTH_VAR)
+        .or_insert(ValueType::Float);
+    state_types
+        .entry(VIEWPORT_HEIGHT_VAR)
+        .or_insert(ValueType::Float);
     let mut actions_map: HashMap<&str, &ActionDecl> = app
         .actions
         .iter()
@@ -1286,6 +1337,8 @@ fn emit_screen_file(
     let _ = writeln!(out, "public struct {view_name}: View {{");
     let uses_animation_triggers = screen.actions.iter().any(|a| a.body.contains_animate())
         || refinel_core::view_has_animation_trigger(&screen.view);
+    let uses_viewport = screen_uses_viewport(screen);
+    let actions_use_viewport = screen_actions_or_ticks_use_viewport(screen);
 
     if use_app_store {
         out.push_str("    @ObservedObject private var refinelStore: RefinelAppStore\n");
@@ -1314,6 +1367,10 @@ fn emit_screen_file(
 
     if uses_animation_triggers {
         out.push_str("    @State private var __refinelMotionReplay: [String: Int] = [:]\n");
+    }
+    if actions_use_viewport {
+        out.push_str("    @State private var refinelViewportWidthState: Double = 1280\n");
+        out.push_str("    @State private var refinelViewportHeightState: Double = 800\n");
     }
 
     if use_app_store && !app.states.is_empty() {
@@ -1372,17 +1429,46 @@ fn emit_screen_file(
 
     out.push_str("    public var body: some View {\n");
     let mut loop_counter = 0usize;
-    emit_view_node(
-        &mut out,
-        &pure_ctx,
-        &screen.view,
-        &state_types,
-        &actions_map,
-        2,
-        true,
-        &mut loop_counter,
-        &[],
-    )?;
+    if uses_viewport {
+        out.push_str("        GeometryReader { refinelViewportProxy in\n");
+        out.push_str("            let refinelViewportWidth = Double(refinelViewportProxy.size.width)\n");
+        out.push_str("            let refinelViewportHeight = Double(refinelViewportProxy.size.height)\n");
+        out.push_str("            let _ = (refinelViewportWidth, refinelViewportHeight)\n");
+        emit_view_node(
+            &mut out,
+            &pure_ctx,
+            &screen.view,
+            &state_types,
+            &actions_map,
+            3,
+            true,
+            &mut loop_counter,
+            &[],
+        )?;
+        if actions_use_viewport {
+            out.push_str("            .onAppear {\n");
+            out.push_str("                refinelViewportWidthState = Double(refinelViewportProxy.size.width)\n");
+            out.push_str("                refinelViewportHeightState = Double(refinelViewportProxy.size.height)\n");
+            out.push_str("            }\n");
+            out.push_str("            .onChange(of: refinelViewportProxy.size) { _, newSize in\n");
+            out.push_str("                refinelViewportWidthState = Double(newSize.width)\n");
+            out.push_str("                refinelViewportHeightState = Double(newSize.height)\n");
+            out.push_str("            }\n");
+        }
+        out.push_str("        }\n");
+    } else {
+        emit_view_node(
+            &mut out,
+            &pure_ctx,
+            &screen.view,
+            &state_types,
+            &actions_map,
+            2,
+            true,
+            &mut loop_counter,
+            &[],
+        )?;
+    }
     out.push_str("    }\n");
 
     for f in &screen.functions {
@@ -1448,6 +1534,11 @@ fn emit_action_method_with_visibility(
         );
     }
 
+    if stmt_uses_viewport(&action.body) {
+        out.push_str("        let refinelViewportWidth = refinelViewportWidthState\n");
+        out.push_str("        let refinelViewportHeight = refinelViewportHeightState\n");
+        out.push_str("        let _ = (refinelViewportWidth, refinelViewportHeight)\n");
+    }
     emit_stmt(out, &action.body, state_types, &env, ctx, 2)?;
     out.push_str("    }\n");
     Ok(())
@@ -1661,6 +1752,10 @@ fn swift_animation_modifier(node: &ViewNode, replay_animations: bool) -> String 
 fn view_has_percent_size(node: &ViewNode) -> bool {
     node.prop("width").and_then(|p| p.percent()).is_some()
         || node.prop("height").and_then(|p| p.percent()).is_some()
+        || node.prop("min-width").and_then(|p| p.percent()).is_some()
+        || node.prop("max-width").and_then(|p| p.percent()).is_some()
+        || node.prop("min-height").and_then(|p| p.percent()).is_some()
+        || node.prop("max-height").and_then(|p| p.percent()).is_some()
         || node.children.iter().any(view_has_percent_size)
 }
 
@@ -1670,6 +1765,59 @@ fn container_needs_parent_size(node: &ViewNode) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn emit_view_node(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    actions: &HashMap<&str, &ActionDecl>,
+    indent: usize,
+    is_root: bool,
+    loop_counter: &mut usize,
+    loop_entries: &[String],
+) -> Result<(), CompileError> {
+    if let Some(vis_prop) = node.prop("visible") {
+        match &vis_prop.value {
+            PropValue::Literal(LiteralValue::Bool(false)) => {
+                let pad = "    ".repeat(indent);
+                let _ = writeln!(out, "{pad}EmptyView()");
+                return Ok(());
+            }
+            PropValue::Expr { expr, .. } => {
+                let pad = "    ".repeat(indent);
+                let cond_code = emit_expr(expr, env, Some(&ValueType::Bool), true, ctx)?;
+                let _ = writeln!(out, "{pad}if {cond_code} {{");
+                emit_view_node_inner(
+                    out,
+                    ctx,
+                    node,
+                    env,
+                    actions,
+                    indent + 1,
+                    is_root,
+                    loop_counter,
+                    loop_entries,
+                )?;
+                let _ = writeln!(out, "{pad}}}");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    emit_view_node_inner(
+        out,
+        ctx,
+        node,
+        env,
+        actions,
+        indent,
+        is_root,
+        loop_counter,
+        loop_entries,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_view_node_inner(
     out: &mut String,
     ctx: &EmitCtx<'_>,
     node: &ViewNode,
@@ -1695,7 +1843,21 @@ fn emit_view_node(
         }
     };
 
-    match node.kind {
+    let effective_kind = match (node.kind, prop_keyword(node, "direction")) {
+        (ViewKind::VStack | ViewKind::HStack, Some(dir))
+            if dir.eq_ignore_ascii_case("horizontal") =>
+        {
+            ViewKind::HStack
+        }
+        (ViewKind::VStack | ViewKind::HStack, Some(dir))
+            if dir.eq_ignore_ascii_case("vertical") =>
+        {
+            ViewKind::VStack
+        }
+        _ => node.kind,
+    };
+
+    match effective_kind {
         ViewKind::VStack => {
             let anchor = AlignAnchor::from_keyword_for_kind(
                 ViewKind::VStack,
@@ -1802,6 +1964,74 @@ fn emit_view_node(
             };
             let stack_pad = "    ".repeat(stack_indent);
             let _ = writeln!(out, "{stack_pad}ZStack(alignment: {align}) {{");
+            if node.children.is_empty() {
+                let _ = writeln!(out, "{stack_pad}    EmptyView()");
+            } else {
+                for child in &node.children {
+                    emit_view_node(
+                        out,
+                        ctx,
+                        child,
+                        env,
+                        actions,
+                        stack_indent + 1,
+                        false,
+                        loop_counter,
+                        loop_entries,
+                    )?;
+                }
+            }
+            let _ = writeln!(out, "{stack_pad}}}");
+            if scroll != ScrollAxis::None {
+                let _ = writeln!(out, "{pad}}}");
+            }
+            emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, is_root)?;
+            let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad);
+        }
+        ViewKind::Grid => {
+            let anchor = AlignAnchor::from_keyword_for_kind(
+                ViewKind::Grid,
+                prop_keyword(node, "align"),
+            );
+            let align = swift_alignment(anchor);
+            let h_align = swift_horizontal_alignment(anchor.horizontal);
+            let base_gap = match node.prop("gap") {
+                Some(g) => emit_dimension_prop(ctx, &g.value, env)?,
+                None => "0".to_string(),
+            };
+            let col_gap = match node.prop("column-gap") {
+                Some(g) => emit_dimension_prop(ctx, &g.value, env)?,
+                None => base_gap.clone(),
+            };
+            let row_gap = match node.prop("row-gap") {
+                Some(g) => emit_dimension_prop(ctx, &g.value, env)?,
+                None => base_gap,
+            };
+            let cols_expr = match node.prop("columns") {
+                Some(c) => match &c.value {
+                    PropValue::Literal(LiteralValue::Int(i)) => (*i).max(1).to_string(),
+                    PropValue::Expr { expr, .. } => {
+                        let code = emit_expr_coerced(expr, env, Some(&ValueType::Int), ctx)?;
+                        format!("Swift.max(1, {code})")
+                    }
+                    _ => "2".to_string(),
+                },
+                None => "2".to_string(),
+            };
+            let scroll = ScrollAxis::from_node(node);
+            let stack_indent = if scroll != ScrollAxis::None {
+                let axes = swift_scroll_axes(scroll);
+                let _ = writeln!(out, "{pad}ScrollView({axes}) {{");
+                indent + 1
+            } else {
+                indent
+            };
+            let stack_pad = "    ".repeat(stack_indent);
+            let _ = writeln!(
+                out,
+                "{stack_pad}LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: {col_gap}, alignment: {align}), count: {cols_expr}), alignment: {h_align}, spacing: {row_gap}) {{"
+            );
             if node.children.is_empty() {
                 let _ = writeln!(out, "{stack_pad}    EmptyView()");
             } else {
@@ -2346,7 +2576,37 @@ fn emit_view_node(
                 Some(r) => emit_dimension_prop(ctx, &r.value, env)?,
                 None => "0".to_string(),
             };
-            if src_val.starts_with("http://") || src_val.starts_with("https://") {
+            let aspect_expr = emit_aspect_ratio_expr(ctx, node, env)?;
+            if let Some(ratio) = &aspect_expr {
+                let _ = writeln!(out, "{pad}Color.clear");
+                let _ = writeln!(out, "{pad}    .aspectRatio({ratio}, contentMode: .fit)");
+                let _ = writeln!(out, "{pad}    .overlay(");
+                if src_val.starts_with("http://") || src_val.starts_with("https://") {
+                    let _ = writeln!(
+                        out,
+                        "{pad}        AsyncImage(url: URL(string: {})) {{ phase in",
+                        swift_string_literal(&src_val)
+                    );
+                    let _ = writeln!(out, "{pad}            if let image = phase.image {{");
+                    let _ = writeln!(out, "{pad}                image.resizable(){fit_mod}");
+                    let _ = writeln!(
+                        out,
+                        "{pad}            }} else {{ Color.secondary.opacity(0.12) }}"
+                    );
+                    let _ = writeln!(out, "{pad}        }}");
+                } else {
+                    let asset_name = std::path::Path::new(&src_val)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&src_val);
+                    let _ = writeln!(out, "{pad}        Image({})", swift_string_literal(asset_name));
+                    let _ = writeln!(out, "{pad}            .resizable()");
+                    if !fit_mod.is_empty() {
+                        let _ = writeln!(out, "{pad}            {fit_mod}");
+                    }
+                }
+                let _ = writeln!(out, "{pad}    )");
+            } else if src_val.starts_with("http://") || src_val.starts_with("https://") {
                 let _ = writeln!(
                     out,
                     "{pad}AsyncImage(url: URL(string: {})) {{ phase in",
@@ -2371,7 +2631,15 @@ fn emit_view_node(
                     let _ = writeln!(out, "{pad}    {fit_mod}");
                 }
             }
-            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
+            emit_frame_modifier_inner(
+                out,
+                ctx,
+                node,
+                env,
+                &format!("{pad}    "),
+                is_root,
+                aspect_expr.is_some(),
+            )?;
             let _ = writeln!(out, "{pad}    .clipped()");
             let _ = writeln!(
                 out,
@@ -2880,7 +3148,7 @@ fn emit_container_modifiers(
 ) -> Result<(), CompileError> {
     if container_needs_parent_size(node) {
         let frame_alignment = match node.kind {
-            ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
+            ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box | ViewKind::Grid => {
                 Some(AlignAnchor::from_keyword_for_kind(
                     node.kind,
                     prop_keyword(node, "align"),
@@ -3036,6 +3304,32 @@ fn emit_shadow_modifier(
     Ok(())
 }
 
+fn emit_aspect_ratio_expr(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+) -> Result<Option<String>, CompileError> {
+    let Some(prop) = node.prop("aspect-ratio") else {
+        return Ok(None);
+    };
+    let expr = match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) => format!("CGFloat({})", (*i).max(1)),
+        PropValue::Literal(LiteralValue::Float(f)) => {
+            format!("CGFloat({})", format_swift_float(*f))
+        }
+        PropValue::Literal(LiteralValue::Str(s)) => {
+            let ratio = parse_aspect_ratio_str(s).unwrap_or(1.0);
+            format!("CGFloat({})", format_swift_float(ratio))
+        }
+        PropValue::Expr { expr, .. } => {
+            let code = emit_expr(expr, env, None, true, ctx)?;
+            format!("CGFloat(Swift.max(Double({code}), 0.0001))")
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(expr))
+}
+
 fn emit_frame_modifier(
     out: &mut String,
     ctx: &EmitCtx<'_>,
@@ -3044,8 +3338,20 @@ fn emit_frame_modifier(
     pad: &str,
     is_root: bool,
 ) -> Result<(), CompileError> {
+    emit_frame_modifier_inner(out, ctx, node, env, pad, is_root, false)
+}
+
+fn emit_frame_modifier_inner(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+    is_root: bool,
+    skip_aspect_ratio: bool,
+) -> Result<(), CompileError> {
     let frame_alignment = match node.kind {
-        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box => {
+        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box | ViewKind::Grid => {
             Some(AlignAnchor::from_keyword_for_kind(
                 node.kind,
                 prop_keyword(node, "align"),
@@ -3066,10 +3372,22 @@ fn emit_frame_modifier(
         return Ok(());
     }
 
-    let width_fill = node.prop("width").is_some_and(|p| p.is_fill());
-    let height_fill = node.prop("height").is_some_and(|p| p.is_fill());
+    if !skip_aspect_ratio
+        && let Some(ratio) = emit_aspect_ratio_expr(ctx, node, env)?
+    {
+        let alignment = alignment_arg.clone().unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{pad}.frame(maxWidth: .infinity, maxHeight: .infinity{alignment})"
+        );
+        let _ = writeln!(out, "{pad}.aspectRatio({ratio}, contentMode: .fit)");
+    }
+
     let width_percent = node.prop("width").and_then(|p| p.percent());
     let height_percent = node.prop("height").and_then(|p| p.percent());
+    let width_fill = node.prop("width").is_some_and(|p| p.is_fill())
+        || (node.kind == ViewKind::Grid && node.prop("width").is_none());
+    let height_fill = node.prop("height").is_some_and(|p| p.is_fill());
     let width = if width_fill || width_percent.is_some() {
         None
     } else {
@@ -3124,12 +3442,85 @@ fn emit_frame_modifier(
         let height_expr = height_percent
             .map(format_number)
             .unwrap_or_else(|| "nil".to_string());
-        let alignment = alignment_arg.unwrap_or_default();
+        let alignment = alignment_arg.clone().unwrap_or_default();
         let _ = writeln!(
             out,
             "{pad}.refinelPercentSize(widthPercent: {width_expr}, heightPercent: {height_expr}{alignment})"
         );
     }
+
+    let min_w_pct = node.prop("min-width").and_then(|p| p.percent());
+    let max_w_pct = node.prop("max-width").and_then(|p| p.percent());
+    let min_h_pct = node.prop("min-height").and_then(|p| p.percent());
+    let max_h_pct = node.prop("max-height").and_then(|p| p.percent());
+    let min_w = if min_w_pct.is_some() {
+        None
+    } else {
+        node.prop("min-width")
+            .map(|p| emit_dimension_prop(ctx, &p.value, env))
+            .transpose()?
+    };
+    let max_w = if max_w_pct.is_some() {
+        None
+    } else {
+        node.prop("max-width")
+            .map(|p| emit_dimension_prop(ctx, &p.value, env))
+            .transpose()?
+    };
+    let min_h = if min_h_pct.is_some() {
+        None
+    } else {
+        node.prop("min-height")
+            .map(|p| emit_dimension_prop(ctx, &p.value, env))
+            .transpose()?
+    };
+    let max_h = if max_h_pct.is_some() {
+        None
+    } else {
+        node.prop("max-height")
+            .map(|p| emit_dimension_prop(ctx, &p.value, env))
+            .transpose()?
+    };
+
+    let mut constraint_args = Vec::new();
+    if let Some(v) = min_w {
+        constraint_args.push(format!("minWidth: {v}"));
+    }
+    if let Some(v) = max_w {
+        constraint_args.push(format!("maxWidth: {v}"));
+    }
+    if let Some(v) = min_h {
+        constraint_args.push(format!("minHeight: {v}"));
+    }
+    if let Some(v) = max_h {
+        constraint_args.push(format!("maxHeight: {v}"));
+    }
+    if !constraint_args.is_empty() {
+        let alignment = alignment_arg.clone().unwrap_or_default();
+        let _ = writeln!(out, "{pad}.frame({}{alignment})", constraint_args.join(", "));
+    }
+    if min_w_pct.is_some() || max_w_pct.is_some() || min_h_pct.is_some() || max_h_pct.is_some() {
+        let mut pct_args = Vec::new();
+        if let Some(v) = min_w_pct {
+            pct_args.push(format!("minWidthPercent: {}", format_number(v)));
+        }
+        if let Some(v) = max_w_pct {
+            pct_args.push(format!("maxWidthPercent: {}", format_number(v)));
+        }
+        if let Some(v) = min_h_pct {
+            pct_args.push(format!("minHeightPercent: {}", format_number(v)));
+        }
+        if let Some(v) = max_h_pct {
+            pct_args.push(format!("maxHeightPercent: {}", format_number(v)));
+        }
+        let alignment = alignment_arg.unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{pad}.refinelSizeConstraints({}{alignment})",
+            pct_args.join(", ")
+        );
+    }
+
     Ok(())
 }
 
@@ -3344,6 +3735,12 @@ fn emit_expr(
         Expr::Bool(b, _) => Ok(b.to_string()),
         Expr::Str(s, _) => Ok(swift_string_literal(s)),
         Expr::Var(name, _) => {
+            if name == VIEWPORT_WIDTH_VAR {
+                return Ok("refinelViewportWidth".to_string());
+            }
+            if name == VIEWPORT_HEIGHT_VAR {
+                return Ok("refinelViewportHeight".to_string());
+            }
             let ident = swift_ident(name);
             if let Some(prefix) = ctx.shared_store_prefix
                 && ctx.app.find_state(name).is_some()

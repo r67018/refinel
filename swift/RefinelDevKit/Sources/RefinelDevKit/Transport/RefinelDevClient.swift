@@ -223,6 +223,11 @@ public final class RefinelDevClient {
         sendClientMessage(.setState(name: name, value: value))
     }
 
+    public func setViewport(width: Double, height: Double) {
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else { return }
+        sendClientMessage(.setViewport(width: width, height: height))
+    }
+
     public func resolveEditableNodeId(_ nodeID: String) -> String {
         snapshot?.tree.findNode(id: nodeID)?.editableNodeId ?? nodeID
     }

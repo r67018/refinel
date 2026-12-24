@@ -13,12 +13,17 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -94,7 +99,10 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -275,7 +283,20 @@ fun RefinelNodeRenderer(
         uiState.effectiveProps(node)
     }
 
-    when (node.kind) {
+    if ((props["visible"] as? ResolvedPropValue.Bool)?.value == false) {
+        return
+    }
+
+    val effectiveKind = when {
+        node.kind == "vstack" || node.kind == "hstack" -> when (keywordValue(props["direction"])?.lowercase()) {
+            "horizontal" -> "hstack"
+            "vertical" -> "vstack"
+            else -> node.kind
+        }
+        else -> node.kind
+    }
+
+    when (effectiveKind) {
         "vstack" -> {
             val anchor = alignAnchor(keywordValue(props["align"]))
             val alignment = when (anchor.horizontal) {
@@ -776,6 +797,45 @@ fun RefinelNodeRenderer(
             }
         }
 
+        "grid" -> {
+            val anchor = alignAnchor(keywordValue(props["align"]))
+            val baseGap = numberValue(props["gap"]) ?: 0.0
+            val colGap = (numberValue(props["column-gap"]) ?: baseGap).dp
+            val rowGap = (numberValue(props["row-gap"]) ?: baseGap).dp
+            val cols = (numberValue(props["columns"])?.let { kotlin.math.round(it).toInt() } ?: 2).coerceAtLeast(1)
+            val modifier = buildContainerModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
+                onInvokeAction = onInvokeAction,
+                defaultFillWidth = true,
+            )
+            val flatChildren = flattenGridChildren(node.children)
+            RefinelDevGrid(
+                columns = cols,
+                columnGap = colGap,
+                rowGap = rowGap,
+                horizontalAlignment = anchor.horizontal,
+                verticalAlignment = anchor.vertical,
+                modifier = modifier,
+            ) {
+                flatChildren.forEach { child ->
+                    key(child.id) {
+                        RefinelNodeRenderer(
+                            node = child,
+                            uiState = uiState,
+                            isRoot = false,
+                            onInvokeAction = onInvokeAction,
+                            onInvokeEvent = onInvokeEvent,
+                            onSetState = onSetState,
+                        )
+                    }
+                }
+            }
+        }
+
         "divider" -> {
             val vertical = keywordValue(props["orientation"]) == "vertical"
             val thickness = numberValue(props["thickness"]) ?: 1.0
@@ -924,25 +984,184 @@ private fun Modifier.refinelShadow(props: Map<String, ResolvedPropValue>): Modif
     )
 }
 
+private fun flattenGridChildren(children: List<RenderNode>): List<RenderNode> {
+    val result = mutableListOf<RenderNode>()
+    for (child in children) {
+        if (child.kind == "if" || child.kind == "for") {
+            result.addAll(flattenGridChildren(child.children))
+        } else {
+            result.add(child)
+        }
+    }
+    return result
+}
+
+@Composable
+private fun RefinelDevGrid(
+    columns: Int,
+    columnGap: Dp = 0.dp,
+    rowGap: Dp = 0.dp,
+    horizontalAlignment: Int = 0,
+    verticalAlignment: Int = 0,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val cols = columns.coerceAtLeast(1)
+    Layout(content = content, modifier = modifier) { measurables, constraints ->
+        val colGapPx = columnGap.roundToPx().coerceAtLeast(0)
+        val rowGapPx = rowGap.roundToPx().coerceAtLeast(0)
+        val totalWidth = if (constraints.hasBoundedWidth) constraints.maxWidth else constraints.minWidth
+        val colWidth = if (totalWidth > 0) {
+            ((totalWidth - colGapPx * (cols - 1)) / cols).coerceAtLeast(0)
+        } else {
+            0
+        }
+        val cellConstraints = if (constraints.hasBoundedWidth) {
+            Constraints(
+                minWidth = 0,
+                maxWidth = colWidth,
+                minHeight = 0,
+                maxHeight = Constraints.Infinity,
+            )
+        } else {
+            constraints.copy(minWidth = 0, minHeight = 0)
+        }
+        val placeables = measurables.map { it.measure(cellConstraints) }
+        val rowCount = if (placeables.isEmpty()) 0 else (placeables.size + cols - 1) / cols
+        val rowHeights = IntArray(rowCount)
+        for (i in placeables.indices) {
+            val r = i / cols
+            if (placeables[i].height > rowHeights[r]) {
+                rowHeights[r] = placeables[i].height
+            }
+        }
+        val contentHeight = rowHeights.sum() + if (rowCount > 1) rowGapPx * (rowCount - 1) else 0
+        val layoutWidth = if (constraints.hasBoundedWidth) {
+            totalWidth.coerceIn(constraints.minWidth, constraints.maxWidth)
+        } else {
+            val maxCellW = placeables.maxOfOrNull { it.width } ?: 0
+            (maxCellW * cols + colGapPx * (cols - 1)).coerceIn(constraints.minWidth, constraints.maxWidth)
+        }
+        val layoutHeight = contentHeight.coerceIn(constraints.minHeight, constraints.maxHeight)
+        val effectiveColW = ((layoutWidth - colGapPx * (cols - 1)) / cols).coerceAtLeast(0)
+        layout(layoutWidth, layoutHeight) {
+            var y = 0
+            for (r in 0 until rowCount) {
+                val rowH = rowHeights[r]
+                for (c in 0 until cols) {
+                    val idx = r * cols + c
+                    if (idx >= placeables.size) break
+                    val p = placeables[idx]
+                    val cellX = c * (effectiveColW + colGapPx)
+                    val dx = when (horizontalAlignment) {
+                        1 -> ((effectiveColW - p.width) / 2).coerceAtLeast(0)
+                        2 -> (effectiveColW - p.width).coerceAtLeast(0)
+                        else -> 0
+                    }
+                    val dy = when (verticalAlignment) {
+                        1 -> ((rowH - p.height) / 2).coerceAtLeast(0)
+                        2 -> (rowH - p.height).coerceAtLeast(0)
+                        else -> 0
+                    }
+                    p.placeRelative(cellX + dx, y + dy)
+                }
+                y += rowH + rowGapPx
+            }
+        }
+    }
+}
+
+private fun Modifier.refinelPercentConstraints(
+    minWidthFraction: Float?,
+    maxWidthFraction: Float?,
+    minHeightFraction: Float?,
+    maxHeightFraction: Float?,
+): Modifier {
+    if (minWidthFraction == null && maxWidthFraction == null && minHeightFraction == null && maxHeightFraction == null) {
+        return this
+    }
+    return this.layout { measurable, constraints ->
+        val minW = if (minWidthFraction != null && constraints.hasBoundedWidth) {
+            (constraints.maxWidth * minWidthFraction).toInt().coerceIn(constraints.minWidth, constraints.maxWidth)
+        } else {
+            constraints.minWidth
+        }
+        val maxW = if (maxWidthFraction != null && constraints.hasBoundedWidth) {
+            (constraints.maxWidth * maxWidthFraction).toInt().coerceIn(minW, constraints.maxWidth)
+        } else {
+            constraints.maxWidth
+        }
+        val minH = if (minHeightFraction != null && constraints.hasBoundedHeight) {
+            (constraints.maxHeight * minHeightFraction).toInt().coerceIn(constraints.minHeight, constraints.maxHeight)
+        } else {
+            constraints.minHeight
+        }
+        val maxH = if (maxHeightFraction != null && constraints.hasBoundedHeight) {
+            (constraints.maxHeight * maxHeightFraction).toInt().coerceIn(minH, constraints.maxHeight)
+        } else {
+            constraints.maxHeight
+        }
+        val placeable = measurable.measure(
+            Constraints(minWidth = minW, maxWidth = maxW, minHeight = minH, maxHeight = maxH)
+        )
+        layout(placeable.width, placeable.height) {
+            placeable.placeRelative(0, 0)
+        }
+    }
+}
+
 private fun Modifier.applySizeModifiers(
     props: Map<String, ResolvedPropValue>,
     isRoot: Boolean,
+    defaultFillWidth: Boolean = false,
 ): Modifier {
     if (isRoot) return this.fillMaxSize()
     var modifier = this
+    val minW = numberValue(props["min-width"])
+    val maxW = numberValue(props["max-width"])
+    val minH = numberValue(props["min-height"])
+    val maxH = numberValue(props["max-height"])
+    if (minW != null || maxW != null) {
+        modifier = modifier.widthIn(
+            min = minW?.dp ?: Dp.Unspecified,
+            max = maxW?.dp ?: Dp.Unspecified,
+        )
+    }
+    if (minH != null || maxH != null) {
+        modifier = modifier.heightIn(
+            min = minH?.dp ?: Dp.Unspecified,
+            max = maxH?.dp ?: Dp.Unspecified,
+        )
+    }
+    val minWPct = percentValue(props["min-width"])?.let { (it / 100.0).coerceIn(0.0, 1.0).toFloat() }
+    val maxWPct = percentValue(props["max-width"])?.let { (it / 100.0).coerceIn(0.0, 1.0).toFloat() }
+    val minHPct = percentValue(props["min-height"])?.let { (it / 100.0).coerceIn(0.0, 1.0).toFloat() }
+    val maxHPct = percentValue(props["max-height"])?.let { (it / 100.0).coerceIn(0.0, 1.0).toFloat() }
+    modifier = modifier.refinelPercentConstraints(minWPct, maxWPct, minHPct, maxHPct)
+
     val width = numberValue(props["width"])
     val height = numberValue(props["height"])
     val widthPercent = percentValue(props["width"])
     val heightPercent = percentValue(props["height"])
-    if (widthPercent != null) {
+    val widthFill = keywordValue(props["width"])?.equals("fill", ignoreCase = true) == true
+    val heightFill = keywordValue(props["height"])?.equals("fill", ignoreCase = true) == true
+    if (widthFill || (defaultFillWidth && width == null && widthPercent == null)) {
+        modifier = modifier.fillMaxWidth()
+    } else if (widthPercent != null) {
         modifier = modifier.fillMaxWidth((widthPercent / 100.0).coerceIn(0.0, 1.0).toFloat())
     } else if (width != null) {
         modifier = modifier.width(width.dp)
     }
-    if (heightPercent != null) {
+    if (heightFill) {
+        modifier = modifier.fillMaxHeight()
+    } else if (heightPercent != null) {
         modifier = modifier.fillMaxHeight((heightPercent / 100.0).coerceIn(0.0, 1.0).toFloat())
     } else if (height != null) {
         modifier = modifier.height(height.dp)
+    }
+    val aspectRatio = numberValue(props["aspect-ratio"])
+    if (aspectRatio != null && aspectRatio.isFinite() && aspectRatio > 0.0) {
+        modifier = modifier.aspectRatio(aspectRatio.toFloat())
     }
     return modifier
 }
@@ -955,12 +1174,13 @@ private fun buildContainerModifier(
     nodeId: String,
     replayKey: Int,
     onInvokeAction: (String, List<RuntimeValue>) -> Unit = { _, _ -> },
+    defaultFillWidth: Boolean = false,
 ): Modifier {
     val radius = numberValue(props["radius"])
     val shapeRadius = (radius ?: 0.0).dp
     var modifier = Modifier
         .refinelMotion(props, replayKey)
-        .applySizeModifiers(props, isRoot)
+        .applySizeModifiers(props, isRoot, defaultFillWidth)
         .refinelShadow(props)
     if (radius != null) {
         modifier = modifier.clip(RoundedCornerShape(radius.dp))

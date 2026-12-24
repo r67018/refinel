@@ -260,6 +260,11 @@ class RefinelDevClient(
         sendClientMessage(ClientMessage.SetState(name = name, value = value))
     }
 
+    fun setViewport(width: Double, height: Double) {
+        if (!width.isFinite() || !height.isFinite() || width <= 0.0 || height <= 0.0) return
+        sendClientMessage(ClientMessage.SetViewport(width = width, height = height))
+    }
+
     // MARK: - Incoming Server Messages
 
     suspend fun handleServerMessage(message: ServerMessage) {

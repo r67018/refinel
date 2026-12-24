@@ -1,5 +1,6 @@
 mod motion_editor;
 mod prop_editors;
+mod responsive;
 mod specs;
 mod style_theme;
 #[cfg(test)]
@@ -10,6 +11,13 @@ pub use motion_editor::{
 };
 use motion_editor::*;
 use prop_editors::*;
+pub use responsive::{
+    BreakpointOp, ResponsiveNumericRule, VIEWPORT_MAX_BP, VIEWPORT_MIN_BP, ViewportCondition,
+    aspect_ratio_to_slider_t, build_upsert_responsive_state_op, clamp_breakpoint,
+    clamp_prop_numeric_value, number_to_literal, parse_aspect_ratio_input,
+    slider_t_to_aspect_ratio, snap_aspect_ratio_slider_literal,
+};
+use responsive::*;
 pub use specs::{
     InspectorInputSpec, PropertySlot, category_prop_slots, category_prop_slots_for_node,
     collect_inspector_input_specs, flatten_nodes, format_number, next_new_color_token,
@@ -295,7 +303,7 @@ impl InspectorCategory {
         match kind {
             "text" | "button" | "text-field" | "text-area" | "password-field" | "toggle"
             | "checkbox" | "select" | "date-picker" => &Self::ALL,
-            "vstack" | "hstack" | "zstack" | "box" | "image" | "slider" | "spinner"
+            "vstack" | "hstack" | "zstack" | "box" | "grid" | "image" | "slider" | "spinner"
             | "divider" => &[Self::Appearance, Self::Layout, Self::Motion],
             _ => &[],
         }
@@ -315,8 +323,10 @@ impl InspectorCategory {
             "color" | "bg" | "border-color" | "accent" | "radius" | "shadow" | "border"
             | "src" | "alt" | "fit" | "orientation" | "thickness" | "min" | "max" | "step"
             | "disabled" => Self::Appearance,
-            "width" | "height" | "padding" | "margin" | "gap" | "offset-x" | "offset-y"
-            | "clip" | "rows" => Self::Layout,
+            "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
+            | "aspect-ratio" | "columns" | "column-gap" | "row-gap" | "padding" | "padding-x"
+            | "padding-y" | "margin" | "margin-x" | "margin-y" | "gap" | "justify" | "scroll"
+            | "offset-x" | "offset-y" | "clip" | "rows" | "visible" | "direction" => Self::Layout,
             "animate" | "animate-on" | "duration" | "delay" | "loop" | "easing"
             | "keyframes" => Self::Motion,
             "align" => {
@@ -333,6 +343,22 @@ impl InspectorCategory {
             | "on-tap" | "on-submit" => Self::Text,
             _ => Self::for_kind(kind).first().copied().unwrap_or(Self::Text),
         }
+    }
+}
+
+/// Uncommitted (or in-flight) responsive state tab armed locally before the server snapshot
+/// reflects the new `(when ...)` state block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingResponsiveState {
+    pub node_id: String,
+    pub state_name: String,
+    pub condition: ViewportCondition,
+    pub upsert_sent: bool,
+}
+
+impl PendingResponsiveState {
+    pub fn matches(&self, node_id: &str, state_name: &str) -> bool {
+        self.node_id == node_id && self.state_name == state_name
     }
 }
 
@@ -375,6 +401,16 @@ pub struct InspectorUiState {
     /// Whether the overflow state picker dropdown is open when a node has many states.
     pub state_menu_open: bool,
     pub state_drawer_scroll: ScrollHandle,
+    /// Live viewport-width breakpoint condition during slider drag (`(base_edit_id, state_name)`).
+    pub live_state_bp: HashMap<(String, String), ViewportCondition>,
+    /// Uncommitted (or in-flight) responsive state tab armed locally before the server confirms it.
+    pub pending_responsive_state: Option<PendingResponsiveState>,
+    /// Whether the inline `+` responsive state preset menu is open under the top state bar.
+    pub add_responsive_state_menu_open: bool,
+    /// Latest canvas viewport width in logical points.
+    pub preview_viewport_width: f64,
+    /// Latest measured rendered `(width, height)` of the selected node for smart constraint defaults.
+    pub selected_node_size: Option<(f64, f64)>,
 }
 
 impl InspectorUiState {
@@ -401,9 +437,12 @@ impl InspectorUiState {
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.state_menu_open = false;
         self.state_prop_menu_open = false;
+        self.add_responsive_state_menu_open = false;
         self.state_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.armed_state_overrides.clear();
+        self.live_state_bp.clear();
+        self.pending_responsive_state = None;
         self.selected_keyframe.clear();
         self.expanded_color_pickers.clear();
         self.hsv_cache.clear();
@@ -447,19 +486,38 @@ impl InspectorUiState {
     pub fn active_node_state(&self, node: &RenderNode) -> Option<String> {
         let node_key = editable_node_id(node);
         match self.selected_node_state.get(node_key) {
-            Some(Some(name)) if node.states.iter().any(|s| s.name == *name) => Some(name.clone()),
+            Some(Some(name))
+                if node.states.iter().any(|s| s.name == *name)
+                    || self
+                        .pending_responsive_state
+                        .as_ref()
+                        .is_some_and(|p| p.matches(node_key, name)) =>
+            {
+                Some(name.clone())
+            }
             _ => None,
         }
     }
 
     pub fn set_node_state(&mut self, node_id: &str, state_name: Option<String>) {
+        if self
+            .pending_responsive_state
+            .as_ref()
+            .is_some_and(|p| {
+                p.node_id != node_id || state_name.as_deref() != Some(p.state_name.as_str())
+            })
+        {
+            self.pending_responsive_state = None;
+        }
         self.selected_node_state
             .insert(node_id.to_string(), state_name);
         self.state_menu_open = false;
         self.state_prop_menu_open = false;
+        self.add_responsive_state_menu_open = false;
         self.state_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.armed_state_overrides.clear();
+        self.live_state_bp.clear();
         self.font_menu_open_key = None;
         self.weight_menu_open_key = None;
         self.icon_menu_open_key = None;
@@ -488,6 +546,7 @@ impl InspectorUiState {
         self.trigger_target_menu_open_key = None;
         self.trigger_target_drawer_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.add_responsive_state_menu_open = false;
         self.expanded_color_pickers.clear();
     }
 
@@ -633,6 +692,12 @@ pub enum SliderTarget {
         min: f64,
         max: f64,
     },
+    StateViewportBreakpoint {
+        node_id: String,
+        state_name: String,
+        condition: ViewportCondition,
+        slot: &'static str,
+    },
 }
 
 /// HSV color picker drag targets handled at root window level.
@@ -656,6 +721,9 @@ pub struct InspectorCallbacks {
     pub on_start_popover_drag: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut gpui::App)>,
     pub on_select_category: Rc<dyn Fn(InspectorCategory, &mut Window, &mut gpui::App)>,
     pub on_select_node_state: Rc<dyn Fn(String, Option<String>, &mut Window, &mut gpui::App)>,
+    pub on_arm_responsive_state:
+        Rc<dyn Fn(String, String, ViewportCondition, bool, &mut Window, &mut gpui::App)>,
+    pub on_toggle_responsive_state_menu: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
     pub on_toggle_prop_state_override:
         Rc<dyn Fn(String, String, String, bool, &mut Window, &mut gpui::App)>,
     pub on_toggle_state_prop_menu: Rc<dyn Fn(&mut Window, &mut gpui::App)>,
@@ -993,9 +1061,20 @@ pub fn render_inspector(
     let selected_state = ui_state.active_node_state(node);
     let base_edit_id = editable_node_id(node).to_string();
     let (base_edit_node, _) = resolve_editing_node(node, None);
-    let (state_edit_node, state_overridden_props) = if selected_state.is_some() {
-        let (snode, overridden) = resolve_editing_node(node, selected_state.as_deref());
-        (Some(snode), overridden)
+    let (state_edit_node, state_overridden_props) = if let Some(sname) = selected_state.as_deref() {
+        let (snode, overridden) = resolve_editing_node(node, Some(sname));
+        let is_pending = ui_state
+            .pending_responsive_state
+            .as_ref()
+            .is_some_and(|p| p.matches(&base_edit_id, sname));
+        if is_pending && overridden.is_none() {
+            let mut virtual_node = base_edit_node.clone();
+            virtual_node.id = state_target_node_id(&base_edit_id, sname);
+            virtual_node.source_id = None;
+            (Some(virtual_node), Some(HashSet::new()))
+        } else {
+            (Some(snode), overridden)
+        }
     } else {
         (None, None)
     };
@@ -1008,7 +1087,7 @@ pub fn render_inspector(
         callbacks,
     ));
 
-    if !matches!(node.kind.as_str(), "if" | "for") && !node.states.is_empty() {
+    if !matches!(node.kind.as_str(), "if" | "for") {
         root = root.child(render_node_state_bar(
             node,
             selected_state.as_deref(),
@@ -1034,6 +1113,40 @@ pub fn render_inspector(
 
         let empty_overridden = HashSet::new();
         let overridden_set = state_overridden_props.as_ref().unwrap_or(&empty_overridden);
+
+        let is_persisted_state = node.states.iter().any(|s| s.name == sname);
+        let pending_cond = ui_state
+            .pending_responsive_state
+            .as_ref()
+            .filter(|p| p.matches(&base_edit_id, sname))
+            .map(|p| p.condition);
+        if let Some(cond) = ui_state
+            .live_state_bp
+            .get(&(base_edit_id.clone(), sname.to_string()))
+            .copied()
+            .or(pending_cond)
+            .or_else(|| {
+                node.states
+                    .iter()
+                    .find(|s| s.name == sname)
+                    .and_then(|s| ViewportCondition::parse(&s.condition_source))
+            })
+        {
+            cards_inner = cards_inner.child(render_responsive_state_condition_card(
+                &base_edit_id,
+                sname,
+                cond,
+                is_persisted_state,
+                theme,
+                fonts,
+                motion,
+                card_outer_w,
+                card_inner_w,
+                inputs,
+                callbacks,
+            ));
+        }
+
         let style_active = state_prop_is_active(
             overridden_set,
             &ui_state.armed_state_overrides,
@@ -1181,16 +1294,22 @@ pub fn render_inspector(
         .pb(px(16.0))
         .gap(px(10.0));
 
-    // Layout axis toggle card (`縦並び` / `横並び`) inside `レイアウト` on `vstack`/`hstack`
+    // Unified `並び方` card (`縦並び` / `横並び` / `グリッド`, with inline `列数` on `grid`)
     if active_category == InspectorCategory::Layout
-        && (node.kind == "vstack" || node.kind == "hstack")
+        && matches!(node.kind.as_str(), "vstack" | "hstack" | "grid")
     {
-        cards_inner = cards_inner.child(render_stack_axis_card(
-            node,
+        cards_inner = cards_inner.child(render_container_layout_card(
+            &base_edit_node,
+            &node.states,
+            &snapshot.tokens,
+            client,
             theme,
+            preview_is_dark,
+            fonts,
             motion,
             card_outer_w,
             card_inner_w,
+            inputs,
             callbacks,
         ));
     }
@@ -1212,10 +1331,28 @@ pub fn render_inspector(
     } else {
         let is_root = !client.is_component_tab_active() && client.is_root_node(&node.id);
         let slots = category_prop_slots_for_node(&base_edit_node, active_category, is_root);
-        if slots.is_empty()
-            && !(active_category == InspectorCategory::Layout
-                && (node.kind == "vstack" || node.kind == "hstack"))
-        {
+        let has_unified_size = active_category == InspectorCategory::Layout
+            && !is_root
+            && !matches!(node.kind.as_str(), "if" | "for");
+        let has_container_layout = active_category == InspectorCategory::Layout
+            && matches!(node.kind.as_str(), "vstack" | "hstack" | "grid");
+
+        let rendered_slots: Vec<&PropertySlot> = slots
+            .iter()
+            .filter(|slot| {
+                if has_unified_size
+                    && matches!(slot.name.as_str(), "width" | "height" | "aspect-ratio")
+                {
+                    return false;
+                }
+                if has_container_layout && node.kind == "grid" && slot.name == "columns" {
+                    return false;
+                }
+                true
+            })
+            .collect();
+
+        if rendered_slots.is_empty() && !has_unified_size && !has_container_layout {
             cards_inner = cards_inner.child(inspector_card(theme, card_outer_w, false, |d| {
                 d.child(
                     div()
@@ -1225,7 +1362,7 @@ pub fn render_inspector(
                 )
             }));
         } else {
-            for slot in &slots {
+            for slot in rendered_slots {
                 let focused = client.selected_property.as_deref() == Some(slot.name.as_str());
                 cards_inner = cards_inner.child(render_property_card(
                     &base_edit_node,
@@ -1242,6 +1379,23 @@ pub fn render_inspector(
                     card_outer_w,
                     card_inner_w,
                     focused,
+                    inputs,
+                    callbacks,
+                ));
+            }
+            if has_unified_size {
+                cards_inner = cards_inner.child(render_unified_size_card(
+                    &base_edit_node,
+                    &node.states,
+                    &snapshot.tokens,
+                    client,
+                    ui_state,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    motion,
+                    card_outer_w,
+                    card_inner_w,
                     inputs,
                     callbacks,
                 ));
@@ -1747,58 +1901,669 @@ fn render_category_bar(
         .into_any_element()
 }
 
-fn render_stack_axis_card(
+#[allow(clippy::too_many_arguments)]
+fn render_container_layout_card(
     node: &RenderNode,
+    existing_states: &[refinel_core::RenderNodeState],
+    tokens: &TokensSnapshot,
+    client: &StudioClientState,
     theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    fonts: &FontCatalog,
     motion: &mut MotionStore,
     card_outer_w: f32,
     card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
-    let is_hstack = node.kind == "hstack";
+    let current_idx = match node.kind.as_str() {
+        "hstack" => 1,
+        "grid" => 2,
+        _ => 0,
+    };
     let on_commit = Rc::clone(&callbacks.on_commit_ops);
-    let nid = editable_node_id(node).to_string();
+    let edit_id = editable_node_id(node).to_string();
+    let nid = edit_id.clone();
 
-    inspector_card(theme, card_outer_w, false, |card| {
-        card.child(
+    inspector_card(theme, card_outer_w, false, |mut card| {
+        card = card
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_primary)
+                            .child("並び方"),
+                    ),
+            )
+            .child(widgets::segmented_control(
+                "stack_axis",
+                &format!("axis:{}", node.id),
+                &["縦並び", "横並び", "グリッド"],
+                current_idx,
+                card_inner_w,
+                29.0,
+                11.0,
+                false,
+                SegmentStyle::Accent,
+                theme,
+                motion,
+                move |idx, window, cx| {
+                    if idx == current_idx {
+                        return;
+                    }
+                    let target_kind = match idx {
+                        1 => "hstack",
+                        2 => "grid",
+                        _ => "vstack",
+                    };
+                    on_commit(
+                        vec![RewriteOp::SetContainerLayout {
+                            node_id: nid.clone(),
+                            kind: target_kind.to_string(),
+                        }],
+                        window,
+                        cx,
+                    );
+                },
+            ));
+
+        if node.kind == "grid" {
+            let cols_prop = node.props.iter().find(|p| p.name == "columns").cloned();
+            let has_live = live_override_value(client, node, "columns").is_some();
+            let inherited = cols_prop.as_ref().is_some_and(prop_is_inherited_style);
+            let slot = PropertySlot {
+                name: "columns".to_string(),
+                prop: cols_prop.clone(),
+            };
+            let effective = effective_slot_value(client, node, &slot, preview_is_dark);
+
+            let mut cols_header = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child("列数"),
+                );
+            if !inherited && cols_prop.is_some() {
+                let on_reset = Rc::clone(&callbacks.on_commit_ops);
+                let reset_nid = edit_id.clone();
+                cols_header = cols_header.child(widgets::icon_circle_button(
+                    format!("del:{}:columns", node.id),
+                    Icon::RotateCcw,
+                    22.0,
+                    false,
+                    true,
+                    theme,
+                    move |window, cx| {
+                        on_reset(
+                            vec![RewriteOp::RemoveNodeProp {
+                                node_id: reset_nid.clone(),
+                                prop: "columns".to_string(),
+                            }],
+                            window,
+                            cx,
+                        );
+                    },
+                ));
+            }
+
+            let cols_body = match cols_prop.as_ref().map(|p| &p.provenance) {
+                Some(PropProvenance::Expression { source }) => {
+                    if let Some(rule) = ResponsiveNumericRule::parse(source) {
+                        render_responsive_expression_bridge(
+                            node,
+                            "columns",
+                            &rule,
+                            &effective,
+                            existing_states,
+                            theme,
+                            preview_is_dark,
+                            fonts,
+                            callbacks,
+                        )
+                    } else {
+                        render_expression_editor("columns", &effective, theme, preview_is_dark, fonts)
+                    }
+                }
+                _ => render_numeric_editor(
+                    node,
+                    "columns",
+                    &effective,
+                    cols_prop.is_some() || has_live,
+                    tokens,
+                    None,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    card_inner_w,
+                    inputs,
+                    callbacks,
+                ),
+            };
+
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w_full()
+                    .child(cols_header)
+                    .child(cols_body),
+            );
+        }
+
+        card
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_unified_size_card(
+    node: &RenderNode,
+    existing_states: &[refinel_core::RenderNodeState],
+    tokens: &TokensSnapshot,
+    client: &StudioClientState,
+    ui_state: &InspectorUiState,
+    theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let edit_id = editable_node_id(node);
+    let (measured_w, measured_h) = ui_state.selected_node_size.unwrap_or((320.0, 120.0));
+    let smart_w = (measured_w.round() as i64).clamp(40, 1200);
+    let smart_h = (measured_h.round() as i64).clamp(24, 1200);
+
+    let extra_specs: [(&str, &str, LiteralValue); 5] = [
+        ("aspect-ratio", "比率", LiteralValue::Str("16:9".to_string())),
+        ("min-width", "最小幅", LiteralValue::Int(smart_w.min(160))),
+        ("max-width", "最大幅", LiteralValue::Int(smart_w.max(240))),
+        ("min-height", "最小高さ", LiteralValue::Int(smart_h.min(64))),
+        ("max-height", "最大高さ", LiteralValue::Int(smart_h.max(120))),
+    ];
+
+    let any_size_set = ["width", "height", "aspect-ratio", "min-width", "max-width", "min-height", "max-height"]
+        .iter()
+        .any(|p| {
+            node.props.iter().any(|prop| prop.name == *p)
+                || live_override_value(client, node, p).is_some()
+        });
+
+    inspector_card(theme, card_outer_w, false, |mut card| {
+        card = card.child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .w_full()
+                .min_h(px(24.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(if any_size_set {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if any_size_set {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        })
+                        .child("サイズ"),
+                ),
+        );
+
+        // Primary width & height controls
+        for (prop, label) in [("width", "幅"), ("height", "高さ")] {
+            let existing = node.props.iter().find(|p| p.name == prop).cloned();
+            let has_live = live_override_value(client, node, prop).is_some();
+            let inherited = existing.as_ref().is_some_and(prop_is_inherited_style);
+            let slot = PropertySlot {
+                name: prop.to_string(),
+                prop: existing.clone(),
+            };
+            let effective = effective_slot_value(client, node, &slot, preview_is_dark);
+
+            let mut row_header = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child(label),
+                );
+            if !inherited && existing.is_some() {
+                let on_reset = Rc::clone(&callbacks.on_commit_ops);
+                let nid = edit_id.to_string();
+                let pname = prop.to_string();
+                row_header = row_header.child(widgets::icon_circle_button(
+                    format!("del:{}:{prop}", node.id),
+                    Icon::RotateCcw,
+                    22.0,
+                    false,
+                    true,
+                    theme,
+                    move |window, cx| {
+                        on_reset(
+                            vec![RewriteOp::RemoveNodeProp {
+                                node_id: nid.clone(),
+                                prop: pname.clone(),
+                            }],
+                            window,
+                            cx,
+                        );
+                    },
+                ));
+            }
+
+            let editor = match existing.as_ref().map(|p| &p.provenance) {
+                Some(PropProvenance::Expression { source }) => {
+                    if let Some(rule) = ResponsiveNumericRule::parse(source) {
+                        render_responsive_expression_bridge(
+                            node,
+                            prop,
+                            &rule,
+                            &effective,
+                            existing_states,
+                            theme,
+                            preview_is_dark,
+                            fonts,
+                            callbacks,
+                        )
+                    } else {
+                        render_expression_editor(prop, &effective, theme, preview_is_dark, fonts)
+                    }
+                }
+                _ => render_size_editor(
+                    node,
+                    prop,
+                    &effective,
+                    existing.is_some() || has_live,
+                    existing.is_some(),
+                    tokens,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    motion,
+                    card_inner_w,
+                    inputs,
+                    callbacks,
+                ),
+            };
+
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w_full()
+                    .child(row_header)
+                    .child(editor),
+            );
+        }
+
+        // Aspect ratio (always open on `image`, toggleable via `+ 比率` elsewhere) & min/max constraints
+        let mut unset_pills = Vec::new();
+        for (prop, label, default_lit) in &extra_specs {
+            let existing = node.props.iter().find(|p| p.name == *prop).cloned();
+            let has_live = live_override_value(client, node, prop).is_some();
+            let always_open = node.kind == "image" && *prop == "aspect-ratio";
+            if !always_open && existing.is_none() && !has_live {
+                unset_pills.push((*prop, *label, default_lit.clone()));
+                continue;
+            }
+            let inherited = existing.as_ref().is_some_and(prop_is_inherited_style);
+            let slot = PropertySlot {
+                name: (*prop).to_string(),
+                prop: existing.clone(),
+            };
+            let effective = effective_slot_value(client, node, &slot, preview_is_dark);
+
+            let mut row_header = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .child(*label),
+                );
+            if !inherited && existing.is_some() {
+                let on_commit = Rc::clone(&callbacks.on_commit_ops);
+                let nid = edit_id.to_string();
+                let pname = (*prop).to_string();
+                row_header = row_header.child(widgets::icon_circle_button(
+                    format!("del:{}:{prop}", node.id),
+                    Icon::CloseX,
+                    22.0,
+                    false,
+                    true,
+                    theme,
+                    move |window, cx| {
+                        on_commit(
+                            vec![RewriteOp::RemoveNodeProp {
+                                node_id: nid.clone(),
+                                prop: pname.clone(),
+                            }],
+                            window,
+                            cx,
+                        );
+                    },
+                ));
+            }
+
+            let editor = match existing.as_ref().map(|p| &p.provenance) {
+                Some(PropProvenance::Expression { source }) => {
+                    if let Some(rule) = ResponsiveNumericRule::parse(source) {
+                        render_responsive_expression_bridge(
+                            node,
+                            prop,
+                            &rule,
+                            &effective,
+                            existing_states,
+                            theme,
+                            preview_is_dark,
+                            fonts,
+                            callbacks,
+                        )
+                    } else {
+                        render_expression_editor(prop, &effective, theme, preview_is_dark, fonts)
+                    }
+                }
+                _ if *prop == "aspect-ratio" => render_aspect_ratio_editor(
+                    node,
+                    &effective,
+                    existing.is_some() || has_live,
+                    theme,
+                    fonts,
+                    card_inner_w,
+                    inputs,
+                    callbacks,
+                ),
+                _ => render_dimension_constraint_editor(
+                    node,
+                    prop,
+                    &effective,
+                    true,
+                    tokens,
+                    None,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    motion,
+                    card_inner_w,
+                    inputs,
+                    callbacks,
+                ),
+            };
+
+            card = card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w_full()
+                    .child(row_header)
+                    .child(editor),
+            );
+        }
+
+        if !unset_pills.is_empty() {
+            let mut pills_row = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
+            for (prop, label, default_lit) in unset_pills {
+                let on_commit = Rc::clone(&callbacks.on_commit_ops);
+                let nid = edit_id.to_string();
+                let pname = prop.to_string();
+                pills_row = pills_row.child(widgets::pill_button(
+                    format!("add_constraint:{}:{prop}", node.id),
+                    label,
+                    Some(Icon::Plus),
+                    false,
+                    true,
+                    false,
+                    None,
+                    26.0,
+                    11.0,
+                    theme,
+                    move |window, cx| {
+                        on_commit(
+                            vec![RewriteOp::SetNodePropLiteral {
+                                node_id: nid.clone(),
+                                prop: pname.clone(),
+                                value: default_lit.clone(),
+                            }],
+                            window,
+                            cx,
+                        );
+                    },
+                ));
+            }
+            card = card.child(pills_row);
+        }
+
+        card
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_responsive_state_condition_card(
+    base_edit_id: &str,
+    state_name: &str,
+    cond: ViewportCondition,
+    is_persisted_state: bool,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let on_remove_commit = Rc::clone(&callbacks.on_commit_ops);
+    let on_remove_select = Rc::clone(&callbacks.on_select_node_state);
+    let rm_nid = base_edit_id.to_string();
+    let rm_sname = state_name.to_string();
+
+    let on_mode_commit = Rc::clone(&callbacks.on_commit_ops);
+    let on_mode_arm = Rc::clone(&callbacks.on_arm_responsive_state);
+    let mode_nid = base_edit_id.to_string();
+    let mode_sname = state_name.to_string();
+
+    inspector_card(theme, card_outer_w, false, |mut card| {
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .min_h(px(24.0))
                 .child(
                     div()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
-                        .child("並び方向"),
-                ),
-        )
-        .child(widgets::segmented_control(
-            "stack_axis",
-            &format!("axis:{}", node.id),
-            &["縦並び", "横並び"],
-            usize::from(is_hstack),
+                        .child("画面幅の条件"),
+                )
+                .child(widgets::icon_circle_button(
+                    format!("del_resp_state:{base_edit_id}:{state_name}"),
+                    Icon::CloseX,
+                    24.0,
+                    false,
+                    true,
+                    theme,
+                    move |window, cx| {
+                        if is_persisted_state {
+                            on_remove_commit(
+                                vec![RewriteOp::RemoveNodeState {
+                                    node_id: rm_nid.clone(),
+                                    state_name: rm_sname.clone(),
+                                }],
+                                window,
+                                cx,
+                            );
+                        }
+                        on_remove_select(rm_nid.clone(), None, window, cx);
+                    },
+                )),
+        );
+
+        card = card.child(widgets::segmented_control(
+            "resp_cond_mode",
+            &format!("resp_cond_mode:{base_edit_id}:{state_name}"),
+            &["未満", "範囲", "以上"],
+            cond.mode_index(),
             card_inner_w,
-            29.0,
-            11.5,
+            27.0,
+            11.0,
             false,
             SegmentStyle::Accent,
             theme,
             motion,
             move |idx, window, cx| {
-                let want_hstack = idx == 1;
-                if want_hstack != is_hstack {
-                    on_commit(
-                        vec![RewriteOp::ToggleStackAxis {
-                            node_id: nid.clone(),
+                if idx == cond.mode_index() {
+                    return;
+                }
+                let next = cond.with_mode(idx);
+                if is_persisted_state {
+                    on_mode_commit(
+                        vec![RewriteOp::SetNodeStateCondition {
+                            node_id: mode_nid.clone(),
+                            state_name: mode_sname.clone(),
+                            when: next.to_expr_spec(),
                         }],
                         window,
                         cx,
                     );
+                } else {
+                    on_mode_arm(mode_nid.clone(), mode_sname.clone(), next, false, window, cx);
                 }
             },
-        ))
+        ));
+
+        let render_bp_row = |label: Option<&'static str>,
+                             slot: &'static str,
+                             val: f64|
+         -> AnyElement {
+            let input_key = format!("state_vp:{base_edit_id}:{state_name}:{slot}");
+            let num_box_w = 70.0_f32;
+            let gap = 8.0_f32;
+            let slider_w = (card_inner_w - num_box_w - gap).max(70.0);
+            let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
+            let target = SliderTarget::StateViewportBreakpoint {
+                node_id: base_edit_id.to_string(),
+                state_name: state_name.to_string(),
+                condition: cond,
+                slot,
+            };
+            let mut num_box = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(2.0))
+                .w(px(num_box_w))
+                .h(px(26.0))
+                .px(px(6.0))
+                .rounded(px(7.0))
+                .bg(theme.recessed_fill)
+                .flex_shrink_0();
+            if let Some(entity) = inputs.entities.get(&input_key) {
+                num_box = num_box.child(div().flex_1().min_w_0().child(entity.clone()));
+            } else {
+                num_box = num_box.child(
+                    div()
+                        .font_family(fonts.mono())
+                        .text_size(px(11.5))
+                        .text_color(theme.text_primary)
+                        .child(format!("{}", val.round() as i64)),
+                );
+            }
+            num_box = num_box.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme.text_secondary)
+                    .child("pt"),
+            );
+
+            let slider_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(gap))
+                .w_full()
+                .child(widgets::swiftui_slider(
+                    format!("state_vp_slider:{base_edit_id}:{state_name}:{slot}"),
+                    slider_w,
+                    val.clamp(240.0, 1600.0),
+                    240.0,
+                    1600.0,
+                    None,
+                    true,
+                    theme,
+                    move |ev, bounds, window, cx| {
+                        on_drag(target.clone(), bounds, ev, window, cx);
+                    },
+                ))
+                .child(num_box);
+
+            if let Some(text) = label {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_secondary)
+                            .child(text),
+                    )
+                    .child(slider_row)
+                    .into_any_element()
+            } else {
+                slider_row.into_any_element()
+            }
+        };
+
+        match cond {
+            ViewportCondition::Below { width, .. } | ViewportCondition::AtLeast { width, .. } => {
+                card = card.child(render_bp_row(None, "w", width));
+            }
+            ViewportCondition::Between { min, max, .. } => {
+                card = card
+                    .child(render_bp_row(Some("下限"), "min", min))
+                    .child(render_bp_row(Some("上限"), "max", max));
+            }
+        }
+
+        card
     })
 }
 
@@ -1982,7 +2747,7 @@ pub fn state_override_slots(
         InspectorCategory::Layout,
     ] {
         for &name in standard_category_props(&state_node.kind, category) {
-            if is_root && matches!(name, "width" | "height") {
+            if is_root && matches!(name, "width" | "height" | "aspect-ratio") {
                 continue;
             }
             if state_prop_is_active(
@@ -2000,6 +2765,66 @@ pub fn state_override_slots(
                 });
             }
         }
+        if category == InspectorCategory::Layout {
+            let extra_layout: &[&str] = match state_node.kind.as_str() {
+                "grid" => &[
+                    "visible",
+                    "column-gap",
+                    "row-gap",
+                    "min-width",
+                    "max-width",
+                    "min-height",
+                    "max-height",
+                    "aspect-ratio",
+                ],
+                "vstack" | "hstack" => &[
+                    "visible",
+                    "direction",
+                    "min-width",
+                    "max-width",
+                    "min-height",
+                    "max-height",
+                    "aspect-ratio",
+                ],
+                _ => &[
+                    "visible",
+                    "min-width",
+                    "max-width",
+                    "min-height",
+                    "max-height",
+                    "aspect-ratio",
+                ],
+            };
+            for &name in extra_layout {
+                if is_root
+                    && matches!(
+                        name,
+                        "visible"
+                            | "min-width"
+                            | "max-width"
+                            | "min-height"
+                            | "max-height"
+                            | "aspect-ratio"
+                    )
+                {
+                    continue;
+                }
+                if state_prop_is_active(
+                    state_overridden_props,
+                    armed_state_overrides,
+                    base_edit_id,
+                    state_name,
+                    name,
+                ) && seen.insert(name.to_string())
+                {
+                    let prop = state_node.props.iter().find(|p| p.name == name).cloned();
+                    out.push(PropertySlot {
+                        name: name.to_string(),
+                        prop,
+                    });
+                }
+            }
+        }
     }
     for p in &state_node.props {
         if matches!(
@@ -2008,7 +2833,13 @@ pub fn state_override_slots(
         ) {
             continue;
         }
-        if is_root && matches!(p.name.as_str(), "width" | "height") {
+        if is_root
+            && matches!(
+                p.name.as_str(),
+                "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
+                | "aspect-ratio"
+            )
+        {
             continue;
         }
         if state_prop_is_active(
@@ -2068,7 +2899,7 @@ pub fn available_state_override_groups(
             names.push("style");
         }
         for &name in standard_category_props(&base_node.kind, category) {
-            if is_root && matches!(name, "width" | "height") {
+            if is_root && matches!(name, "width" | "height" | "aspect-ratio") {
                 continue;
             }
             if is_expression_prop(name) {
@@ -2082,6 +2913,64 @@ pub fn available_state_override_groups(
                 name,
             ) {
                 names.push(name);
+            }
+        }
+        if category == InspectorCategory::Layout {
+            let extra_layout: &[&str] = match base_node.kind.as_str() {
+                "grid" => &[
+                    "visible",
+                    "column-gap",
+                    "row-gap",
+                    "min-width",
+                    "max-width",
+                    "min-height",
+                    "max-height",
+                    "aspect-ratio",
+                ],
+                "vstack" | "hstack" => &[
+                    "visible",
+                    "direction",
+                    "min-width",
+                    "max-width",
+                    "min-height",
+                    "max-height",
+                    "aspect-ratio",
+                ],
+                _ => &[
+                    "visible",
+                    "min-width",
+                    "max-width",
+                    "min-height",
+                    "max-height",
+                    "aspect-ratio",
+                ],
+            };
+            for &name in extra_layout {
+                if is_root
+                    && matches!(
+                        name,
+                        "visible"
+                            | "min-width"
+                            | "max-width"
+                            | "min-height"
+                            | "max-height"
+                            | "aspect-ratio"
+                    )
+                {
+                    continue;
+                }
+                if names.contains(&name) || is_expression_prop(name) {
+                    continue;
+                }
+                if !state_prop_is_active(
+                    state_overridden_props,
+                    armed_state_overrides,
+                    base_edit_id,
+                    state_name,
+                    name,
+                ) {
+                    names.push(name);
+                }
             }
         }
         if !names.is_empty() {
@@ -2211,6 +3100,14 @@ fn should_use_state_segment_bar(labels: &[&str], width: f32) -> bool {
     })
 }
 
+fn display_state_entry_label(st: &refinel_core::RenderNodeState) -> String {
+    if let Some(cond) = ViewportCondition::parse(&st.condition_source) {
+        cond.display_label_ja(&st.name)
+    } else {
+        display_node_state_label(&st.name)
+    }
+}
+
 fn render_node_state_bar(
     node: &RenderNode,
     selected_state: Option<&str>,
@@ -2222,33 +3119,149 @@ fn render_node_state_bar(
 ) -> AnyElement {
     let edit_id = editable_node_id(node).to_string();
     let base_label = refinel_core::schema::base_node_state_label(refinel_core::schema::UiLocale::Ja);
+    let mut state_entries: Vec<(String, String)> = node
+        .states
+        .iter()
+        .map(|st| (st.name.clone(), display_state_entry_label(st)))
+        .collect();
+    if let Some(pending) = &ui_state.pending_responsive_state
+        && pending.node_id == edit_id
+        && !state_entries.iter().any(|(name, _)| name == &pending.state_name)
+    {
+        state_entries.push((
+            pending.state_name.clone(),
+            pending.condition.display_label_ja(&pending.state_name),
+        ));
+    }
+    let addable_presets: Vec<&ResponsiveStatePreset> = RESPONSIVE_STATE_PRESETS
+        .iter()
+        .filter(|preset| {
+            find_matching_responsive_state(&node.states, preset).is_none()
+                && !ui_state.pending_responsive_state.as_ref().is_some_and(|p| {
+                    p.node_id == edit_id
+                        && (p.state_name == preset.id || p.state_name == preset.fallback_id)
+                })
+        })
+        .collect();
+    let has_add_btn = !addable_presets.is_empty();
+    let add_btn_w = if has_add_btn { 28.0_f32 } else { 0.0 };
+    let add_gap = if has_add_btn { 6.0_f32 } else { 0.0 };
+    let main_w = (bar_width - add_btn_w - add_gap).max(100.0);
+
     let display_labels: Vec<String> = std::iter::once(base_label.to_string())
-        .chain(node.states.iter().map(|st| display_node_state_label(&st.name)))
+        .chain(state_entries.iter().map(|(_, label)| label.clone()))
         .collect();
     let labels: Vec<&str> = display_labels.iter().map(String::as_str).collect();
     let selected_idx = selected_state
         .and_then(|name| {
-            node.states
+            state_entries
                 .iter()
-                .position(|s| s.name == name)
+                .position(|(n, _)| n == name)
                 .map(|i| i + 1)
         })
         .unwrap_or(0);
 
-    if should_use_state_segment_bar(&labels, bar_width) {
-        let state_names: Vec<String> = node.states.iter().map(|s| s.name.clone()).collect();
-        let on_select = Rc::clone(&callbacks.on_select_node_state);
-        return div()
-            .w_full()
-            .px(px(12.0))
-            .pb(px(8.0))
+    let add_btn_el = has_add_btn.then(|| {
+        let on_toggle_add = Rc::clone(&callbacks.on_toggle_responsive_state_menu);
+        let active = ui_state.add_responsive_state_menu_open;
+        div()
+            .id(SharedString::from(format!("resp_add_state_btn:{edit_id}")))
+            .flex()
+            .items_center()
+            .justify_center()
             .flex_shrink_0()
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(9.0))
+            .bg(if active {
+                theme.accent
+            } else {
+                theme.recessed_fill
+            })
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_toggle_add(window, cx);
+            })
+            .child(lucide_icon(
+                Icon::Plus,
+                14.0,
+                if active {
+                    theme.on_accent
+                } else {
+                    theme.text_secondary
+                },
+            ))
+    });
+
+    let add_drawer_el = (has_add_btn && ui_state.add_responsive_state_menu_open).then(|| {
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .w(px(bar_width))
+            .p(px(5.0))
+            .rounded(px(10.0))
+            .bg(theme.recessed_fill);
+        for preset in &addable_presets {
+            let on_arm = Rc::clone(&callbacks.on_arm_responsive_state);
+            let nid = edit_id.clone();
+            let target_id = target_id_for_responsive_preset(&node.states, preset);
+            let cond = preset.condition;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "resp_add_preset:{edit_id}:{}",
+                        preset.id
+                    )))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(theme.control_fill)
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_arm(nid.clone(), target_id.clone(), cond, false, window, cx);
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child(preset.label_ja),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_secondary)
+                            .child(cond.summary_ja()),
+                    ),
+            );
+        }
+        list
+    });
+
+    if should_use_state_segment_bar(&labels, main_w) {
+        let state_names: Vec<String> = state_entries.into_iter().map(|(n, _)| n).collect();
+        let on_select = Rc::clone(&callbacks.on_select_node_state);
+        let mut top_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(add_gap))
+            .w(px(bar_width))
             .child(widgets::segmented_control(
                 "node_state",
                 &format!("node_state:{edit_id}"),
                 &labels,
                 selected_idx,
-                bar_width,
+                main_w,
                 28.0,
                 11.2,
                 false,
@@ -2263,27 +3276,45 @@ fn render_node_state_bar(
                     };
                     on_select(edit_id.clone(), next, window, cx);
                 },
-            ))
-            .into_any_element();
+            ));
+        if let Some(btn) = add_btn_el {
+            top_row = top_row.child(btn);
+        }
+        let mut wrapper = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .w_full()
+            .px(px(12.0))
+            .pb(px(8.0))
+            .flex_shrink_0()
+            .child(top_row);
+        if let Some(drawer) = add_drawer_el {
+            wrapper = wrapper.child(drawer);
+        }
+        return wrapper.into_any_element();
     }
 
     let current_label = selected_state
-        .map(display_node_state_label)
+        .and_then(|name| {
+            state_entries
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, label)| label.clone())
+        })
         .unwrap_or_else(|| base_label.to_string());
     let on_toggle_menu = Rc::clone(&callbacks.on_toggle_state_menu);
 
-    let mut wrapper = div()
+    let mut top_row = div()
         .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .w_full()
-        .px(px(12.0))
-        .pb(px(8.0))
-        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .gap(px(add_gap))
+        .w(px(bar_width))
         .child(
             div()
                 .id(SharedString::from(format!("node_state_trigger:{edit_id}")))
-                .w(px(bar_width))
+                .w(px(main_w))
                 .h(px(28.0))
                 .px(px(10.0))
                 .rounded(px(9.0))
@@ -2310,6 +3341,22 @@ fn render_node_state_bar(
                 )
                 .child(lucide_icon(Icon::ChevronUpDown, 13.0, theme.text_tertiary)),
         );
+    if let Some(btn) = add_btn_el {
+        top_row = top_row.child(btn);
+    }
+
+    let mut wrapper = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .w_full()
+        .px(px(12.0))
+        .pb(px(8.0))
+        .flex_shrink_0()
+        .child(top_row);
+    if let Some(drawer) = add_drawer_el {
+        wrapper = wrapper.child(drawer);
+    }
 
     if ui_state.state_menu_open {
         let row_w = (bar_width - 10.0).max(120.0);
@@ -2339,14 +3386,14 @@ fn render_node_state_bar(
             },
         ));
 
-        for st in &node.states {
-            let is_sel = selected_state == Some(st.name.as_str());
+        for (sname_entry, slabel) in &state_entries {
+            let is_sel = selected_state == Some(sname_entry.as_str());
             let on_select = Rc::clone(&callbacks.on_select_node_state);
             let nid = edit_id.clone();
-            let sname = st.name.clone();
+            let sname = sname_entry.clone();
             list = list.child(render_style_option_row(
-                format!("node_state_opt:{edit_id}:{}", st.name),
-                display_node_state_label(&st.name),
+                format!("node_state_opt:{edit_id}:{sname_entry}"),
+                slabel.clone(),
                 is_sel,
                 theme,
                 row_w,
@@ -2685,8 +3732,17 @@ fn render_property_card(
         .as_ref()
         .is_some_and(prop_is_inherited_style);
     let has_live_override = live_override_value(client, node, &slot.name).is_some();
-    let is_local_set = slot.prop.is_some() && !inherited_style;
-    let is_set_or_live = slot.prop.is_some() || has_live_override;
+    let is_grid_split_gap = selected_state.is_none()
+        && node.kind == "grid"
+        && slot.name == "gap"
+        && (node
+            .props
+            .iter()
+            .any(|p| matches!(p.name.as_str(), "column-gap" | "row-gap"))
+            || live_override_value(client, node, "column-gap").is_some()
+            || live_override_value(client, node, "row-gap").is_some());
+    let is_local_set = (slot.prop.is_some() && !inherited_style) || is_grid_split_gap;
+    let is_set_or_live = slot.prop.is_some() || has_live_override || is_grid_split_gap;
     let title_highlighted = selected_state.is_some() || is_set_or_live;
     let effective = effective_slot_value(client, node, slot, preview_is_dark);
 
@@ -2736,6 +3792,10 @@ fn render_property_card(
             let on_commit = Rc::clone(&callbacks.on_commit_ops);
             let nid = editable_node_id(node).to_string();
             let pname = slot.name.clone();
+            let remove_grid_gaps = is_grid_split_gap;
+            let has_gap_prop = slot.prop.is_some() && !inherited_style;
+            let has_col_gap = node.props.iter().any(|p| p.name == "column-gap");
+            let has_row_gap = node.props.iter().any(|p| p.name == "row-gap");
             header = header.child(widgets::icon_circle_button(
                 format!("del:{}:{}", node.id, slot.name),
                 Icon::RotateCcw,
@@ -2744,28 +3804,54 @@ fn render_property_card(
                 true,
                 theme,
                 move |window, cx| {
-                    on_commit(
-                        vec![RewriteOp::RemoveNodeProp {
+                    let mut ops = Vec::new();
+                    if remove_grid_gaps {
+                        if has_gap_prop {
+                            ops.push(RewriteOp::RemoveNodeProp {
+                                node_id: nid.clone(),
+                                prop: "gap".to_string(),
+                            });
+                        }
+                        if has_col_gap {
+                            ops.push(RewriteOp::RemoveNodeProp {
+                                node_id: nid.clone(),
+                                prop: "column-gap".to_string(),
+                            });
+                        }
+                        if has_row_gap {
+                            ops.push(RewriteOp::RemoveNodeProp {
+                                node_id: nid.clone(),
+                                prop: "row-gap".to_string(),
+                            });
+                        }
+                    } else {
+                        ops.push(RewriteOp::RemoveNodeProp {
                             node_id: nid.clone(),
                             prop: pname.clone(),
-                        }],
-                        window,
-                        cx,
-                    );
+                        });
+                    }
+                    if !ops.is_empty() {
+                        on_commit(ops, window, cx);
+                    }
                 },
             ));
         }
 
         card = card.child(header);
 
-        let body = match slot.prop.as_ref() {
-            None => render_literal_editor(
+        let body = if selected_state.is_none()
+            && node.kind == "grid"
+            && slot.name == "gap"
+            && !matches!(
+                slot.prop.as_ref().map(|p| &p.provenance),
+                Some(PropProvenance::Expression { .. })
+            )
+        {
+            render_grid_gap_editor(
                 node,
-                &slot.name,
-                &effective,
-                is_set_or_live,
+                slot,
                 tokens,
-                ui_state,
+                client,
                 theme,
                 preview_is_dark,
                 fonts,
@@ -2773,74 +3859,118 @@ fn render_property_card(
                 card_inner_w,
                 inputs,
                 callbacks,
-            ),
-            Some(ResolvedProp {
-                provenance: PropProvenance::Literal { .. },
-                ..
-            }) => render_literal_editor(
-                node,
-                &slot.name,
-                &effective,
-                is_set_or_live,
-                tokens,
-                ui_state,
-                theme,
-                preview_is_dark,
-                fonts,
-                motion,
-                card_inner_w,
-                inputs,
-                callbacks,
-            ),
-            Some(ResolvedProp {
-                provenance:
-                    PropProvenance::Token {
-                        category,
-                        ..
-                    },
-                ..
-            }) if matches!(category.as_str(), "style" | "asset") => render_literal_editor(
-                node,
-                &slot.name,
-                &effective,
-                is_set_or_live,
-                tokens,
-                ui_state,
-                theme,
-                preview_is_dark,
-                fonts,
-                motion,
-                card_inner_w,
-                inputs,
-                callbacks,
-            ),
-            Some(ResolvedProp {
-                provenance:
-                    PropProvenance::Token {
-                        category,
-                        token_name,
-                        ..
-                    },
-                ..
-            }) => render_token_editor(
-                node,
-                &slot.name,
-                &effective,
-                category,
-                token_name,
-                tokens,
-                ui_state,
-                theme,
-                preview_is_dark,
-                fonts,
-                card_inner_w,
-                inputs,
-                callbacks,
-            ),
-            Some(ResolvedProp {
-                provenance: PropProvenance::Expression { .. },
-                ..
-            }) => render_expression_editor(&effective, theme, preview_is_dark, fonts),
+            )
+        } else {
+            match slot.prop.as_ref() {
+                None => render_literal_editor(
+                    node,
+                    &slot.name,
+                    &effective,
+                    is_set_or_live,
+                    tokens,
+                    ui_state,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    motion,
+                    card_inner_w,
+                    inputs,
+                    callbacks,
+                ),
+                Some(ResolvedProp {
+                    provenance: PropProvenance::Literal { .. },
+                    ..
+                }) => render_literal_editor(
+                    node,
+                    &slot.name,
+                    &effective,
+                    is_set_or_live,
+                    tokens,
+                    ui_state,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    motion,
+                    card_inner_w,
+                    inputs,
+                    callbacks,
+                ),
+                Some(ResolvedProp {
+                    provenance:
+                        PropProvenance::Token {
+                            category,
+                            ..
+                        },
+                    ..
+                }) if matches!(category.as_str(), "style" | "asset") => render_literal_editor(
+                    node,
+                    &slot.name,
+                    &effective,
+                    is_set_or_live,
+                    tokens,
+                    ui_state,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    motion,
+                    card_inner_w,
+                    inputs,
+                    callbacks,
+                ),
+                Some(ResolvedProp {
+                    provenance:
+                        PropProvenance::Token {
+                            category,
+                            token_name,
+                            ..
+                        },
+                    ..
+                }) => render_token_editor(
+                    node,
+                    &slot.name,
+                    &effective,
+                    category,
+                    token_name,
+                    tokens,
+                    ui_state,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    card_inner_w,
+                    inputs,
+                    callbacks,
+                ),
+                Some(ResolvedProp {
+                    provenance: PropProvenance::Expression { source },
+                    ..
+                }) => {
+                    if let Some(rule) = ResponsiveNumericRule::parse(source) {
+                        let states_ref = client
+                            .selected_node()
+                            .map(|n| n.states.as_slice())
+                            .unwrap_or(&[]);
+                        render_responsive_expression_bridge(
+                            node,
+                            &slot.name,
+                            &rule,
+                            &effective,
+                            states_ref,
+                            theme,
+                            preview_is_dark,
+                            fonts,
+                            callbacks,
+                        )
+                    } else {
+                        render_expression_editor(
+                            &slot.name,
+                            &effective,
+                            theme,
+                            preview_is_dark,
+                            fonts,
+                        )
+                    }
+                }
+            }
         };
         card.child(body)
     })

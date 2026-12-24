@@ -23,10 +23,13 @@ pub use ast::{
     AlignAnchor, App, AssetDecl, AssetKind, AxisAlign, BUILTIN_PURE_FUNCTIONS, ComponentArg,
     ComponentDecl, ComponentInstance, ComponentParam, ComponentParamKind, EnumDecl, EnumVariant,
     FnDecl, FnParam, ForLoop, FunctionScope, ImportDecl, MainAxisJustify, ParseError, RecordDecl,
-    RecordField, ScrollAxis, TextWrap, TickDecl, TickMode, ViewStateOverride,
-    collect_animation_trigger_targets, is_builtin_pure_fn, parse_animation_trigger_keyword,
-    parse_app, parse_styles_from_source, screen_has_animation_trigger, strip_state_branch_suffix,
-    view_has_animation_trigger, view_has_animation_trigger_event,
+    RecordField, ScrollAxis, TextWrap, TickDecl, TickMode, VIEWPORT_HEIGHT_VAR, VIEWPORT_WIDTH_VAR,
+    ViewStateOverride, app_uses_viewport, collect_animation_trigger_targets, expr_uses_viewport,
+    is_builtin_pure_fn, is_viewport_var, parse_animation_trigger_keyword, parse_app,
+    parse_aspect_ratio_str, parse_styles_from_source, screen_actions_or_ticks_use_viewport,
+    screen_has_animation_trigger, screen_uses_viewport, stmt_uses_viewport,
+    strip_state_branch_suffix, view_has_animation_trigger, view_has_animation_trigger_event,
+    view_uses_viewport,
 };
 pub use component::build_component_preview_app;
 pub use components::{
@@ -47,11 +50,12 @@ pub use rewrite::{
 };
 pub use runtime::{
     AssetSnapshot, CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot,
-    ComponentParamSummary, ComponentSummary, MockCapabilityHost, NodePatch, NumberTokenSnapshot,
-    PropProvenance, RenderDiff, RenderNode, RenderNodeState, ResolvedProp, ResolvedPropValue,
-    Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue, ScreenSummary, TokensSnapshot,
-    compute_token_usage_counts, eval_pure_function, http_invalid_url_result, http_ok_result,
-    http_request_failed_result,
+    ComponentParamSummary, ComponentSummary, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH,
+    MockCapabilityHost, NodePatch, NumberTokenSnapshot, PropProvenance, RenderDiff, RenderNode,
+    RenderNodeState, ResolvedProp, ResolvedPropValue, Runtime, RuntimeError, RuntimeSnapshot,
+    RuntimeValue, ScreenSummary, TokensSnapshot, compute_token_usage_counts, eval_pure_function,
+    http_invalid_url_result, http_ok_result, http_request_failed_result,
+    render_detached_node_from_source,
 };
 pub use sexpr::{SExpr, SExprKind, parse_sexpr};
 pub use shadow::{

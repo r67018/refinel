@@ -806,7 +806,50 @@ pub(super) fn render_style_property_card(
             inputs,
             callbacks,
         ),
-        "size" | "padding" | "margin" | "gap" | "radius" | "shadow" | "border" => {
+        "visible" | "direction" => render_literal_editor(
+            style_node,
+            prop_name,
+            effective,
+            true,
+            tokens,
+            ui_state,
+            theme,
+            preview_is_dark,
+            fonts,
+            motion,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        "min-width" | "max-width" | "min-height" | "max-height" => {
+            render_dimension_constraint_editor(
+                style_node,
+                prop_name,
+                effective,
+                true,
+                tokens,
+                active_token,
+                theme,
+                preview_is_dark,
+                fonts,
+                motion,
+                card_inner_w,
+                inputs,
+                callbacks,
+            )
+        }
+        "aspect-ratio" => render_aspect_ratio_editor(
+            style_node,
+            effective,
+            true,
+            theme,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        "size" | "padding" | "padding-x" | "padding-y" | "margin" | "margin-x" | "margin-y"
+        | "gap" | "column-gap" | "row-gap" | "columns" | "radius" | "shadow" | "border" => {
             render_numeric_editor(
                 style_node,
                 prop_name,

@@ -158,6 +158,10 @@ enum WorkItem {
         name: String,
         value: RuntimeValue,
     },
+    SetViewport {
+        width: f64,
+        height: f64,
+    },
     SelectScreen {
         screen: String,
     },
@@ -525,6 +529,16 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                         );
                     }
                 }
+                WorkItem::SetViewport { width, height } => {
+                    if let Err(err) = worker_session.set_viewport(width, height).await {
+                        send_direct(
+                            &worker_direct_tx,
+                            &ServerMessage::Error {
+                                message: err.to_string(),
+                            },
+                        );
+                    }
+                }
                 WorkItem::NavigateBack => {
                     if let Err(err) = worker_session.navigate_back().await {
                         send_direct(
@@ -679,6 +693,9 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                 }
                 Ok(ClientMessage::SetState { name, value }) => {
                     let _ = work_tx.send(WorkItem::SetState { name, value });
+                }
+                Ok(ClientMessage::SetViewport { width, height }) => {
+                    let _ = work_tx.send(WorkItem::SetViewport { width, height });
                 }
                 Ok(ClientMessage::SelectScreen { screen }) => {
                     let _ = work_tx.send(WorkItem::SelectScreen { screen });

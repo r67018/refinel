@@ -8079,3 +8079,419 @@ fn platform_standard_layout_primitives_parse_verify_print_and_run() {
     let if_node_on = runtime.tree().find_by_id("optional_banner").expect("if node");
     assert_eq!(if_node_on.children.len(), 1);
 }
+
+#[test]
+fn grid_min_max_aspect_ratio_and_viewport_responsive_branching() {
+    use refinel_core::ast::ViewKind;
+    use refinel_core::{ResolvedPropValue, parse_aspect_ratio_str};
+
+    assert!((parse_aspect_ratio_str("16:9").unwrap() - (16.0 / 9.0)).abs() < 1e-6);
+    assert!((parse_aspect_ratio_str("4/3").unwrap() - (4.0 / 3.0)).abs() < 1e-6);
+    assert!((parse_aspect_ratio_str("1.5").unwrap() - 1.5).abs() < 1e-6);
+    assert!(parse_aspect_ratio_str("0:9").is_none());
+    assert!(parse_aspect_ratio_str("-1").is_none());
+    assert!(parse_aspect_ratio_str("bad").is_none());
+
+    let source = r##"
+(app ResponsiveGridApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 12))
+
+  (styles
+    (style :prose :width :fill :max-width 720)
+    (style :hero-ratio :aspect-ratio "16:9"))
+
+  (fn is-wide [w :float] :bool
+    (>= w 768))
+
+  (component ResponsiveCard [title :string]
+    (view
+      (vstack :id "card_root" :padding :space/md :bg :color/surface :radius :radius/md :min-width 140
+        (box :id "thumb" :width :fill :aspect-ratio "16:9" :bg :color/bg :radius 8)
+        (text :id "title" :value title :color :color/text)
+        (text :id "size_tag" :value (if (< viewport-width 640) "compact" "regular") :color :color/text))))
+
+  (screen Home
+    (state items (list :string) ["Alpha" "Beta" "Gamma" "Delta"])
+    (state recorded-width :float 0.0)
+
+    (action capture-width []
+      (set! recorded-width viewport-width))
+
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md :gap :space/md :align :top
+        (hstack :id "shell" :width :fill :gap :space/md :align :top-leading
+          (if :id "sidebar_switch" (is-wide viewport-width)
+            (vstack :id "sidebar" :width 220 :min-width 180 :max-width 280 :padding :space/md :bg :color/surface :radius :radius/md
+              (text :id "sidebar_title" :value "Navigation" :color :color/text)))
+          (vstack :id "article" :style :style/prose :min-height 200 :max-height 900 :gap :space/md
+            (box :id "hero" :width :fill :style :style/hero-ratio :bg :color/surface :radius :radius/md)
+            (grid :id "card_grid"
+                  :columns (if (< viewport-width 640) 1 (if (< viewport-width 1024) 2 3))
+                  :gap :space/md
+                  :column-gap 12
+                  :row-gap 20
+              (for :id "cards_for" [item items] :key item
+                (ResponsiveCard :id "card" :title item)))))))))
+"##;
+
+    let report = verify_source(source);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let app = parse_app(source).expect("parse");
+    assert!(refinel_core::app_uses_viewport(&app));
+    let grid_node = app.screens[0].view.find_by_id("card_grid").expect("grid node");
+    assert_eq!(grid_node.kind, ViewKind::Grid);
+
+    // Roundtrip through structured DocumentSpec and printer
+    let doc = refinel_core::document::DocumentSpec::from_app(&app);
+    let printed = refinel_core::printer::render_screen_document(&doc.screens[0]).expect("print");
+    assert!(printed.contains("(grid :id \"card_grid\""));
+    assert!(printed.contains(":max-width 720") || printed.contains(":style :style/prose"));
+
+    // Runtime evaluation at default desktop viewport (1280x800)
+    let mut runtime = Runtime::new(app).expect("runtime");
+    let grid = runtime.tree().find_by_id("card_grid").expect("rendered grid");
+    let cols_prop = grid.props.iter().find(|p| p.name == "columns").unwrap();
+    assert_eq!(cols_prop.value, ResolvedPropValue::Number { value: 3.0 });
+    let sidebar_if = runtime.tree().find_by_id("sidebar_switch").unwrap();
+    assert_eq!(sidebar_if.active_branch, Some(true));
+    assert_eq!(sidebar_if.children.len(), 1);
+    let hero = runtime.tree().find_by_id("hero").unwrap();
+    let ratio_prop = hero.props.iter().find(|p| p.name == "aspect-ratio").unwrap();
+    match ratio_prop.value {
+        ResolvedPropValue::Number { value } => assert!((value - 16.0 / 9.0).abs() < 1e-6),
+        ref other => panic!("expected aspect-ratio Number, got {other:?}"),
+    }
+
+    // Shrink to tablet (800x1024): sidebar still visible (>= 768), grid drops to 2 columns
+    let diff_tablet = runtime
+        .set_viewport_size(800.0, 1024.0)
+        .expect("tablet resize")
+        .expect("diff expected");
+    assert!(diff_tablet.revision > 0);
+    let grid_tablet = runtime.tree().find_by_id("card_grid").unwrap();
+    assert_eq!(
+        grid_tablet.props.iter().find(|p| p.name == "columns").unwrap().value,
+        ResolvedPropValue::Number { value: 2.0 }
+    );
+    assert_eq!(
+        runtime.tree().find_by_id("sidebar_switch").unwrap().active_branch,
+        Some(true)
+    );
+
+    // Shrink to mobile (375x812): sidebar hidden (< 768), grid drops to 1 column
+    let diff_mobile = runtime
+        .set_viewport_size(375.0, 812.0)
+        .expect("mobile resize")
+        .expect("diff expected");
+    assert!(diff_mobile.full_tree.is_some());
+    let grid_mobile = runtime.tree().find_by_id("card_grid").unwrap();
+    assert_eq!(
+        grid_mobile.props.iter().find(|p| p.name == "columns").unwrap().value,
+        ResolvedPropValue::Number { value: 1.0 }
+    );
+    assert_eq!(
+        runtime.tree().find_by_id("sidebar_switch").unwrap().active_branch,
+        Some(false)
+    );
+    assert!(runtime.tree().find_by_id("sidebar_switch").unwrap().children.is_empty());
+
+    // Action can read viewport-width
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let host = MockCapabilityHost::new();
+    rt.block_on(runtime.dispatch_action("capture-width", &[], &host))
+        .expect("capture-width");
+    assert_eq!(
+        runtime.state().get("recorded-width"),
+        Some(&RuntimeValue::Float(375.0))
+    );
+
+    // Rewrite: insert a child into a grid container
+    let rewritten = refinel_core::apply_rewrites(
+        source,
+        &[refinel_core::RewriteOp::InsertNode {
+            target_parent_id: "card_grid".to_string(),
+            index: 0,
+            new_sexpr: "(box :id \"pinned\" :width :fill :height 80)".to_string(),
+        }],
+    )
+    .expect("insert into grid");
+    assert!(verify_source(&rewritten).valid);
+
+    // Reject invalid values: columns <= 0, aspect-ratio bad, max-width :fill, mutating viewport-width
+    let invalid_source = r##"
+(app BadResponsive
+  (screen Home
+    (state viewport-width :float 100.0)
+    (fn bad-pure [] :float viewport-width)
+    (action mutate [] (set! viewport-width 500.0))
+    (view
+      (grid :id "root" :columns 0 :max-width :fill :aspect-ratio "0:9"
+        (text :id "t" :value "hi")))))
+"##;
+    let bad_report = verify_source(invalid_source);
+    assert!(!bad_report.valid);
+    let codes: Vec<&str> = bad_report.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"reserved_state_name"), "codes: {codes:?}");
+    assert!(codes.contains(&"impure_state_access"), "codes: {codes:?}");
+    assert!(codes.contains(&"invalid_prop_value"), "codes: {codes:?}");
+}
+
+#[test]
+fn set_container_layout_and_responsive_viewport_node_states() {
+    use refinel_core::document::{ExprSpec, NodeStateSpec};
+    use refinel_core::schema::{UiLocale, localize_node_state_label};
+    use std::collections::BTreeMap;
+
+    assert_eq!(localize_node_state_label("compact", UiLocale::Ja), "狭い画面");
+    assert_eq!(localize_node_state_label("medium", UiLocale::Ja), "中画面");
+    assert_eq!(localize_node_state_label("wide", UiLocale::Ja), "広い画面");
+
+    let source = r##"
+(app ManualLayoutEdit
+  (screen Home
+    (view
+      (vstack :id "root" :padding 16 :gap 12
+        (hstack :id "cards" :gap 12 :justify :space-between :wrap :wrap :align :leading
+          (box :id "a" :height 80)
+          (box :id "b" :height 80))))))
+"##;
+
+    // 1. hstack -> grid strips :justify and :wrap and adds :columns 2
+    let as_grid = refinel_core::apply_rewrites(
+        source,
+        &[refinel_core::RewriteOp::SetContainerLayout {
+            node_id: "cards".to_string(),
+            kind: "grid".to_string(),
+        }],
+    )
+    .expect("hstack -> grid");
+    assert!(
+        verify_source(&as_grid).valid,
+        "diagnostics: {:?}",
+        verify_source(&as_grid).diagnostics
+    );
+    assert!(as_grid.contains("(grid :id \"cards\""));
+    assert!(as_grid.contains(":columns 2"));
+    assert!(!as_grid.contains(":justify"));
+    assert!(!as_grid.contains(":wrap"));
+
+    // 2. Add responsive state :compact (< viewport-width 600) with :columns 1 and :max-width 480
+    let with_state = refinel_core::apply_rewrites(
+        &as_grid,
+        &[
+            refinel_core::RewriteOp::UpsertNodeState {
+                node_id: "cards".to_string(),
+                state: NodeStateSpec {
+                    name: "compact".to_string(),
+                    when: ExprSpec::Binary {
+                        op: "<".to_string(),
+                        left: Box::new(ExprSpec::Var("viewport-width".to_string())),
+                        right: Box::new(ExprSpec::Int(600)),
+                    },
+                    props: BTreeMap::new(),
+                },
+            },
+            refinel_core::RewriteOp::SetNodeStatePropLiteral {
+                node_id: "cards".to_string(),
+                state_name: "compact".to_string(),
+                prop: "columns".to_string(),
+                value: LiteralValue::Int(1),
+            },
+            refinel_core::RewriteOp::SetNodeStatePropLiteral {
+                node_id: "cards".to_string(),
+                state_name: "compact".to_string(),
+                prop: "max-width".to_string(),
+                value: LiteralValue::Int(480),
+            },
+        ],
+    )
+    .expect("upsert responsive state");
+    assert!(
+        verify_source(&with_state).valid,
+        "diagnostics: {:?}",
+        verify_source(&with_state).diagnostics
+    );
+
+    let app = parse_app(&with_state).expect("parse with_state");
+    let mut rt = Runtime::new(app).expect("runtime");
+    // Desktop 1280: columns 2
+    assert_eq!(
+        rt.tree()
+            .find_by_id("cards")
+            .unwrap()
+            .props
+            .iter()
+            .find(|p| p.name == "columns")
+            .unwrap()
+            .value,
+        ResolvedPropValue::Number { value: 2.0 }
+    );
+    // Mobile 400 (< 600): compact state activates -> columns 1 & max-width 480
+    rt.set_viewport_size(400.0, 800.0).expect("resize");
+    let cards_mobile = rt.tree().find_by_id("cards").unwrap();
+    assert_eq!(
+        cards_mobile
+            .props
+            .iter()
+            .find(|p| p.name == "columns")
+            .unwrap()
+            .value,
+        ResolvedPropValue::Number { value: 1.0 }
+    );
+    assert_eq!(
+        cards_mobile
+            .props
+            .iter()
+            .find(|p| p.name == "max-width")
+            .unwrap()
+            .value,
+        ResolvedPropValue::Number { value: 480.0 }
+    );
+
+    // 3. grid -> vstack removes :columns cleanly (including inside state overrides)
+    let back_to_vstack = refinel_core::apply_rewrites(
+        &with_state,
+        &[refinel_core::RewriteOp::SetContainerLayout {
+            node_id: "cards".to_string(),
+            kind: "vstack".to_string(),
+        }],
+    )
+    .expect("grid -> vstack");
+    assert!(
+        verify_source(&back_to_vstack).valid,
+        "diagnostics: {:?}",
+        verify_source(&back_to_vstack).diagnostics
+    );
+    assert!(back_to_vstack.contains("(vstack :id \"cards\""));
+    assert!(!back_to_vstack.contains(":columns"));
+    assert!(back_to_vstack.contains(":max-width 480"));
+
+    // 4. grid -> vstack preserves row-gap token as :gap, and :visible / :direction work in states
+    let grid_with_split_gaps = r##"
+(app ResponsiveStatePrimitives
+  (tokens
+    (space :md 16)
+    (space :sm 8))
+  (screen Home
+    (view
+      (hstack :id "shell" :gap :space/md
+        (when :compact (< viewport-width 600)
+          :direction :vertical)
+        (box :id "sidebar" :width 240
+          (when :compact (< viewport-width 600)
+            :visible false)
+          (text :id "nav" :value "Nav"))
+        (grid :id "feed" :columns 2 :column-gap :space/md :row-gap :space/sm
+          (box :id "c1" :height 60))))))
+"##;
+    assert!(verify_source(grid_with_split_gaps).valid);
+    let feed_as_vstack = refinel_core::apply_rewrites(
+        grid_with_split_gaps,
+        &[refinel_core::RewriteOp::SetContainerLayout {
+            node_id: "feed".to_string(),
+            kind: "vstack".to_string(),
+        }],
+    )
+    .expect("grid -> vstack migrates row-gap");
+    assert!(verify_source(&feed_as_vstack).valid);
+    assert!(feed_as_vstack.contains(":gap :space/sm"));
+    assert!(!feed_as_vstack.contains(":row-gap"));
+    assert!(!feed_as_vstack.contains(":column-gap"));
+
+    let mut rt2 = Runtime::new(parse_app(grid_with_split_gaps).unwrap()).unwrap();
+    rt2.set_viewport_size(390.0, 844.0).expect("mobile");
+    let shell_mobile = rt2.tree().find_by_id("shell").unwrap();
+    assert_eq!(
+        shell_mobile.props.iter().find(|p| p.name == "direction").unwrap().value,
+        ResolvedPropValue::Keyword {
+            value: "vertical".to_string()
+        }
+    );
+    let sidebar_mobile = rt2.tree().find_by_id("sidebar").unwrap();
+    assert_eq!(
+        sidebar_mobile.props.iter().find(|p| p.name == "visible").unwrap().value,
+        ResolvedPropValue::Bool { value: false }
+    );
+}
+
+#[test]
+fn detached_node_resolver_inspects_inactive_responsive_branch_and_detects_enclosing_for() {
+    let src = r#"(app DetachedNodeTest
+  (record Row (id :int) (name :string))
+  (screen Home
+    (state rows (list Row) [(Row :id 1 :name "A") (Row :id 2 :name "B")])
+    (view
+      (vstack :id "root" :padding 16
+        (if :id "resp_branch" (>= viewport-width 768)
+          (hstack :id "desktop_layout" :gap 16
+            (vstack :id "sidebar" :width 200 :padding 12
+              (when :compact (< viewport-width 600)
+                :padding 8)
+              (text :id "side_label" :value "Sidebar" :size 15))
+            (for :id "row_list" [row rows] :key (. row id)
+              (text :id "row_item" :value (. row name) :size 14)))
+          (vstack :id "mobile_layout"
+            (text :id "mobile_label" :value "Mobile" :size 16)))))))"#;
+
+    let app = parse_app(src).expect("parse");
+    let mut rt = Runtime::new(app).expect("runtime");
+    rt.set_viewport_size(390.0, 800.0).expect("narrow");
+    assert!(rt.tree().find_by_id("sidebar").is_none());
+
+    let (detached, enclosing_for) = refinel_core::render_detached_node_from_source(
+        src,
+        Some("Home"),
+        None,
+        "sidebar",
+        rt.state(),
+        390.0,
+        800.0,
+        None,
+    )
+    .expect("detached sidebar");
+    assert_eq!(detached.id, "sidebar");
+    assert_eq!(detached.kind, "vstack");
+    assert!(enclosing_for.is_none());
+    assert_eq!(detached.states.len(), 1);
+    assert!(detached.states[0].active);
+    assert_eq!(
+        detached.props.iter().find(|p| p.name == "padding").unwrap().value,
+        ResolvedPropValue::Number { value: 8.0 }
+    );
+
+    let (loop_detached, loop_for) = refinel_core::render_detached_node_from_source(
+        src,
+        Some("Home"),
+        None,
+        "row_item#1",
+        rt.state(),
+        390.0,
+        800.0,
+        None,
+    )
+    .expect("detached loop item");
+    assert_eq!(loop_detached.id, "row_item#1");
+    assert_eq!(loop_detached.source_id.as_deref(), Some("row_item"));
+    assert_eq!(loop_for.as_deref(), Some("row_list"));
+
+    assert!(
+        refinel_core::render_detached_node_from_source(
+            src,
+            Some("Home"),
+            None,
+            "nonexistent",
+            rt.state(),
+            390.0,
+            800.0,
+            None,
+        )
+        .is_none()
+    );
+}

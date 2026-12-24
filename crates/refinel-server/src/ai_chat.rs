@@ -4194,7 +4194,8 @@ pub(crate) fn validate_node_scoped_tool_call(
                     | RewriteOp::SetNodeStateCondition { node_id, .. }
                     | RewriteOp::UpsertNodeState { node_id, .. }
                     | RewriteOp::RemoveNodeState { node_id, .. }
-                    | RewriteOp::ToggleStackAxis { node_id } => {
+                    | RewriteOp::ToggleStackAxis { node_id }
+                    | RewriteOp::SetContainerLayout { node_id, .. } => {
                         if !matches_target_node_id(node_id, target_node_id) {
                             return Err(format!(
                                 "個別調整モードのため {node_id} は変更できません。対象コンポーネント {target_node_id} のみを編集してください"

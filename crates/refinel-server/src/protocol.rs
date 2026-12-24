@@ -164,6 +164,10 @@ pub enum ClientMessage {
         name: String,
         value: RuntimeValue,
     },
+    SetViewport {
+        width: f64,
+        height: f64,
+    },
     SelectScreen {
         screen: String,
     },

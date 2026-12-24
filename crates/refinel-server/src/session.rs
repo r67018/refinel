@@ -772,7 +772,9 @@ impl DevSession {
                 let preview_app =
                     build_component_preview_app(&doc.resolved.app, name, param_overrides)
                         .map_err(SessionError::InvalidComponent)?;
-                let rt = Runtime::new(preview_app)?;
+                let mut rt = Runtime::new(preview_app)?;
+                let (vp_w, vp_h) = doc.runtime.viewport_size();
+                let _ = rt.set_viewport_size(vp_w, vp_h);
                 let mut snap = enrich_snapshot(rt.snapshot(), doc.source_path.as_deref());
                 let app_tokens = doc.runtime.tokens();
                 snap.tokens.screens = app_tokens.screens.clone();
@@ -815,7 +817,9 @@ impl DevSession {
                 let preview_app =
                     build_component_preview_app(&doc.resolved.app, name, param_overrides)
                         .map_err(SessionError::InvalidComponent)?;
-                let rt = Runtime::new(preview_app)?;
+                let mut rt = Runtime::new(preview_app)?;
+                let (vp_w, vp_h) = doc.runtime.viewport_size();
+                let _ = rt.set_viewport_size(vp_w, vp_h);
                 let mut snap = enrich_snapshot(rt.snapshot(), doc.source_path.as_deref());
                 let app_tokens = doc.runtime.tokens();
                 snap.tokens.screens = app_tokens.screens.clone();
@@ -1274,8 +1278,12 @@ impl DevSession {
         }
 
         // Fall back to AST lookup in case the selected node is currently in an inactive branch.
+        let ast_lookup_id = ctx
+            .node_id
+            .split_once('#')
+            .map_or(ctx.node_id.as_str(), |(base, _)| base);
         if let Some(screen_ast) = active_screen_decl(&doc.runtime)
-            && let Some(ast_node) = screen_ast.view.find_by_id(&ctx.node_id)
+            && let Some(ast_node) = screen_ast.view.find_by_id(ast_lookup_id)
         {
             return Some(SelectionState {
                 node_id: ctx.node_id,
@@ -2238,6 +2246,45 @@ impl DevSession {
         Ok(diff)
     }
 
+    pub async fn set_viewport(
+        &self,
+        width: f64,
+        height: f64,
+    ) -> Result<Option<RenderDiff>, SessionError> {
+        let mut doc = self.doc.lock().await;
+        let diff = doc.runtime.set_viewport_size(width, height)?;
+        let mut variants_changed = false;
+        if let Some(comp) = doc.comparison.as_mut() {
+            for variant in &mut comp.variants {
+                if variant.runtime.set_viewport_size(width, height)?.is_some() {
+                    variants_changed = true;
+                }
+            }
+        }
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        if let Some(ref diff) = diff {
+            self.refresh_cached_view(&doc.runtime);
+            let _ = self.tx.send(ServerMessage::Diff {
+                diff: diff.clone(),
+                source: None,
+                can_undo,
+                can_redo,
+            });
+        }
+        if variants_changed
+            && let Some(variants) = doc.variant_snapshots()
+        {
+            let _ = self.tx.send(ServerMessage::Variants {
+                active: true,
+                variants,
+                can_undo,
+                can_redo,
+            });
+        }
+        Ok(diff)
+    }
+
     pub async fn select_screen(&self, screen: &str) -> Result<RenderDiff, SessionError> {
         let mut doc = self.doc.lock().await;
         let diff = doc.runtime.select_screen(screen)?;
@@ -2468,7 +2515,9 @@ impl DevSession {
                 id: id.clone(),
                 report,
             })?;
-            let runtime = Runtime::new(resolved.app)?;
+            let mut runtime = Runtime::new(resolved.app)?;
+            let (vp_w, vp_h) = doc.runtime.viewport_size();
+            let _ = runtime.set_viewport_size(vp_w, vp_h);
 
             built_variants.push(ComparisonVariant {
                 id,
@@ -3150,7 +3199,15 @@ fn resolve_selection_from_cache(
             props: node.props.clone(),
         });
     }
-    if let Some(kind) = cached.ast_node_kinds.get(&ctx.node_id) {
+    let ast_lookup_id = ctx
+        .node_id
+        .split_once('#')
+        .map_or(ctx.node_id.as_str(), |(base, _)| base);
+    if let Some(kind) = cached
+        .ast_node_kinds
+        .get(&ctx.node_id)
+        .or_else(|| cached.ast_node_kinds.get(ast_lookup_id))
+    {
         return Some(SelectionState {
             node_id: ctx.node_id.clone(),
             node_kind: kind.clone(),

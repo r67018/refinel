@@ -1817,6 +1817,9 @@ fn render_node(
     }
 
     let props = node_props(node, client, opts.apply_live_overrides);
+    if bool_val(props.get("visible")) == Some(false) {
+        return div().into_any_element();
+    }
     let raw_radius = number_val(props.get("radius")).unwrap_or(0.0);
     let radius = if is_root && opts.root_corner_radius > 0.0 {
         raw_radius.max(opts.root_corner_radius)
@@ -1824,19 +1827,34 @@ fn render_node(
         raw_radius
     };
 
-    let visible_children = flatten_transparent_children(&node.children);
+    let visible_children: Vec<&RenderNode> = flatten_transparent_children(&node.children)
+        .into_iter()
+        .filter(|child| {
+            let child_props = node_props(child, client, opts.apply_live_overrides);
+            bool_val(child_props.get("visible")) != Some(false)
+        })
+        .collect();
     let direct_child_ids: Vec<String> = visible_children
         .iter()
         .filter(|c| !c.id.is_empty())
         .map(|c| c.id.clone())
         .collect();
 
+    let effective_kind = match (node.kind.as_str(), keyword_val(props.get("direction"))) {
+        ("vstack" | "hstack", Some(dir)) if dir.eq_ignore_ascii_case("horizontal") => "hstack",
+        ("vstack" | "hstack", Some(dir)) if dir.eq_ignore_ascii_case("vertical") => "vstack",
+        _ => node.kind.as_str(),
+    };
+
     let reg_track = Rc::clone(bounds_reg);
     let node_id = node.id.clone();
-    let node_kind = node.kind.clone();
+    let node_kind = effective_kind.to_string();
     let parent_owned = parent_id.map(ToOwned::to_owned);
-    let is_container = matches!(node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box");
-    let is_hstack = node.kind == "hstack";
+    let is_container = matches!(
+        effective_kind,
+        "vstack" | "hstack" | "zstack" | "box" | "grid"
+    );
+    let is_hstack = effective_kind == "hstack";
 
     let bounds_tracker = canvas(
         move |bounds, _, _| {
@@ -1903,7 +1921,11 @@ fn render_node(
     };
 
     let elem_id = SharedString::from(format!("node:{}:{}", opts.scope_id, node.id));
-    let is_container_tappable = !is_edit_mode && matches!(node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box");
+    let is_container_tappable = !is_edit_mode
+        && matches!(
+            node.kind.as_str(),
+            "vstack" | "hstack" | "zstack" | "box" | "grid"
+        );
     let wrap_container_tap = |mut el: gpui::Stateful<gpui::Div>| -> gpui::Stateful<gpui::Div> {
         if !is_container_tappable {
             return el;
@@ -1935,7 +1957,7 @@ fn render_node(
         el
     };
 
-    match node.kind.as_str() {
+    match effective_kind {
         "vstack" => {
             let (pad_x, pad_y) = resolved_padding(&props, 0.0, 0.0);
             let gap = number_val(props.get("gap")).unwrap_or(0.0);
@@ -1964,7 +1986,21 @@ fn render_node(
                 _ => d.items_center(),
             };
 
-            d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_size_and_bg(d, effective_kind, &props, is_root, parent_is_hstack, theme);
+            let has_explicit_w = number_val(props.get("width")).is_some()
+                || percent_val(props.get("width")).is_some()
+                || is_fill_val(props.get("width"));
+            if !is_root
+                && !has_explicit_w
+                && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
+            {
+                d = if parent_is_hstack {
+                    d.flex_1().min_w_0()
+                } else {
+                    d.w_full().min_w_0()
+                };
+                d = apply_size_constraints(d, &props, is_root);
+            }
             d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = wrap_container_tap(d);
@@ -2018,6 +2054,20 @@ fn render_node(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            let has_explicit_w = number_val(props.get("width")).is_some()
+                || percent_val(props.get("width")).is_some()
+                || is_fill_val(props.get("width"));
+            if !is_root
+                && !has_explicit_w
+                && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
+            {
+                d = if parent_is_hstack {
+                    d.flex_1().min_w_0()
+                } else {
+                    d.w_full().min_w_0()
+                };
+                d = apply_size_constraints(d, &props, is_root);
+            }
             d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = wrap_container_tap(d);
@@ -2070,6 +2120,20 @@ fn render_node(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            let has_explicit_w = number_val(props.get("width")).is_some()
+                || percent_val(props.get("width")).is_some()
+                || is_fill_val(props.get("width"));
+            if !is_root
+                && !has_explicit_w
+                && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
+            {
+                d = if parent_is_hstack {
+                    d.flex_1().min_w_0()
+                } else {
+                    d.w_full().min_w_0()
+                };
+                d = apply_size_constraints(d, &props, is_root);
+            }
             d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = wrap_container_tap(d);
@@ -2120,6 +2184,20 @@ fn render_node(
             };
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            let has_explicit_w = number_val(props.get("width")).is_some()
+                || percent_val(props.get("width")).is_some()
+                || is_fill_val(props.get("width"));
+            if !is_root
+                && !has_explicit_w
+                && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
+            {
+                d = if parent_is_hstack {
+                    d.flex_1().min_w_0()
+                } else {
+                    d.w_full().min_w_0()
+                };
+                d = apply_size_constraints(d, &props, is_root);
+            }
             d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = wrap_container_tap(d);
@@ -2167,6 +2245,95 @@ fn render_node(
             d = apply_motion_and_offset(d, node, &props, opts);
             d.into_any_element()
         }
+        "grid" => {
+            let (pad_x, pad_y) = resolved_padding(&props, 0.0, 0.0);
+            let gap = number_val(props.get("gap")).unwrap_or(0.0);
+            let col_gap = number_val(props.get("column-gap")).unwrap_or(gap);
+            let row_gap = number_val(props.get("row-gap")).unwrap_or(gap);
+            let cols = number_val(props.get("columns"))
+                .map(|v| v.round().clamp(1.0, 12.0) as usize)
+                .unwrap_or(2);
+            let has_explicit_align = keyword_val(props.get("align")).is_some();
+            let anchor =
+                AlignAnchor::from_keyword_for_kind(ViewKind::Grid, keyword_val(props.get("align")));
+            let scroll = resolved_scroll(&props);
+            let clip = bool_val(props.get("clip")).unwrap_or(false);
+
+            let mut d = div()
+                .id(elem_id)
+                .relative()
+                .flex()
+                .flex_col()
+                .px(px(pad_x))
+                .py(px(pad_y))
+                .gap(px(row_gap))
+                .rounded(px(radius));
+            d = apply_container_scroll(d, scroll, clip);
+
+            d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            let has_explicit_w = number_val(props.get("width")).is_some()
+                || percent_val(props.get("width")).is_some()
+                || is_fill_val(props.get("width"));
+            if !is_root && !has_explicit_w {
+                if parent_is_hstack {
+                    d = d.flex_1().min_w_0();
+                } else {
+                    d = d.w_full().min_w_0();
+                }
+                d = apply_size_constraints(d, &props, is_root);
+            }
+            d = apply_border(d, &props, theme);
+            d = wrap_interactive(d);
+            d = wrap_container_tap(d);
+            d = d.child(bounds_tracker);
+
+            for row_children in visible_children.chunks(cols) {
+                let mut row = div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .gap(px(col_gap));
+                row = match anchor.vertical {
+                    AxisAlign::Start => row.items_start(),
+                    AxisAlign::End => row.items_end(),
+                    AxisAlign::Center => row.items_center(),
+                };
+                for child in row_children {
+                    let child_props = node_props(child, client, opts.apply_live_overrides);
+                    let child_has_fixed_w = number_val(child_props.get("width")).is_some()
+                        || percent_val(child_props.get("width")).is_some();
+                    let mut cell = div().w_full().min_w_0().flex().flex_col();
+                    if has_explicit_align && child_has_fixed_w {
+                        cell = match anchor.horizontal {
+                            AxisAlign::Start => cell.items_start(),
+                            AxisAlign::End => cell.items_end(),
+                            AxisAlign::Center => cell.items_center(),
+                        };
+                    }
+                    cell = cell.child(render_node(
+                        child,
+                        Some(&node.id),
+                        false,
+                        false,
+                        client,
+                        theme,
+                        fonts,
+                        text_inputs,
+                        bounds_reg,
+                        opts,
+                        callbacks,
+                        is_edit_mode,
+                    ));
+                    row = row.child(cell);
+                }
+                for _ in row_children.len()..cols {
+                    row = row.child(div().w_full().min_w_0());
+                }
+                d = d.child(row);
+            }
+            d = apply_motion_and_offset(d, node, &props, opts);
+            d.into_any_element()
+        }
         "spacer" => {
             let mut d = div().id(elem_id).relative();
             let explicit_w = number_val(props.get("width"));
@@ -2192,6 +2359,7 @@ fn render_node(
                     d = d.flex_1().min_h_0();
                 }
             }
+            d = apply_size_constraints(d, &props, is_root);
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
             d.into_any_element()
@@ -2250,6 +2418,20 @@ fn render_node(
             }
 
             d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            let has_explicit_w = number_val(props.get("width")).is_some()
+                || percent_val(props.get("width")).is_some()
+                || is_fill_val(props.get("width"));
+            if !is_root
+                && !has_explicit_w
+                && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
+            {
+                d = if parent_is_hstack {
+                    d.flex_1().min_w_0()
+                } else {
+                    d.w_full().min_w_0()
+                };
+                d = apply_size_constraints(d, &props, is_root);
+            }
             d = apply_border(d, &props, theme);
             if inline_edit.is_some()
                 && !is_root
@@ -2281,31 +2463,29 @@ fn render_node(
                         align,
                         hidden: inline_edit.is_some(),
                     });
+                } else if wrap_mode == TextWrap::Wrap {
+                    let align = match text_align.as_str() {
+                        "center" => TextAlign::Center,
+                        "trailing" | "right" => TextAlign::Right,
+                        _ => TextAlign::Left,
+                    };
+                    d = d.child(CanvasWrappedText {
+                        text: SharedString::from(text),
+                        font_size: px(size_pt),
+                        line_height: px((size_pt * 1.24).max(16.0)),
+                        color: fg,
+                        align,
+                        hidden: inline_edit.is_some(),
+                        flex_grow: icon_name.is_some(),
+                    });
                 } else {
-                    let mut text_el = div()
+                    let text_el = div()
                         .when(inline_edit.is_some(), |el| el.opacity(0.0))
-                        .min_w_0();
-                    match wrap_mode {
-                        TextWrap::Wrap => {
-                            text_el = text_el.whitespace_normal().max_w_full();
-                            if icon_name.is_some() {
-                                text_el = text_el.flex_1();
-                            }
-                        }
-                        TextWrap::NoWrap => {
-                            text_el = text_el.whitespace_nowrap().flex_shrink_0();
-                        }
-                        TextWrap::Ellipsis => {}
-                    }
-                    if wrap_mode != TextWrap::NoWrap {
-                        text_el = match text_align.as_str() {
-                            "leading" | "left" => text_el.text_left(),
-                            "trailing" | "right" => text_el.text_right(),
-                            "center" => text_el.text_center(),
-                            _ => text_el,
-                        };
-                    }
-                    d = d.child(text_el.child(text));
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .child(text);
+                    d = d.child(text_el);
                 }
             }
             if let Some(edit) = inline_edit {
@@ -2443,6 +2623,7 @@ fn render_node(
                 {
                     d = d.flex_shrink_0();
                 }
+                d = apply_size_constraints(d, &props, is_root);
             }
             if inline_edit.is_some()
                 && !is_root
@@ -2604,6 +2785,7 @@ fn render_node(
                 {
                     d = d.flex_shrink_0();
                 }
+                d = apply_size_constraints(d, &props, is_root);
             }
             if let Some(fill_bg) = bg {
                 d = d.bg(fill_bg);
@@ -3057,6 +3239,36 @@ fn apply_container_scroll(
     }
 }
 
+fn subtree_wants_fill_width(
+    children: &[&RenderNode],
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+) -> bool {
+    for child in children {
+        let props = node_props(child, client, apply_live_overrides);
+        if bool_val(props.get("visible")) == Some(false) {
+            continue;
+        }
+        if is_fill_val(props.get("width")) {
+            return true;
+        }
+        let has_fixed_w = number_val(props.get("width")).is_some()
+            || percent_val(props.get("width")).is_some();
+        if !has_fixed_w
+            && matches!(
+                child.kind.as_str(),
+                "vstack" | "hstack" | "box" | "zstack" | "grid"
+            )
+        {
+            let nested = flatten_transparent_children(&child.children);
+            if subtree_wants_fill_width(&nested, client, apply_live_overrides) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn apply_size_and_bg(
     mut d: gpui::Stateful<gpui::Div>,
     kind: &str,
@@ -3118,11 +3330,58 @@ fn apply_size_and_bg(
         {
             d = d.flex_shrink_0();
         }
+        d = apply_size_constraints(d, props, is_root);
     }
     if let Some(bg) = color_val(props.get("bg"), theme) {
         d = d.bg(bg);
     }
     apply_element_shadow(d, props)
+}
+
+pub(crate) fn aspect_ratio_val(val: Option<&ResolvedPropValue>) -> Option<f32> {
+    match val {
+        Some(ResolvedPropValue::Number { value }) if value.is_finite() && *value > 0.0 => {
+            Some(*value as f32)
+        }
+        Some(ResolvedPropValue::String { value }) => {
+            refinel_core::parse_aspect_ratio_str(value).map(|r| r as f32)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn apply_size_constraints(
+    mut d: gpui::Stateful<gpui::Div>,
+    props: &HashMap<String, ResolvedPropValue>,
+    is_root: bool,
+) -> gpui::Stateful<gpui::Div> {
+    if is_root {
+        return d;
+    }
+    if let Some(pct) = percent_val(props.get("min-width")) {
+        d = d.min_w(relative(pct / 100.0));
+    } else if let Some(w) = number_val(props.get("min-width")) {
+        d = d.min_w(px(w));
+    }
+    if let Some(pct) = percent_val(props.get("max-width")) {
+        d = d.max_w(relative(pct / 100.0));
+    } else if let Some(w) = number_val(props.get("max-width")) {
+        d = d.max_w(px(w));
+    }
+    if let Some(pct) = percent_val(props.get("min-height")) {
+        d = d.min_h(relative(pct / 100.0));
+    } else if let Some(h) = number_val(props.get("min-height")) {
+        d = d.min_h(px(h));
+    }
+    if let Some(pct) = percent_val(props.get("max-height")) {
+        d = d.max_h(relative(pct / 100.0));
+    } else if let Some(h) = number_val(props.get("max-height")) {
+        d = d.max_h(px(h));
+    }
+    if let Some(ratio) = aspect_ratio_val(props.get("aspect-ratio")) {
+        d.style().aspect_ratio = Some(ratio);
+    }
+    d
 }
 
 pub(crate) fn apply_element_shadow(
@@ -3159,6 +3418,169 @@ pub(crate) fn apply_border(
         d = d.border(px(width)).border_color(color);
     }
     d
+}
+
+struct CanvasWrappedText {
+    text: SharedString,
+    font_size: Pixels,
+    line_height: Pixels,
+    color: Hsla,
+    align: TextAlign,
+    hidden: bool,
+    flex_grow: bool,
+}
+
+#[derive(Default)]
+struct CanvasWrappedTextState {
+    lines: Vec<WrappedLine>,
+}
+
+impl IntoElement for CanvasWrappedText {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for CanvasWrappedText {
+    type RequestLayoutState = CanvasWrappedTextState;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.min_size.width = px(0.0).into();
+        style.max_size.width = relative(1.0).into();
+        if self.flex_grow {
+            style.flex_grow = 1.0;
+        }
+        style.flex_shrink = 1.0;
+
+        let text = self.text.clone();
+        let font = window.text_style().font();
+        let font_size = self.font_size;
+        let line_height = self.line_height;
+        let color = self.color;
+
+        let layout_id = window.request_measured_layout(
+            style,
+            move |known_dimensions, available_space, window, _cx| {
+                if text.is_empty() {
+                    return size(px(0.0), line_height);
+                }
+                let wrap_width = known_dimensions.width.or(match available_space.width {
+                    AvailableSpace::Definite(w) if f32::from(w) > 1.0 => Some(w),
+                    AvailableSpace::Definite(_) => None,
+                    AvailableSpace::MinContent => Some(px(1.0)),
+                    AvailableSpace::MaxContent => None,
+                });
+                let runs = vec![TextRun {
+                    len: text.len(),
+                    font: font.clone(),
+                    color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                }];
+                let Ok(lines) =
+                    window
+                        .text_system()
+                        .shape_text(text.clone(), font_size, &runs, wrap_width, None)
+                else {
+                    return size(px(0.0), line_height);
+                };
+                let mut total = size(px(0.0), px(0.0));
+                for line in &lines {
+                    let ls = line.size(line_height);
+                    total.width = total.width.max(ls.width).ceil();
+                    total.height += ls.height;
+                }
+                if total.height < line_height {
+                    total.height = line_height;
+                }
+                total
+            },
+        );
+        (layout_id, CanvasWrappedTextState::default())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        if self.text.is_empty() {
+            state.lines.clear();
+            return;
+        }
+        let wrap_width = Some((bounds.size.width + px(0.5)).max(px(1.0)));
+        let font = window.text_style().font();
+        let runs = vec![TextRun {
+            len: self.text.len(),
+            font,
+            color: self.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        state.lines = window
+            .text_system()
+            .shape_text(
+                self.text.clone(),
+                self.font_size,
+                &runs,
+                wrap_width,
+                None,
+            )
+            .map(|sl| sl.into_iter().collect())
+            .unwrap_or_default();
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if self.hidden || state.lines.is_empty() {
+            return;
+        }
+        let mut y = bounds.origin.y;
+        for line in &state.lines {
+            let line_size = line.size(self.line_height);
+            let _ = line.paint(
+                point(bounds.origin.x, y),
+                self.line_height,
+                self.align,
+                Some(bounds),
+                window,
+                cx,
+            );
+            y += line_size.height;
+        }
+    }
 }
 
 struct CanvasEllipsisText {

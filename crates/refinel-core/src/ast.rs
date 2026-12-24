@@ -41,6 +41,140 @@ impl ParseError {
     }
 }
 
+pub const VIEWPORT_WIDTH_VAR: &str = "viewport-width";
+pub const VIEWPORT_HEIGHT_VAR: &str = "viewport-height";
+
+pub fn is_viewport_var(name: &str) -> bool {
+    matches!(name, VIEWPORT_WIDTH_VAR | VIEWPORT_HEIGHT_VAR)
+}
+
+/// Parses an aspect ratio string such as `"16:9"`, `"16/9"`, `"4:3"`, or `"1.5"`
+/// into a positive finite `width / height` ratio.
+pub fn parse_aspect_ratio_str(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((w_str, h_str)) = trimmed
+        .split_once(':')
+        .or_else(|| trimmed.split_once('/'))
+    {
+        let w: f64 = w_str.trim().parse().ok()?;
+        let h: f64 = h_str.trim().parse().ok()?;
+        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+            let ratio = w / h;
+            return (ratio.is_finite() && ratio > 0.0).then_some(ratio);
+        }
+        return None;
+    }
+    let val: f64 = trimmed.parse().ok()?;
+    (val.is_finite() && val > 0.0).then_some(val)
+}
+
+pub fn expr_uses_viewport(expr: &Expr) -> bool {
+    match expr {
+        Expr::Var(name, _) => is_viewport_var(name),
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) | Expr::None { .. } => false,
+        Expr::ListLiteral { items, .. } | Expr::StrConcat { args: items, .. } => {
+            items.iter().any(expr_uses_viewport)
+        }
+        Expr::RecordConstruct { fields, .. } => fields.iter().any(|f| expr_uses_viewport(&f.value)),
+        Expr::FieldAccess { target, .. } => expr_uses_viewport(target),
+        Expr::RecordUpdate { base, updates, .. } => {
+            expr_uses_viewport(base) || updates.iter().any(|u| expr_uses_viewport(&u.value))
+        }
+        Expr::EnumConstruct { payload, .. } => payload.as_deref().is_some_and(expr_uses_viewport),
+        Expr::Some(inner, _) | Expr::Ok(inner, _) | Expr::Err(inner, _) | Expr::Unary { expr: inner, .. } => {
+            expr_uses_viewport(inner)
+        }
+        Expr::Let { bindings, body, .. } => {
+            bindings.iter().any(|b| expr_uses_viewport(&b.value)) || expr_uses_viewport(body)
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            expr_uses_viewport(scrutinee) || arms.iter().any(|a| expr_uses_viewport(&a.body))
+        }
+        Expr::Lambda { body, .. } => expr_uses_viewport(body),
+        Expr::Binary { left, right, .. } => expr_uses_viewport(left) || expr_uses_viewport(right),
+        Expr::CallCapability { args, .. } | Expr::Call { args, .. } => {
+            args.iter().any(expr_uses_viewport)
+        }
+        Expr::If { cond, then_expr, else_expr, .. } => {
+            expr_uses_viewport(cond) || expr_uses_viewport(then_expr) || expr_uses_viewport(else_expr)
+        }
+    }
+}
+
+pub fn stmt_uses_viewport(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Do { stmts, .. } => stmts.iter().any(stmt_uses_viewport),
+        Stmt::Set { value, .. } | Stmt::Await { expr: value, .. } | Stmt::Expr(value) => {
+            expr_uses_viewport(value)
+        }
+        Stmt::Animate { .. } | Stmt::Back { .. } => false,
+        Stmt::Navigate { args, .. } | Stmt::Replace { args, .. } => {
+            args.iter().any(expr_uses_viewport)
+        }
+        Stmt::If { cond, then_branch, else_branch, .. } => {
+            expr_uses_viewport(cond)
+                || stmt_uses_viewport(then_branch)
+                || else_branch.as_deref().is_some_and(stmt_uses_viewport)
+        }
+        Stmt::Let { bindings, body, .. } => {
+            bindings.iter().any(|b| expr_uses_viewport(&b.value)) || stmt_uses_viewport(body)
+        }
+        Stmt::Match { scrutinee, arms, .. } => {
+            expr_uses_viewport(scrutinee) || arms.iter().any(|a| stmt_uses_viewport(&a.body))
+        }
+    }
+}
+
+fn prop_uses_viewport(prop: &PropEntry) -> bool {
+    match &prop.value {
+        PropValue::Expr { expr, .. } => expr_uses_viewport(expr),
+        PropValue::ActionCall { args, .. } => args.iter().any(expr_uses_viewport),
+        _ => false,
+    }
+}
+
+pub fn view_uses_viewport(node: &ViewNode) -> bool {
+    if node.condition.as_ref().is_some_and(expr_uses_viewport) {
+        return true;
+    }
+    if let Some(for_loop) = &node.for_loop
+        && (expr_uses_viewport(&for_loop.items)
+            || for_loop.key.as_ref().is_some_and(expr_uses_viewport))
+    {
+        return true;
+    }
+    if node.props.iter().any(prop_uses_viewport) {
+        return true;
+    }
+    for st in &node.states {
+        if expr_uses_viewport(&st.condition) || st.props.iter().any(prop_uses_viewport) {
+            return true;
+        }
+    }
+    node.children.iter().any(view_uses_viewport)
+}
+
+pub fn screen_actions_or_ticks_use_viewport(screen: &Screen) -> bool {
+    screen.actions.iter().any(|a| stmt_uses_viewport(&a.body))
+        || screen.ticks.iter().any(|t| {
+            t.when.as_ref().is_some_and(expr_uses_viewport)
+                || t.key.as_ref().is_some_and(expr_uses_viewport)
+                || t.args.iter().any(expr_uses_viewport)
+        })
+}
+
+pub fn screen_uses_viewport(screen: &Screen) -> bool {
+    view_uses_viewport(&screen.view) || screen_actions_or_ticks_use_viewport(screen)
+}
+
+pub fn app_uses_viewport(app: &App) -> bool {
+    app.actions.iter().any(|a| stmt_uses_viewport(&a.body))
+        || app.screens.iter().any(screen_uses_viewport)
+}
+
 pub const BUILTIN_PURE_FUNCTIONS: &[&str] = &[
     // Numeric
     "abs",
@@ -1207,6 +1341,7 @@ pub enum ViewKind {
     HStack,
     ZStack,
     Box,
+    Grid,
     Text,
     Button,
     TextField,
@@ -1486,11 +1621,12 @@ impl ScrollAxis {
 }
 
 impl ViewKind {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::VStack,
         Self::HStack,
         Self::ZStack,
         Self::Box,
+        Self::Grid,
         Self::Text,
         Self::Button,
         Self::TextField,
@@ -1515,6 +1651,7 @@ impl ViewKind {
             ViewKind::HStack => "hstack",
             ViewKind::ZStack => "zstack",
             ViewKind::Box => "box",
+            ViewKind::Grid => "grid",
             ViewKind::Text => "text",
             ViewKind::Button => "button",
             ViewKind::TextField => "text-field",
@@ -1540,6 +1677,7 @@ impl ViewKind {
             "hstack" => Some(ViewKind::HStack),
             "zstack" => Some(ViewKind::ZStack),
             "box" => Some(ViewKind::Box),
+            "grid" => Some(ViewKind::Grid),
             "text" => Some(ViewKind::Text),
             "button" => Some(ViewKind::Button),
             "text-field" => Some(ViewKind::TextField),

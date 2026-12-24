@@ -1231,6 +1231,7 @@ public enum ClientMessage: Codable, Sendable, Equatable {
     case invokeAction(action: String, args: [RuntimeValue])
     case invokeEvent(event: String, sourceId: String)
     case setState(name: String, value: RuntimeValue)
+    case setViewport(width: Double, height: Double)
     case selectNode(nodeId: String?, property: String?, aiRequest: String?)
     case commitEdit(ops: [RewriteOp])
     case undo
@@ -1266,6 +1267,8 @@ public enum ClientMessage: Codable, Sendable, Equatable {
         case colorTokenOverrides = "color_token_overrides"
         case numberTokenOverrides = "number_token_overrides"
         case active
+        case width
+        case height
     }
 
     public init(from decoder: Decoder) throws {
@@ -1286,6 +1289,11 @@ public enum ClientMessage: Codable, Sendable, Equatable {
             self = .setState(
                 name: try container.decode(String.self, forKey: .name),
                 value: try container.decode(RuntimeValue.self, forKey: .value)
+            )
+        case "set_viewport":
+            self = .setViewport(
+                width: try container.decode(Double.self, forKey: .width),
+                height: try container.decode(Double.self, forKey: .height)
             )
         case "select_node":
             self = .selectNode(
@@ -1359,6 +1367,10 @@ public enum ClientMessage: Codable, Sendable, Equatable {
             try container.encode("set_state", forKey: .type)
             try container.encode(name, forKey: .name)
             try container.encode(value, forKey: .value)
+        case .setViewport(let width, let height):
+            try container.encode("set_viewport", forKey: .type)
+            try container.encode(width, forKey: .width)
+            try container.encode(height, forKey: .height)
         case .selectNode(let nodeId, let property, let aiRequest):
             try container.encode("select_node", forKey: .type)
             try container.encode(nodeId, forKey: .nodeId)
