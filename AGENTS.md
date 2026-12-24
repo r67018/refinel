@@ -1,5 +1,7 @@
 ## UI Design
 
+- AI handles structure generation, data, and logic, while humans handle spatial, temporal, and visual tuning.
+  - Do not provide a GUI for areas beyond what humans handle.
 - Do not wrap elements with borders.
 - Do not place secondary text underneath primary text.
 - Do not use the same color or hue for a background as its text.
