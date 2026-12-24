@@ -2028,6 +2028,71 @@ impl StudioView {
         }
     }
 
+    pub(super) fn delete_node(
+        &mut self,
+        node_id: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.client.is_comparing_variants()
+            || self.client.hover_preview_target.is_some()
+            || !self.client.can_delete_node(&node_id)
+        {
+            return false;
+        }
+        self.context_menu = None;
+        self.inline_text_edit = None;
+        self.client.cancel_pending_debounced_commits();
+        self.open_select_id = None;
+        self.open_date_picker = None;
+        self.hovered_canvas_node = None;
+        self.hovered_spacing_handle = None;
+        self.inspector_ui.armed_state_overrides.clear();
+        self.inspector_ui.state_prop_menu_open = false;
+        let removes_selected = self
+            .client
+            .selected_node_id
+            .as_deref()
+            .is_some_and(|sel| self.client.node_contains_id(&node_id, sel));
+        if removes_selected {
+            self.select_node(None, None, None);
+        }
+        if let Some(window) = window {
+            window.focus(&self.focus_handle);
+        }
+        self.send_commit_ops(vec![RewriteOp::Remove {
+            target: refinel_core::RemoveTarget::Node,
+            name: node_id,
+            screen_name: None,
+            category: None,
+            shared: false,
+        }]);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn action_delete_selected_node(
+        &mut self,
+        _: &DeleteSelectedNode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.client.is_edit_mode()
+            || !self.focus_handle.is_focused(window)
+            || self.inline_text_edit.is_some()
+            || self.context_menu.is_some()
+            || self.client.ai_settings_open
+            || self.client.is_comparing_variants()
+            || self.client.hover_preview_target.is_some()
+        {
+            return;
+        }
+        let Some(node_id) = self.client.selected_node_id.clone() else {
+            return;
+        };
+        let _ = self.delete_node(node_id, Some(window), cx);
+    }
+
     pub(super) fn action_close_active_tab(
         &mut self,
         _: &CloseActiveTab,
@@ -2155,6 +2220,33 @@ impl StudioView {
     }
 
 
+    pub(super) fn context_menu_layout(
+        &self,
+        menu: &ContextMenuState,
+        canvas_origin_x: f32,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) -> (f32, f32, f32, Option<String>, bool) {
+        let component_to_edit = self
+            .client
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.tree.find_by_id(&menu.node_id))
+            .and_then(|n| n.component_name.as_deref())
+            .filter(|name| *name != "__slot" && self.client.active_component_name() != Some(*name))
+            .map(ToOwned::to_owned);
+        let can_delete = !self.client.is_comparing_variants()
+            && self.client.hover_preview_target.is_none()
+            && self.client.can_delete_node(&menu.node_id);
+        let menu_w = 200.0_f32;
+        let button_count = 1 + usize::from(component_to_edit.is_some()) + usize::from(can_delete);
+        let menu_h = 34.0_f32 + (button_count as f32) * 32.0;
+        let local_x = f32::from(menu.position.x) - canvas_origin_x;
+        let x = local_x.clamp(12.0, (canvas_w - menu_w - 12.0).max(12.0));
+        let y = f32::from(menu.position.y).clamp(52.0, (canvas_h - menu_h - 12.0).max(52.0));
+        (x, y, menu_w, component_to_edit, can_delete)
+    }
+
     pub(super) fn render_context_menu(
         &self,
         menu: &ContextMenuState,
@@ -2164,24 +2256,10 @@ impl StudioView {
         canvas_h: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let component_to_edit = self
-            .client
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.tree.find_by_id(&menu.node_id))
-            .and_then(|n| n.component_name.as_deref())
-            .filter(|name| *name != "__slot" && self.client.active_component_name() != Some(*name))
-            .map(ToOwned::to_owned);
-        let menu_w = 200.0_f32;
-        let menu_h = if component_to_edit.is_some() {
-            108.0_f32
-        } else {
-            74.0_f32
-        };
-        let local_x = f32::from(menu.position.x) - canvas_origin_x;
-        let x = local_x.clamp(12.0, (canvas_w - menu_w - 12.0).max(12.0));
-        let y = f32::from(menu.position.y).clamp(52.0, (canvas_h - menu_h - 12.0).max(52.0));
+        let (x, y, menu_w, component_to_edit, can_delete) =
+            self.context_menu_layout(menu, canvas_origin_x, canvas_w, canvas_h);
         let nid = menu.node_id.clone();
+        let del_nid = menu.node_id.clone();
 
         let mut popup = div()
             .id("refinel_context_menu")
@@ -2199,12 +2277,12 @@ impl StudioView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
+                    .h(px(22.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
                     .px(px(8.0))
-                    .py(px(4.0))
                     .child(
                         div()
                             .text_size(px(11.0))
@@ -2225,16 +2303,18 @@ impl StudioView {
                     .px(px(8.0))
                     .rounded(px(8.0))
                     .bg(theme.accent)
+                    .hover(|s| s.bg(theme.accent_hover))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.on_accent)
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _window, cx| {
+                        cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.context_menu = None;
                             this.client.is_pinned_edit_mode = true;
+                            window.focus(&this.focus_handle);
                             this.select_node(Some(nid.clone()), None, None);
                             cx.notify();
                         }),
@@ -2257,6 +2337,7 @@ impl StudioView {
                     .px(px(8.0))
                     .rounded(px(8.0))
                     .bg(theme.control_fill)
+                    .hover(|s| s.bg(theme.control_hover))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text_primary)
@@ -2275,6 +2356,36 @@ impl StudioView {
                     )
                     .child(crate::icons::catalog_icon("component", 12.5, theme.accent))
                     .child(format!("{comp_name} を編集")),
+            );
+        }
+
+        if can_delete {
+            popup = popup.child(
+                div()
+                    .id("ctx_delete_element")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.control_fill)
+                    .hover(|s| s.bg(theme.control_hover))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.status_red)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.delete_node(del_nid.clone(), Some(window), cx);
+                        }),
+                    )
+                    .child(lucide_icon(Icon::Trash, 12.5, theme.status_red))
+                    .child("この要素を削除"),
             );
         }
 

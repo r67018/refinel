@@ -95,6 +95,84 @@ impl StudioView {
                     }
                     driver.advance();
                 }
+                TestStep::SimulateRightClickNode { node_id } => {
+                    let maybe_pos = self.bounds_reg.borrow().nodes.get(&node_id).map(|g| {
+                        (
+                            f32::from(g.bounds.origin.x + g.bounds.size.width * 0.5) as f64,
+                            f32::from(g.bounds.origin.y + g.bounds.size.height * 0.5) as f64,
+                        )
+                    });
+                    if let Some((x, y)) = maybe_pos {
+                        let win_h = f32::from(window.viewport_size().height) as f64;
+                        cx.spawn(async move |_, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(1))
+                                .await;
+                            theme::dispatch_ui_test_right_click(x, y, win_h);
+                        })
+                        .detach();
+                    } else {
+                        eprintln!("[ui-test] node '{node_id}' not found in bounds registry");
+                    }
+                    driver.advance();
+                }
+                TestStep::SimulateClickContextMenuDelete => {
+                    if let Some(menu) = self.context_menu.clone() {
+                        let win_size = window.viewport_size();
+                        let win_w = f32::from(win_size.width).max(320.0);
+                        let win_h = f32::from(win_size.height).max(240.0);
+                        let (canvas_origin_x, _) = *self.workspace_origin.borrow();
+                        let is_comparing = self.client.is_comparing_variants();
+                        let right_dock_visible = self.client.right_dock_is_visible(is_comparing);
+                        let requested_right_w = if right_dock_visible {
+                            if self.client.chat_is_docked() {
+                                chat_panel::CHAT_PANEL_WIDTH
+                            } else {
+                                RefinelPopoverLayout::DEFAULT_WIDTH
+                            }
+                        } else {
+                            0.0
+                        };
+                        let layout = InsetWorkspaceLayout::compute(
+                            win_w,
+                            canvas_origin_x,
+                            requested_right_w,
+                        );
+                        let canvas_w = layout.canvas_width;
+                        let (menu_x, menu_y, menu_w, component_to_edit, can_delete) =
+                            self.context_menu_layout(&menu, canvas_origin_x, canvas_w, win_h);
+                        if can_delete {
+                            let click_x = (canvas_origin_x + menu_x + menu_w * 0.5) as f64;
+                            let delete_offset_y = if component_to_edit.is_some() {
+                                110.0_f32
+                            } else {
+                                78.0_f32
+                            };
+                            let click_y = (menu_y + delete_offset_y) as f64;
+                            let win_h_f64 = win_h as f64;
+                            cx.spawn(async move |_, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(1))
+                                    .await;
+                                theme::dispatch_ui_test_left_click(
+                                    click_x,
+                                    click_y,
+                                    win_h_f64,
+                                    false,
+                                );
+                            })
+                            .detach();
+                        } else {
+                            eprintln!(
+                                "[ui-test] context menu for '{}' has no delete item",
+                                menu.node_id
+                            );
+                        }
+                    } else {
+                        eprintln!("[ui-test] context menu is not open");
+                    }
+                    driver.advance();
+                }
                 TestStep::SimulateClickPoint { x, y } => {
                     let win_h = f32::from(window.viewport_size().height) as f64;
                     cx.spawn(async move |_, cx| {
@@ -262,6 +340,9 @@ impl StudioView {
                     motion_easing,
                     screen,
                     can_go_back,
+                    node_exists,
+                    node_absent,
+                    context_menu_open,
                 } => {
                     let mut failures = Vec::new();
                     if let Some(expected) = is_option_held
@@ -370,14 +451,17 @@ impl StudioView {
                     }
                     if let (Some(target), Some(expected_text)) = (&input_target, &input_text)
                     {
-                        let actual_text = if target.starts_with("tf:") {
-                            self.canvas_text_inputs
-                                .get(target)
-                                .map(|e| e.read(cx).text().to_string())
-                        } else {
-                            self.inspector_inputs
-                                .get(target)
-                                .map(|e| e.read(cx).text().to_string())
+                        let actual_text = match target.as_str() {
+                            "chat" => Some(self.chat_input.read(cx).text().to_string()),
+                            "node_ai" => Some(self.node_ai_input.read(cx).text().to_string()),
+                            other if other.starts_with("tf:") => self
+                                .canvas_text_inputs
+                                .get(other)
+                                .map(|e| e.read(cx).text().to_string()),
+                            other => self
+                                .inspector_inputs
+                                .get(other)
+                                .map(|e| e.read(cx).text().to_string()),
                         };
                         if actual_text.as_deref() != Some(expected_text.as_str()) {
                             failures.push(format!(
@@ -556,6 +640,34 @@ impl StudioView {
                             ));
                         }
                     }
+                    if let Some(ref expected_id) = node_exists {
+                        let found = self
+                            .client
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.tree.find_by_id(expected_id).is_some());
+                        if !found {
+                            failures.push(format!("expected node '{expected_id}' to exist"));
+                        }
+                    }
+                    if let Some(ref absent_id) = node_absent {
+                        let found = self
+                            .client
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.tree.find_by_id(absent_id).is_some());
+                        if found {
+                            failures.push(format!("expected node '{absent_id}' to be absent"));
+                        }
+                    }
+                    if let Some(expected) = context_menu_open {
+                        let actual = self.context_menu.is_some();
+                        if actual != expected {
+                            failures.push(format!(
+                                "context_menu_open expected {expected}, got {actual}"
+                            ));
+                        }
+                    }
                     if !failures.is_empty() {
                         eprintln!("[ui-test] ASSERTION FAILED: {}", failures.join("; "));
                         std::process::exit(1);
@@ -621,6 +733,20 @@ impl StudioView {
                         theme::dispatch_ui_test_enter_key();
                     })
                     .detach();
+                    driver.advance();
+                }
+                TestStep::SimulateBackspaceKey => {
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                        theme::dispatch_ui_test_backspace_key();
+                    })
+                    .detach();
+                    driver.advance();
+                }
+                TestStep::Undo => {
+                    self.action_undo(&StudioUndo, window, cx);
                     driver.advance();
                 }
                 TestStep::RestartStudio => {

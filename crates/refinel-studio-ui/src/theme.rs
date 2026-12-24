@@ -465,6 +465,149 @@ pub fn dispatch_ui_test_enter_key() {
 #[cfg(not(target_os = "macos"))]
 pub fn dispatch_ui_test_enter_key() {}
 
+/// Dispatches a synthetic macOS Backspace/Delete key press (`KeyDown` + `KeyUp`, keyCode 51)
+/// directly to the Refinel Studio `NSWindow` during opt-in automated UI tests
+/// (`REFINEL_UI_TEST_SCRIPT`).
+#[cfg(target_os = "macos")]
+pub fn dispatch_ui_test_backspace_key() {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::{NSPoint, NSString};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(win) = app.windows().firstObject() else {
+        return;
+    };
+    let bs_str = NSString::from_str("\u{7f}");
+    let w_num = win.windowNumber();
+    for ev_type in [NSEventType::KeyDown, NSEventType::KeyUp] {
+        if let Some(ev) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            ev_type,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            w_num,
+            None,
+            &bs_str,
+            &bs_str,
+            false,
+            51,
+        ) {
+            win.sendEvent(&ev);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn dispatch_ui_test_backspace_key() {}
+
+/// Dispatches synthetic macOS mouse move + right click `NSEvent`s directly to the Refinel Studio
+/// `NSWindow` during opt-in automated UI tests (`REFINEL_UI_TEST_SCRIPT`).
+#[cfg(target_os = "macos")]
+pub fn dispatch_ui_test_right_click(x: f64, y: f64, window_height: f64) {
+    use objc2::encode::{Encoding, RefEncode};
+    use objc2::rc::Retained;
+    use objc2::{ClassType, MainThreadMarker, msg_send};
+    use objc2_app_kit::{NSApplication, NSEvent};
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct RawCgEvent {
+        _priv: [u8; 0],
+    }
+
+    unsafe impl RefEncode for RawCgEvent {
+        const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__CGEvent", &[]));
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CgRect {
+        origin: CgPoint,
+        size: CgSize,
+    }
+
+    unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CgRect;
+        fn CGEventCreateMouseEvent(
+            source: *const c_void,
+            mouse_type: u32,
+            mouse_cursor_position: CgPoint,
+            mouse_button: u32,
+        ) -> *mut RawCgEvent;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(win) = app.windows().firstObject() else {
+        return;
+    };
+    let target_loc_y = (window_height - y).max(0.0);
+    unsafe {
+        let main_bounds = CGDisplayBounds(CGMainDisplayID());
+        let win_frame = win.frame();
+        let content_rect = win.contentRectForFrameRect(win_frame);
+        let screen_pt = CgPoint {
+            x: content_rect.origin.x + x,
+            y: main_bounds.size.height - (content_rect.origin.y + target_loc_y),
+        };
+        let fallback_pt = CgPoint {
+            x,
+            y: main_bounds.size.height - target_loc_y,
+        };
+        // kCGEventRightMouseDown = 3, kCGEventRightMouseUp = 4, kCGMouseButtonRight = 1
+        for mouse_type in [3_u32, 4_u32] {
+            let cg_ev = CGEventCreateMouseEvent(std::ptr::null(), mouse_type, screen_pt, 1);
+            if cg_ev.is_null() {
+                continue;
+            }
+            let ns_ev: Option<Retained<NSEvent>> =
+                msg_send![NSEvent::class(), eventWithCGEvent: cg_ev];
+            CFRelease(cg_ev.cast());
+            if let Some(ev) = ns_ev {
+                let loc = ev.locationInWindow();
+                let ev = if (loc.x - x).abs() > 1.0 || (loc.y - target_loc_y).abs() > 1.0 {
+                    let cg2 =
+                        CGEventCreateMouseEvent(std::ptr::null(), mouse_type, fallback_pt, 1);
+                    if !cg2.is_null() {
+                        let ns2: Option<Retained<NSEvent>> =
+                            msg_send![NSEvent::class(), eventWithCGEvent: cg2];
+                        CFRelease(cg2.cast());
+                        ns2.unwrap_or(ev)
+                    } else {
+                        ev
+                    }
+                } else {
+                    ev
+                };
+                win.sendEvent(&ev);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn dispatch_ui_test_right_click(_x: f64, _y: f64, _window_height: f64) {}
+
 /// Dispatches synthetic macOS mouse move + left click `NSEvent`s directly to the Refinel Studio
 /// `NSWindow` during opt-in automated UI tests (`REFINEL_UI_TEST_SCRIPT`).
 #[cfg(target_os = "macos")]

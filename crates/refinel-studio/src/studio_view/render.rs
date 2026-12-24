@@ -2162,6 +2162,7 @@ impl Render for StudioView {
             .on_action(cx.listener(Self::action_undo))
             .on_action(cx.listener(Self::action_redo))
             .on_action(cx.listener(Self::action_escape))
+            .on_action(cx.listener(Self::action_delete_selected_node))
             .on_action(cx.listener(Self::action_close_active_tab))
             .on_action(cx.listener(Self::action_quit))
             .on_action(cx.listener(Self::action_restart));
