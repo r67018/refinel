@@ -2225,8 +2225,17 @@ impl DevSession {
         value: RuntimeValue,
     ) -> Result<RenderDiff, SessionError> {
         let mut doc = self.doc.lock().await;
-        let diff = doc.runtime.set_state(name, value)?;
+        let diff = if self.are_ticks_paused() {
+            doc.runtime.set_state(name, value)?
+        } else {
+            let host = SessionCapabilityHost { session: self };
+            doc.runtime.set_state_with_hooks(name, value, &host).await?
+        };
+        let diff = enrich_diff(diff, doc.source_path.as_deref());
         self.refresh_cached_view(&doc.runtime);
+        if diff.screen.is_some() {
+            self.select_node(None, None, None);
+        }
         let can_undo = doc.can_undo();
         let can_redo = doc.can_redo();
         let _ = self.tx.send(ServerMessage::Diff {
@@ -2238,9 +2247,37 @@ impl DevSession {
         Ok(diff)
     }
 
+    pub async fn run_initial_appear(&self) -> Result<Option<RenderDiff>, SessionError> {
+        let mut doc = self.doc.lock().await;
+        let host = SessionCapabilityHost { session: self };
+        let Some(diff) = doc.runtime.dispatch_initial_appear(&host).await? else {
+            return Ok(None);
+        };
+        let diff = enrich_diff(diff, doc.source_path.as_deref());
+        self.refresh_cached_view(&doc.runtime);
+        if diff.screen.is_some() {
+            self.select_node(None, None, None);
+        }
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let _ = self.tx.send(ServerMessage::Diff {
+            diff: diff.clone(),
+            source: None,
+            can_undo,
+            can_redo,
+        });
+        Ok(Some(diff))
+    }
+
     pub async fn select_screen(&self, screen: &str) -> Result<RenderDiff, SessionError> {
         let mut doc = self.doc.lock().await;
-        let diff = doc.runtime.select_screen(screen)?;
+        let diff = if self.are_ticks_paused() {
+            doc.runtime.select_screen(screen)?
+        } else {
+            let host = SessionCapabilityHost { session: self };
+            doc.runtime.select_screen_with_hooks(screen, &host).await?
+        };
+        let diff = enrich_diff(diff, doc.source_path.as_deref());
         self.refresh_cached_view(&doc.runtime);
         if diff.screen.is_some() {
             self.select_node(None, None, None);
@@ -2258,9 +2295,15 @@ impl DevSession {
 
     pub async fn navigate_back(&self) -> Result<Option<RenderDiff>, SessionError> {
         let mut doc = self.doc.lock().await;
-        let Some(diff) = doc.runtime.navigate_back()? else {
+        let Some(diff) = (if self.are_ticks_paused() {
+            doc.runtime.navigate_back()?
+        } else {
+            let host = SessionCapabilityHost { session: self };
+            doc.runtime.navigate_back_with_hooks(&host).await?
+        }) else {
             return Ok(None);
         };
+        let diff = enrich_diff(diff, doc.source_path.as_deref());
         self.refresh_cached_view(&doc.runtime);
         if diff.screen.is_some() {
             self.select_node(None, None, None);
@@ -2352,6 +2395,12 @@ impl DevSession {
     pub fn spawn_tick_loop(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let session = Arc::clone(self);
         tokio::spawn(async move {
+            if !session.are_ticks_paused()
+                && let Err(err) = session.run_initial_appear().await
+            {
+                warn!(error = %err, "initial screen on-appear hook failed");
+            }
+
             let mut interval = tokio::time::interval(Duration::from_millis(16));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_instant = std::time::Instant::now();

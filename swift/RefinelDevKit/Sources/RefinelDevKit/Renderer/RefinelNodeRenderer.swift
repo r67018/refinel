@@ -604,6 +604,7 @@ public struct RefinelNodeRenderer: View {
             let borderColor = colorValue(props["border-color"])
             let shadowVal = numberValue(props["shadow"])
             let submitAction = actionValue(props["on-submit"])
+            let changeAction = actionValue(props["on-change"])
             let hasSubmitTrigger = client.hasAnimationTrigger(event: "submit", sourceId: sourceID)
             let submitHandler: (() -> Void)? = (submitAction != nil || hasSubmitTrigger)
                 ? {
@@ -637,6 +638,9 @@ public struct RefinelNodeRenderer: View {
                 isRoot: isRoot,
                 onSetState: { name, value in
                     triggerSetState(name: name, value: value)
+                    if let action = changeAction {
+                        triggerAction(action.name, args: action.args)
+                    }
                 },
                 onSubmit: submitHandler
             )
@@ -823,12 +827,16 @@ public struct RefinelNodeRenderer: View {
             let rows = Double(numberValue(props["rows"]) ?? 4)
             let bg = colorValue(props["bg"]) ?? Color.secondary.opacity(0.08)
             let radiusVal = numberValue(props["radius"]) ?? 8
+            let changeAction = actionValue(props["on-change"])
             ZStack(alignment: .topLeading) {
                 TextEditor(text: Binding(
                     get: { bound?.value ?? "" },
                     set: { next in
                         if let name = bound?.stateName {
                             triggerSetState(name: name, value: .string(next))
+                        }
+                        if let action = changeAction {
+                            triggerAction(action.name, args: action.args)
                         }
                     }
                 ))
@@ -853,11 +861,15 @@ public struct RefinelNodeRenderer: View {
             let bg = colorValue(props["bg"]) ?? Color.secondary.opacity(0.08)
             let radiusVal = numberValue(props["radius"]) ?? 8
             let submitAction = actionValue(props["on-submit"])
+            let changeAction = actionValue(props["on-change"])
             SecureField(placeholder, text: Binding(
                 get: { bound?.value ?? "" },
                 set: { next in
                     if let name = bound?.stateName {
                         triggerSetState(name: name, value: .string(next))
+                    }
+                    if let action = changeAction {
+                        triggerAction(action.name, args: action.args)
                     }
                 }
             ))

@@ -146,6 +146,36 @@ Declare `http/get`, `http/post`, or `http/post-json` to call HTTP from actions. 
 
 HTTP capabilities are available on both `swiftui` and `compose`. Android apps need the `android.permission.INTERNET` permission in their manifest. Live preview sends HTTP from the dev server rather than from connected runtimes.
 
+## Screen Lifecycle Hooks
+
+Declare `(on-appear (call <action> ...))`, `(on-disappear (call <action> ...))`, and `(on-change <expr> (call <action> ...))` inside a `(screen ...)` to run actions when the screen opens, stops being visible, or when a watched value changes.
+
+```lisp
+(screen Home
+  (state query :string "")
+  (state body :string "Loading...")
+
+  (action load []
+    (match (http/get "https://api.example.com/tasks")
+      (case (ok response) (set! body (. response body)))
+      (case (err error) (set! body "Failed"))))
+
+  (action search []
+    (match (http/get (str "https://api.example.com/tasks?q=" query))
+      (case (ok response) (set! body (. response body)))
+      (case (err error) (set! body "Failed"))))
+
+  (action cleanup []
+    (set! body ""))
+
+  (on-appear (call load))
+  (on-change query (call search))
+  (on-disappear (call cleanup))
+  (view ...))
+```
+
+`on-appear` runs when the initial screen opens, when navigating to or replacing with the screen, and when returning to it via `(back)`. `on-disappear` runs when leaving the screen via `(navigate ...)`, `(replace ...)`, or `(back)`, or when unmounting. `on-change` watches any non-unit expression and runs its action whenever the evaluated value changes without firing on initial mount; input nodes (`text-field`, `text-area`, `password-field`, `toggle`, `checkbox`, `slider`, `select`, `date-picker`) also accept `:on-change (call <action> ...)` directly. Hooks can call screen-local or app-level shared actions (including async HTTP actions) and pass screen parameters or state expressions as arguments. Both `swiftui` (`.onAppear` / `.onChange` / `.onDisappear`) and `compose` (`LaunchedEffect` / `DisposableEffect`) compile lifecycle hooks directly to native platform APIs.
+
 ## Percentage Sizing
 
 Use a percentage value from `0%` to `100%` on `:width` or `:height` to size an element relative to its parent's content area on that axis. Plain numbers remain absolute points, and `:fill` still fills the parent on that axis.

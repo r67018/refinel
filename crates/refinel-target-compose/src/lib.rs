@@ -2,7 +2,8 @@
 
 use refinel_core::ast::{
     ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, FunctionScope, LiteralValue, Pattern,
-    PropValue, RecordDecl, Screen, Stmt, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
+    PropValue, RecordDecl, Screen, ScreenHookDecl, Stmt, TokenCategory, UnaryOp, ValueType,
+    ViewKind, ViewNode,
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
@@ -697,6 +698,10 @@ fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
     Ok(out)
 }
 
+fn screen_has_lifecycle_hooks(screen: &Screen) -> bool {
+    !screen.on_appear.is_empty() || !screen.on_disappear.is_empty()
+}
+
 fn emit_app_entry_file(
     app: &App,
     app_name: &str,
@@ -741,17 +746,28 @@ fn emit_app_entry_file(
     for screen in &app.screens {
         let variant = route_variant_name(&screen.name);
         let screen_fn = screen_composable_name(&screen.name)?;
+        let active_arg = screen_has_lifecycle_hooks(screen).then_some("isActive = isTop");
         if screen.params.is_empty() {
-            let _ = writeln!(
-                out,
-                "                        is RefinelRoute.{variant} -> {screen_fn}(store)"
-            );
+            if let Some(active_arg) = active_arg {
+                let _ = writeln!(
+                    out,
+                    "                        is RefinelRoute.{variant} -> {screen_fn}(store, {active_arg})"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "                        is RefinelRoute.{variant} -> {screen_fn}(store)"
+                );
+            }
         } else {
-            let args: Vec<String> = screen
+            let mut args: Vec<String> = screen
                 .params
                 .iter()
                 .map(|p| format!("route.{}", kotlin_ident(&p.name)))
                 .collect();
+            if let Some(active_arg) = active_arg {
+                args.push(active_arg.to_string());
+            }
             let _ = writeln!(
                 out,
                 "                        is RefinelRoute.{variant} -> {screen_fn}(store, {})",
@@ -1003,6 +1019,10 @@ struct ScreenUsage {
     has_flow_row: bool,
     has_v_scroll: bool,
     has_h_scroll: bool,
+    has_on_appear: bool,
+    has_on_disappear: bool,
+    has_on_change: bool,
+    has_async_disappear: bool,
     used_icons: BTreeSet<&'static str>,
     used_vector_icons: BTreeSet<String>,
 }
@@ -1165,12 +1185,25 @@ fn emit_screen_file(
         actions.insert(a.name.as_str(), a);
     }
 
+    let has_on_appear = !screen.on_appear.is_empty();
+    let has_on_disappear = !screen.on_disappear.is_empty();
+    let has_on_change = !screen.on_change.is_empty();
+    let has_lifecycle_hooks = has_on_appear || has_on_disappear;
+    let has_async_disappear = screen
+        .on_disappear
+        .iter()
+        .any(|hook| actions.get(hook.action.as_str()).copied().is_some_and(action_is_async));
+
     let mut usage = ScreenUsage {
         has_async_action: screen.actions.iter().any(action_is_async)
             || app.actions.iter().any(action_is_async),
         has_capabilities: !app.capabilities.is_empty(),
         has_animation_trigger: screen.actions.iter().any(|a| a.body.contains_animate())
             || refinel_core::view_has_animation_trigger(&screen.view),
+        has_on_appear,
+        has_on_disappear,
+        has_on_change,
+        has_async_disappear,
         ..ScreenUsage::default()
     };
     collect_usage(&screen.view, &mut usage);
@@ -1204,6 +1237,9 @@ fn emit_screen_file(
                 kotlin_ident(&param.name),
                 kotlin_type(&param.ty)
             ));
+        }
+        if has_lifecycle_hooks {
+            fn_params.push("isActive: Boolean = true".to_string());
         }
         let _ = writeln!(out, "fun {screen_fn_name}({}) {{", fn_params.join(", "));
     } else {
@@ -1257,6 +1293,17 @@ fn emit_screen_file(
 
     for action in &screen.actions {
         emit_action_fn(&mut out, action, &ctx.state_types, &ctx.emit)?;
+        out.push('\n');
+    }
+
+    if has_lifecycle_hooks || has_on_change {
+        emit_compose_lifecycle_effects(
+            &mut out,
+            screen,
+            use_app_store,
+            usage.has_async_disappear,
+            &ctx,
+        )?;
         out.push('\n');
     }
 
@@ -1357,20 +1404,28 @@ fn emit_screen_imports(
         out.push_str("import androidx.compose.material3.Icon\n");
     }
     out.push_str("import androidx.compose.runtime.Composable\n");
-    let uses_state_delegates = !screen.states.is_empty() || (use_app_store && !app.states.is_empty());
+    if usage.has_on_disappear {
+        out.push_str("import androidx.compose.runtime.DisposableEffect\n");
+    }
+    if usage.has_on_appear || usage.has_on_change {
+        out.push_str("import androidx.compose.runtime.LaunchedEffect\n");
+    }
+    let uses_state_delegates =
+        !screen.states.is_empty() || (use_app_store && !app.states.is_empty()) || usage.has_on_change;
     if uses_state_delegates {
         out.push_str("import androidx.compose.runtime.getValue\n");
     }
     if usage.has_if || usage.has_for {
         out.push_str("import androidx.compose.runtime.key\n");
     }
-    if !screen.states.is_empty() {
+    let needs_mutable_state = !screen.states.is_empty() || usage.has_on_change;
+    if needs_mutable_state {
         out.push_str("import androidx.compose.runtime.mutableStateOf\n");
         out.push_str("import androidx.compose.runtime.remember\n");
     }
     if usage.has_animation_trigger {
         out.push_str("import androidx.compose.runtime.mutableStateMapOf\n");
-        if screen.states.is_empty() {
+        if !needs_mutable_state {
             out.push_str("import androidx.compose.runtime.remember\n");
         }
     }
@@ -1406,8 +1461,130 @@ fn emit_screen_imports(
     if usage.has_basic_text || usage.has_text_field {
         out.push_str("import androidx.compose.ui.unit.sp\n");
     }
-    if usage.has_async_action {
+    if usage.has_async_disappear {
+        out.push_str("import kotlinx.coroutines.MainScope\n");
+    }
+    if usage.has_async_action || usage.has_async_disappear {
         out.push_str("import kotlinx.coroutines.launch\n");
+    }
+}
+
+fn emit_compose_hook_calls(
+    out: &mut String,
+    hooks: &[ScreenHookDecl],
+    ctx: &ScreenCtx<'_>,
+    indent: usize,
+) -> Result<(), CompileError> {
+    let pad = "    ".repeat(indent);
+    for hook in hooks {
+        let action_decl = ctx.actions.get(hook.action.as_str()).copied();
+        let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, &hook.action);
+        let mut call_args = Vec::with_capacity(hook.args.len());
+        for (idx, arg) in hook.args.iter().enumerate() {
+            let expected = action_decl
+                .and_then(|a| a.params.get(idx))
+                .and_then(|p| p.ty.as_ref());
+            call_args.push(emit_expr_coerced(arg, &ctx.state_types, expected, &ctx.emit)?);
+        }
+        let _ = writeln!(out, "{pad}{fn_name}({})", call_args.join(", "));
+    }
+    Ok(())
+}
+
+fn emit_compose_lifecycle_effects(
+    out: &mut String,
+    screen: &Screen,
+    use_app_store: bool,
+    has_async_disappear: bool,
+    ctx: &ScreenCtx<'_>,
+) -> Result<(), CompileError> {
+    let key = if use_app_store { "isActive" } else { "Unit" };
+    if !screen.on_appear.is_empty() {
+        let _ = writeln!(out, "    LaunchedEffect({key}) {{");
+        if use_app_store {
+            out.push_str("        if (isActive) {\n");
+            emit_compose_hook_calls(out, &screen.on_appear, ctx, 3)?;
+            out.push_str("        }\n");
+        } else {
+            emit_compose_hook_calls(out, &screen.on_appear, ctx, 2)?;
+        }
+        out.push_str("    }\n");
+    }
+    if !screen.on_disappear.is_empty() {
+        let _ = writeln!(out, "    DisposableEffect({key}) {{");
+        out.push_str("        onDispose {\n");
+        if use_app_store {
+            out.push_str("            if (isActive) {\n");
+            if has_async_disappear {
+                out.push_str("                MainScope().launch {\n");
+                emit_compose_hook_calls(out, &screen.on_disappear, ctx, 5)?;
+                out.push_str("                }\n");
+            } else {
+                emit_compose_hook_calls(out, &screen.on_disappear, ctx, 4)?;
+            }
+            out.push_str("            }\n");
+        } else if has_async_disappear {
+            out.push_str("            MainScope().launch {\n");
+            emit_compose_hook_calls(out, &screen.on_disappear, ctx, 4)?;
+            out.push_str("            }\n");
+        } else {
+            emit_compose_hook_calls(out, &screen.on_disappear, ctx, 3)?;
+        }
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+    }
+    for (idx, hook) in screen.on_change.iter().enumerate() {
+        let watch_code = emit_expr(&hook.watch, &ctx.state_types, None, true, &ctx.emit)?;
+        let action_decl = ctx.actions.get(hook.action.as_str()).copied();
+        let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, &hook.action);
+        let mut call_args = Vec::with_capacity(hook.args.len());
+        for (arg_idx, arg) in hook.args.iter().enumerate() {
+            let expected = action_decl
+                .and_then(|a| a.params.get(arg_idx))
+                .and_then(|p| p.ty.as_ref());
+            call_args.push(emit_expr_coerced(arg, &ctx.state_types, expected, &ctx.emit)?);
+        }
+        let _ = writeln!(
+            out,
+            "    var __refinelWatchInit{idx} by remember {{ mutableStateOf(false) }}"
+        );
+        let _ = writeln!(out, "    LaunchedEffect({watch_code}) {{");
+        let _ = writeln!(out, "        if (__refinelWatchInit{idx}) {{");
+        let _ = writeln!(out, "            {fn_name}({})", call_args.join(", "));
+        out.push_str("        } else {\n");
+        let _ = writeln!(out, "            __refinelWatchInit{idx} = true");
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+    }
+    Ok(())
+}
+
+fn build_compose_on_change_body(
+    ctx: &ScreenCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+) -> Result<Option<String>, CompileError> {
+    let Some(change) = node.prop("on-change") else {
+        return Ok(None);
+    };
+    let PropValue::ActionCall { name, args } = &change.value else {
+        return Ok(None);
+    };
+    let action_decl = ctx.actions.get(name.as_str()).copied();
+    let is_async = action_decl.is_some_and(action_is_async);
+    let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, name);
+    let mut call_args = Vec::with_capacity(args.len());
+    for (idx, arg) in args.iter().enumerate() {
+        let expected = action_decl
+            .and_then(|a| a.params.get(idx))
+            .and_then(|p| p.ty.as_ref());
+        call_args.push(emit_expr_coerced(arg, env, expected, &ctx.emit)?);
+    }
+    let call = format!("{fn_name}({})", call_args.join(", "));
+    if is_async {
+        Ok(Some(format!("coroutineScope.launch {{ {call} }}")))
+    } else {
+        Ok(Some(call))
     }
 }
 
@@ -2121,9 +2298,14 @@ fn emit_view_node(
                 Some(submit_parts.join("; "))
             };
 
+            let on_change_body = build_compose_on_change_body(ctx, node, env)?;
             let _ = writeln!(out, "{pad}BasicTextField(");
             let _ = writeln!(out, "{pad}    value = {state_ident},");
-            let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            if let Some(change) = on_change_body {
+                let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it; {change} }},");
+            } else {
+                let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            }
             let _ = writeln!(out, "{pad}    singleLine = true,");
             if let Some(body) = submit_body {
                 let _ = writeln!(
@@ -2204,9 +2386,14 @@ fn emit_view_node(
                 true,
                 parent_stack,
             )?;
+            let on_change_body = build_compose_on_change_body(ctx, node, env)?;
             let _ = writeln!(out, "{pad}BasicTextField(");
             let _ = writeln!(out, "{pad}    value = {state_ident},");
-            let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            if let Some(change) = on_change_body {
+                let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it; {change} }},");
+            } else {
+                let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            }
             let _ = writeln!(out, "{pad}    singleLine = false,");
             let _ = writeln!(out, "{pad}    minLines = {rows},");
             let _ = writeln!(out, "{pad}    textStyle = TextStyle(fontSize = {size}, color = {fg}),");
@@ -2249,9 +2436,14 @@ fn emit_view_node(
                 true,
                 parent_stack,
             )?;
+            let on_change_body = build_compose_on_change_body(ctx, node, env)?;
             let _ = writeln!(out, "{pad}BasicTextField(");
             let _ = writeln!(out, "{pad}    value = {state_ident},");
-            let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            if let Some(change) = on_change_body {
+                let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it; {change} }},");
+            } else {
+                let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            }
             let _ = writeln!(out, "{pad}    singleLine = true,");
             let _ = writeln!(out, "{pad}    visualTransformation = PasswordVisualTransformation(),");
             let _ = writeln!(out, "{pad}    textStyle = TextStyle(fontSize = {size}, color = {fg}),");

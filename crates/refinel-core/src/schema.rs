@@ -252,6 +252,7 @@ pub const TEXT_FIELD_PROPS: &[&str] = &[
     "placeholder",
     "bind",
     "on-submit",
+    "on-change",
     "disabled",
     "font",
     "weight",
@@ -287,6 +288,7 @@ pub const TEXT_AREA_PROPS: &[&str] = &[
     "placeholder",
     "bind",
     "rows",
+    "on-change",
     "disabled",
     "font",
     "weight",
@@ -322,6 +324,7 @@ pub const PASSWORD_FIELD_PROPS: &[&str] = &[
     "placeholder",
     "bind",
     "on-submit",
+    "on-change",
     "disabled",
     "font",
     "weight",
@@ -708,6 +711,7 @@ pub const LANGUAGE_REFERENCE_TOPICS: &[&str] = &[
     "assets",
     "animation",
     "ticks",
+    "lifecycle",
     "screen",
     "expressions",
     "statements",
@@ -767,21 +771,21 @@ pub const fn view_kind_spec(kind: ViewKind) -> ViewKindSpec {
         ViewKind::TextField => ViewKindSpec {
             kind,
             tag: "text-field",
-            description: "Single-line text input bound to a string state via 'bind' with optional 'on-submit' action.",
+            description: "Single-line text input bound to a string state via 'bind' with optional 'on-change' and 'on-submit' actions.",
             is_container: false,
             allowed_props: TEXT_FIELD_PROPS,
         },
         ViewKind::TextArea => ViewKindSpec {
             kind,
             tag: "text-area",
-            description: "Multi-line text input bound to a string state via 'bind' with optional 'rows' height hint.",
+            description: "Multi-line text input bound to a string state via 'bind' with optional 'rows' height hint and 'on-change' action.",
             is_container: false,
             allowed_props: TEXT_AREA_PROPS,
         },
         ViewKind::PasswordField => ViewKindSpec {
             kind,
             tag: "password-field",
-            description: "Masked password input bound to a string state via 'bind' with optional 'on-submit' action.",
+            description: "Masked password input bound to a string state via 'bind' with optional 'on-change' and 'on-submit' actions.",
             is_container: false,
             allowed_props: PASSWORD_FIELD_PROPS,
         },
@@ -954,7 +958,7 @@ pub fn prop_description(prop: &str) -> &'static str {
         "on-tap" => "Tap handler on button or container (vstack/hstack/zstack/box): {\"action\": \"<name>\", \"args\": [...]}.",
         "bind" => "Two-way state binding: {\"bind\": \"<state_name>\"}. String state for text-field/text-area/password-field/select/date-picker (ISO YYYY-MM-DD), bool state for toggle/checkbox, int/float state for slider.",
         "on-submit" => "Submit handler for text-field and password-field: {\"action\": \"<name>\", \"args\": [...]}.",
-        "on-change" => "Value change handler for toggle, checkbox, slider, select, and date-picker: {\"action\": \"<name>\", \"args\": [...]}.",
+        "on-change" => "Value change handler for text-field, text-area, password-field, toggle, checkbox, slider, select, and date-picker: {\"action\": \"<name>\", \"args\": [...]}.",
         "disabled" => "Disables user interaction when true: bool literal or bool expression.",
         "accent" => "Control accent/active color: '#RRGGBB'/'#RRGGBBAA' string or ':color/<name>'.",
         "src" => "Image source: registered asset ref ':asset/<name>', relative path string, URL, or string expression.",
@@ -983,7 +987,7 @@ pub fn prop_description(prop: &str) -> &'static str {
 pub fn prompt_language_summary() -> String {
     let view_kinds = all_view_kind_tags().join(", ");
     format!(
-        "要素: {view_kinds}。既定は左上揃え・中身サイズ、親幅に揃える要素は width :fill。共有: states/actions/components。画面: states/functions/actions/ticks/view。動きは ticks と offset、遷移は animate。必要時のみ get_language_reference。"
+        "要素: {view_kinds}。既定は左上揃え・中身サイズ、親幅は width :fill。共有: states/actions/components。画面: states/functions/actions/ticks/on_appear/on_disappear/on_change/view。動きは ticks+offset、遷移は animate。詳細は get_language_reference。"
     )
 }
 
@@ -1005,6 +1009,7 @@ pub fn language_reference_json(topic: Option<&str>) -> Result<Value, String> {
             "assets": assets_reference(),
             "screen": screen_reference(),
             "ticks": ticks_reference(),
+            "lifecycle": lifecycle_reference(),
             "animation": animation_reference(),
             "props": props_reference(),
             "expressions": expressions_reference(),
@@ -1019,6 +1024,7 @@ pub fn language_reference_json(topic: Option<&str>) -> Result<Value, String> {
         "assets" => Ok(json!({ "topic": "assets", "assets": assets_reference() })),
         "animation" => Ok(json!({ "topic": "animation", "animation": animation_reference() })),
         "ticks" => Ok(json!({ "topic": "ticks", "ticks": ticks_reference() })),
+        "lifecycle" => Ok(json!({ "topic": "lifecycle", "lifecycle": lifecycle_reference() })),
         "screen" => Ok(json!({ "topic": "screen", "screen": screen_reference() })),
         "expressions" => Ok(json!({ "topic": "expressions", "expressions": expressions_reference() })),
         "statements" => Ok(json!({ "topic": "statements", "statements": statements_reference() })),
@@ -1112,6 +1118,9 @@ fn screen_reference() -> Value {
             "functions": "[{name, params: [{name, type}], return_type, body}]",
             "actions": "[{name, params?: [{name, type?}], body}]",
             "ticks": "[{every_ms?: number (>0), once_ms?: number (>0), when?: bool_expr, key?: expr, action: string, args?: [expr]}]",
+            "on_appear": "[{action: string, args?: [expr]}] (runs when the screen opens or becomes active again)",
+            "on_disappear": "[{action: string, args?: [expr]}] (runs when navigating away from or leaving the screen)",
+            "on_change": "[{watch: expr, action: string, args?: [expr]}] (runs whenever 'watch' evaluates to a different value)",
             "view": "{id?, kind, props?, states?, condition?, for?, children?}"
         },
         "component_states": {
@@ -1130,9 +1139,43 @@ fn screen_reference() -> Value {
             "Reusable app chrome (navigation bars, tab bars, sidebars, headers) must be defined once via upsert_component and reused across screens rather than duplicated per screen.",
             "Node IDs are unique per screen; pass screen or 'ScreenName::node_id' when editing nodes across multiple screens.",
             "Screens can declare time-based loops in 'ticks' (on-tick) without needing any capability.",
-            "Use upsert_tick / remove_tick for incremental timer edits, or pass 'ticks' inside replace_screen.",
+            "Screens can declare lifecycle hooks in 'on_appear' (on-appear), 'on_disappear' (on-disappear), and 'on_change' (on-change) for initial data fetching, reacting to state changes, and cleanup.",
+            "Use upsert_tick / remove_tick for incremental timer edits, upsert/remove with target 'on_appear', 'on_disappear', or 'on_change' for lifecycle hooks, or pass them inside replace_screen.",
             "Prefer zstack with align ':bottom-leading' (or ':top-leading'), clip: true, and dynamic offset-x / offset-y for 2D stages, scrolling scenes, and games."
         ]
+    })
+}
+
+fn lifecycle_reference() -> Value {
+    json!({
+        "purpose": "Screen lifecycle hooks that run actions when a screen becomes visible ('on_appear' / on-appear), stops being visible ('on_disappear' / on-disappear), or when a watched expression changes ('on_change' / on-change). Ideal for initial data fetching, search/filter reactivity, auth redirects, and cleanup.",
+        "schema": {
+            "on_appear": "[{action: string, args?: [expr]}] (also accepts a single {action, args?} object or action name string)",
+            "on_disappear": "[{action: string, args?: [expr]}] (also accepts a single {action, args?} object or action name string)",
+            "on_change": "[{watch: expr, action: string, args?: [expr]}] (also accepts a single {watch, action, args?} object)"
+        },
+        "semantics": [
+            "on_appear runs when the initial screen opens, when navigating to or replacing with the screen, and when returning to the screen via 'back'.",
+            "on_disappear runs when navigating away via 'navigate', 'replace', or 'back', or when the screen unmounts.",
+            "on_change watches any non-unit expression and runs the action whenever its evaluated value changes (does not fire on initial screen mount).",
+            "Hooks can call either screen-local actions or app-level shared actions, including async actions using capabilities such as 'http/get'.",
+            "Arguments can reference screen parameters, screen states, app shared states, and pure functions."
+        ],
+        "tools": [
+            "upsert (target: 'on_appear' | 'on_disappear' | 'on_change')",
+            "remove (target: 'on_appear' | 'on_disappear' | 'on_change')",
+            "replace_screen (via screen.on_appear / screen.on_disappear / screen.on_change)"
+        ],
+        "example_initial_fetch": {
+            "on_appear": [{ "action": "load-items" }],
+            "on_disappear": [{ "action": "clear-selection" }]
+        },
+        "example_watch_state": {
+            "on_change": [{ "watch": { "kind": "var", "name": "query" }, "action": "search" }]
+        },
+        "example_with_screen_param": {
+            "on_appear": [{ "action": "load-detail", "args": [{ "kind": "var", "name": "item-id" }] }]
+        }
     })
 }
 

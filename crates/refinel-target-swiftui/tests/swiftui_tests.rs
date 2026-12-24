@@ -1332,3 +1332,127 @@ fn compile_swiftui_supports_platform_standard_layout_primitives_and_typecheck() 
 
     swiftc_typecheck_bundle(&bundle.files, "platform_standard_layout");
 }
+
+#[test]
+fn compile_swiftui_screen_lifecycle_hooks_single_and_multi_screen_typecheck() {
+    let single_src = r##"
+(app SingleLifecycleSwift
+  (capabilities
+    (use http/get))
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (state body-text :string "Loading...")
+    (state cleaned :bool false)
+    (action load []
+      (match (http/get "https://api.example.com/items")
+        (case (ok res) (set! body-text (. res body)))
+        (case (err e) (set! body-text "Error"))))
+    (action cleanup []
+      (set! cleaned true))
+    (on-appear (call load))
+    (on-disappear (call cleanup))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (text :id "status" :value body-text :color :color/text)))))
+"##;
+    let single_app = parse_app(single_src).expect("parse single");
+    let single_bundle = compile_swiftui(&single_app).expect("compile single");
+    let single_home = &single_bundle.files["HomeView.swift"];
+    assert!(single_home.contains(".onAppear {"));
+    assert!(single_home.contains("await load()"));
+    assert!(single_home.contains(".onDisappear {"));
+    assert!(single_home.contains("cleanup()"));
+    assert!(!single_home.contains("isActive"));
+    swiftc_typecheck_bundle(&single_bundle.files, "single_lifecycle_swift");
+
+    let multi_src = r##"
+(app MultiLifecycleSwift
+  (capabilities
+    (use http/get))
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (state log :string "")
+  (action append-log [msg :string]
+    (set! log (str log msg ";")))
+  (screen Home
+    (action open-detail [] (navigate Detail 7))
+    (on-appear (call append-log "home-in"))
+    (on-disappear (call append-log "home-out"))
+    (view
+      (vstack :id "home_root" :bg :color/bg
+        (text :id "log_txt" :value log :color :color/text)
+        (button :id "open_btn" :label "Detail" :on-tap (call open-detail)))))
+  (screen Detail [item-id :int]
+    (state detail-body :string "")
+    (action fetch-detail [id :int]
+      (match (http/get (str "https://api.example.com/items/" id))
+        (case (ok res) (set! detail-body (. res body)))
+        (case (err e) (set! detail-body "Failed"))))
+    (action go-back [] (back))
+    (on-appear (call fetch-detail item-id))
+    (on-disappear (call append-log "detail-out"))
+    (view
+      (vstack :id "detail_root" :bg :color/bg
+        (text :id "detail_txt" :value detail-body :color :color/text)
+        (button :id "back_btn" :label "Back" :on-tap (call go-back))))))
+"##;
+    let multi_app = parse_app(multi_src).expect("parse multi");
+    let multi_bundle = compile_swiftui(&multi_app).expect("compile multi");
+    let app_file = &multi_bundle.files["MultiLifecycleSwift.swift"];
+    assert!(app_file.contains("routeView(for: entry.route, isActive: isTop)"));
+    assert!(app_file.contains("HomeView(store: store, isActive: isActive)"));
+    assert!(app_file.contains("DetailView(store: store, itemId: itemId, isActive: isActive)"));
+
+    let multi_home = &multi_bundle.files["HomeView.swift"];
+    assert!(multi_home.contains("public init(store: RefinelAppStore, isActive: Bool = true)"));
+    assert!(multi_home.contains(".onChange(of: isActive) { _, active in"));
+    assert!(multi_home.contains("refinelStore.appendLog(\"home-in\")"));
+    assert!(multi_home.contains("refinelStore.appendLog(\"home-out\")"));
+
+    let multi_detail = &multi_bundle.files["DetailView.swift"];
+    assert!(multi_detail.contains("await fetchDetail(itemId)"));
+    assert!(multi_detail.contains("refinelStore.appendLog(\"detail-out\")"));
+
+    swiftc_typecheck_bundle(&multi_bundle.files, "multi_lifecycle_swift");
+}
+
+#[test]
+fn compile_swiftui_node_and_screen_on_change_hooks_typecheck() {
+    let source = r##"
+(app OnChangeSwift
+  (capabilities
+    (use http/get))
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (state query :string "")
+    (state notes :string "")
+    (state secret :string "")
+    (state status :string "")
+    (action fetch-results [q :string]
+      (match (http/get (str "https://api.example.com/search?q=" q))
+        (case (ok res) (set! status (. res body)))
+        (case (err e) (set! status "err"))))
+    (action mark-edited []
+      (set! status "edited"))
+    (on-change query (call fetch-results query))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (text-field :id "q" :bind query :on-change (call mark-edited))
+        (text-area :id "notes" :bind notes :on-change (call mark-edited))
+        (password-field :id "pw" :bind secret :on-change (call mark-edited))
+        (text :id "status" :value status :color :color/text)))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_swiftui(&app).expect("compile");
+    let home = &bundle.files["HomeView.swift"];
+    assert!(home.contains(".onChange(of: query) { _, _ in"));
+    assert!(home.contains("await fetchResults(query)"));
+    assert!(home.contains(".onChange(of: notes) { _, _ in"));
+    assert!(home.contains(".onChange(of: secret) { _, _ in"));
+    swiftc_typecheck_bundle(&bundle.files, "on_change_swift");
+}

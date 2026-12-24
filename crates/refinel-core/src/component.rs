@@ -1253,6 +1253,9 @@ pub fn build_component_preview_app(
         functions: Vec::new(),
         actions: vec![noop_action],
         ticks: Vec::new(),
+        on_appear: Vec::new(),
+        on_disappear: Vec::new(),
+        on_change: Vec::new(),
         view,
         span,
     };
