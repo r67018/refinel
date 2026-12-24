@@ -4384,6 +4384,12 @@ impl CanvasRichText {
                 .segments
                 .iter()
                 .any(|s| s.font_size.is_some() || s.letter_spacing.is_some())
+            || (self.max_lines != Some(1)
+                && self.segments.len() > 1
+                && self
+                    .segments
+                    .iter()
+                    .any(|s| s.strikethrough || s.bg.is_some()))
     }
 
     fn build_full_text_and_runs(&self, flatten_newlines: bool) -> (SharedString, Vec<TextRun>) {
