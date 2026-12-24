@@ -303,6 +303,7 @@ impl InspectorCategory {
         match kind {
             "text" | "button" | "text-field" | "text-area" | "password-field" | "toggle"
             | "checkbox" | "select" | "date-picker" => &Self::ALL,
+            "span" => &[Self::Text, Self::Appearance],
             "vstack" | "hstack" | "zstack" | "box" | "grid" | "image" | "slider" | "spinner"
             | "divider" => &[Self::Appearance, Self::Layout, Self::Motion],
             _ => &[],
@@ -320,9 +321,12 @@ impl InspectorCategory {
 
     pub fn for_prop(kind: &str, prop_name: &str) -> Self {
         match prop_name {
-            "color" | "bg" | "border-color" | "accent" | "radius" | "shadow" | "border"
-            | "src" | "alt" | "fit" | "orientation" | "thickness" | "min" | "max" | "step"
-            | "disabled" => Self::Appearance,
+            "color" | "bg" | "border-color" | "accent" | "radius" | "radius-top"
+            | "radius-bottom" | "radius-top-left" | "radius-top-right" | "radius-bottom-right"
+            | "radius-bottom-left" | "shadow" | "border" | "border-top" | "border-right"
+            | "border-bottom" | "border-left" | "opacity" | "scale" | "rotate"
+            | "backdrop-blur" | "blur" | "src" | "alt" | "fit" | "orientation" | "thickness"
+            | "min" | "max" | "step" | "disabled" => Self::Appearance,
             "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
             | "aspect-ratio" | "columns" | "column-gap" | "row-gap" | "padding" | "padding-x"
             | "padding-y" | "margin" | "margin-x" | "margin-y" | "gap" | "justify" | "scroll"
@@ -340,7 +344,8 @@ impl InspectorCategory {
                 }
             }
             "value" | "label" | "placeholder" | "font" | "weight" | "size" | "icon" | "bind"
-            | "on-tap" | "on-submit" => Self::Text,
+            | "on-tap" | "on-submit" | "line-height" | "letter-spacing" | "max-lines"
+            | "underline" | "strikethrough" => Self::Text,
             _ => Self::for_kind(kind).first().copied().unwrap_or(Self::Text),
         }
     }
@@ -2660,7 +2665,10 @@ pub fn resolve_editing_node(
                 base_props: Vec::new(),
                 states: Vec::new(),
                 active_branch: node.active_branch,
-                children: Vec::new(),
+                tracks_hover: node.tracks_hover,
+                tracks_press: node.tracks_press,
+                tracks_focus: node.tracks_focus,
+                children: node.children.clone(),
             },
             None,
         );
@@ -2676,7 +2684,10 @@ pub fn resolve_editing_node(
                 base_props: Vec::new(),
                 states: Vec::new(),
                 active_branch: node.active_branch,
-                children: Vec::new(),
+                tracks_hover: node.tracks_hover,
+                tracks_press: node.tracks_press,
+                tracks_focus: node.tracks_focus,
+                children: node.children.clone(),
             },
             None,
         );
@@ -2705,6 +2716,9 @@ pub fn resolve_editing_node(
             base_props: Vec::new(),
             states: Vec::new(),
             active_branch: None,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
             children: Vec::new(),
         },
         Some(overridden),

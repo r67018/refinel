@@ -765,6 +765,43 @@ impl StudioClientState {
         is_effective_root_node(&snap.tree, node_id)
     }
 
+    /// Returns `true` when `node_id` can be structurally removed from the active screen or
+    /// component definition.
+    pub fn can_delete_node(&self, node_id: &str) -> bool {
+        let Some(snap) = self.snapshot.as_ref() else {
+            return false;
+        };
+        let Some(node) = snap.tree.find_by_id(node_id) else {
+            return false;
+        };
+        if self.is_root_node(node_id) {
+            return false;
+        }
+        if node.component_name.as_deref() == Some("__slot") {
+            return false;
+        }
+        let editable_id = self.resolve_editable_node_id(node_id);
+        if editable_id.is_empty() || editable_id.contains('/') {
+            return false;
+        }
+        let Some(parent) = find_parent_node(&snap.tree, &node.id) else {
+            return false;
+        };
+        !matches!(parent.kind.as_str(), "if" | "for")
+    }
+
+    /// Returns `true` when `target_id` is `ancestor_id` itself or one of its descendants
+    /// in the active render tree.
+    pub fn node_contains_id(&self, ancestor_id: &str, target_id: &str) -> bool {
+        if ancestor_id == target_id {
+            return true;
+        }
+        self.snapshot
+            .as_ref()
+            .and_then(|snap| snap.tree.find_by_id(ancestor_id))
+            .is_some_and(|node| node.find_by_id(target_id).is_some())
+    }
+
     /// Resolves any rendered node ID (e.g. `"task_row#1"`) to its editable source template ID
     /// (`"task_row"`), preferring `RenderNode.source_id` when present in the active tree.
     pub fn resolve_editable_node_id(&self, node_id: &str) -> String {
@@ -3380,6 +3417,15 @@ async fn dispatch_in_process_message(
         }
         ClientMessage::SetViewport { width, height } => {
             if let Err(err) = session.set_viewport(width, height).await {
+                let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
+                    ServerMessage::Error {
+                        message: err.to_string(),
+                    },
+                )));
+            }
+        }
+        ClientMessage::SetInteractionState { interaction } => {
+            if let Err(err) = session.set_interaction_state(interaction).await {
                 let _ = event_tx.send(BackendEvent::ServerMessage(Box::new(
                     ServerMessage::Error {
                         message: err.to_string(),

@@ -10,6 +10,9 @@ fn sample_node(kind: &str, props: Vec<ResolvedProp>) -> RenderNode {
         base_props: Vec::new(),
         states: Vec::new(),
         active_branch: None,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
         children: Vec::new(),
     }
 }
@@ -542,6 +545,9 @@ fn for_node_is_skipped_from_static_prop_editing_and_labeled_in_japanese() {
         base_props: Vec::new(),
         states: Vec::new(),
         active_branch: None,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
         children: Vec::new(),
     };
     let for_node = RenderNode {
@@ -553,6 +559,9 @@ fn for_node_is_skipped_from_static_prop_editing_and_labeled_in_japanese() {
         base_props: Vec::new(),
         states: Vec::new(),
         active_branch: None,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
         children: vec![row],
     };
 
@@ -578,6 +587,9 @@ fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
         base_props: Vec::new(),
         states: Vec::new(),
         active_branch: None,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
         children: Vec::new(),
     };
     let row2 = RenderNode {
@@ -589,6 +601,9 @@ fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
         base_props: Vec::new(),
         states: Vec::new(),
         active_branch: None,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
         children: Vec::new(),
     };
     let root = RenderNode {
@@ -600,6 +615,9 @@ fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
         base_props: Vec::new(),
         states: Vec::new(),
         active_branch: None,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
         children: vec![RenderNode {
             id: "task_list".to_string(),
             source_id: None,
@@ -609,6 +627,9 @@ fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
             base_props: Vec::new(),
             states: Vec::new(),
             active_branch: None,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
             children: vec![row1, row2],
         }],
     };
@@ -674,6 +695,9 @@ fn root_node_hides_width_and_height_even_when_present_while_children_keep_them()
         base_props: Vec::new(),
         states: Vec::new(),
         active_branch: None,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
         children: Vec::new(),
     };
     let root = RenderNode {
@@ -700,6 +724,9 @@ fn root_node_hides_width_and_height_even_when_present_while_children_keep_them()
         base_props: Vec::new(),
         states: Vec::new(),
         active_branch: None,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
         children: vec![child_box],
     };
     client.snapshot = Some(refinel_core::RuntimeSnapshot {
@@ -1451,6 +1478,9 @@ fn trigger_test_node(
         active_branch: None,
         base_props: Vec::new(),
         states: Vec::new(),
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
         children,
     }
 }

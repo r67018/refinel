@@ -406,6 +406,20 @@ sealed interface ResolvedPropValue {
     data class Color(val light: String, val dark: String) : ResolvedPropValue
 
     @Serializable
+    data class GradientStop(
+        val light: String,
+        val dark: String,
+        val position: Double,
+    )
+
+    @Serializable
+    @SerialName("linear_gradient")
+    data class LinearGradient(
+        val angle: Double,
+        val stops: List<GradientStop>,
+    ) : ResolvedPropValue
+
+    @Serializable
     @SerialName("keyword")
     data class Keyword(val value: String) : ResolvedPropValue
 
@@ -475,6 +489,15 @@ data class RenderNode(
     val id: String,
     val kind: String,
     val props: List<ResolvedProp> = emptyList(),
+    @SerialName("tracks_hover")
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val tracksHover: Boolean = false,
+    @SerialName("tracks_press")
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val tracksPress: Boolean = false,
+    @SerialName("tracks_focus")
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val tracksFocus: Boolean = false,
     @SerialName("active_branch")
     val activeBranch: Boolean? = null,
     val children: List<RenderNode> = emptyList(),
@@ -880,6 +903,14 @@ sealed interface ClientMessage {
     data class SetViewport(
         val width: Double,
         val height: Double,
+    ) : ClientMessage
+
+    @Serializable
+    @SerialName("set_interaction_state")
+    data class SetInteractionState(
+        val hovered: List<String> = emptyList(),
+        val pressed: List<String> = emptyList(),
+        val focused: String? = null,
     ) : ClientMessage
 
     @Serializable

@@ -1,13 +1,15 @@
 use crate::ast::{
-    App, AssetDecl, BinaryOp, Expr, FnDecl, LiteralValue, Pattern, PropEntry, PropValue, Screen,
+    App, AssetDecl, BinaryOp, Expr, FnDecl, GradientColor, InteractionQueryKind,
+    InteractionTargetSet, LiteralValue, Pattern, PropEntry, PropValue, Screen, ScreenHookKind,
     Stmt, StyleDef, TextWrap, TickMode, TokenCategory, Tokens, UnaryOp, VIEWPORT_HEIGHT_VAR,
-    VIEWPORT_WIDTH_VAR, ValueType, ViewKind, ViewNode, is_builtin_pure_fn, parse_aspect_ratio_str,
-    screen_uses_viewport,
+    VIEWPORT_WIDTH_VAR, ValueType, ViewKind, ViewNode, collect_view_interaction_targets,
+    is_builtin_pure_fn, parse_aspect_ratio_str, screen_uses_viewport,
 };
 use crate::sexpr::{escape_string, format_number};
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
@@ -19,6 +21,7 @@ const MIN_TICK_INTERVAL_MS: f64 = 1.0;
 const MAX_NAVIGATION_STACK_DEPTH: usize = 64;
 pub const DEFAULT_VIEWPORT_WIDTH: f64 = 1280.0;
 pub const DEFAULT_VIEWPORT_HEIGHT: f64 = 800.0;
+const MAX_LIFECYCLE_CHAIN_DEPTH: usize = 16;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -52,6 +55,8 @@ pub enum RuntimeError {
     UnknownFunction(String),
     #[error("pure function '{0}' exceeded maximum call depth ({MAX_PURE_CALL_DEPTH})")]
     RecursionLimitExceeded(String),
+    #[error("screen lifecycle hook exceeded maximum navigation depth ({MAX_LIFECYCLE_CHAIN_DEPTH})")]
+    LifecycleDepthExceeded,
     #[error("no match arm matched the runtime value")]
     MatchFailure,
     #[error("record '{record}' has no field '{field}'")]
@@ -738,6 +743,16 @@ fn compute_screen_and_component_metadata(
                 called_actions.push(tick.action.clone());
             }
         }
+        for hook in screen.on_appear.iter().chain(screen.on_disappear.iter()) {
+            if !called_actions.iter().any(|a| a == &hook.action) {
+                called_actions.push(hook.action.clone());
+            }
+        }
+        for hook in &screen.on_change {
+            if !called_actions.iter().any(|a| a == &hook.action) {
+                called_actions.push(hook.action.clone());
+            }
+        }
         for comp_name in &used_components {
             let entry = comp_usage.entry(comp_name.clone()).or_default();
             if !entry.iter().any(|s| s == &screen.name) {
@@ -814,6 +829,14 @@ fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usi
                 let key = format!(":asset/{name}");
                 *counts.entry(key).or_insert(0) += 1;
             }
+            PropValue::LinearGradient(grad) => {
+                for stop in &grad.stops {
+                    if let GradientColor::Token { name, .. } = &stop.color {
+                        let key = format!(":color/{name}");
+                        *counts.entry(key).or_insert(0) += 1;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -830,12 +853,47 @@ fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usi
                     let key = format!(":asset/{name}");
                     *counts.entry(key).or_insert(0) += 1;
                 }
+                PropValue::LinearGradient(grad) => {
+                    for stop in &grad.stops {
+                        if let GradientColor::Token { name, .. } = &stop.color {
+                            let key = format!(":color/{name}");
+                            *counts.entry(key).or_insert(0) += 1;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
     }
     for child in &node.children {
         collect_token_usage_counts(child, counts);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedGradientStop {
+    pub light: String,
+    pub dark: String,
+    pub position: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractionState {
+    #[serde(default)]
+    pub hovered: BTreeSet<String>,
+    #[serde(default)]
+    pub pressed: BTreeSet<String>,
+    #[serde(default)]
+    pub focused: Option<String>,
+}
+
+impl InteractionState {
+    pub fn matches(&self, kind: InteractionQueryKind, id: &str) -> bool {
+        match kind {
+            InteractionQueryKind::Hovered => self.hovered.contains(id),
+            InteractionQueryKind::Pressed => self.pressed.contains(id),
+            InteractionQueryKind::Focused => self.focused.as_deref() == Some(id),
+        }
     }
 }
 
@@ -848,6 +906,10 @@ pub enum ResolvedPropValue {
     Percent { value: f64 },
     Bool { value: bool },
     Color { light: String, dark: String },
+    LinearGradient {
+        angle: f64,
+        stops: Vec<ResolvedGradientStop>,
+    },
     Keyword { value: String },
     Icon { name: String },
     Asset { name: String, path: String },
@@ -918,6 +980,12 @@ pub struct RenderNode {
     pub base_props: Vec<ResolvedProp>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<RenderNodeState>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tracks_hover: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tracks_press: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tracks_focus: bool,
     pub active_branch: Option<bool>,
     pub children: Vec<RenderNode>,
 }
@@ -1264,6 +1332,19 @@ struct ScreenInstance {
     screen_name: String,
     params: BTreeMap<String, RuntimeValue>,
     local_state: BTreeMap<String, RuntimeValue>,
+    change_watch_values: Vec<Option<RuntimeValue>>,
+}
+
+fn eval_change_watch_values(
+    app: &App,
+    screen: &Screen,
+    state: &BTreeMap<String, RuntimeValue>,
+) -> Vec<Option<RuntimeValue>> {
+    screen
+        .on_change
+        .iter()
+        .map(|hook| eval_expr_pure(&hook.watch, app, Some(screen), state, 0).ok())
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -1288,10 +1369,12 @@ pub struct Runtime {
     state: BTreeMap<String, RuntimeValue>,
     viewport_width: f64,
     viewport_height: f64,
+    interaction: InteractionState,
     tokens: TokensSnapshot,
     tree: RenderNode,
     revision: u64,
     tick_states: Vec<TickRuntimeState>,
+    initial_appear_pending: bool,
 }
 
 impl Runtime {
@@ -1307,13 +1390,23 @@ impl Runtime {
         let state = combine_state(&shared_state, &params, &local_state);
         let viewport_width = DEFAULT_VIEWPORT_WIDTH;
         let viewport_height = DEFAULT_VIEWPORT_HEIGHT;
+        let interaction = InteractionState::default();
         let tokens = TokensSnapshot::from_app(&app, &screen.view);
-        let tree = render_view(&app, screen, &state, viewport_width, viewport_height)?;
+        let tree = render_view(
+            &app,
+            screen,
+            &state,
+            viewport_width,
+            viewport_height,
+            &interaction,
+        )?;
         let tick_states = vec![TickRuntimeState::default(); screen.ticks.len()];
+        let change_watch_values = eval_change_watch_values(&app, screen, &state);
         let screen_stack = vec![ScreenInstance {
             screen_name: screen.name.clone(),
             params,
             local_state,
+            change_watch_values,
         }];
 
         let mut runtime = Self {
@@ -1324,10 +1417,12 @@ impl Runtime {
             state,
             viewport_width,
             viewport_height,
+            interaction,
             tokens,
             tree,
             revision: 0,
             tick_states,
+            initial_appear_pending: true,
         };
         runtime.sync_tick_states();
         Ok(runtime)
@@ -1369,6 +1464,7 @@ impl Runtime {
             &self.state,
             self.viewport_width,
             self.viewport_height,
+            &self.interaction,
         )?;
         let mut node_patches = Vec::new();
         let structure_changed = diff_trees(&self.tree, &new_tree, &mut node_patches);
@@ -1403,6 +1499,133 @@ impl Runtime {
         }))
     }
 
+    pub fn interaction_state(&self) -> &InteractionState {
+        &self.interaction
+    }
+
+    /// Updates pointer hover/press and keyboard focus interaction state, returning a `RenderDiff`
+    /// only if the rendered view tree actually changed.
+    pub fn set_interaction_state(
+        &mut self,
+        interaction: InteractionState,
+    ) -> Result<Option<RenderDiff>, RuntimeError> {
+        if self.interaction == interaction {
+            return Ok(None);
+        }
+        let top = self.screen_stack.last().unwrap().clone();
+        let active_screen = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == top.screen_name)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(top.screen_name.clone()))?
+            .clone();
+        let new_tree = render_view(
+            &self.app,
+            &active_screen,
+            &self.state,
+            self.viewport_width,
+            self.viewport_height,
+            &interaction,
+        )?;
+        self.interaction = interaction;
+
+        let mut node_patches = Vec::new();
+        let structure_changed = diff_trees(&self.tree, &new_tree, &mut node_patches);
+        if !structure_changed && node_patches.is_empty() {
+            return Ok(None);
+        }
+        let full_tree = if structure_changed {
+            node_patches.clear();
+            Some(new_tree.clone())
+        } else {
+            None
+        };
+        self.revision += 1;
+        self.tree = new_tree;
+        Ok(Some(RenderDiff {
+            revision: self.revision,
+            app_name: None,
+            screen: None,
+            screens: None,
+            can_go_back: None,
+            replace_state: false,
+            state_changes: BTreeMap::new(),
+            shared_state: None,
+            tokens_changed: false,
+            tokens: None,
+            node_patches,
+            full_tree,
+            animations: Vec::new(),
+            component_prop_links: BTreeMap::new(),
+        }))
+    }
+
+    /// Returns true if the initial screen's `on-appear` hooks have not run yet and the active
+    /// screen declares at least one `(on-appear ...)`.
+    pub fn has_pending_initial_appear(&self) -> bool {
+        if !self.initial_appear_pending {
+            return false;
+        }
+        let active = self.active_screen();
+        self.app
+            .screens
+            .iter()
+            .find(|s| s.name == active)
+            .is_some_and(|s| !s.on_appear.is_empty())
+    }
+
+    /// Fires `on-appear` hooks for the initial screen if they have not run yet.
+    /// Returns `Ok(Some(diff))` if any hooks executed, or `Ok(None)` if already run or none exist.
+    pub async fn dispatch_initial_appear<H: CapabilityHost>(
+        &mut self,
+        host: &H,
+    ) -> Result<Option<RenderDiff>, RuntimeError> {
+        if !self.initial_appear_pending {
+            return Ok(None);
+        }
+        self.initial_appear_pending = false;
+        let active = self.active_screen().to_string();
+        let has_hooks = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == active)
+            .is_some_and(|s| !s.on_appear.is_empty());
+        if !has_hooks {
+            return Ok(None);
+        }
+
+        let prev_screen = active;
+        let prev_can_go_back = self.can_go_back();
+        let prev_shared = self.shared_state.clone();
+        let mut animations = Vec::new();
+
+        let next_nav = self
+            .execute_screen_hooks(ScreenHookKind::Appear, host, &mut animations)
+            .await?;
+        let mut navigated = if let Some(cmd) = next_nav {
+            self.run_navigation_with_hooks(cmd, host, &mut animations)
+                .await?
+        } else {
+            false
+        };
+        if self
+            .run_change_hooks_and_navigation(host, &mut animations)
+            .await?
+        {
+            navigated = true;
+        }
+
+        let diff = self.finalize_diff(
+            &prev_screen,
+            prev_can_go_back,
+            &prev_shared,
+            navigated,
+            animations,
+        )?;
+        Ok(Some(diff))
+    }
     fn resolve_screen_params(&self, screen: &Screen) -> BTreeMap<String, RuntimeValue> {
         let cached = self.last_screen_params.get(&screen.name);
         let mut out = BTreeMap::new();
@@ -1442,12 +1665,14 @@ impl Runtime {
         };
 
         let tokens = TokensSnapshot::from_app(&self.app, &target_screen.view);
+        let empty_interaction = InteractionState::default();
         let tree = render_view(
             &self.app,
             target_screen,
             &preview_state,
             self.viewport_width,
             self.viewport_height,
+            &empty_interaction,
         )?;
 
         Ok(RuntimeSnapshot {
@@ -1601,10 +1826,14 @@ impl Runtime {
             let params = self.resolve_screen_params(&target_screen);
             let local_state =
                 init_screen_state(&self.app, &target_screen, &self.shared_state, &params)?;
+            let combined = combine_state(&self.shared_state, &params, &local_state);
+            let change_watch_values =
+                eval_change_watch_values(&self.app, &target_screen, &combined);
             self.screen_stack = vec![ScreenInstance {
                 screen_name: target_screen.name.clone(),
                 params,
                 local_state,
+                change_watch_values,
             }];
         }
 
@@ -1612,12 +1841,14 @@ impl Runtime {
         let new_state = combine_state(&self.shared_state, &top.params, &top.local_state);
         let new_tokens = TokensSnapshot::from_app(&self.app, &target_screen.view);
         let tokens_changed = new_tokens != self.tokens;
+        self.interaction = InteractionState::default();
         let new_tree = render_view(
             &self.app,
             &target_screen,
             &new_state,
             self.viewport_width,
             self.viewport_height,
+            &self.interaction,
         )?;
 
         self.revision += 1;
@@ -1646,6 +1877,113 @@ impl Runtime {
         })
     }
 
+    /// Switches directly to any declared screen, firing `on-disappear` on the leaving screen
+    /// and `on-appear` on the entering screen.
+    pub async fn select_screen_with_hooks<H: CapabilityHost>(
+        &mut self,
+        screen_name: &str,
+        host: &H,
+    ) -> Result<RenderDiff, RuntimeError> {
+        let target_screen = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == screen_name)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(screen_name.to_string()))?
+            .clone();
+
+        let prev_screen = self.active_screen().to_string();
+        let prev_can_go_back = self.can_go_back();
+        if prev_screen == target_screen.name {
+            return Ok(RenderDiff {
+                revision: self.revision,
+                app_name: None,
+                screen: None,
+                screens: None,
+                can_go_back: None,
+                replace_state: false,
+                state_changes: BTreeMap::new(),
+                shared_state: None,
+                tokens_changed: false,
+                tokens: None,
+                node_patches: Vec::new(),
+                full_tree: None,
+                animations: Vec::new(),
+                component_prop_links: component_prop_links_for(&self.app, &prev_screen),
+            });
+        }
+
+        let prev_shared = self.shared_state.clone();
+        self.initial_appear_pending = false;
+
+        let mut ignored_anims = Vec::new();
+        self.execute_screen_hooks(ScreenHookKind::Disappear, host, &mut ignored_anims)
+            .await?;
+
+        if let Some(pos) = self
+            .screen_stack
+            .iter()
+            .rposition(|inst| inst.screen_name == target_screen.name)
+        {
+            self.screen_stack.truncate(pos + 1);
+        } else {
+            let params = self.resolve_screen_params(&target_screen);
+            let local_state =
+                init_screen_state(&self.app, &target_screen, &self.shared_state, &params)?;
+            let combined = combine_state(&self.shared_state, &params, &local_state);
+            let change_watch_values =
+                eval_change_watch_values(&self.app, &target_screen, &combined);
+            self.screen_stack = vec![ScreenInstance {
+                screen_name: target_screen.name.clone(),
+                params,
+                local_state,
+                change_watch_values,
+            }];
+        }
+
+        let mut animations = Vec::new();
+        let next_nav = self
+            .execute_screen_hooks(ScreenHookKind::Appear, host, &mut animations)
+            .await?;
+        if let Some(cmd) = next_nav {
+            let _ = self
+                .run_navigation_with_hooks(cmd, host, &mut animations)
+                .await?;
+        }
+        let _ = self
+            .run_change_hooks_and_navigation(host, &mut animations)
+            .await?;
+
+        self.finalize_diff(&prev_screen, prev_can_go_back, &prev_shared, true, animations)
+    }
+
+    /// Pops the current screen from the navigation stack if possible, firing `on-disappear` on
+    /// the popped screen and `on-appear` on the revealed screen.
+    pub async fn navigate_back_with_hooks<H: CapabilityHost>(
+        &mut self,
+        host: &H,
+    ) -> Result<Option<RenderDiff>, RuntimeError> {
+        if self.screen_stack.len() <= 1 {
+            return Ok(None);
+        }
+        let prev_screen = self.active_screen().to_string();
+        let prev_can_go_back = self.can_go_back();
+        let prev_shared = self.shared_state.clone();
+        let mut animations = Vec::new();
+        let navigated = self
+            .run_navigation_with_hooks(NavigationCommand::Back, host, &mut animations)
+            .await?;
+        if !navigated {
+            return Ok(None);
+        }
+        let _ = self
+            .run_change_hooks_and_navigation(host, &mut animations)
+            .await?;
+        let diff =
+            self.finalize_diff(&prev_screen, prev_can_go_back, &prev_shared, true, animations)?;
+        Ok(Some(diff))
+    }
+
     /// Pops the current screen from the navigation stack if possible.
     pub fn navigate_back(&mut self) -> Result<Option<RenderDiff>, RuntimeError> {
         if self.screen_stack.len() <= 1 {
@@ -1664,12 +2002,14 @@ impl Runtime {
         let new_state = combine_state(&self.shared_state, &top.params, &top.local_state);
         let new_tokens = TokensSnapshot::from_app(&self.app, &target_screen.view);
         let tokens_changed = new_tokens != self.tokens;
+        self.interaction = InteractionState::default();
         let new_tree = render_view(
             &self.app,
             &target_screen,
             &new_state,
             self.viewport_width,
             self.viewport_height,
+            &self.interaction,
         )?;
 
         self.revision += 1;
@@ -1769,10 +2109,13 @@ impl Runtime {
                 };
                 new_local.insert(decl.name.clone(), val);
             }
+            let combined = combine_state(&new_shared, &new_params, &new_local);
+            let change_watch_values = eval_change_watch_values(&new_app, screen, &combined);
             new_stack.push(ScreenInstance {
                 screen_name: screen.name.clone(),
                 params: new_params,
                 local_state: new_local,
+                change_watch_values,
             });
         }
 
@@ -1783,10 +2126,13 @@ impl Runtime {
                 .ok_or_else(|| RuntimeError::ScreenNotFound(prev_screen.clone()))?;
             let params = default_screen_params(&new_app, first);
             let local_state = init_screen_state(&new_app, first, &new_shared, &params)?;
+            let combined = combine_state(&new_shared, &params, &local_state);
+            let change_watch_values = eval_change_watch_values(&new_app, first, &combined);
             new_stack.push(ScreenInstance {
                 screen_name: first.name.clone(),
                 params,
                 local_state,
+                change_watch_values,
             });
         }
 
@@ -1800,15 +2146,18 @@ impl Runtime {
 
         let new_state = combine_state(&new_shared, &top.params, &top.local_state);
         let new_tokens = TokensSnapshot::from_app(&new_app, &screen.view);
+        let screen_changed = next_screen_name != prev_screen;
+        if screen_changed {
+            self.interaction = InteractionState::default();
+        }
         let new_tree = render_view(
             &new_app,
             screen,
             &new_state,
             self.viewport_width,
             self.viewport_height,
+            &self.interaction,
         )?;
-
-        let screen_changed = next_screen_name != prev_screen;
         let state_keys_removed = self.state.keys().any(|k| !new_state.contains_key(k));
         let replace_state = screen_changed || state_keys_removed;
         let state_changes = if replace_state {
@@ -1990,87 +2339,317 @@ impl Runtime {
         }
     }
 
-    fn commit_action_result(
+    async fn execute_screen_hooks<H: CapabilityHost>(
         &mut self,
-        working_shared: BTreeMap<String, RuntimeValue>,
-        working_local: BTreeMap<String, RuntimeValue>,
-        pending_nav: Option<NavigationCommand>,
-        animations: Vec<String>,
-    ) -> Result<RenderDiff, RuntimeError> {
-        let prev_screen = self.active_screen().to_string();
-        let prev_can_go_back = self.can_go_back();
-        let shared_changed = working_shared != self.shared_state;
-
-        // Commit mutations to shared state and the originating screen's local state.
-        if let Some(top) = self.screen_stack.last_mut() {
-            top.local_state = working_local;
+        kind: ScreenHookKind,
+        host: &H,
+        animations: &mut Vec<String>,
+    ) -> Result<Option<NavigationCommand>, RuntimeError> {
+        let active_name = self.active_screen().to_string();
+        let screen = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == active_name)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(active_name.clone()))?
+            .clone();
+        let hooks = match kind {
+            ScreenHookKind::Appear => &screen.on_appear,
+            ScreenHookKind::Disappear => &screen.on_disappear,
+        };
+        if hooks.is_empty() {
+            return Ok(None);
         }
-        self.shared_state = working_shared;
 
-        let mut navigated = false;
-        if let Some(cmd) = pending_nav {
-            match cmd {
-                NavigationCommand::Navigate { screen, args } => {
-                    let target = self
-                        .app
-                        .screens
-                        .iter()
-                        .find(|s| s.name == screen)
-                        .ok_or_else(|| RuntimeError::ScreenNotFound(screen.clone()))?
-                        .clone();
-                    let params = bind_screen_params(&self.app, &target, &args)?;
-                    if !params.is_empty() {
-                        self.last_screen_params
-                            .insert(target.name.clone(), params.clone());
-                    }
-                    let local_state =
-                        init_screen_state(&self.app, &target, &self.shared_state, &params)?;
-                    if self.screen_stack.len() >= MAX_NAVIGATION_STACK_DEPTH {
-                        self.screen_stack.remove(0);
-                    }
-                    self.screen_stack.push(ScreenInstance {
-                        screen_name: target.name.clone(),
-                        params,
-                        local_state,
-                    });
-                    navigated = true;
-                }
-                NavigationCommand::Replace { screen, args } => {
-                    let target = self
-                        .app
-                        .screens
-                        .iter()
-                        .find(|s| s.name == screen)
-                        .ok_or_else(|| RuntimeError::ScreenNotFound(screen.clone()))?
-                        .clone();
-                    let params = bind_screen_params(&self.app, &target, &args)?;
-                    if !params.is_empty() {
-                        self.last_screen_params
-                            .insert(target.name.clone(), params.clone());
-                    }
-                    let local_state =
-                        init_screen_state(&self.app, &target, &self.shared_state, &params)?;
-                    let inst = ScreenInstance {
-                        screen_name: target.name.clone(),
-                        params,
-                        local_state,
-                    };
-                    if let Some(top) = self.screen_stack.last_mut() {
-                        *top = inst;
-                    } else {
-                        self.screen_stack.push(inst);
-                    }
-                    navigated = true;
-                }
-                NavigationCommand::Back => {
-                    if self.screen_stack.len() > 1 {
-                        self.screen_stack.pop();
-                        navigated = true;
-                    }
-                }
+        let top = self.screen_stack.last().unwrap().clone();
+        let mut working_shared = self.shared_state.clone();
+        let mut working_local = top.local_state.clone();
+        let mut working_state = combine_state(&working_shared, &top.params, &working_local);
+        let mut pending_nav: Option<NavigationCommand> = None;
+
+        for hook in hooks {
+            let (_, action) = self
+                .app
+                .resolve_action(Some(&screen), &hook.action)
+                .ok_or_else(|| RuntimeError::ActionNotFound(hook.action.clone()))?;
+            if hook.args.len() != action.params.len() {
+                return Err(RuntimeError::ArityMismatch {
+                    action: hook.action.clone(),
+                    expected: action.params.len(),
+                    got: hook.args.len(),
+                });
+            }
+            let mut locals = BTreeMap::new();
+            for (param, arg_expr) in action.params.iter().zip(hook.args.iter()) {
+                let arg_val =
+                    eval_expr_pure(arg_expr, &self.app, Some(&screen), &working_state, 0)?;
+                let val = match &param.ty {
+                    Some(ty) => arg_val.coerce_to(ty, &self.app)?,
+                    None => arg_val,
+                };
+                locals.insert(param.name.clone(), val);
+            }
+            let mut hook_nav: Option<NavigationCommand> = None;
+            eval_stmt_async(
+                &action.body,
+                &self.app,
+                &screen,
+                &mut working_shared,
+                &mut working_local,
+                &mut working_state,
+                &locals,
+                host,
+                animations,
+                &mut hook_nav,
+            )
+            .await?;
+            if kind == ScreenHookKind::Appear && hook_nav.is_some() {
+                pending_nav = hook_nav;
+                break;
             }
         }
 
+        if let Some(top_mut) = self.screen_stack.last_mut() {
+            top_mut.local_state = working_local;
+        }
+        self.shared_state = working_shared;
+        Ok(pending_nav)
+    }
+
+    fn apply_navigation_step(&mut self, cmd: NavigationCommand) -> Result<bool, RuntimeError> {
+        match cmd {
+            NavigationCommand::Navigate { screen, args } => {
+                let target = self
+                    .app
+                    .screens
+                    .iter()
+                    .find(|s| s.name == screen)
+                    .ok_or_else(|| RuntimeError::ScreenNotFound(screen.clone()))?
+                    .clone();
+                let params = bind_screen_params(&self.app, &target, &args)?;
+                if !params.is_empty() {
+                    self.last_screen_params
+                        .insert(target.name.clone(), params.clone());
+                }
+                let local_state =
+                    init_screen_state(&self.app, &target, &self.shared_state, &params)?;
+                let combined = combine_state(&self.shared_state, &params, &local_state);
+                let change_watch_values = eval_change_watch_values(&self.app, &target, &combined);
+                if self.screen_stack.len() >= MAX_NAVIGATION_STACK_DEPTH {
+                    self.screen_stack.remove(0);
+                }
+                self.screen_stack.push(ScreenInstance {
+                    screen_name: target.name.clone(),
+                    params,
+                    local_state,
+                    change_watch_values,
+                });
+                Ok(true)
+            }
+            NavigationCommand::Replace { screen, args } => {
+                let target = self
+                    .app
+                    .screens
+                    .iter()
+                    .find(|s| s.name == screen)
+                    .ok_or_else(|| RuntimeError::ScreenNotFound(screen.clone()))?
+                    .clone();
+                let params = bind_screen_params(&self.app, &target, &args)?;
+                if !params.is_empty() {
+                    self.last_screen_params
+                        .insert(target.name.clone(), params.clone());
+                }
+                let local_state =
+                    init_screen_state(&self.app, &target, &self.shared_state, &params)?;
+                let combined = combine_state(&self.shared_state, &params, &local_state);
+                let change_watch_values = eval_change_watch_values(&self.app, &target, &combined);
+                let inst = ScreenInstance {
+                    screen_name: target.name.clone(),
+                    params,
+                    local_state,
+                    change_watch_values,
+                };
+                if let Some(top) = self.screen_stack.last_mut() {
+                    *top = inst;
+                } else {
+                    self.screen_stack.push(inst);
+                }
+                Ok(true)
+            }
+            NavigationCommand::Back => {
+                if self.screen_stack.len() > 1 {
+                    self.screen_stack.pop();
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    async fn run_navigation_with_hooks<H: CapabilityHost>(
+        &mut self,
+        initial_cmd: NavigationCommand,
+        host: &H,
+        animations: &mut Vec<String>,
+    ) -> Result<bool, RuntimeError> {
+        if matches!(initial_cmd, NavigationCommand::Back) && self.screen_stack.len() <= 1 {
+            return Ok(false);
+        }
+        self.initial_appear_pending = false;
+
+        let mut cmd = initial_cmd;
+        let mut depth = 0usize;
+        let mut navigated = false;
+
+        loop {
+            if depth >= MAX_LIFECYCLE_CHAIN_DEPTH {
+                return Err(RuntimeError::LifecycleDepthExceeded);
+            }
+            let mut ignored_anims = Vec::new();
+            self.execute_screen_hooks(ScreenHookKind::Disappear, host, &mut ignored_anims)
+                .await?;
+
+            if !self.apply_navigation_step(cmd)? {
+                break;
+            }
+            navigated = true;
+            animations.clear();
+
+            let next_nav = self
+                .execute_screen_hooks(ScreenHookKind::Appear, host, animations)
+                .await?;
+            match next_nav {
+                Some(NavigationCommand::Back) if self.screen_stack.len() <= 1 => break,
+                Some(next_cmd) => {
+                    cmd = next_cmd;
+                    depth += 1;
+                }
+                None => break,
+            }
+        }
+
+        Ok(navigated)
+    }
+
+    async fn run_change_hooks_and_navigation<H: CapabilityHost>(
+        &mut self,
+        host: &H,
+        animations: &mut Vec<String>,
+    ) -> Result<bool, RuntimeError> {
+        let mut navigated = false;
+        let mut depth = 0usize;
+
+        loop {
+            let active_name = self.active_screen().to_string();
+            let screen = self
+                .app
+                .screens
+                .iter()
+                .find(|s| s.name == active_name)
+                .ok_or_else(|| RuntimeError::ScreenNotFound(active_name.clone()))?
+                .clone();
+
+            if screen.on_change.is_empty() {
+                break;
+            }
+
+            let top = self.screen_stack.last().unwrap().clone();
+            let current_state = combine_state(&self.shared_state, &top.params, &top.local_state);
+            let next_values = eval_change_watch_values(&self.app, &screen, &current_state);
+
+            let mut changed_indices = Vec::new();
+            for (idx, next_val) in next_values.iter().enumerate() {
+                let prev_val = top.change_watch_values.get(idx).and_then(|v| v.as_ref());
+                if next_val.is_some() && prev_val != next_val.as_ref() {
+                    changed_indices.push(idx);
+                }
+            }
+
+            if let Some(top_mut) = self.screen_stack.last_mut() {
+                top_mut.change_watch_values = next_values;
+            }
+
+            if changed_indices.is_empty() {
+                break;
+            }
+            if depth >= MAX_LIFECYCLE_CHAIN_DEPTH {
+                return Err(RuntimeError::LifecycleDepthExceeded);
+            }
+            depth += 1;
+
+            let mut working_shared = self.shared_state.clone();
+            let mut working_local = top.local_state.clone();
+            let mut working_state = combine_state(&working_shared, &top.params, &working_local);
+            let mut pending_nav: Option<NavigationCommand> = None;
+
+            for idx in changed_indices {
+                let hook = &screen.on_change[idx];
+                let (_, action) = self
+                    .app
+                    .resolve_action(Some(&screen), &hook.action)
+                    .ok_or_else(|| RuntimeError::ActionNotFound(hook.action.clone()))?;
+                if hook.args.len() != action.params.len() {
+                    return Err(RuntimeError::ArityMismatch {
+                        action: hook.action.clone(),
+                        expected: action.params.len(),
+                        got: hook.args.len(),
+                    });
+                }
+                let mut locals = BTreeMap::new();
+                for (param, arg_expr) in action.params.iter().zip(hook.args.iter()) {
+                    let arg_val =
+                        eval_expr_pure(arg_expr, &self.app, Some(&screen), &working_state, 0)?;
+                    let val = match &param.ty {
+                        Some(ty) => arg_val.coerce_to(ty, &self.app)?,
+                        None => arg_val,
+                    };
+                    locals.insert(param.name.clone(), val);
+                }
+                eval_stmt_async(
+                    &action.body,
+                    &self.app,
+                    &screen,
+                    &mut working_shared,
+                    &mut working_local,
+                    &mut working_state,
+                    &locals,
+                    host,
+                    animations,
+                    &mut pending_nav,
+                )
+                .await?;
+                if pending_nav.is_some() {
+                    break;
+                }
+            }
+
+            if let Some(top_mut) = self.screen_stack.last_mut() {
+                top_mut.local_state = working_local;
+            }
+            self.shared_state = working_shared;
+
+            if let Some(cmd) = pending_nav
+                && self
+                    .run_navigation_with_hooks(cmd, host, animations)
+                    .await?
+            {
+                navigated = true;
+            }
+        }
+
+        Ok(navigated)
+    }
+
+    fn finalize_diff(
+        &mut self,
+        prev_screen: &str,
+        prev_can_go_back: bool,
+        prev_shared: &BTreeMap<String, RuntimeValue>,
+        navigated: bool,
+        animations: Vec<String>,
+    ) -> Result<RenderDiff, RuntimeError> {
+        let shared_changed = &self.shared_state != prev_shared;
         let top = self.screen_stack.last().unwrap().clone();
         let active_screen = self
             .app
@@ -2081,12 +2660,16 @@ impl Runtime {
             .clone();
 
         let next_state = combine_state(&self.shared_state, &top.params, &top.local_state);
+        if navigated {
+            self.interaction = InteractionState::default();
+        }
         let new_tree = render_view(
             &self.app,
             &active_screen,
             &next_state,
             self.viewport_width,
             self.viewport_height,
+            &self.interaction,
         )?;
         let next_can_go_back = self.can_go_back();
 
@@ -2144,9 +2727,79 @@ impl Runtime {
             tokens: tokens_changed.then(|| self.tokens.clone()),
             node_patches,
             full_tree,
-            animations: if navigated { Vec::new() } else { animations },
+            animations,
             component_prop_links: component_prop_links_for(&self.app, &active_screen.name),
         })
+    }
+
+    fn commit_action_result(
+        &mut self,
+        working_shared: BTreeMap<String, RuntimeValue>,
+        working_local: BTreeMap<String, RuntimeValue>,
+        pending_nav: Option<NavigationCommand>,
+        animations: Vec<String>,
+    ) -> Result<RenderDiff, RuntimeError> {
+        let prev_screen = self.active_screen().to_string();
+        let prev_can_go_back = self.can_go_back();
+        let prev_shared = self.shared_state.clone();
+
+        if let Some(top) = self.screen_stack.last_mut() {
+            top.local_state = working_local;
+        }
+        self.shared_state = working_shared;
+
+        let navigated = if let Some(cmd) = pending_nav {
+            self.apply_navigation_step(cmd)?
+        } else {
+            false
+        };
+
+        self.finalize_diff(
+            &prev_screen,
+            prev_can_go_back,
+            &prev_shared,
+            navigated,
+            if navigated { Vec::new() } else { animations },
+        )
+    }
+
+    async fn commit_action_result_async<H: CapabilityHost>(
+        &mut self,
+        working_shared: BTreeMap<String, RuntimeValue>,
+        working_local: BTreeMap<String, RuntimeValue>,
+        pending_nav: Option<NavigationCommand>,
+        mut animations: Vec<String>,
+        host: &H,
+    ) -> Result<RenderDiff, RuntimeError> {
+        let prev_screen = self.active_screen().to_string();
+        let prev_can_go_back = self.can_go_back();
+        let prev_shared = self.shared_state.clone();
+
+        if let Some(top) = self.screen_stack.last_mut() {
+            top.local_state = working_local;
+        }
+        self.shared_state = working_shared;
+
+        let mut navigated = if let Some(cmd) = pending_nav {
+            self.run_navigation_with_hooks(cmd, host, &mut animations)
+                .await?
+        } else {
+            false
+        };
+        if self
+            .run_change_hooks_and_navigation(host, &mut animations)
+            .await?
+        {
+            navigated = true;
+        }
+
+        self.finalize_diff(
+            &prev_screen,
+            prev_can_go_back,
+            &prev_shared,
+            navigated,
+            animations,
+        )
     }
 
     /// Advances all `(on-tick ...)` handlers on the active screen.
@@ -2351,12 +3004,15 @@ impl Runtime {
             return Ok(None);
         }
 
-        let diff = self.commit_action_result(
-            working_shared,
-            working_local,
-            pending_nav,
-            animations,
-        )?;
+        let diff = self
+            .commit_action_result_async(
+                working_shared,
+                working_local,
+                pending_nav,
+                animations,
+                host,
+            )
+            .await?;
         Ok(Some(diff))
     }
 
@@ -2422,7 +3078,14 @@ impl Runtime {
         )
         .await?;
 
-        self.commit_action_result(working_shared, working_local, pending_nav, animations)
+        self.commit_action_result_async(
+            working_shared,
+            working_local,
+            pending_nav,
+            animations,
+            host,
+        )
+        .await
     }
 
     /// Replays node animations declared with `:animate-on :<event>/<source-id>`.
@@ -2457,6 +3120,41 @@ impl Runtime {
             animations,
             component_prop_links: component_prop_links_for(&self.app, &active),
         })
+    }
+
+    /// Sets a single state variable (app shared state or active screen local state),
+    /// runs any triggered screen `on-change` hooks (and chained navigation), re-renders the view
+    /// tree, bumps revision, and returns the resulting `RenderDiff`.
+    pub async fn set_state_with_hooks<H: CapabilityHost>(
+        &mut self,
+        name: &str,
+        value: RuntimeValue,
+        host: &H,
+    ) -> Result<RenderDiff, RuntimeError> {
+        let active = self.active_screen().to_string();
+        let screen = self
+            .app
+            .screens
+            .iter()
+            .find(|s| s.name == active)
+            .ok_or_else(|| RuntimeError::ScreenNotFound(active.clone()))?
+            .clone();
+
+        let mut working_shared = self.shared_state.clone();
+        let mut working_local = self.screen_stack.last().unwrap().local_state.clone();
+
+        if let Some(decl) = self.app.find_state(name) {
+            let coerced = value.coerce_to(&decl.ty, &self.app)?;
+            working_shared.insert(name.to_string(), coerced);
+        } else if let Some(decl) = screen.find_state(name) {
+            let coerced = value.coerce_to(&decl.ty, &self.app)?;
+            working_local.insert(name.to_string(), coerced);
+        } else {
+            return Err(RuntimeError::UnknownState(name.to_string()));
+        }
+
+        self.commit_action_result_async(working_shared, working_local, None, Vec::new(), host)
+            .await
     }
 
     /// Sets a single state variable (app shared state or active screen local state),
@@ -2679,6 +3377,9 @@ fn diff_trees(old: &RenderNode, new: &RenderNode, patches: &mut Vec<NodePatch>) 
         || old.source_id != new.source_id
         || old.component_name != new.component_name
         || old.kind != new.kind
+        || old.tracks_hover != new.tracks_hover
+        || old.tracks_press != new.tracks_press
+        || old.tracks_focus != new.tracks_focus
         || old.active_branch != new.active_branch
         || old.children.len() != new.children.len()
     {
@@ -2717,31 +3418,107 @@ fn with_viewport_env(
     env
 }
 
+#[derive(Debug, Clone)]
+struct InteractionEvalCtx {
+    interaction: InteractionState,
+    current_node_id: String,
+    id_suffix: String,
+}
+
+thread_local! {
+    static ACTIVE_INTERACTION_CTX: RefCell<Option<InteractionEvalCtx>> = const { RefCell::new(None) };
+}
+
+struct InteractionCtxGuard {
+    previous: Option<InteractionEvalCtx>,
+}
+
+impl InteractionCtxGuard {
+    fn enter(interaction: &InteractionState, current_node_id: &str, id_suffix: &str) -> Self {
+        let next = Some(InteractionEvalCtx {
+            interaction: interaction.clone(),
+            current_node_id: current_node_id.to_string(),
+            id_suffix: id_suffix.to_string(),
+        });
+        let previous = ACTIVE_INTERACTION_CTX.with(|cell| cell.replace(next));
+        Self { previous }
+    }
+}
+
+impl Drop for InteractionCtxGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        ACTIVE_INTERACTION_CTX.with(|cell| {
+            cell.replace(prev);
+        });
+    }
+}
+
+fn eval_interaction_query(kind: InteractionQueryKind, target_id: Option<&str>) -> bool {
+    ACTIVE_INTERACTION_CTX.with(|cell| {
+        let borrowed = cell.borrow();
+        let Some(ctx) = borrowed.as_ref() else {
+            return false;
+        };
+        match target_id {
+            None => ctx.interaction.matches(kind, &ctx.current_node_id),
+            Some(tid) => {
+                if !ctx.id_suffix.is_empty() {
+                    let scoped = format!("{tid}{}", ctx.id_suffix);
+                    if ctx.interaction.matches(kind, &scoped) {
+                        return true;
+                    }
+                }
+                ctx.interaction.matches(kind, tid)
+            }
+        }
+    })
+}
+
 fn render_view(
     app: &App,
     screen: &Screen,
     state: &BTreeMap<String, RuntimeValue>,
     viewport_width: f64,
     viewport_height: f64,
+    interaction: &InteractionState,
 ) -> Result<RenderNode, RuntimeError> {
+    let targets = collect_view_interaction_targets(&screen.view);
     let env = with_viewport_env(state, viewport_width, viewport_height);
-    render_node(app, screen, &screen.view, &env, state, "")
+    render_node(
+        app,
+        screen,
+        &screen.view,
+        &env,
+        state,
+        interaction,
+        &targets,
+        "",
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_node(
     app: &App,
     screen: &Screen,
     node: &ViewNode,
     env: &BTreeMap<String, RuntimeValue>,
     state: &BTreeMap<String, RuntimeValue>,
+    interaction: &InteractionState,
+    targets: &InteractionTargetSet,
     id_suffix: &str,
 ) -> Result<RenderNode, RuntimeError> {
     let raw_id = node.id.clone().unwrap_or_default();
+    let tracks_hover = targets.hovered.contains(&raw_id);
+    let tracks_press = targets.pressed.contains(&raw_id);
+    let tracks_focus = targets.focused.contains(&raw_id);
     let (id, source_id) = if id_suffix.is_empty() {
         (raw_id, None)
     } else {
         (format!("{raw_id}{id_suffix}"), Some(raw_id))
     };
+
+    let _interaction_guard = InteractionCtxGuard::enter(interaction, &id, id_suffix);
 
     let mut base_resolved_props = Vec::with_capacity(node.props.len());
     for prop in &node.props {
@@ -2802,7 +3579,16 @@ fn render_node(
             node.children.get(1)
         };
         let children = match branch {
-            Some(b) => vec![render_node(app, screen, b, env, state, id_suffix)?],
+            Some(b) => vec![render_node(
+                app,
+                screen,
+                b,
+                env,
+                state,
+                interaction,
+                targets,
+                id_suffix,
+            )?],
             None => Vec::new(),
         };
         let component_name = node
@@ -2818,6 +3604,9 @@ fn render_node(
             props: effective_props,
             base_props: stored_base_props,
             states: rendered_states,
+            tracks_hover,
+            tracks_press,
+            tracks_focus,
             active_branch: Some(cond_val),
             children,
         });
@@ -2871,6 +3660,8 @@ fn render_node(
                 body,
                 &item_env,
                 state,
+                interaction,
+                targets,
                 &child_suffix,
             )?);
         }
@@ -2888,6 +3679,9 @@ fn render_node(
             props: effective_props,
             base_props: stored_base_props,
             states: rendered_states,
+            tracks_hover,
+            tracks_press,
+            tracks_focus,
             active_branch: None,
             children,
         });
@@ -2895,7 +3689,16 @@ fn render_node(
 
     let mut children = Vec::with_capacity(node.children.len());
     for child in &node.children {
-        children.push(render_node(app, screen, child, env, state, id_suffix)?);
+        children.push(render_node(
+            app,
+            screen,
+            child,
+            env,
+            state,
+            interaction,
+            targets,
+            id_suffix,
+        )?);
     }
 
     let component_name = node
@@ -2911,6 +3714,9 @@ fn render_node(
         props: effective_props,
         base_props: stored_base_props,
         states: rendered_states,
+        tracks_hover,
+        tracks_press,
+        tracks_focus,
         active_branch: None,
         children,
     })
@@ -3040,6 +3846,9 @@ pub fn render_detached_node_from_source(
             base_props: stored_base_props,
             states: rendered_states,
             active_branch: None,
+            tracks_hover: previous.is_some_and(|p| p.tracks_hover),
+            tracks_press: previous.is_some_and(|p| p.tracks_press),
+            tracks_focus: previous.is_some_and(|p| p.tracks_focus),
             children: Vec::new(),
         },
         enclosing_for_id,
@@ -3076,6 +3885,7 @@ fn fallback_unresolved_prop(prop: &PropEntry) -> ResolvedProp {
         | PropValue::AssetRef { raw, .. } => raw.clone(),
         PropValue::ActionCall { name, .. } => format!("(call {name})"),
         PropValue::StateBind { name } => name.clone(),
+        PropValue::LinearGradient(g) => g.to_sexpr_string(),
         PropValue::Expr { raw_source, .. } => raw_source.clone(),
     };
     ResolvedProp {
@@ -3190,6 +4000,36 @@ fn resolve_prop(
                     token_ref: raw.clone(),
                     category: "asset".to_string(),
                     token_name: name.clone(),
+                },
+            )
+        }
+        PropValue::LinearGradient(grad) => {
+            let positions = grad.resolved_positions();
+            let mut stops = Vec::with_capacity(grad.stops.len());
+            for (stop, pos) in grad.stops.iter().zip(positions) {
+                let (light, dark) = match &stop.color {
+                    GradientColor::Hex(hex) => (hex.clone(), hex.clone()),
+                    GradientColor::Token { name, raw } => {
+                        let c = app
+                            .tokens
+                            .find_color(name)
+                            .ok_or_else(|| RuntimeError::UnknownToken(raw.clone()))?;
+                        (c.light.clone(), c.dark.clone())
+                    }
+                };
+                stops.push(ResolvedGradientStop {
+                    light,
+                    dark,
+                    position: pos,
+                });
+            }
+            (
+                ResolvedPropValue::LinearGradient {
+                    angle: grad.angle,
+                    stops,
+                },
+                PropProvenance::Literal {
+                    source: grad.to_sexpr_string(),
                 },
             )
         }
@@ -3816,6 +4656,12 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 }
                 Ok(RuntimeValue::Str(out))
             }
+            Expr::InteractionQuery {
+                kind, target_id, ..
+            } => Ok(RuntimeValue::Bool(eval_interaction_query(
+                *kind,
+                target_id.as_deref(),
+            ))),
             Expr::If {
                 cond,
                 then_expr,
@@ -4972,6 +5818,12 @@ fn eval_expr_pure(
             }
             Ok(RuntimeValue::Str(out))
         }
+        Expr::InteractionQuery {
+            kind, target_id, ..
+        } => Ok(RuntimeValue::Bool(eval_interaction_query(
+            *kind,
+            target_id.as_deref(),
+        ))),
         Expr::If {
             cond,
             then_expr,

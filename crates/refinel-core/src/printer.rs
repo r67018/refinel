@@ -1,10 +1,11 @@
 //! Canonical S-expression rendering for structured document specs.
 
-use crate::ast::{LiteralValue, TokenCategory, ViewKind};
+use crate::ast::{LiteralValue, ScreenHookKind, TokenCategory, ViewKind};
 use crate::document::{
     ActionSpec, AssetSpec, BindingSpec, ComponentParamSpec, ComponentSpec, DocumentSpec, EnumSpec,
     ExprSpec, FnSpec, NodeSpec, NodeStateSpec, ParamSpec, PatternSpec, PayloadPatternSpec,
-    PropValueSpec, RecordSpec, ScreenSpec, StateSpec, StmtSpec, StyleSpec, TickSpec, TypeSpec,
+    PropValueSpec, RecordSpec, ScreenChangeHookSpec, ScreenHookSpec, ScreenSpec, StateSpec,
+    StmtSpec, StyleSpec, TickSpec, TypeSpec,
 };
 use crate::schema::all_view_kind_tags;
 use crate::sexpr::{escape_string, format_number};
@@ -322,6 +323,14 @@ pub fn render_expr(expr: &ExprSpec) -> Result<String, String> {
                 Ok(format!("({name} {})", args.join(" ")))
             }
         }
+        ExprSpec::InteractionQuery { kind, target } => {
+            let fn_name = kind.as_fn_name();
+            if let Some(target) = target {
+                Ok(format!("({fn_name} {})", escape_string(target)))
+            } else {
+                Ok(format!("({fn_name})"))
+            }
+        }
         ExprSpec::Call { name, args } => {
             let name = validate_ident(name, "function name")?;
             if matches!(
@@ -616,6 +625,26 @@ pub fn render_prop_value(prop_name: &str, value: &PropValueSpec) -> Result<Strin
             let name = validate_keyword(name, "asset name")?;
             Ok(format!(":asset/{name}"))
         }
+        PropValueSpec::LinearGradient { angle, stops } => {
+            if stops.len() < 2 {
+                return Err("linear_gradient requires at least 2 color stops".to_string());
+            }
+            let mut parts = Vec::with_capacity(stops.len() + 2);
+            parts.push("linear-gradient".to_string());
+            parts.push(format_number(*angle));
+            for stop in stops {
+                let color_sexpr = stop.color.to_sexpr_string();
+                if let Some(pos) = stop.position {
+                    parts.push(format!(
+                        "(stop {color_sexpr} {}%)",
+                        format_number(pos * 100.0)
+                    ));
+                } else {
+                    parts.push(color_sexpr);
+                }
+            }
+            Ok(format!("({})", parts.join(" ")))
+        }
         PropValueSpec::ActionCall { name, args } => render_action_call(name, args),
         PropValueSpec::StateBind(name) => validate_variable(name, "bound state name"),
         PropValueSpec::Expr(expr) => render_expr(expr),
@@ -907,6 +936,18 @@ pub fn render_tick(tick: &TickSpec) -> Result<String, String> {
     Ok(out)
 }
 
+pub fn render_screen_hook(kind: ScreenHookKind, hook: &ScreenHookSpec) -> Result<String, String> {
+    let form = kind.form_name();
+    let call = render_action_call(&hook.action, &hook.args)?;
+    Ok(format!("({form} {call})"))
+}
+
+pub fn render_screen_change_hook(hook: &ScreenChangeHookSpec) -> Result<String, String> {
+    let watch = render_expr(&hook.watch)?;
+    let call = render_action_call(&hook.action, &hook.args)?;
+    Ok(format!("(on-change {watch} {call})"))
+}
+
 pub fn render_screen(screen: &ScreenSpec, indent: usize) -> Result<String, String> {
     let name = validate_ident(&screen.name, "screen name")?;
     let mut out = if screen.params.is_empty() {
@@ -934,6 +975,21 @@ pub fn render_screen(screen: &ScreenSpec, indent: usize) -> Result<String, Strin
         out.push('\n');
         out.push_str(&spaces(indent + 2));
         out.push_str(&render_tick(tick)?);
+    }
+    for hook in &screen.on_appear {
+        out.push('\n');
+        out.push_str(&spaces(indent + 2));
+        out.push_str(&render_screen_hook(ScreenHookKind::Appear, hook)?);
+    }
+    for hook in &screen.on_disappear {
+        out.push('\n');
+        out.push_str(&spaces(indent + 2));
+        out.push_str(&render_screen_hook(ScreenHookKind::Disappear, hook)?);
+    }
+    for hook in &screen.on_change {
+        out.push('\n');
+        out.push_str(&spaces(indent + 2));
+        out.push_str(&render_screen_change_hook(hook)?);
     }
     out.push('\n');
     out.push_str(&spaces(indent + 2));

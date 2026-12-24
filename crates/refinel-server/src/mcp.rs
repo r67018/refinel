@@ -4,7 +4,8 @@ use refinel_core::{RemoveTarget, RenameTarget, RewriteOp, UpsertTarget};
 use refinel_core::ast::{LiteralValue, TokenCategory};
 use refinel_core::document::{
     ActionSpec, ComponentParamSpec, ComponentSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec,
-    NodeStateSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec, StyleSpec, TickSpec,
+    NodeStateSpec, PropValueSpec, RecordSpec, ScreenChangeHookSpec, ScreenHookSpec, ScreenSpec,
+    StateSpec, StyleSpec, TickSpec,
 };
 use refinel_core::components::parse_component_param_kind;
 use refinel_core::printer::render_screen_document;
@@ -224,7 +225,7 @@ fn node_schema() -> Value {
 fn screen_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Screen {name,params?,states?,functions?,actions?,ticks?,view}. Params [{name,type}] (entry screen has none); state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
+        "description": "Screen {name,params?,states?,functions?,actions?,ticks?,on_appear?,on_disappear?,on_change?,view}. Params [{name,type}] (entry screen has none); state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}; on_appear/on_disappear [{action,args?}]; on_change [{watch,action,args?}]. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
         "properties": {
             "name": { "type": "string" },
             "params": { "type": "array", "items": { "type": "object" } },
@@ -232,6 +233,9 @@ fn screen_schema() -> Value {
             "functions": { "type": "array", "items": { "type": "object" } },
             "actions": { "type": "array", "items": { "type": "object" } },
             "ticks": { "type": "array", "items": { "type": "object" } },
+            "on_appear": { "type": "array", "items": { "type": "object" } },
+            "on_disappear": { "type": "array", "items": { "type": "object" } },
+            "on_change": { "type": "array", "items": { "type": "object" } },
             "view": node_schema()
         },
         "required": ["name", "view"]
@@ -275,7 +279,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_language_reference",
-            "description": "Read compiler-generated Refinel DSL reference (views, props, animation, ticks, expressions, statements, types, functions, capabilities).",
+            "description": "Read compiler-generated Refinel DSL reference (views, props, animation, ticks, lifecycle, expressions, statements, types, functions, capabilities).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -334,7 +338,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "apply_edits",
-            "description": "Apply 1-50 document and component edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, replace_screen, upsert_component, remove_component, set_capabilities, upsert (target: token|style|asset|record|enum|function|state|action|tick; pass shared:true for app-wide state/action), rename (target: app|screen|node|style|token|state|action|function|record|enum; auto-updates references), remove (target: screen|node|style|token|asset|state|action|function|record|enum|tick). Node {id,kind,props?,condition?,for?,children?}; screen {name,params?,view,states?,functions?,actions?,ticks?}; replace_screen {op:\"replace_screen\",screen_name:\"Name\",screen:{name:\"Name\",view,...}}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}. Action statements use kind set, await, animate, navigate ({kind:\"navigate\",screen:\"Name\",args?:[]}), replace ({kind:\"replace\",screen:\"Name\",args?:[]}), back ({kind:\"back\"}), do, if, let, match, expr.",
+            "description": "Apply 1-50 document and component edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, replace_screen, upsert_component, remove_component, set_capabilities, upsert (target: token|style|asset|record|enum|function|state|action|tick|on_appear|on_disappear|on_change; pass shared:true for app-wide state/action), rename (target: app|screen|node|style|token|state|action|function|record|enum; auto-updates references), remove (target: screen|node|style|token|asset|state|action|function|record|enum|tick|on_appear|on_disappear|on_change). Node {id,kind,props?,condition?,for?,children?}; screen {name,params?,view,states?,functions?,actions?,ticks?,on_appear?,on_disappear?,on_change?}; replace_screen {op:\"replace_screen\",screen_name:\"Name\",screen:{name:\"Name\",view,...}}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}; on_appear/on_disappear {action,args?}; on_change {watch,action,args?}. Action statements use kind set, await, animate, navigate ({kind:\"navigate\",screen:\"Name\",args?:[]}), replace ({kind:\"replace\",screen:\"Name\",args?:[]}), back ({kind:\"back\"}), do, if, let, match, expr.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -967,6 +971,12 @@ pub(crate) fn is_edit_tool(name: &str) -> bool {
             | "remove_action"
             | "upsert_tick"
             | "remove_tick"
+            | "upsert_on_appear"
+            | "remove_on_appear"
+            | "upsert_on_disappear"
+            | "remove_on_disappear"
+            | "upsert_on_change"
+            | "remove_on_change"
             | "rename_app"
     )
 }
@@ -1039,8 +1049,11 @@ fn parse_remove_target(raw: &str) -> Result<RemoveTarget, String> {
         "record" => Ok(RemoveTarget::Record),
         "enum" => Ok(RemoveTarget::Enum),
         "tick" => Ok(RemoveTarget::Tick),
+        "on_appear" | "on-appear" => Ok(RemoveTarget::OnAppear),
+        "on_disappear" | "on-disappear" => Ok(RemoveTarget::OnDisappear),
+        "on_change" | "on-change" => Ok(RemoveTarget::OnChange),
         other => Err(format!(
-            "unknown remove target '{other}' (expected screen, node, style, token, asset, state, action, function, record, enum, or tick)"
+            "unknown remove target '{other}' (expected screen, node, style, token, asset, state, action, function, record, enum, tick, on_appear, on_disappear, or on_change)"
         )),
     }
 }
@@ -1327,9 +1340,36 @@ async fn parse_edit_tool_ops_with_screen(
                         .map_err(|e| format!("invalid tick: {e}"))?;
                     UpsertTarget::Tick { screen_name, tick }
                 }
+                "on_appear" | "on-appear" => {
+                    let screen_name = Some(
+                        optional_screen_name(arguments)?
+                            .unwrap_or_else(|| active_screen.to_string()),
+                    );
+                    let hook: ScreenHookSpec = serde_json::from_value(arguments.clone())
+                        .map_err(|e| format!("invalid on_appear hook: {e}"))?;
+                    UpsertTarget::OnAppear { screen_name, hook }
+                }
+                "on_disappear" | "on-disappear" => {
+                    let screen_name = Some(
+                        optional_screen_name(arguments)?
+                            .unwrap_or_else(|| active_screen.to_string()),
+                    );
+                    let hook: ScreenHookSpec = serde_json::from_value(arguments.clone())
+                        .map_err(|e| format!("invalid on_disappear hook: {e}"))?;
+                    UpsertTarget::OnDisappear { screen_name, hook }
+                }
+                "on_change" | "on-change" => {
+                    let screen_name = Some(
+                        optional_screen_name(arguments)?
+                            .unwrap_or_else(|| active_screen.to_string()),
+                    );
+                    let hook: ScreenChangeHookSpec = serde_json::from_value(arguments.clone())
+                        .map_err(|e| format!("invalid on_change hook: {e}"))?;
+                    UpsertTarget::OnChange { screen_name, hook }
+                }
                 other => {
                     return Err(format!(
-                        "unknown upsert target '{other}' (expected token, style, asset, record, enum, function, state, action, or tick)"
+                        "unknown upsert target '{other}' (expected token, style, asset, record, enum, function, state, action, tick, on_appear, on_disappear, or on_change)"
                     ));
                 }
             };
@@ -1392,7 +1432,10 @@ async fn parse_edit_tool_ops_with_screen(
                         Some(explicit_screen.unwrap_or_else(|| active_screen.to_string()))
                     }
                 }
-                RemoveTarget::Tick => {
+                RemoveTarget::Tick
+                | RemoveTarget::OnAppear
+                | RemoveTarget::OnDisappear
+                | RemoveTarget::OnChange => {
                     Some(explicit_screen.unwrap_or_else(|| active_screen.to_string()))
                 }
                 RemoveTarget::Function => explicit_screen,
@@ -1654,6 +1697,90 @@ async fn parse_edit_tool_ops_with_screen(
                 .ok_or_else(|| "remove_tick requires string 'action'".to_string())?;
             Ok(vec![RewriteOp::Remove {
                 target: RemoveTarget::Tick,
+                name: action,
+                screen_name,
+                category: None,
+                shared: false,
+            }])
+        }
+        "upsert_on_appear" => {
+            let screen_name = Some(
+                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
+            );
+            let hook: ScreenHookSpec = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("invalid on_appear hook: {e}"))?;
+            Ok(vec![RewriteOp::Upsert {
+                spec: UpsertTarget::OnAppear { screen_name, hook },
+            }])
+        }
+        "remove_on_appear" => {
+            let screen_name = Some(
+                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
+            );
+            let action = arguments
+                .get("action")
+                .or_else(|| arguments.get("name"))
+                .and_then(Value::as_str)
+                .map(String::from)
+                .ok_or_else(|| "remove_on_appear requires string 'action'".to_string())?;
+            Ok(vec![RewriteOp::Remove {
+                target: RemoveTarget::OnAppear,
+                name: action,
+                screen_name,
+                category: None,
+                shared: false,
+            }])
+        }
+        "upsert_on_disappear" => {
+            let screen_name = Some(
+                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
+            );
+            let hook: ScreenHookSpec = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("invalid on_disappear hook: {e}"))?;
+            Ok(vec![RewriteOp::Upsert {
+                spec: UpsertTarget::OnDisappear { screen_name, hook },
+            }])
+        }
+        "remove_on_disappear" => {
+            let screen_name = Some(
+                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
+            );
+            let action = arguments
+                .get("action")
+                .or_else(|| arguments.get("name"))
+                .and_then(Value::as_str)
+                .map(String::from)
+                .ok_or_else(|| "remove_on_disappear requires string 'action'".to_string())?;
+            Ok(vec![RewriteOp::Remove {
+                target: RemoveTarget::OnDisappear,
+                name: action,
+                screen_name,
+                category: None,
+                shared: false,
+            }])
+        }
+        "upsert_on_change" => {
+            let screen_name = Some(
+                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
+            );
+            let hook: ScreenChangeHookSpec = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("invalid on_change hook: {e}"))?;
+            Ok(vec![RewriteOp::Upsert {
+                spec: UpsertTarget::OnChange { screen_name, hook },
+            }])
+        }
+        "remove_on_change" => {
+            let screen_name = Some(
+                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
+            );
+            let action = arguments
+                .get("action")
+                .or_else(|| arguments.get("name"))
+                .and_then(Value::as_str)
+                .map(String::from)
+                .ok_or_else(|| "remove_on_change requires string 'action'".to_string())?;
+            Ok(vec![RewriteOp::Remove {
+                target: RemoveTarget::OnChange,
                 name: action,
                 screen_name,
                 category: None,

@@ -639,6 +639,9 @@ pub(super) fn render_style_editor(
         base_props: Vec::new(),
         states: Vec::new(),
         active_branch: None,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
         children: Vec::new(),
     };
     for prop in &def.props {

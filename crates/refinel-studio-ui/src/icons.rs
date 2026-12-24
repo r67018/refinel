@@ -278,12 +278,46 @@ pub fn catalog_icon(name: &str, size: f32, color: Hsla) -> impl IntoElement {
     .flex_shrink_0()
 }
 
+/// Renders a Lucide catalog icon with optional scale and clockwise rotation (in degrees).
+pub fn catalog_icon_transformed(
+    name: &str,
+    size: f32,
+    color: Hsla,
+    scale: f32,
+    rotate_deg: f32,
+) -> impl IntoElement {
+    let owned = name.to_string();
+    let scaled_box = (size * scale.max(0.05)).max(2.0);
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            if !paint_catalog_icon_transformed(window, bounds, &owned, color, rotate_deg) {
+                let _ = paint_catalog_icon_transformed(window, bounds, "info", color, rotate_deg);
+            }
+        },
+    )
+    .w(px(scaled_box))
+    .h(px(scaled_box))
+    .flex_shrink_0()
+}
+
 /// Paints a Lucide catalog icon into `bounds`; returns false when the icon name is unknown.
 pub fn paint_catalog_icon(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     name: &str,
     color: Hsla,
+) -> bool {
+    paint_catalog_icon_transformed(window, bounds, name, color, 0.0)
+}
+
+/// Paints a Lucide catalog icon into `bounds` rotated clockwise by `rotate_deg` degrees.
+pub fn paint_catalog_icon_transformed(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    name: &str,
+    color: Hsla,
+    rotate_deg: f32,
 ) -> bool {
     let Some(entry) = refinel_core::lookup_icon(name) else {
         return false;
@@ -294,8 +328,19 @@ pub fn paint_catalog_icon(
     let ox = f32::from(bounds.origin.x) + (bw - size) * 0.5;
     let oy = f32::from(bounds.origin.y) + (bh - size) * 0.5;
     let stroke_w = (size * 0.0833).clamp(1.0, 2.2);
-    let map_x = |x: f32| ox + (x / 24.0) * size;
-    let map_y = |y: f32| oy + (y / 24.0) * size;
+    let rad = rotate_deg.to_radians();
+    let (sin_r, cos_r) = rad.sin_cos();
+    let has_rot = rotate_deg.abs() > 0.001;
+    let map_pt = |x: f32, y: f32| {
+        let (rx, ry) = if has_rot {
+            let dx = x - 12.0;
+            let dy = y - 12.0;
+            (12.0 + dx * cos_r - dy * sin_r, 12.0 + dx * sin_r + dy * cos_r)
+        } else {
+            (x, y)
+        };
+        point(px(ox + (rx / 24.0) * size), px(oy + (ry / 24.0) * size))
+    };
     for (path_index, path) in entry.paths.iter().enumerate() {
         let cache_key = format!("{}#{path_index}", entry.name);
         let cmds = expanded_icon_paths(&cache_key, &path.d);
@@ -306,7 +351,7 @@ pub fn paint_catalog_icon(
             let op = cmd[0] as u8 as char;
             match op {
                 'M' => {
-                    let pt = point(px(map_x(cmd[1])), px(map_y(cmd[2])));
+                    let pt = map_pt(cmd[1], cmd[2]);
                     if path.filled {
                         fill_builder.move_to(pt);
                     } else {
@@ -315,7 +360,7 @@ pub fn paint_catalog_icon(
                     any = true;
                 }
                 'L' => {
-                    let pt = point(px(map_x(cmd[1])), px(map_y(cmd[2])));
+                    let pt = map_pt(cmd[1], cmd[2]);
                     if path.filled {
                         fill_builder.line_to(pt);
                     } else {
@@ -324,9 +369,9 @@ pub fn paint_catalog_icon(
                     any = true;
                 }
                 'C' => {
-                    let c1 = point(px(map_x(cmd[1])), px(map_y(cmd[2])));
-                    let c2 = point(px(map_x(cmd[3])), px(map_y(cmd[4])));
-                    let to = point(px(map_x(cmd[5])), px(map_y(cmd[6])));
+                    let c1 = map_pt(cmd[1], cmd[2]);
+                    let c2 = map_pt(cmd[3], cmd[4]);
+                    let to = map_pt(cmd[5], cmd[6]);
                     if path.filled {
                         fill_builder.cubic_bezier_to(to, c1, c2);
                     } else {

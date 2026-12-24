@@ -383,8 +383,12 @@ pub fn collect_inspector_input_specs(
                 }
                 "size" | "padding" | "padding-x" | "padding-y" | "margin" | "margin-x"
                 | "margin-y" | "gap" | "column-gap" | "row-gap" | "columns" | "min-width"
-                | "max-width" | "min-height" | "max-height" | "radius" | "shadow" | "border"
-                | "thickness" | "rows" | "step" => {
+                | "max-width" | "min-height" | "max-height" | "radius" | "radius-top"
+                | "radius-bottom" | "radius-top-left" | "radius-top-right"
+                | "radius-bottom-right" | "radius-bottom-left" | "shadow" | "border"
+                | "border-top" | "border-right" | "border-bottom" | "border-left"
+                | "thickness" | "rows" | "step" | "opacity" | "scale" | "rotate"
+                | "backdrop-blur" | "blur" | "line-height" | "letter-spacing" | "max-lines" => {
                     let val_str = match &effective {
                         ResolvedPropValue::Number { value }
                         | ResolvedPropValue::Percent { value } => format_number(*value),
@@ -990,11 +994,17 @@ pub fn category_prop_slots_for_node(
     // Text and button labels that support on-canvas inline editing don't need a duplicate
     // inspector field. Keep the field for icon-bearing or expression-backed content.
     let inline_text_prop = inline_editable_text_prop(node);
+    let is_rich_span_text = node.kind == "text"
+        && node.children.iter().any(|c| c.kind == "span")
+        && !node.props.iter().any(|p| p.name == "value");
     let mut out = Vec::with_capacity(standard.len() + 2);
     let mut included: HashSet<&str> = HashSet::with_capacity(standard.len() + 2);
 
     for &name in standard {
         if inline_text_prop == Some(name) {
+            continue;
+        }
+        if is_rich_span_text && name == "value" {
             continue;
         }
         if is_root && matches!(name, "width" | "height" | "aspect-ratio") {
@@ -1064,6 +1074,7 @@ pub fn node_kind_display_name(kind: &str) -> &'static str {
         "box" => "ボックス",
         "grid" => "グリッド",
         "text" => "テキスト",
+        "span" => "テキスト装飾",
         "button" => "ボタン",
         "text-field" => "入力欄",
         "text-area" => "複数行入力",
@@ -1120,7 +1131,21 @@ pub(super) fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "accent" => "アクセント色",
         "bg" => "背景色",
         "border" => "外枠",
+        "border-top" => "上の外枠",
+        "border-right" => "右の外枠",
+        "border-bottom" => "下の外枠",
+        "border-left" => "左の外枠",
         "border-color" => "外枠の色",
+        "opacity" => "不透明度",
+        "scale" => "拡大率",
+        "rotate" => "回転",
+        "backdrop-blur" => "背景ぼかし",
+        "blur" => "ぼかし",
+        "line-height" => "行間",
+        "letter-spacing" => "文字間隔",
+        "max-lines" => "最大行数",
+        "underline" => "下線",
+        "strikethrough" => "取り消し線",
         "icon" => "アイコン",
         "src" => "画像",
         "alt" => "代替テキスト",
@@ -1148,6 +1173,12 @@ pub(super) fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "justify" => "間隔配分",
         "scroll" => "スクロール",
         "radius" => "角丸",
+        "radius-top" => "上の角丸",
+        "radius-bottom" => "下の角丸",
+        "radius-top-left" => "左上の角丸",
+        "radius-top-right" => "右上の角丸",
+        "radius-bottom-right" => "右下の角丸",
+        "radius-bottom-left" => "左下の角丸",
         "shadow" => "影の濃さ",
         "width" => "幅",
         "height" => "高さ",
@@ -1238,10 +1269,18 @@ pub(super) fn slider_range(prop_name: &str) -> (f64, f64) {
     match prop_name {
         "size" => (8.0, 72.0),
         "columns" => (1.0, 6.0),
+        "line-height" => (10.0, 96.0),
+        "letter-spacing" => (-4.0, 16.0),
+        "max-lines" => (1.0, 12.0),
+        "opacity" => (0.0, 1.0),
+        "scale" => (0.1, 3.0),
+        "rotate" => (-180.0, 180.0),
+        "backdrop-blur" | "blur" => (0.0, 48.0),
         "padding" | "padding-x" | "padding-y" | "margin" | "margin-x" | "margin-y" | "gap"
         | "column-gap" | "row-gap" => (0.0, 64.0),
-        "radius" => (0.0, 40.0),
-        "border" => (0.0, 24.0),
+        "radius" | "radius-top" | "radius-bottom" | "radius-top-left" | "radius-top-right"
+        | "radius-bottom-right" | "radius-bottom-left" => (0.0, 40.0),
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" => (0.0, 24.0),
         "thickness" => (1.0, 16.0),
         "rows" => (1.0, 12.0),
         "step" => (0.1, 50.0),
@@ -1261,12 +1300,18 @@ pub(super) fn suggested_token_category(prop_name: &str, tokens: &TokensSnapshot)
             Some(TokenCategory::Color)
         }
         "padding" | "padding-x" | "padding-y" | "margin" | "margin-x" | "margin-y" | "gap"
-        | "column-gap" | "row-gap" | "border" | "thickness"
+        | "column-gap" | "row-gap" | "border" | "border-top" | "border-right" | "border-bottom"
+        | "border-left" | "thickness" | "line-height"
             if !tokens.spaces.is_empty() =>
         {
             Some(TokenCategory::Space)
         }
-        "radius" if !tokens.radii.is_empty() => Some(TokenCategory::Radius),
+        "radius" | "radius-top" | "radius-bottom" | "radius-top-left" | "radius-top-right"
+        | "radius-bottom-right" | "radius-bottom-left"
+            if !tokens.radii.is_empty() =>
+        {
+            Some(TokenCategory::Radius)
+        }
         _ => None,
     }
 }

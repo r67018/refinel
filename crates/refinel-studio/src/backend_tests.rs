@@ -1482,6 +1482,57 @@ fn diff_updates_app_name_and_screen_and_normalizes_rename_and_remove() {
 }
 
 #[test]
+fn can_delete_node_enforces_structural_boundaries() {
+    let source = r#"(app DeleteEligibilityTest
+  (record Row (id :int) (label :string))
+  (component Card [title :string]
+    (view
+      (vstack :id "card_root"
+        (text :id "card_title" :value title))))
+  (screen Home
+    (state show :bool true)
+    (state rows (list Row) [(Row :id 1 :label "A") (Row :id 2 :label "B")])
+    (view
+      (vstack :id "home"
+        (text :id "heading" :value "Hello")
+        (Card :id "my_card" :title "Nested")
+        (if :id "cond" show
+          (box :id "cond_branch"
+            (text :id "cond_inner" :value "Visible")))
+        (for :id "list" [row rows] :key (. row id)
+          (hstack :id "row_box"
+            (text :id "row_label" :value (. row label))))))))"#;
+    let app = refinel_core::parse_app(source).expect("parse delete test app");
+    let snapshot = refinel_core::Runtime::new(app)
+        .expect("runtime init")
+        .snapshot();
+    let mut client = StudioClientState::new("ws://localhost:4190/ws".to_string(), true);
+    client.snapshot = Some(snapshot);
+
+    // Root node and direct children of `if`/`for` cannot be removed directly.
+    assert!(!client.can_delete_node("home"));
+    assert!(!client.can_delete_node("cond_branch"));
+    assert!(!client.can_delete_node("row_box#1"));
+    assert!(!client.can_delete_node("missing_node"));
+
+    // Regular children, `if`/`for` wrappers themselves, and nodes inside a branch/loop container can.
+    assert!(client.can_delete_node("heading"));
+    assert!(client.can_delete_node("cond"));
+    assert!(client.can_delete_node("cond_inner"));
+    assert!(client.can_delete_node("list"));
+    assert!(client.can_delete_node("row_label#1"));
+
+    // Component instance root can be removed from the screen, but its internal nodes cannot.
+    assert!(client.can_delete_node("my_card"));
+    assert!(!client.can_delete_node("my_card/card_title"));
+
+    // Subtree containment matches self and descendants only.
+    assert!(client.node_contains_id("cond", "cond"));
+    assert!(client.node_contains_id("cond", "cond_inner"));
+    assert!(!client.node_contains_id("cond", "heading"));
+}
+
+#[test]
 fn preserves_selection_and_edits_when_viewport_switch_hides_node_in_responsive_if_branch() {
     let source = r##"(app ResponsiveBranchSelectionTest
   (screen Home

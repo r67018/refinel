@@ -162,6 +162,9 @@ enum WorkItem {
         width: f64,
         height: f64,
     },
+    SetInteractionState {
+        interaction: refinel_core::InteractionState,
+    },
     SelectScreen {
         screen: String,
     },
@@ -331,6 +334,16 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                 }
                 WorkItem::SetState { name, value } => {
                     if let Err(err) = worker_session.set_state(&name, value).await {
+                        send_direct(
+                            &worker_direct_tx,
+                            &ServerMessage::Error {
+                                message: err.to_string(),
+                            },
+                        );
+                    }
+                }
+                WorkItem::SetInteractionState { interaction } => {
+                    if let Err(err) = worker_session.set_interaction_state(interaction).await {
                         send_direct(
                             &worker_direct_tx,
                             &ServerMessage::Error {
@@ -696,6 +709,9 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                 }
                 Ok(ClientMessage::SetViewport { width, height }) => {
                     let _ = work_tx.send(WorkItem::SetViewport { width, height });
+                }
+                Ok(ClientMessage::SetInteractionState { interaction }) => {
+                    let _ = work_tx.send(WorkItem::SetInteractionState { interaction });
                 }
                 Ok(ClientMessage::SelectScreen { screen }) => {
                     let _ = work_tx.send(WorkItem::SelectScreen { screen });

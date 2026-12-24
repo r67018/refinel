@@ -48,6 +48,10 @@ pub enum TestStep {
         node_id: String,
         alt: bool,
     },
+    SimulateRightClickNode {
+        node_id: String,
+    },
+    SimulateClickContextMenuDelete,
     SimulateClickPoint {
         x: f64,
         y: f64,
@@ -94,6 +98,9 @@ pub enum TestStep {
         motion_easing: Option<String>,
         screen: Option<String>,
         can_go_back: Option<bool>,
+        node_exists: Option<String>,
+        node_absent: Option<String>,
+        context_menu_open: Option<bool>,
     },
     AssertNodeSize {
         node_id: String,
@@ -102,6 +109,8 @@ pub enum TestStep {
         tolerance: f32,
     },
     SimulateEnterKey,
+    SimulateBackspaceKey,
+    Undo,
     RestartStudio,
     SetTheme {
         pref: ColorSchemePreference,
@@ -547,6 +556,14 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .to_string(),
                 alt: item.get("alt").and_then(Value::as_bool).unwrap_or(false),
             },
+            "simulate_right_click_node" => TestStep::SimulateRightClickNode {
+                node_id: item
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "simulate_right_click_node missing 'node_id'".to_string())?
+                    .to_string(),
+            },
+            "simulate_click_context_menu_delete" => TestStep::SimulateClickContextMenuDelete,
             "simulate_click_point" => TestStep::SimulateClickPoint {
                 x: item
                     .get("x")
@@ -680,6 +697,15 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
                 can_go_back: item.get("can_go_back").and_then(Value::as_bool),
+                node_exists: item
+                    .get("node_exists")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                node_absent: item
+                    .get("node_absent")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                context_menu_open: item.get("context_menu_open").and_then(Value::as_bool),
             },
             "select_screen" => TestStep::SelectScreen {
                 screen: item
@@ -700,6 +726,8 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                 tolerance: item.get("tolerance").and_then(Value::as_f64).unwrap_or(0.5) as f32,
             },
             "simulate_enter_key" => TestStep::SimulateEnterKey,
+            "simulate_backspace_key" => TestStep::SimulateBackspaceKey,
+            "undo" => TestStep::Undo,
             "restart_studio" => TestStep::RestartStudio,
             "set_theme" => {
                 let mode = item.get("mode").and_then(Value::as_str).unwrap_or("dark");

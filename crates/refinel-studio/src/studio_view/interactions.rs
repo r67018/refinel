@@ -202,11 +202,13 @@ impl StudioView {
             }
         }
 
+        let mut focused_input_node: Option<String> = None;
         for mut spec in specs {
             if spec.is_password {
                 spec.style.masked = !self.revealed_passwords.contains(&spec.node_id);
             }
             let key = spec.key;
+            let spec_node_id = spec.node_id.clone();
             let variant_id = key
                 .strip_prefix("tf:variant:")
                 .and_then(|rest| rest.split(':').next())
@@ -217,12 +219,16 @@ impl StudioView {
                     state_name: spec.state_name,
                     source_id: spec.source_id,
                     on_submit: spec.on_submit,
-                    variant_id,
+                    on_change: spec.on_change,
+                    variant_id: variant_id.clone(),
                 },
             );
 
             if let Some(entity) = self.canvas_text_inputs.get(&key) {
                 let is_focused = entity.read(cx).focus_handle(cx).is_focused(window);
+                if is_focused && variant_id.is_none() {
+                    focused_input_node = Some(spec_node_id);
+                }
                 entity.update(cx, |inp, _| {
                     inp.sync_external(&spec.external_value, &spec.placeholder, spec.style, is_focused);
                 });
@@ -239,7 +245,7 @@ impl StudioView {
                     match ev {
                         TextInputEvent::Changed(next_text) => {
                             if let Some(name) = meta.state_name {
-                                if let Some(vid) = meta.variant_id {
+                                if let Some(vid) = meta.variant_id.clone() {
                                     this.backend.send(ClientMessage::SetVariantState {
                                         variant_id: vid,
                                         name,
@@ -250,6 +256,21 @@ impl StudioView {
                                         name,
                                         value: RuntimeValue::Str(next_text.clone()),
                                     });
+                                }
+                            }
+                            let allow_change =
+                                meta.variant_id.is_some() || !this.client.is_edit_mode();
+                            if allow_change
+                                && let Some((action, args)) = meta.on_change.clone()
+                            {
+                                if let Some(vid) = meta.variant_id.clone() {
+                                    this.backend.send(ClientMessage::InvokeVariantAction {
+                                        variant_id: vid,
+                                        action,
+                                        args,
+                                    });
+                                } else {
+                                    this.backend.send(ClientMessage::InvokeAction { action, args });
                                 }
                             }
                         }
@@ -284,6 +305,15 @@ impl StudioView {
                 self.canvas_text_inputs.insert(key.clone(), entity);
                 self.canvas_input_subs.insert(key, sub);
             }
+        }
+        if !self.client.is_edit_mode()
+            && !self.client.is_comparing_variants()
+            && self.bounds_reg.borrow().has_focus_tracking()
+            && focused_input_node.is_some()
+            && self.runtime_interaction.focused != focused_input_node
+        {
+            self.runtime_interaction.focused = focused_input_node;
+            self.sync_runtime_interaction_state();
         }
 
         // Keep the active on-canvas text editor's appearance aligned with theme/prop updates.
@@ -529,19 +559,40 @@ impl StudioView {
         }
         let supports_percent = matches!(
             prop,
-            "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
+            "width"
+                | "height"
+                | "min-width"
+                | "max-width"
+                | "min-height"
+                | "max-height"
+                | "opacity"
+                | "scale"
+                | "line-height"
         );
         let is_percent = explicit_percent || (percent_mode && supports_percent);
         if is_percent {
             if !supports_percent {
                 return None;
             }
-            let clamped = parsed.clamp(0.0, 100.0);
+            let (p_lo, p_hi) = match prop {
+                "opacity" => (0.0, 100.0),
+                "scale" => (0.0, 1000.0),
+                "line-height" => (10.0, 500.0),
+                _ => (0.0, 100.0),
+            };
+            let clamped = parsed.clamp(p_lo, p_hi);
             return Some((clamped, LiteralValue::Percent(clamped)));
         }
         let (lo, hi) = match prop {
             "columns" => (1.0, 12.0),
             "size" => (1.0, 240.0),
+            "line-height" => (1.0, 300.0),
+            "letter-spacing" => (-20.0, 100.0),
+            "max-lines" => (1.0, 100.0),
+            "opacity" => (0.0, 1.0),
+            "scale" => (0.0, 10.0),
+            "rotate" => (-360.0, 360.0),
+            "backdrop-blur" | "blur" => (0.0, 120.0),
             "thickness" => (0.5, 32.0),
             "rows" => (1.0, 24.0),
             "step" => (0.01, 1000.0),
@@ -551,8 +602,16 @@ impl StudioView {
             "shadow" => (0.0, 100.0),
             _ => (0.0, 1200.0),
         };
-        let clamped = parsed.clamp(lo, hi);
-        let lit = if prop == "columns" || prop == "rows" || (clamped - clamped.round()).abs() < 1e-6 {
+        let clamped = if prop == "max-lines" {
+            parsed.round().clamp(lo, hi)
+        } else {
+            parsed.clamp(lo, hi)
+        };
+        let lit = if prop == "columns"
+            || prop == "rows"
+            || prop == "max-lines"
+            || (clamped - clamped.round()).abs() < 1e-6
+        {
             LiteralValue::Int(clamped.round() as i64)
         } else {
             LiteralValue::Float(clamped)
@@ -1480,10 +1539,13 @@ impl StudioView {
                 max,
                 percent,
             } => {
+                let raw = min + frac * (max - min);
                 let raw_val = if prop == "aspect-ratio" {
                     snap_aspect_ratio_slider_literal(slider_t_to_aspect_ratio(frac)).0
+                } else if matches!(prop.as_str(), "opacity" | "scale" | "letter-spacing" | "step") {
+                    ((raw * 100.0).round() / 100.0).clamp(*min, *max)
                 } else {
-                    (min + frac * (max - min)).round().clamp(*min, *max)
+                    raw.round().clamp(*min, *max)
                 };
                 let val = self.clamp_constraint_pair(node_id, prop, raw_val, *percent);
                 let live_value = if *percent {
@@ -1609,6 +1671,13 @@ impl StudioView {
                     snap_aspect_ratio_slider_literal(clamped).1
                 } else if prop == "columns" {
                     LiteralValue::Int(clamped.round().clamp(1.0, 12.0) as i64)
+                } else if matches!(prop.as_str(), "opacity" | "scale" | "letter-spacing" | "step") {
+                    let snapped = (clamped * 100.0).round() / 100.0;
+                    if (snapped - snapped.round()).abs() < 1e-6 {
+                        LiteralValue::Int(snapped.round() as i64)
+                    } else {
+                        LiteralValue::Float(snapped)
+                    }
                 } else {
                     LiteralValue::Int(clamped.round() as i64)
                 };
@@ -1988,7 +2057,7 @@ impl StudioView {
             }
         }
 
-        // Hover tracking in Edit Mode
+        // Hover tracking in Edit Mode / Run Mode
         if self.client.is_edit_mode() && !self.client.is_comparing_variants() {
             let (hit_handle, hit_node) = {
                 let reg = self.bounds_reg.borrow();
@@ -2005,10 +2074,85 @@ impl StudioView {
                 self.hovered_canvas_node = hit_node;
                 cx.notify();
             }
-        } else if self.hovered_canvas_node.is_some() || self.hovered_spacing_handle.is_some() {
-            self.hovered_canvas_node = None;
-            self.hovered_spacing_handle = None;
-            cx.notify();
+            self.clear_runtime_interaction_state();
+        } else {
+            if self.hovered_canvas_node.is_some() || self.hovered_spacing_handle.is_some() {
+                self.hovered_canvas_node = None;
+                self.hovered_spacing_handle = None;
+                cx.notify();
+            }
+            if !self.client.is_comparing_variants() {
+                let next_hovered = {
+                    let reg = self.bounds_reg.borrow();
+                    if reg.has_hover_tracking() {
+                        reg.hit_test_hovered_tracked(event.position)
+                    } else {
+                        std::collections::BTreeSet::new()
+                    }
+                };
+                if self.runtime_interaction.hovered != next_hovered {
+                    self.runtime_interaction.hovered = next_hovered;
+                    self.sync_runtime_interaction_state();
+                }
+            }
+        }
+    }
+
+    pub(super) fn on_root_capture_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.client.is_edit_mode() || self.client.is_comparing_variants() {
+            return;
+        }
+        let (next_pressed, next_focus) = {
+            let reg = self.bounds_reg.borrow();
+            let pressed = if reg.has_press_tracking() {
+                reg.hit_test_pressed_tracked(event.position)
+            } else {
+                std::collections::BTreeSet::new()
+            };
+            let focused = if reg.has_focus_tracking() {
+                reg.hit_test_deepest_focus_tracked(event.position)
+            } else {
+                None
+            };
+            (pressed, focused)
+        };
+        let mut changed = false;
+        if self.runtime_interaction.pressed != next_pressed {
+            self.runtime_interaction.pressed = next_pressed;
+            changed = true;
+        }
+        if self.bounds_reg.borrow().has_focus_tracking()
+            && self.runtime_interaction.focused != next_focus
+        {
+            self.runtime_interaction.focused = next_focus;
+            changed = true;
+        }
+        if changed {
+            self.sync_runtime_interaction_state();
+        }
+    }
+
+    pub(super) fn sync_runtime_interaction_state(&mut self) {
+        if self.runtime_interaction != self.sent_runtime_interaction {
+            self.sent_runtime_interaction = self.runtime_interaction.clone();
+            self.backend.send(ClientMessage::SetInteractionState {
+                interaction: self.runtime_interaction.clone(),
+            });
+        }
+    }
+
+    pub(super) fn clear_runtime_interaction_state(&mut self) {
+        if !self.runtime_interaction.hovered.is_empty()
+            || !self.runtime_interaction.pressed.is_empty()
+            || self.runtime_interaction.focused.is_some()
+        {
+            self.runtime_interaction = refinel_core::InteractionState::default();
+            self.sync_runtime_interaction_state();
         }
     }
 
@@ -2019,6 +2163,10 @@ impl StudioView {
         cx: &mut Context<Self>,
     ) {
         self.sync_option_modifier(window, cx);
+        if !self.runtime_interaction.pressed.is_empty() {
+            self.runtime_interaction.pressed.clear();
+            self.sync_runtime_interaction_state();
+        }
 
         let Some(drag) = self.active_drag.take() else {
             return;
@@ -2315,6 +2463,71 @@ impl StudioView {
         }
     }
 
+    pub(super) fn delete_node(
+        &mut self,
+        node_id: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.client.is_comparing_variants()
+            || self.client.hover_preview_target.is_some()
+            || !self.client.can_delete_node(&node_id)
+        {
+            return false;
+        }
+        self.context_menu = None;
+        self.inline_text_edit = None;
+        self.client.cancel_pending_debounced_commits();
+        self.open_select_id = None;
+        self.open_date_picker = None;
+        self.hovered_canvas_node = None;
+        self.hovered_spacing_handle = None;
+        self.inspector_ui.armed_state_overrides.clear();
+        self.inspector_ui.state_prop_menu_open = false;
+        let removes_selected = self
+            .client
+            .selected_node_id
+            .as_deref()
+            .is_some_and(|sel| self.client.node_contains_id(&node_id, sel));
+        if removes_selected {
+            self.select_node(None, None, None);
+        }
+        if let Some(window) = window {
+            window.focus(&self.focus_handle);
+        }
+        self.send_commit_ops(vec![RewriteOp::Remove {
+            target: refinel_core::RemoveTarget::Node,
+            name: node_id,
+            screen_name: None,
+            category: None,
+            shared: false,
+        }]);
+        cx.notify();
+        true
+    }
+
+    pub(super) fn action_delete_selected_node(
+        &mut self,
+        _: &DeleteSelectedNode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.client.is_edit_mode()
+            || !self.focus_handle.is_focused(window)
+            || self.inline_text_edit.is_some()
+            || self.context_menu.is_some()
+            || self.client.ai_settings_open
+            || self.client.is_comparing_variants()
+            || self.client.hover_preview_target.is_some()
+        {
+            return;
+        }
+        let Some(node_id) = self.client.selected_node_id.clone() else {
+            return;
+        };
+        let _ = self.delete_node(node_id, Some(window), cx);
+    }
+
     pub(super) fn action_close_active_tab(
         &mut self,
         _: &CloseActiveTab,
@@ -2442,6 +2655,33 @@ impl StudioView {
     }
 
 
+    pub(super) fn context_menu_layout(
+        &self,
+        menu: &ContextMenuState,
+        canvas_origin_x: f32,
+        canvas_w: f32,
+        canvas_h: f32,
+    ) -> (f32, f32, f32, Option<String>, bool) {
+        let component_to_edit = self
+            .client
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.tree.find_by_id(&menu.node_id))
+            .and_then(|n| n.component_name.as_deref())
+            .filter(|name| *name != "__slot" && self.client.active_component_name() != Some(*name))
+            .map(ToOwned::to_owned);
+        let can_delete = !self.client.is_comparing_variants()
+            && self.client.hover_preview_target.is_none()
+            && self.client.can_delete_node(&menu.node_id);
+        let menu_w = 200.0_f32;
+        let button_count = 1 + usize::from(component_to_edit.is_some()) + usize::from(can_delete);
+        let menu_h = 34.0_f32 + (button_count as f32) * 32.0;
+        let local_x = f32::from(menu.position.x) - canvas_origin_x;
+        let x = local_x.clamp(12.0, (canvas_w - menu_w - 12.0).max(12.0));
+        let y = f32::from(menu.position.y).clamp(52.0, (canvas_h - menu_h - 12.0).max(52.0));
+        (x, y, menu_w, component_to_edit, can_delete)
+    }
+
     pub(super) fn render_context_menu(
         &self,
         menu: &ContextMenuState,
@@ -2451,24 +2691,10 @@ impl StudioView {
         canvas_h: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let component_to_edit = self
-            .client
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.tree.find_by_id(&menu.node_id))
-            .and_then(|n| n.component_name.as_deref())
-            .filter(|name| *name != "__slot" && self.client.active_component_name() != Some(*name))
-            .map(ToOwned::to_owned);
-        let menu_w = 200.0_f32;
-        let menu_h = if component_to_edit.is_some() {
-            108.0_f32
-        } else {
-            74.0_f32
-        };
-        let local_x = f32::from(menu.position.x) - canvas_origin_x;
-        let x = local_x.clamp(12.0, (canvas_w - menu_w - 12.0).max(12.0));
-        let y = f32::from(menu.position.y).clamp(52.0, (canvas_h - menu_h - 12.0).max(52.0));
+        let (x, y, menu_w, component_to_edit, can_delete) =
+            self.context_menu_layout(menu, canvas_origin_x, canvas_w, canvas_h);
         let nid = menu.node_id.clone();
+        let del_nid = menu.node_id.clone();
 
         let mut popup = div()
             .id("refinel_context_menu")
@@ -2486,12 +2712,12 @@ impl StudioView {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
+                    .h(px(22.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
                     .px(px(8.0))
-                    .py(px(4.0))
                     .child(
                         div()
                             .text_size(px(11.0))
@@ -2512,16 +2738,18 @@ impl StudioView {
                     .px(px(8.0))
                     .rounded(px(8.0))
                     .bg(theme.accent)
+                    .hover(|s| s.bg(theme.accent_hover))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme.on_accent)
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _window, cx| {
+                        cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
                             this.context_menu = None;
                             this.client.is_pinned_edit_mode = true;
+                            window.focus(&this.focus_handle);
                             this.select_node(Some(nid.clone()), None, None);
                             cx.notify();
                         }),
@@ -2544,6 +2772,7 @@ impl StudioView {
                     .px(px(8.0))
                     .rounded(px(8.0))
                     .bg(theme.control_fill)
+                    .hover(|s| s.bg(theme.control_hover))
                     .text_size(px(12.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.text_primary)
@@ -2562,6 +2791,36 @@ impl StudioView {
                     )
                     .child(crate::icons::catalog_icon("component", 12.5, theme.accent))
                     .child(format!("{comp_name} を編集")),
+            );
+        }
+
+        if can_delete {
+            popup = popup.child(
+                div()
+                    .id("ctx_delete_element")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.control_fill)
+                    .hover(|s| s.bg(theme.control_hover))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.status_red)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.delete_node(del_nid.clone(), Some(window), cx);
+                        }),
+                    )
+                    .child(lucide_icon(Icon::Trash, 12.5, theme.status_red))
+                    .child("この要素を削除"),
             );
         }
 

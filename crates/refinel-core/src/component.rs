@@ -924,6 +924,7 @@ pub fn component_param_default_preview(param: &ComponentParam) -> Option<String>
             } => Some(format!(":{}/{}", category.as_str(), name)),
             PropValue::IconRef { name, .. } => Some(format!(":icon/{name}")),
             PropValue::AssetRef { name, .. } => Some(format!(":asset/{name}")),
+            PropValue::LinearGradient(grad) => Some(grad.to_sexpr_string()),
             PropValue::Expr { raw_source, .. } => Some(raw_source.clone()),
             PropValue::ActionCall { name, .. } => Some(name.clone()),
             PropValue::StyleRef { name, .. } => Some(format!(":style/{name}")),
@@ -1253,6 +1254,9 @@ pub fn build_component_preview_app(
         functions: Vec::new(),
         actions: vec![noop_action],
         ticks: Vec::new(),
+        on_appear: Vec::new(),
+        on_disappear: Vec::new(),
+        on_change: Vec::new(),
         view,
         span,
     };
@@ -1467,7 +1471,12 @@ fn collect_view_names(node: &ViewNode, out: &mut HashSet<String>) {
 /// Visits variable references and binder names in an expression.
 fn visit_expr_names(expr: &Expr, f: &mut dyn FnMut(&str)) {
     match expr {
-        Expr::Int(..) | Expr::Float(..) | Expr::Bool(..) | Expr::Str(..) | Expr::None { .. } => {}
+        Expr::Int(..)
+        | Expr::Float(..)
+        | Expr::Bool(..)
+        | Expr::Str(..)
+        | Expr::InteractionQuery { .. }
+        | Expr::None { .. } => {}
         Expr::Var(name, _) => f(name),
         Expr::ListLiteral { items, .. }
         | Expr::StrConcat { args: items, .. }
@@ -1607,7 +1616,12 @@ fn arg_as_expr(arg: &ArgValue, var_span: Span) -> Result<Expr, SubstError> {
 
 fn subst_expr(expr: &mut Expr, scope: &Scope, st: &mut SubstState) -> Result<(), SubstError> {
     match expr {
-        Expr::Int(..) | Expr::Float(..) | Expr::Bool(..) | Expr::Str(..) | Expr::None { .. } => {}
+        Expr::Int(..)
+        | Expr::Float(..)
+        | Expr::Bool(..)
+        | Expr::Str(..)
+        | Expr::InteractionQuery { .. }
+        | Expr::None { .. } => {}
         Expr::Var(name, span) => match scope.get(name.as_str()) {
             Some(Bound::Arg(arg)) => *expr = arg_as_expr(arg, *span)?,
             Some(Bound::Renamed(new_name)) => *name = new_name.clone(),
@@ -1783,7 +1797,8 @@ fn subst_prop_value(
         | PropValue::TokenRef { .. }
         | PropValue::StyleRef { .. }
         | PropValue::IconRef { .. }
-        | PropValue::AssetRef { .. } => {}
+        | PropValue::AssetRef { .. }
+        | PropValue::LinearGradient(_) => {}
     }
     Ok(())
 }

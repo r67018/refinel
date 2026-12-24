@@ -2,7 +2,8 @@
 
 use refinel_core::ast::{
     ActionDecl, App, BinaryOp, EnumDecl, Expr, FnDecl, FunctionScope, LiteralValue, Pattern,
-    PropValue, RecordDecl, Screen, Stmt, TokenCategory, UnaryOp, ValueType, ViewKind, ViewNode,
+    PropValue, RecordDecl, Screen, ScreenHookDecl, Stmt, TokenCategory, UnaryOp, ValueType,
+    ViewKind, ViewNode,
 };
 use refinel_core::sexpr::format_number;
 use refinel_core::{
@@ -12,7 +13,7 @@ use refinel_core::{
     parse_aspect_ratio_str, screen_uses_viewport, stmt_contains_async_capability,
     verify_app_for_target,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -826,6 +827,10 @@ fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
     Ok(out)
 }
 
+fn screen_has_lifecycle_hooks(screen: &Screen) -> bool {
+    !screen.on_appear.is_empty() || !screen.on_disappear.is_empty()
+}
+
 fn emit_app_entry_file(
     app: &App,
     app_name: &str,
@@ -870,17 +875,28 @@ fn emit_app_entry_file(
     for screen in &app.screens {
         let variant = route_variant_name(&screen.name);
         let screen_fn = screen_composable_name(&screen.name)?;
+        let active_arg = screen_has_lifecycle_hooks(screen).then_some("isActive = isTop");
         if screen.params.is_empty() {
-            let _ = writeln!(
-                out,
-                "                        is RefinelRoute.{variant} -> {screen_fn}(store)"
-            );
+            if let Some(active_arg) = active_arg {
+                let _ = writeln!(
+                    out,
+                    "                        is RefinelRoute.{variant} -> {screen_fn}(store, {active_arg})"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "                        is RefinelRoute.{variant} -> {screen_fn}(store)"
+                );
+            }
         } else {
-            let args: Vec<String> = screen
+            let mut args: Vec<String> = screen
                 .params
                 .iter()
                 .map(|p| format!("route.{}", kotlin_ident(&p.name)))
                 .collect();
+            if let Some(active_arg) = active_arg {
+                args.push(active_arg.to_string());
+            }
             let _ = writeln!(
                 out,
                 "                        is RefinelRoute.{variant} -> {screen_fn}(store, {})",
@@ -1084,6 +1100,8 @@ struct EmitCtx<'a> {
     screen: Option<&'a Screen>,
     match_counter: Cell<usize>,
     for_key_counter: Cell<usize>,
+    current_tag_expr: RefCell<Option<String>>,
+    current_key_suffix: RefCell<Option<String>>,
 }
 
 impl<'a> EmitCtx<'a> {
@@ -1093,6 +1111,8 @@ impl<'a> EmitCtx<'a> {
             screen,
             match_counter: Cell::new(0),
             for_key_counter: Cell::new(0),
+            current_tag_expr: RefCell::new(None),
+            current_key_suffix: RefCell::new(None),
         }
     }
 
@@ -1136,6 +1156,21 @@ struct ScreenUsage {
     has_height_in: bool,
     has_aspect_ratio: bool,
     has_viewport: bool,
+    has_graphics_layer: bool,
+    has_blur: bool,
+    has_gradient: bool,
+    has_backdrop_blur: bool,
+    has_edge_border: bool,
+    has_text_decoration: bool,
+    has_rich_text: bool,
+    has_text_overflow: bool,
+    has_hover_query: bool,
+    has_press_query: bool,
+    has_focus_query: bool,
+    has_on_appear: bool,
+    has_on_disappear: bool,
+    has_on_change: bool,
+    has_async_disappear: bool,
     used_icons: BTreeSet<&'static str>,
     used_vector_icons: BTreeSet<String>,
 }
@@ -1157,6 +1192,46 @@ fn effective_stack_kind(node: &ViewNode) -> ViewKind {
 }
 
 fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
+    if node_has_prop_or_state(node, "opacity")
+        || node_has_prop_or_state(node, "scale")
+        || node_has_prop_or_state(node, "rotate")
+    {
+        usage.has_graphics_layer = true;
+    }
+    if node_has_prop_or_state(node, "blur") {
+        usage.has_blur = true;
+    }
+    if node_has_prop_or_state(node, "backdrop-blur") {
+        usage.has_backdrop_blur = true;
+    }
+    if matches!(
+        node.prop("bg").map(|p| &p.value),
+        Some(PropValue::LinearGradient(_))
+    ) || node.states.iter().any(|s| {
+        matches!(
+            s.prop("bg").map(|p| &p.value),
+            Some(PropValue::LinearGradient(_))
+        )
+    }) {
+        usage.has_gradient = true;
+    }
+    if [
+        "border-top",
+        "border-right",
+        "border-bottom",
+        "border-left",
+    ]
+    .iter()
+    .any(|name| node_has_prop_or_state(node, name))
+    {
+        usage.has_edge_border = true;
+    }
+    if node_has_prop_or_state(node, "underline") || node_has_prop_or_state(node, "strikethrough") {
+        usage.has_text_decoration = true;
+    }
+    if node_has_prop_or_state(node, "max-lines") {
+        usage.has_text_overflow = true;
+    }
     match effective_stack_kind(node) {
         ViewKind::VStack => {
             usage.has_column = true;
@@ -1187,6 +1262,9 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
         }
         ViewKind::Text => {
             usage.has_basic_text = true;
+            if !node.children.is_empty() {
+                usage.has_rich_text = true;
+            }
             if node.prop("align").is_some() {
                 usage.has_text_align = true;
             }
@@ -1200,6 +1278,9 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
                 }
                 usage.has_row = true;
             }
+        }
+        ViewKind::Span => {
+            usage.has_rich_text = true;
         }
         ViewKind::Button => {
             usage.has_box = true;
@@ -1339,6 +1420,15 @@ fn emit_screen_file(
     }
 
     let uses_viewport = screen_uses_viewport(screen);
+    let has_on_appear = !screen.on_appear.is_empty();
+    let has_on_disappear = !screen.on_disappear.is_empty();
+    let has_on_change = !screen.on_change.is_empty();
+    let has_lifecycle_hooks = has_on_appear || has_on_disappear;
+    let has_async_disappear = screen
+        .on_disappear
+        .iter()
+        .any(|hook| actions.get(hook.action.as_str()).copied().is_some_and(action_is_async));
+
     let mut usage = ScreenUsage {
         has_async_action: screen.actions.iter().any(action_is_async)
             || app.actions.iter().any(action_is_async),
@@ -1346,9 +1436,17 @@ fn emit_screen_file(
         has_animation_trigger: screen.actions.iter().any(|a| a.body.contains_animate())
             || refinel_core::view_has_animation_trigger(&screen.view),
         has_viewport: uses_viewport,
+        has_on_appear,
+        has_on_disappear,
+        has_on_change,
+        has_async_disappear,
         ..ScreenUsage::default()
     };
     collect_usage(&screen.view, &mut usage);
+    let interaction_targets = refinel_core::collect_view_interaction_targets(&screen.view);
+    usage.has_hover_query = !interaction_targets.hovered.is_empty();
+    usage.has_press_query = !interaction_targets.pressed.is_empty();
+    usage.has_focus_query = !interaction_targets.focused.is_empty();
     if refinel_core::view_has_animation_trigger_event(&screen.view, "submit") {
         usage.has_text_field_submit = true;
     }
@@ -1380,6 +1478,9 @@ fn emit_screen_file(
                 kotlin_type(&param.ty)
             ));
         }
+        if has_lifecycle_hooks {
+            fn_params.push("isActive: Boolean = true".to_string());
+        }
         let _ = writeln!(out, "fun {screen_fn_name}({}) {{", fn_params.join(", "));
     } else {
         let _ = writeln!(out, "fun {screen_fn_name}() {{");
@@ -1394,6 +1495,21 @@ fn emit_screen_file(
     if usage.has_animation_trigger {
         out.push_str(
             "    val __refinelAnimTicks = remember { mutableStateMapOf<String, Int>() }\n",
+        );
+    }
+    if usage.has_hover_query {
+        out.push_str(
+            "    val __refinelHovered = remember { mutableStateMapOf<String, Boolean>() }\n",
+        );
+    }
+    if usage.has_press_query {
+        out.push_str(
+            "    val __refinelPressed = remember { mutableStateMapOf<String, Boolean>() }\n",
+        );
+    }
+    if usage.has_focus_query {
+        out.push_str(
+            "    var __refinelFocused by remember { mutableStateOf<String?>(null) }\n",
         );
     }
 
@@ -1426,6 +1542,9 @@ fn emit_screen_file(
         || !screen.states.is_empty()
         || (use_app_store && !app.states.is_empty())
         || usage.has_animation_trigger
+        || usage.has_hover_query
+        || usage.has_press_query
+        || usage.has_focus_query
     {
         out.push('\n');
     }
@@ -1438,6 +1557,24 @@ fn emit_screen_file(
             let mut action_buf = String::new();
             emit_action_fn(&mut action_buf, action, &ctx.state_types, &ctx.emit)?;
             for line in action_buf.lines() {
+                if line.is_empty() {
+                    out.push('\n');
+                } else {
+                    let _ = writeln!(out, "    {line}");
+                }
+            }
+            out.push('\n');
+        }
+        if has_lifecycle_hooks || has_on_change {
+            let mut hook_buf = String::new();
+            emit_compose_lifecycle_effects(
+                &mut hook_buf,
+                screen,
+                use_app_store,
+                usage.has_async_disappear,
+                &ctx,
+            )?;
+            for line in hook_buf.lines() {
                 if line.is_empty() {
                     out.push('\n');
                 } else {
@@ -1460,6 +1597,17 @@ fn emit_screen_file(
     } else {
         for action in &screen.actions {
             emit_action_fn(&mut out, action, &ctx.state_types, &ctx.emit)?;
+            out.push('\n');
+        }
+
+        if has_lifecycle_hooks || has_on_change {
+            emit_compose_lifecycle_effects(
+                &mut out,
+                screen,
+                use_app_store,
+                usage.has_async_disappear,
+                &ctx,
+            )?;
             out.push('\n');
         }
 
@@ -1576,22 +1724,34 @@ fn emit_screen_imports(
         out.push_str("import androidx.compose.material3.Icon\n");
     }
     out.push_str("import androidx.compose.runtime.Composable\n");
-    let uses_state_delegates = !screen.states.is_empty() || (use_app_store && !app.states.is_empty());
+    if usage.has_on_disappear {
+        out.push_str("import androidx.compose.runtime.DisposableEffect\n");
+    }
+    if usage.has_on_appear || usage.has_on_change {
+        out.push_str("import androidx.compose.runtime.LaunchedEffect\n");
+    }
+    let uses_state_delegates = !screen.states.is_empty()
+        || (use_app_store && !app.states.is_empty())
+        || usage.has_focus_query
+        || usage.has_on_change;
     if uses_state_delegates {
         out.push_str("import androidx.compose.runtime.getValue\n");
     }
     if usage.has_if || usage.has_for {
         out.push_str("import androidx.compose.runtime.key\n");
     }
-    if !screen.states.is_empty() {
+    let needs_mutable_state =
+        !screen.states.is_empty() || usage.has_focus_query || usage.has_on_change;
+    let needs_mutable_map =
+        usage.has_animation_trigger || usage.has_hover_query || usage.has_press_query;
+    if needs_mutable_state {
         out.push_str("import androidx.compose.runtime.mutableStateOf\n");
-        out.push_str("import androidx.compose.runtime.remember\n");
     }
-    if usage.has_animation_trigger {
+    if needs_mutable_map {
         out.push_str("import androidx.compose.runtime.mutableStateMapOf\n");
-        if screen.states.is_empty() {
-            out.push_str("import androidx.compose.runtime.remember\n");
-        }
+    }
+    if needs_mutable_state || needs_mutable_map {
+        out.push_str("import androidx.compose.runtime.remember\n");
     }
     if usage.has_async_action {
         out.push_str("import androidx.compose.runtime.rememberCoroutineScope\n");
@@ -1601,15 +1761,47 @@ fn emit_screen_imports(
     }
     out.push_str("import androidx.compose.ui.Alignment\n");
     out.push_str("import androidx.compose.ui.Modifier\n");
+    if usage.has_blur {
+        out.push_str("import androidx.compose.ui.draw.blur\n");
+    }
     out.push_str("import androidx.compose.ui.draw.clip\n");
+    if usage.has_gradient {
+        out.push_str("import androidx.compose.ui.draw.drawBehind\n");
+    }
+    if usage.has_edge_border {
+        out.push_str("import androidx.compose.ui.draw.drawWithContent\n");
+    }
     if usage.has_shadow {
         out.push_str("import androidx.compose.ui.draw.shadow\n");
+    }
+    if usage.has_focus_query {
+        out.push_str("import androidx.compose.ui.focus.onFocusChanged\n");
+    }
+    if usage.has_gradient || usage.has_edge_border {
+        out.push_str("import androidx.compose.ui.geometry.Offset\n");
+    }
+    if usage.has_gradient {
+        out.push_str("import androidx.compose.ui.graphics.Brush\n");
+    }
+    if usage.has_shadow || usage.has_backdrop_blur {
         out.push_str("import androidx.compose.ui.graphics.Color\n");
+    }
+    if usage.has_graphics_layer {
+        out.push_str("import androidx.compose.ui.graphics.graphicsLayer\n");
+    }
+    if usage.has_hover_query || usage.has_press_query {
+        out.push_str("import androidx.compose.ui.input.pointer.PointerEventType\n");
+        out.push_str("import androidx.compose.ui.input.pointer.pointerInput\n");
     }
     if usage.has_capabilities {
         out.push_str("import androidx.compose.ui.platform.LocalContext\n");
     }
     out.push_str("import androidx.compose.ui.platform.testTag\n");
+    if usage.has_rich_text {
+        out.push_str("import androidx.compose.ui.text.SpanStyle\n");
+        out.push_str("import androidx.compose.ui.text.buildAnnotatedString\n");
+        out.push_str("import androidx.compose.ui.text.withStyle\n");
+    }
     if usage.has_basic_text || usage.has_text_field {
         out.push_str("import androidx.compose.ui.text.TextStyle\n");
         out.push_str("import androidx.compose.ui.text.font.FontFamily\n");
@@ -1621,12 +1813,140 @@ fn emit_screen_imports(
     if usage.has_text_align {
         out.push_str("import androidx.compose.ui.text.style.TextAlign\n");
     }
+    if usage.has_text_decoration {
+        out.push_str("import androidx.compose.ui.text.style.TextDecoration\n");
+    }
+    if usage.has_text_overflow {
+        out.push_str("import androidx.compose.ui.text.style.TextOverflow\n");
+    }
     out.push_str("import androidx.compose.ui.unit.dp\n");
     if usage.has_basic_text || usage.has_text_field {
         out.push_str("import androidx.compose.ui.unit.sp\n");
     }
-    if usage.has_async_action {
+    if usage.has_async_disappear {
+        out.push_str("import kotlinx.coroutines.MainScope\n");
+    }
+    if usage.has_async_action || usage.has_async_disappear {
         out.push_str("import kotlinx.coroutines.launch\n");
+    }
+}
+
+fn emit_compose_hook_calls(
+    out: &mut String,
+    hooks: &[ScreenHookDecl],
+    ctx: &ScreenCtx<'_>,
+    indent: usize,
+) -> Result<(), CompileError> {
+    let pad = "    ".repeat(indent);
+    for hook in hooks {
+        let action_decl = ctx.actions.get(hook.action.as_str()).copied();
+        let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, &hook.action);
+        let mut call_args = Vec::with_capacity(hook.args.len());
+        for (idx, arg) in hook.args.iter().enumerate() {
+            let expected = action_decl
+                .and_then(|a| a.params.get(idx))
+                .and_then(|p| p.ty.as_ref());
+            call_args.push(emit_expr_coerced(arg, &ctx.state_types, expected, &ctx.emit)?);
+        }
+        let _ = writeln!(out, "{pad}{fn_name}({})", call_args.join(", "));
+    }
+    Ok(())
+}
+
+fn emit_compose_lifecycle_effects(
+    out: &mut String,
+    screen: &Screen,
+    use_app_store: bool,
+    has_async_disappear: bool,
+    ctx: &ScreenCtx<'_>,
+) -> Result<(), CompileError> {
+    let key = if use_app_store { "isActive" } else { "Unit" };
+    if !screen.on_appear.is_empty() {
+        let _ = writeln!(out, "    LaunchedEffect({key}) {{");
+        if use_app_store {
+            out.push_str("        if (isActive) {\n");
+            emit_compose_hook_calls(out, &screen.on_appear, ctx, 3)?;
+            out.push_str("        }\n");
+        } else {
+            emit_compose_hook_calls(out, &screen.on_appear, ctx, 2)?;
+        }
+        out.push_str("    }\n");
+    }
+    if !screen.on_disappear.is_empty() {
+        let _ = writeln!(out, "    DisposableEffect({key}) {{");
+        out.push_str("        onDispose {\n");
+        if use_app_store {
+            out.push_str("            if (isActive) {\n");
+            if has_async_disappear {
+                out.push_str("                MainScope().launch {\n");
+                emit_compose_hook_calls(out, &screen.on_disappear, ctx, 5)?;
+                out.push_str("                }\n");
+            } else {
+                emit_compose_hook_calls(out, &screen.on_disappear, ctx, 4)?;
+            }
+            out.push_str("            }\n");
+        } else if has_async_disappear {
+            out.push_str("            MainScope().launch {\n");
+            emit_compose_hook_calls(out, &screen.on_disappear, ctx, 4)?;
+            out.push_str("            }\n");
+        } else {
+            emit_compose_hook_calls(out, &screen.on_disappear, ctx, 3)?;
+        }
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+    }
+    for (idx, hook) in screen.on_change.iter().enumerate() {
+        let watch_code = emit_expr(&hook.watch, &ctx.state_types, None, true, &ctx.emit)?;
+        let action_decl = ctx.actions.get(hook.action.as_str()).copied();
+        let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, &hook.action);
+        let mut call_args = Vec::with_capacity(hook.args.len());
+        for (arg_idx, arg) in hook.args.iter().enumerate() {
+            let expected = action_decl
+                .and_then(|a| a.params.get(arg_idx))
+                .and_then(|p| p.ty.as_ref());
+            call_args.push(emit_expr_coerced(arg, &ctx.state_types, expected, &ctx.emit)?);
+        }
+        let _ = writeln!(
+            out,
+            "    var __refinelWatchInit{idx} by remember {{ mutableStateOf(false) }}"
+        );
+        let _ = writeln!(out, "    LaunchedEffect({watch_code}) {{");
+        let _ = writeln!(out, "        if (__refinelWatchInit{idx}) {{");
+        let _ = writeln!(out, "            {fn_name}({})", call_args.join(", "));
+        out.push_str("        } else {\n");
+        let _ = writeln!(out, "            __refinelWatchInit{idx} = true");
+        out.push_str("        }\n");
+        out.push_str("    }\n");
+    }
+    Ok(())
+}
+
+fn build_compose_on_change_body(
+    ctx: &ScreenCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+) -> Result<Option<String>, CompileError> {
+    let Some(change) = node.prop("on-change") else {
+        return Ok(None);
+    };
+    let PropValue::ActionCall { name, args } = &change.value else {
+        return Ok(None);
+    };
+    let action_decl = ctx.actions.get(name.as_str()).copied();
+    let is_async = action_decl.is_some_and(action_is_async);
+    let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, name);
+    let mut call_args = Vec::with_capacity(args.len());
+    for (idx, arg) in args.iter().enumerate() {
+        let expected = action_decl
+            .and_then(|a| a.params.get(idx))
+            .and_then(|p| p.ty.as_ref());
+        call_args.push(emit_expr_coerced(arg, env, expected, &ctx.emit)?);
+    }
+    let call = format!("{fn_name}({})", call_args.join(", "));
+    if is_async {
+        Ok(Some(format!("coroutineScope.launch {{ {call} }}")))
+    } else {
+        Ok(Some(call))
     }
 }
 
@@ -1897,7 +2217,43 @@ fn emit_view_node_inner(
     let pad = "    ".repeat(indent);
     let node_id = node.id.as_deref().unwrap_or("");
     let test_tag = emit_test_tag_expr(node_id, key_suffix);
+    let prev_tag = ctx.emit.current_tag_expr.replace(Some(test_tag.clone()));
+    let prev_suffix = ctx
+        .emit
+        .current_key_suffix
+        .replace(key_suffix.map(ToOwned::to_owned));
+    let result = emit_view_node_body(
+        out,
+        ctx,
+        node,
+        env,
+        key_suffix,
+        indent,
+        is_root,
+        parent_stack,
+        &pad,
+        node_id,
+        &test_tag,
+    );
+    ctx.emit.current_tag_expr.replace(prev_tag);
+    ctx.emit.current_key_suffix.replace(prev_suffix);
+    result
+}
 
+#[allow(clippy::too_many_arguments)]
+fn emit_view_node_body(
+    out: &mut String,
+    ctx: &ScreenCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    key_suffix: Option<&str>,
+    indent: usize,
+    is_root: bool,
+    parent_stack: Option<ViewKind>,
+    pad: &str,
+    node_id: &str,
+    test_tag: &str,
+) -> Result<(), CompileError> {
     match effective_stack_kind(node) {
         ViewKind::VStack => {
             let anchor = AlignAnchor::from_keyword_for_kind(
@@ -1919,7 +2275,7 @@ fn emit_view_node_inner(
                 node,
                 env,
                 is_root,
-                &test_tag,
+                test_tag,
                 node_id,
                 parent_stack,
             )?;
@@ -1962,7 +2318,7 @@ fn emit_view_node_inner(
                 node,
                 env,
                 is_root,
-                &test_tag,
+                test_tag,
                 node_id,
                 parent_stack,
             )?;
@@ -2007,7 +2363,7 @@ fn emit_view_node_inner(
                 node,
                 env,
                 is_root,
-                &test_tag,
+                test_tag,
                 node_id,
                 parent_stack,
             )?;
@@ -2072,7 +2428,7 @@ fn emit_view_node_inner(
                 node,
                 env,
                 is_root,
-                &test_tag,
+                test_tag,
                 node_id,
                 parent_stack,
             )?;
@@ -2099,60 +2455,43 @@ fn emit_view_node_inner(
             let _ = writeln!(out, "{pad}}}");
         }
         ViewKind::Text => {
-            let val_prop = node
-                .prop("value")
-                .ok_or_else(|| CompileError::Internal("text node missing :value".to_string()))?;
-            let text_expr = emit_string_prop(&ctx.emit, &val_prop.value, env)?;
-            let size = match node.prop("size") {
-                Some(p) => emit_sp_prop(&ctx.emit, &p.value, env)?,
-                None => "16.sp".to_string(),
-            };
+            let has_spans = !node.children.is_empty();
+            let val_prop = node.prop("value");
+            if val_prop.is_none() && !has_spans {
+                return Err(CompileError::Internal(
+                    "text node missing :value or span children".to_string(),
+                ));
+            }
+            let size = emit_stateful_sp_prop(&ctx.emit, node, "size", env, "16.sp")?;
             let weight = kotlin_font_weight(prop_keyword(node, "weight").unwrap_or("regular"));
             let family = emit_font_family(node);
-            let fg = match node.prop("color") {
-                Some(p) => emit_color_prop(ctx.app, &p.value)?,
-                None => "RefinelTokens.defaultForeground".to_string(),
-            };
+            let fg = emit_stateful_color_prop(
+                &ctx.emit,
+                node,
+                "color",
+                env,
+                "RefinelTokens.defaultForeground",
+            )?;
             let modifier = build_leaf_modifier(
                 &ctx.emit,
                 node,
                 env,
                 is_root,
-                &test_tag,
+                test_tag,
                 None,
                 false,
                 parent_stack,
             )?;
+            let extra_style_fields = emit_compose_extra_text_style(&ctx.emit, node, env, &size)?;
 
-            if let Some(icon_name) = prop_icon(node) {
-                let icon_dp = match node.prop("size") {
-                    Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
-                    None => "16.dp".to_string(),
-                };
-                let icon_call = match compose_material_icon(icon_name) {
-                    Some(mat_icon) => format!(
-                        "Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
-                    ),
-                    None => {
-                        let canonical =
-                            refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
-                        let path_data = compose_vector_icon_path(canonical);
-                        format!(
-                            "RefinelVectorIcon(pathData = {}, size = {icon_dp}, color = {fg})",
-                            kotlin_string_literal(&path_data)
-                        )
-                    }
-                };
-                if matches!(&val_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty())
-                {
-                    let _ = writeln!(out, "{pad}Box(");
-                    let _ = writeln!(out, "{pad}    modifier = {modifier},");
-                    let _ = writeln!(out, "{pad}    contentAlignment = Alignment.Center,");
-                    let _ = writeln!(out, "{pad}) {{");
-                    let _ = writeln!(out, "{pad}    {icon_call}");
-                    let _ = writeln!(out, "{pad}}}");
-                } else {
-                    let is_dynamic = !matches!(&val_prop.value, PropValue::Literal(_));
+            if has_spans {
+                let annotated_expr = emit_compose_rich_text_expr(&ctx.emit, node, env, &size, &fg)?;
+                if let Some(icon_name) = prop_icon(node) {
+                    let icon_dp = match node.prop("size") {
+                        Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
+                        None => "16.dp".to_string(),
+                    };
+                    let icon_call = compose_icon_expr(icon_name, &icon_dp, &fg);
                     let _ = writeln!(out, "{pad}Row(");
                     let _ = writeln!(out, "{pad}    modifier = {modifier},");
                     let _ = writeln!(
@@ -2165,60 +2504,141 @@ fn emit_view_node_inner(
                     );
                     let _ = writeln!(out, "{pad}) {{");
                     let _ = writeln!(out, "{pad}    {icon_call}");
-                    if is_dynamic {
-                        let _ = writeln!(out, "{pad}    val refinelText = {text_expr}");
-                        let _ = writeln!(out, "{pad}    if (refinelText.isNotEmpty()) {{");
-                        let _ = writeln!(out, "{pad}        BasicText(");
-                        let _ = writeln!(out, "{pad}            text = refinelText,");
-                        let _ = writeln!(out, "{pad}            style = TextStyle(");
-                        let _ = writeln!(out, "{pad}                fontSize = {size},");
-                        let _ = writeln!(out, "{pad}                fontWeight = {weight},");
-                        let _ = writeln!(out, "{pad}                fontFamily = {family},");
-                        let _ = writeln!(out, "{pad}                color = {fg},");
-                        if let Some(align_kw) = prop_keyword(node, "align") {
-                            let text_align = kotlin_text_align(align_kw);
-                            let _ = writeln!(out, "{pad}                textAlign = {text_align},");
-                        }
-                        let _ = writeln!(out, "{pad}            ),");
-                        emit_compose_text_wrap(out, node, &format!("{pad}            "));
-                        let _ = writeln!(out, "{pad}        )");
-                        let _ = writeln!(out, "{pad}    }}");
-                    } else {
-                        let _ = writeln!(out, "{pad}    BasicText(");
-                        let _ = writeln!(out, "{pad}        text = {text_expr},");
-                        let _ = writeln!(out, "{pad}        style = TextStyle(");
-                        let _ = writeln!(out, "{pad}            fontSize = {size},");
-                        let _ = writeln!(out, "{pad}            fontWeight = {weight},");
-                        let _ = writeln!(out, "{pad}            fontFamily = {family},");
-                        let _ = writeln!(out, "{pad}            color = {fg},");
-                        if let Some(align_kw) = prop_keyword(node, "align") {
-                            let text_align = kotlin_text_align(align_kw);
-                            let _ = writeln!(out, "{pad}            textAlign = {text_align},");
-                        }
-                        let _ = writeln!(out, "{pad}        ),");
-                        emit_compose_text_wrap(out, node, &format!("{pad}        "));
-                        let _ = writeln!(out, "{pad}    )");
+                    let _ = writeln!(out, "{pad}    BasicText(");
+                    let _ = writeln!(out, "{pad}        text = {annotated_expr},");
+                    let _ = writeln!(out, "{pad}        style = TextStyle(");
+                    let _ = writeln!(out, "{pad}            fontSize = {size},");
+                    let _ = writeln!(out, "{pad}            fontWeight = {weight},");
+                    let _ = writeln!(out, "{pad}            fontFamily = {family},");
+                    let _ = writeln!(out, "{pad}            color = {fg},");
+                    for field in &extra_style_fields {
+                        let _ = writeln!(out, "{pad}            {field},");
                     }
+                    if let Some(align_kw) = prop_keyword(node, "align") {
+                        let text_align = kotlin_text_align(align_kw);
+                        let _ = writeln!(out, "{pad}            textAlign = {text_align},");
+                    }
+                    let _ = writeln!(out, "{pad}        ),");
+                    emit_compose_text_wrap_or_max_lines(out, &ctx.emit, node, env, &format!("{pad}        "))?;
+                    let _ = writeln!(out, "{pad}    )");
                     let _ = writeln!(out, "{pad}}}");
+                } else {
+                    let _ = writeln!(out, "{pad}BasicText(");
+                    let _ = writeln!(out, "{pad}    text = {annotated_expr},");
+                    let _ = writeln!(out, "{pad}    style = TextStyle(");
+                    let _ = writeln!(out, "{pad}        fontSize = {size},");
+                    let _ = writeln!(out, "{pad}        fontWeight = {weight},");
+                    let _ = writeln!(out, "{pad}        fontFamily = {family},");
+                    let _ = writeln!(out, "{pad}        color = {fg},");
+                    for field in &extra_style_fields {
+                        let _ = writeln!(out, "{pad}        {field},");
+                    }
+                    if let Some(align_kw) = prop_keyword(node, "align") {
+                        let text_align = kotlin_text_align(align_kw);
+                        let _ = writeln!(out, "{pad}        textAlign = {text_align},");
+                    }
+                    let _ = writeln!(out, "{pad}    ),");
+                    emit_compose_text_wrap_or_max_lines(out, &ctx.emit, node, env, &format!("{pad}    "))?;
+                    let _ = writeln!(out, "{pad}    modifier = {modifier},");
+                    let _ = writeln!(out, "{pad})");
                 }
             } else {
-                let _ = writeln!(out, "{pad}BasicText(");
-                let _ = writeln!(out, "{pad}    text = {text_expr},");
-                let _ = writeln!(out, "{pad}    style = TextStyle(");
-                let _ = writeln!(out, "{pad}        fontSize = {size},");
-                let _ = writeln!(out, "{pad}        fontWeight = {weight},");
-                let _ = writeln!(out, "{pad}        fontFamily = {family},");
-                let _ = writeln!(out, "{pad}        color = {fg},");
-                if let Some(align_kw) = prop_keyword(node, "align") {
-                    let text_align = kotlin_text_align(align_kw);
-                    let _ = writeln!(out, "{pad}        textAlign = {text_align},");
+                let val_prop = val_prop.unwrap();
+                let text_expr = emit_stateful_string_prop(&ctx.emit, node, "value", env, "\"\"")?;
+                if let Some(icon_name) = prop_icon(node) {
+                    let icon_dp = match node.prop("size") {
+                        Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
+                        None => "16.dp".to_string(),
+                    };
+                    let icon_call = compose_icon_expr(icon_name, &icon_dp, &fg);
+                    if matches!(&val_prop.value, PropValue::Literal(LiteralValue::Str(s)) if s.is_empty() && node.states.is_empty())
+                    {
+                        let _ = writeln!(out, "{pad}Box(");
+                        let _ = writeln!(out, "{pad}    modifier = {modifier},");
+                        let _ = writeln!(out, "{pad}    contentAlignment = Alignment.Center,");
+                        let _ = writeln!(out, "{pad}) {{");
+                        let _ = writeln!(out, "{pad}    {icon_call}");
+                        let _ = writeln!(out, "{pad}}}");
+                    } else {
+                        let is_dynamic =
+                            !matches!(&val_prop.value, PropValue::Literal(_)) || !node.states.is_empty();
+                        let _ = writeln!(out, "{pad}Row(");
+                        let _ = writeln!(out, "{pad}    modifier = {modifier},");
+                        let _ = writeln!(
+                            out,
+                            "{pad}    horizontalArrangement = Arrangement.spacedBy(6.dp),"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "{pad}    verticalAlignment = Alignment.CenterVertically,"
+                        );
+                        let _ = writeln!(out, "{pad}) {{");
+                        let _ = writeln!(out, "{pad}    {icon_call}");
+                        if is_dynamic {
+                            let _ = writeln!(out, "{pad}    val refinelText = {text_expr}");
+                            let _ = writeln!(out, "{pad}    if (refinelText.isNotEmpty()) {{");
+                            let _ = writeln!(out, "{pad}        BasicText(");
+                            let _ = writeln!(out, "{pad}            text = refinelText,");
+                            let _ = writeln!(out, "{pad}            style = TextStyle(");
+                            let _ = writeln!(out, "{pad}                fontSize = {size},");
+                            let _ = writeln!(out, "{pad}                fontWeight = {weight},");
+                            let _ = writeln!(out, "{pad}                fontFamily = {family},");
+                            let _ = writeln!(out, "{pad}                color = {fg},");
+                            for field in &extra_style_fields {
+                                let _ = writeln!(out, "{pad}                {field},");
+                            }
+                            if let Some(align_kw) = prop_keyword(node, "align") {
+                                let text_align = kotlin_text_align(align_kw);
+                                let _ = writeln!(out, "{pad}                textAlign = {text_align},");
+                            }
+                            let _ = writeln!(out, "{pad}            ),");
+                            emit_compose_text_wrap_or_max_lines(out, &ctx.emit, node, env, &format!("{pad}            "))?;
+                            let _ = writeln!(out, "{pad}        )");
+                            let _ = writeln!(out, "{pad}    }}");
+                        } else {
+                            let _ = writeln!(out, "{pad}    BasicText(");
+                            let _ = writeln!(out, "{pad}        text = {text_expr},");
+                            let _ = writeln!(out, "{pad}        style = TextStyle(");
+                            let _ = writeln!(out, "{pad}            fontSize = {size},");
+                            let _ = writeln!(out, "{pad}            fontWeight = {weight},");
+                            let _ = writeln!(out, "{pad}            fontFamily = {family},");
+                            let _ = writeln!(out, "{pad}            color = {fg},");
+                            for field in &extra_style_fields {
+                                let _ = writeln!(out, "{pad}            {field},");
+                            }
+                            if let Some(align_kw) = prop_keyword(node, "align") {
+                                let text_align = kotlin_text_align(align_kw);
+                                let _ = writeln!(out, "{pad}            textAlign = {text_align},");
+                            }
+                            let _ = writeln!(out, "{pad}        ),");
+                            emit_compose_text_wrap_or_max_lines(out, &ctx.emit, node, env, &format!("{pad}        "))?;
+                            let _ = writeln!(out, "{pad}    )");
+                        }
+                        let _ = writeln!(out, "{pad}}}");
+                    }
+                } else {
+                    let _ = writeln!(out, "{pad}BasicText(");
+                    let _ = writeln!(out, "{pad}    text = {text_expr},");
+                    let _ = writeln!(out, "{pad}    style = TextStyle(");
+                    let _ = writeln!(out, "{pad}        fontSize = {size},");
+                    let _ = writeln!(out, "{pad}        fontWeight = {weight},");
+                    let _ = writeln!(out, "{pad}        fontFamily = {family},");
+                    let _ = writeln!(out, "{pad}        color = {fg},");
+                    for field in &extra_style_fields {
+                        let _ = writeln!(out, "{pad}        {field},");
+                    }
+                    if let Some(align_kw) = prop_keyword(node, "align") {
+                        let text_align = kotlin_text_align(align_kw);
+                        let _ = writeln!(out, "{pad}        textAlign = {text_align},");
+                    }
+                    let _ = writeln!(out, "{pad}    ),");
+                    emit_compose_text_wrap_or_max_lines(out, &ctx.emit, node, env, &format!("{pad}    "))?;
+                    let _ = writeln!(out, "{pad}    modifier = {modifier},");
+                    let _ = writeln!(out, "{pad})");
                 }
-                let _ = writeln!(out, "{pad}    ),");
-                emit_compose_text_wrap(out, node, &format!("{pad}    "));
-                let _ = writeln!(out, "{pad}    modifier = {modifier},");
-                let _ = writeln!(out, "{pad})");
             }
         }
+        ViewKind::Span => {}
         ViewKind::Button => {
             let has_children = !node.children.is_empty();
             let label_prop = node.prop("label");
@@ -2237,10 +2657,13 @@ fn emit_view_node_inner(
             };
             let weight = kotlin_font_weight(prop_keyword(node, "weight").unwrap_or("medium"));
             let family = emit_font_family(node);
-            let fg = match node.prop("color") {
-                Some(p) => emit_color_prop(ctx.app, &p.value)?,
-                None => "RefinelTokens.defaultForeground".to_string(),
-            };
+            let fg = emit_stateful_color_prop(
+                &ctx.emit,
+                node,
+                "color",
+                env,
+                "RefinelTokens.defaultForeground",
+            )?;
 
             let click_body = build_compose_tap_body(ctx, node, env, node_id)?;
 
@@ -2254,16 +2677,10 @@ fn emit_view_node_inner(
                 parent_stack,
             )?;
             append_shadow_modifier(&mut modifier, &ctx.emit, node, env)?;
-            let radius = match node.prop("radius") {
-                Some(r) => emit_dp_prop(&ctx.emit, &r.value, env)?,
-                None => "0.dp".to_string(),
-            };
-            let _ = write!(modifier, ".clip(RoundedCornerShape({radius}))");
-            if let Some(bg) = node.prop("bg") {
-                let bg_val = emit_color_prop(ctx.app, &bg.value)?;
-                let _ = write!(modifier, ".background({bg_val})");
-            }
-            append_border_modifier(&mut modifier, &ctx.emit, node, env, &radius)?;
+            let shape_expr = emit_corner_shape_compose(&ctx.emit, node, env, "0.dp")?;
+            let _ = write!(modifier, ".clip({shape_expr})");
+            append_background_modifiers(&mut modifier, &ctx.emit, node, env)?;
+            append_border_modifier(&mut modifier, &ctx.emit, node, env, &shape_expr)?;
             if click_body.is_empty() {
                 modifier.push_str(".clickable {}");
             } else {
@@ -2283,6 +2700,8 @@ fn emit_view_node_inner(
             };
             append_compose_padding(&mut modifier, &ctx.emit, node, env, default_btn_pad)?;
             append_compose_margin(&mut modifier, &ctx.emit, node, env)?;
+            append_visual_effects_modifiers(&mut modifier, &ctx.emit, node, env)?;
+            append_interaction_track_modifiers(&mut modifier, &ctx.emit, node, test_tag);
             if let Some(anim) = compose_animation_modifier(node, &ctx.emit) {
                 modifier.push_str(&anim);
             }
@@ -2410,7 +2829,7 @@ fn emit_view_node_inner(
                 node,
                 env,
                 is_root,
-                &test_tag,
+                test_tag,
                 Some("horizontal = 12.dp, vertical = 10.dp"),
                 true,
                 parent_stack,
@@ -2457,9 +2876,14 @@ fn emit_view_node_inner(
                 Some(submit_parts.join("; "))
             };
 
+            let on_change_body = build_compose_on_change_body(ctx, node, env)?;
             let _ = writeln!(out, "{pad}BasicTextField(");
             let _ = writeln!(out, "{pad}    value = {state_ident},");
-            let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            if let Some(change) = on_change_body {
+                let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it; {change} }},");
+            } else {
+                let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            }
             let _ = writeln!(out, "{pad}    singleLine = true,");
             if let Some(body) = submit_body {
                 let _ = writeln!(
@@ -2535,14 +2959,19 @@ fn emit_view_node_inner(
                 node,
                 env,
                 is_root,
-                &test_tag,
+                test_tag,
                 Some("horizontal = 12.dp, vertical = 10.dp"),
                 true,
                 parent_stack,
             )?;
+            let on_change_body = build_compose_on_change_body(ctx, node, env)?;
             let _ = writeln!(out, "{pad}BasicTextField(");
             let _ = writeln!(out, "{pad}    value = {state_ident},");
-            let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            if let Some(change) = on_change_body {
+                let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it; {change} }},");
+            } else {
+                let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            }
             let _ = writeln!(out, "{pad}    singleLine = false,");
             let _ = writeln!(out, "{pad}    minLines = {rows},");
             let _ = writeln!(out, "{pad}    textStyle = TextStyle(fontSize = {size}, color = {fg}),");
@@ -2580,14 +3009,19 @@ fn emit_view_node_inner(
                 node,
                 env,
                 is_root,
-                &test_tag,
+                test_tag,
                 Some("horizontal = 12.dp, vertical = 10.dp"),
                 true,
                 parent_stack,
             )?;
+            let on_change_body = build_compose_on_change_body(ctx, node, env)?;
             let _ = writeln!(out, "{pad}BasicTextField(");
             let _ = writeln!(out, "{pad}    value = {state_ident},");
-            let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            if let Some(change) = on_change_body {
+                let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it; {change} }},");
+            } else {
+                let _ = writeln!(out, "{pad}    onValueChange = {{ {state_ident} = it }},");
+            }
             let _ = writeln!(out, "{pad}    singleLine = true,");
             let _ = writeln!(out, "{pad}    visualTransformation = PasswordVisualTransformation(),");
             let _ = writeln!(out, "{pad}    textStyle = TextStyle(fontSize = {size}, color = {fg}),");
@@ -2619,7 +3053,7 @@ fn emit_view_node_inner(
                 node,
                 env,
                 is_root,
-                &test_tag,
+                test_tag,
                 None,
                 false,
                 parent_stack,
@@ -3097,18 +3531,12 @@ fn build_container_modifier(
     let mut modifier = String::from("Modifier");
     append_size_modifiers(&mut modifier, &ctx.emit, node, env, is_root, parent_stack)?;
     append_shadow_modifier(&mut modifier, &ctx.emit, node, env)?;
-    let rad_val = match node.prop("radius") {
-        Some(rad) => emit_dp_prop(&ctx.emit, &rad.value, env)?,
-        None => "0.dp".to_string(),
-    };
-    if node.prop("radius").is_some() {
-        let _ = write!(modifier, ".clip(RoundedCornerShape({rad_val}))");
+    let shape_expr = emit_corner_shape_compose(&ctx.emit, node, env, "0.dp")?;
+    if node_has_any_radius(node) {
+        let _ = write!(modifier, ".clip({shape_expr})");
     }
-    if let Some(bg) = node.prop("bg") {
-        let bg_val = emit_color_prop(ctx.app, &bg.value)?;
-        let _ = write!(modifier, ".background({bg_val})");
-    }
-    append_border_modifier(&mut modifier, &ctx.emit, node, env, &rad_val)?;
+    append_background_modifiers(&mut modifier, &ctx.emit, node, env)?;
+    append_border_modifier(&mut modifier, &ctx.emit, node, env, &shape_expr)?;
     let click_body = build_compose_tap_body(ctx, node, env, node_id)?;
     if !click_body.is_empty() {
         let _ = write!(modifier, ".clickable {{ {click_body} }}");
@@ -3123,6 +3551,8 @@ fn build_container_modifier(
     }
     append_compose_padding(&mut modifier, &ctx.emit, node, env, Some("0.dp"))?;
     append_compose_margin(&mut modifier, &ctx.emit, node, env)?;
+    append_visual_effects_modifiers(&mut modifier, &ctx.emit, node, env)?;
+    append_interaction_track_modifiers(&mut modifier, &ctx.emit, node, test_tag);
     if let Some(anim) = compose_animation_modifier(node, &ctx.emit) {
         modifier.push_str(&anim);
     }
@@ -3144,22 +3574,18 @@ fn build_leaf_modifier(
     let mut modifier = String::from("Modifier");
     append_size_modifiers(&mut modifier, ctx, node, env, is_root, parent_stack)?;
     append_shadow_modifier(&mut modifier, ctx, node, env)?;
-    let rad_val = match node.prop("radius") {
-        Some(rad) => emit_dp_prop(ctx, &rad.value, env)?,
-        None => "0.dp".to_string(),
-    };
-    if node.prop("radius").is_some() {
-        let _ = write!(modifier, ".clip(RoundedCornerShape({rad_val}))");
+    let shape_expr = emit_corner_shape_compose(ctx, node, env, "0.dp")?;
+    if node_has_any_radius(node) {
+        let _ = write!(modifier, ".clip({shape_expr})");
     } else if always_clip {
         modifier.push_str(".clip(RoundedCornerShape(0.dp))");
     }
-    if let Some(bg) = node.prop("bg") {
-        let bg_val = emit_color_prop(ctx.app, &bg.value)?;
-        let _ = write!(modifier, ".background({bg_val})");
-    }
-    append_border_modifier(&mut modifier, ctx, node, env, &rad_val)?;
+    append_background_modifiers(&mut modifier, ctx, node, env)?;
+    append_border_modifier(&mut modifier, ctx, node, env, &shape_expr)?;
     append_compose_padding(&mut modifier, ctx, node, env, default_padding)?;
     append_compose_margin(&mut modifier, ctx, node, env)?;
+    append_visual_effects_modifiers(&mut modifier, ctx, node, env)?;
+    append_interaction_track_modifiers(&mut modifier, ctx, node, test_tag);
     if let Some(anim) = compose_animation_modifier(node, ctx) {
         modifier.push_str(&anim);
     }
@@ -3172,19 +3598,60 @@ fn append_border_modifier(
     ctx: &EmitCtx<'_>,
     node: &ViewNode,
     env: &HashMap<&str, ValueType>,
-    radius_expr: &str,
+    shape_expr: &str,
 ) -> Result<(), CompileError> {
-    let Some(border) = node.prop("border") else {
+    let has_per_side = [
+        "border-top",
+        "border-right",
+        "border-bottom",
+        "border-left",
+    ]
+    .iter()
+    .any(|name| node_has_prop_or_state(node, name));
+    let has_uniform = node_has_prop_or_state(node, "border");
+    if !has_uniform && !has_per_side {
         return Ok(());
+    }
+    let color = emit_stateful_color_prop(
+        ctx,
+        node,
+        "border-color",
+        env,
+        "RefinelTokens.defaultForeground",
+    )?;
+    if !has_per_side {
+        let width = emit_stateful_dp_prop(ctx, node, "border", env, "0.dp")?;
+        let _ = write!(modifier, ".border({width}, {color}, {shape_expr})");
+        return Ok(());
+    }
+    let base_w = if has_uniform {
+        emit_stateful_dp_prop(ctx, node, "border", env, "0.dp")?
+    } else {
+        "0.dp".to_string()
     };
-    let width = emit_dp_prop(ctx, &border.value, env)?;
-    let color = match node.prop("border-color") {
-        Some(c) => emit_color_prop(ctx.app, &c.value)?,
-        None => "RefinelTokens.defaultForeground".to_string(),
+    let top = if node_has_prop_or_state(node, "border-top") {
+        emit_stateful_dp_prop(ctx, node, "border-top", env, &base_w)?
+    } else {
+        base_w.clone()
+    };
+    let right = if node_has_prop_or_state(node, "border-right") {
+        emit_stateful_dp_prop(ctx, node, "border-right", env, &base_w)?
+    } else {
+        base_w.clone()
+    };
+    let bottom = if node_has_prop_or_state(node, "border-bottom") {
+        emit_stateful_dp_prop(ctx, node, "border-bottom", env, &base_w)?
+    } else {
+        base_w.clone()
+    };
+    let left = if node_has_prop_or_state(node, "border-left") {
+        emit_stateful_dp_prop(ctx, node, "border-left", env, &base_w)?
+    } else {
+        base_w
     };
     let _ = write!(
         modifier,
-        ".border({width}, {color}, RoundedCornerShape({radius_expr}))"
+        ".drawWithContent {{ drawContent(); val __bc = {color}; val __t = ({top}).toPx(); val __r = ({right}).toPx(); val __b = ({bottom}).toPx(); val __l = ({left}).toPx(); if (__t > 0f) drawLine(__bc, Offset(0f, __t / 2f), Offset(size.width, __t / 2f), strokeWidth = __t); if (__b > 0f) drawLine(__bc, Offset(0f, size.height - __b / 2f), Offset(size.width, size.height - __b / 2f), strokeWidth = __b); if (__l > 0f) drawLine(__bc, Offset(__l / 2f, 0f), Offset(__l / 2f, size.height), strokeWidth = __l); if (__r > 0f) drawLine(__bc, Offset(size.width - __r / 2f, 0f), Offset(size.width - __r / 2f, size.height), strokeWidth = __r) }}"
     );
     Ok(())
 }
@@ -3834,6 +4301,33 @@ fn emit_expr(
             }
             out.push('"');
             Ok(out)
+        }
+        Expr::InteractionQuery {
+            kind, target_id, ..
+        } => {
+            let target_expr = match target_id {
+                Some(tid) => {
+                    let suffix = ctx.current_key_suffix.borrow();
+                    emit_test_tag_expr(tid, suffix.as_deref())
+                }
+                None => ctx
+                    .current_tag_expr
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| "\"\"".to_string()),
+            };
+            let s = match kind {
+                refinel_core::InteractionQueryKind::Hovered => {
+                    format!("(__refinelHovered[{target_expr}] == true)")
+                }
+                refinel_core::InteractionQueryKind::Pressed => {
+                    format!("(__refinelPressed[{target_expr}] == true)")
+                }
+                refinel_core::InteractionQueryKind::Focused => {
+                    format!("(__refinelFocused == {target_expr})")
+                }
+            };
+            Ok(s)
         }
         Expr::If {
             cond,
@@ -4742,4 +5236,665 @@ fn is_kotlin_keyword(ident: &str) -> bool {
             | "when"
             | "while"
     )
+}
+
+fn node_has_prop_or_state(node: &ViewNode, name: &str) -> bool {
+    node.prop(name).is_some() || node.states.iter().any(|s| s.prop(name).is_some())
+}
+
+fn node_has_uneven_radius(node: &ViewNode) -> bool {
+    [
+        "radius-top",
+        "radius-bottom",
+        "radius-top-left",
+        "radius-top-right",
+        "radius-bottom-right",
+        "radius-bottom-left",
+    ]
+    .iter()
+    .any(|name| node_has_prop_or_state(node, name))
+}
+
+fn node_has_any_radius(node: &ViewNode) -> bool {
+    node_has_prop_or_state(node, "radius") || node_has_uneven_radius(node)
+}
+
+fn emit_stateful_expr_kt<F>(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    prop_name: &str,
+    env: &HashMap<&str, ValueType>,
+    base_expr: String,
+    mut emit_val: F,
+) -> Result<String, CompileError>
+where
+    F: FnMut(&PropValue) -> Result<String, CompileError>,
+{
+    let mut acc = base_expr;
+    for st in &node.states {
+        if let Some(p) = st.prop(prop_name) {
+            let cond = emit_expr(&st.condition, env, Some(&ValueType::Bool), true, ctx)?;
+            let val = emit_val(&p.value)?;
+            acc = format!("(if ({cond}) {val} else {acc})");
+        }
+    }
+    Ok(acc)
+}
+
+fn emit_stateful_color_prop(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    prop_name: &str,
+    env: &HashMap<&str, ValueType>,
+    default_expr: &str,
+) -> Result<String, CompileError> {
+    let base = match node.prop(prop_name) {
+        Some(p) => emit_color_prop(ctx.app, &p.value)?,
+        None => default_expr.to_string(),
+    };
+    emit_stateful_expr_kt(ctx, node, prop_name, env, base, |v| {
+        emit_color_prop(ctx.app, v)
+    })
+}
+
+fn emit_stateful_dp_prop(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    prop_name: &str,
+    env: &HashMap<&str, ValueType>,
+    default_expr: &str,
+) -> Result<String, CompileError> {
+    let base = match node.prop(prop_name) {
+        Some(p) => emit_dp_prop(ctx, &p.value, env)?,
+        None => default_expr.to_string(),
+    };
+    emit_stateful_expr_kt(ctx, node, prop_name, env, base, |v| {
+        emit_dp_prop(ctx, v, env)
+    })
+}
+
+fn emit_stateful_sp_prop(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    prop_name: &str,
+    env: &HashMap<&str, ValueType>,
+    default_expr: &str,
+) -> Result<String, CompileError> {
+    let base = match node.prop(prop_name) {
+        Some(p) => emit_sp_prop(ctx, &p.value, env)?,
+        None => default_expr.to_string(),
+    };
+    emit_stateful_expr_kt(ctx, node, prop_name, env, base, |v| {
+        emit_sp_prop(ctx, v, env)
+    })
+}
+
+fn emit_stateful_string_prop(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    prop_name: &str,
+    env: &HashMap<&str, ValueType>,
+    default_expr: &str,
+) -> Result<String, CompileError> {
+    let base = match node.prop(prop_name) {
+        Some(p) => emit_string_prop(ctx, &p.value, env)?,
+        None => default_expr.to_string(),
+    };
+    emit_stateful_expr_kt(ctx, node, prop_name, env, base, |v| {
+        emit_string_prop(ctx, v, env)
+    })
+}
+
+fn emit_stateful_bool_prop(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    prop_name: &str,
+    env: &HashMap<&str, ValueType>,
+    default_val: bool,
+) -> Result<String, CompileError> {
+    let emit_b = |v: &PropValue| -> Result<String, CompileError> {
+        match v {
+            PropValue::Literal(LiteralValue::Bool(b)) => {
+                Ok(if *b { "true" } else { "false" }.to_string())
+            }
+            PropValue::Expr { expr, .. } => {
+                emit_expr(expr, env, Some(&ValueType::Bool), true, ctx)
+            }
+            _ => Ok(if default_val { "true" } else { "false" }.to_string()),
+        }
+    };
+    let base = match node.prop(prop_name) {
+        Some(p) => emit_b(&p.value)?,
+        None => if default_val { "true" } else { "false" }.to_string(),
+    };
+    emit_stateful_expr_kt(ctx, node, prop_name, env, base, emit_b)
+}
+
+fn emit_stateful_int_prop(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    prop_name: &str,
+    env: &HashMap<&str, ValueType>,
+    default_expr: &str,
+) -> Result<String, CompileError> {
+    let emit_i = |v: &PropValue| -> Result<String, CompileError> {
+        match v {
+            PropValue::Literal(LiteralValue::Int(i)) => Ok(i.to_string()),
+            PropValue::Expr { expr, .. } => {
+                emit_expr(expr, env, Some(&ValueType::Int), true, ctx)
+            }
+            _ => Ok(default_expr.to_string()),
+        }
+    };
+    let base = match node.prop(prop_name) {
+        Some(p) => emit_i(&p.value)?,
+        None => default_expr.to_string(),
+    };
+    emit_stateful_expr_kt(ctx, node, prop_name, env, base, emit_i)
+}
+
+fn emit_opacity_float_kt(
+    ctx: &EmitCtx<'_>,
+    val: &PropValue,
+    env: &HashMap<&str, ValueType>,
+) -> Result<String, CompileError> {
+    match val {
+        PropValue::Literal(LiteralValue::Int(i)) => {
+            Ok(format!("{}f", format_number((*i as f64).clamp(0.0, 1.0))))
+        }
+        PropValue::Literal(LiteralValue::Float(f)) => {
+            Ok(format!("{}f", format_number(f.clamp(0.0, 1.0))))
+        }
+        PropValue::Literal(LiteralValue::Percent(p)) => {
+            Ok(format!("{}f", format_number((p / 100.0).clamp(0.0, 1.0))))
+        }
+        PropValue::Expr { expr, .. } => {
+            let code = emit_expr(expr, env, None, true, ctx)?;
+            Ok(format!("({code}).toFloat().coerceIn(0f, 1f)"))
+        }
+        _ => Ok("1f".to_string()),
+    }
+}
+
+fn emit_scale_float_kt(
+    ctx: &EmitCtx<'_>,
+    val: &PropValue,
+    env: &HashMap<&str, ValueType>,
+) -> Result<String, CompileError> {
+    match val {
+        PropValue::Literal(LiteralValue::Int(i)) => {
+            Ok(format!("{}f", format_number((*i as f64).max(0.0))))
+        }
+        PropValue::Literal(LiteralValue::Float(f)) => {
+            Ok(format!("{}f", format_number(f.max(0.0))))
+        }
+        PropValue::Literal(LiteralValue::Percent(p)) => {
+            Ok(format!("{}f", format_number((p / 100.0).max(0.0))))
+        }
+        PropValue::Expr { expr, .. } => {
+            let code = emit_expr(expr, env, None, true, ctx)?;
+            Ok(format!("({code}).toFloat().coerceAtLeast(0f)"))
+        }
+        _ => Ok("1f".to_string()),
+    }
+}
+
+fn emit_float_kt(
+    ctx: &EmitCtx<'_>,
+    val: &PropValue,
+    env: &HashMap<&str, ValueType>,
+) -> Result<String, CompileError> {
+    match val {
+        PropValue::Literal(LiteralValue::Int(i)) => Ok(format!("{}f", format_number(*i as f64))),
+        PropValue::Literal(LiteralValue::Float(f)) => Ok(format!("{}f", format_number(*f))),
+        PropValue::Expr { expr, .. } => {
+            let code = emit_expr(expr, env, None, true, ctx)?;
+            Ok(format!("({code}).toFloat()"))
+        }
+        _ => Ok("0f".to_string()),
+    }
+}
+
+fn emit_corner_shape_compose(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    default_dp: &str,
+) -> Result<String, CompileError> {
+    if !node_has_uneven_radius(node) {
+        let rad = emit_stateful_dp_prop(ctx, node, "radius", env, default_dp)?;
+        return Ok(format!("RoundedCornerShape({rad})"));
+    }
+    let base_r = emit_stateful_dp_prop(ctx, node, "radius", env, default_dp)?;
+    let top_r = if node_has_prop_or_state(node, "radius-top") {
+        emit_stateful_dp_prop(ctx, node, "radius-top", env, &base_r)?
+    } else {
+        base_r.clone()
+    };
+    let bottom_r = if node_has_prop_or_state(node, "radius-bottom") {
+        emit_stateful_dp_prop(ctx, node, "radius-bottom", env, &base_r)?
+    } else {
+        base_r
+    };
+    let tl = if node_has_prop_or_state(node, "radius-top-left") {
+        emit_stateful_dp_prop(ctx, node, "radius-top-left", env, &top_r)?
+    } else {
+        top_r.clone()
+    };
+    let tr = if node_has_prop_or_state(node, "radius-top-right") {
+        emit_stateful_dp_prop(ctx, node, "radius-top-right", env, &top_r)?
+    } else {
+        top_r
+    };
+    let br = if node_has_prop_or_state(node, "radius-bottom-right") {
+        emit_stateful_dp_prop(ctx, node, "radius-bottom-right", env, &bottom_r)?
+    } else {
+        bottom_r.clone()
+    };
+    let bl = if node_has_prop_or_state(node, "radius-bottom-left") {
+        emit_stateful_dp_prop(ctx, node, "radius-bottom-left", env, &bottom_r)?
+    } else {
+        bottom_r
+    };
+    Ok(format!(
+        "RoundedCornerShape(topStart = {tl}, topEnd = {tr}, bottomEnd = {br}, bottomStart = {bl})"
+    ))
+}
+
+fn emit_linear_gradient_draw_kt(
+    app: &App,
+    grad: &refinel_core::LinearGradient,
+) -> Result<String, CompileError> {
+    let positions = grad.resolved_positions();
+    let mut stops = Vec::with_capacity(grad.stops.len());
+    for (stop, pos) in grad.stops.iter().zip(positions) {
+        let color_expr = match &stop.color {
+            refinel_core::GradientColor::Hex(hex) => {
+                format!("RefinelTokens.hexColor({})", kotlin_string_literal(hex))
+            }
+            refinel_core::GradientColor::Token { name, .. } => {
+                if app.tokens.find_color(name).is_none() {
+                    return Err(CompileError::Internal(format!(
+                        "unknown color token ':color/{name}'"
+                    )));
+                }
+                format!("RefinelTokens.{}", token_ident(TokenCategory::Color, name))
+            }
+        };
+        stops.push(format!("{}f to {color_expr}", format_number(pos)));
+    }
+    let ((sx, sy), (ex, ey)) = refinel_core::gradient_unit_points(grad.angle);
+    Ok(format!(
+        "Brush.linearGradient(colorStops = arrayOf({}), start = Offset(size.width * {}f, size.height * {}f), end = Offset(size.width * {}f, size.height * {}f))",
+        stops.join(", "),
+        format_number(sx),
+        format_number(sy),
+        format_number(ex),
+        format_number(ey)
+    ))
+}
+
+fn append_background_modifiers(
+    modifier: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+) -> Result<(), CompileError> {
+    if node_has_prop_or_state(node, "backdrop-blur") {
+        let blur_dp = emit_stateful_dp_prop(ctx, node, "backdrop-blur", env, "0.dp")?;
+        let _ = write!(
+            modifier,
+            ".background(if (({blur_dp}).value > 0f) Color.White.copy(alpha = 0.22f) else Color.Transparent)"
+        );
+    }
+    if !node_has_prop_or_state(node, "bg") {
+        return Ok(());
+    }
+    let has_gradient = matches!(
+        node.prop("bg").map(|p| &p.value),
+        Some(PropValue::LinearGradient(_))
+    ) || node.states.iter().any(|s| {
+        matches!(
+            s.prop("bg").map(|p| &p.value),
+            Some(PropValue::LinearGradient(_))
+        )
+    });
+    if !has_gradient {
+        let bg_val = emit_stateful_color_prop(ctx, node, "bg", env, "Color.Transparent")?;
+        let _ = write!(modifier, ".background({bg_val})");
+        return Ok(());
+    }
+    let emit_draw_stmt = |v: &PropValue| -> Result<String, CompileError> {
+        match v {
+            PropValue::LinearGradient(grad) => {
+                let brush = emit_linear_gradient_draw_kt(ctx.app, grad)?;
+                Ok(format!("drawRect(brush = {brush})"))
+            }
+            _ => {
+                let c = emit_color_prop(ctx.app, v)?;
+                Ok(format!("drawRect(color = {c})"))
+            }
+        }
+    };
+    let mut body = match node.prop("bg") {
+        Some(bg) => emit_draw_stmt(&bg.value)?,
+        None => String::new(),
+    };
+    for st in &node.states {
+        if let Some(bg) = st.prop("bg") {
+            let cond = emit_expr(&st.condition, env, Some(&ValueType::Bool), true, ctx)?;
+            let stmt = emit_draw_stmt(&bg.value)?;
+            if body.is_empty() {
+                body = format!("if ({cond}) {{ {stmt} }}");
+            } else {
+                body = format!("if ({cond}) {{ {stmt} }} else {{ {body} }}");
+            }
+        }
+    }
+    if !body.is_empty() {
+        let _ = write!(modifier, ".drawBehind {{ {body} }}");
+    }
+    Ok(())
+}
+
+fn append_visual_effects_modifiers(
+    modifier: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+) -> Result<(), CompileError> {
+    if node_has_prop_or_state(node, "blur") {
+        let blur = emit_stateful_dp_prop(ctx, node, "blur", env, "0.dp")?;
+        let _ = write!(modifier, ".blur({blur})");
+    }
+    let has_op = node_has_prop_or_state(node, "opacity");
+    let has_sc = node_has_prop_or_state(node, "scale");
+    let has_rot = node_has_prop_or_state(node, "rotate");
+    if has_op || has_sc || has_rot {
+        let mut args = Vec::new();
+        if has_op {
+            let base = match node.prop("opacity") {
+                Some(p) => emit_opacity_float_kt(ctx, &p.value, env)?,
+                None => "1f".to_string(),
+            };
+            let op = emit_stateful_expr_kt(ctx, node, "opacity", env, base, |v| {
+                emit_opacity_float_kt(ctx, v, env)
+            })?;
+            args.push(format!("alpha = {op}"));
+        }
+        if has_sc {
+            let base = match node.prop("scale") {
+                Some(p) => emit_scale_float_kt(ctx, &p.value, env)?,
+                None => "1f".to_string(),
+            };
+            let sc = emit_stateful_expr_kt(ctx, node, "scale", env, base, |v| {
+                emit_scale_float_kt(ctx, v, env)
+            })?;
+            args.push(format!("scaleX = {sc}"));
+            args.push(format!("scaleY = {sc}"));
+        }
+        if has_rot {
+            let base = match node.prop("rotate") {
+                Some(p) => emit_float_kt(ctx, &p.value, env)?,
+                None => "0f".to_string(),
+            };
+            let rot = emit_stateful_expr_kt(ctx, node, "rotate", env, base, |v| {
+                emit_float_kt(ctx, v, env)
+            })?;
+            args.push(format!("rotationZ = {rot}"));
+        }
+        let _ = write!(modifier, ".graphicsLayer({})", args.join(", "));
+    }
+    Ok(())
+}
+
+fn append_interaction_track_modifiers(
+    modifier: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    test_tag: &str,
+) {
+    let Some(screen) = ctx.screen else {
+        return;
+    };
+    let node_id = node.id.as_deref().unwrap_or("");
+    let targets = refinel_core::collect_view_interaction_targets(&screen.view);
+    let tracks_hover = targets.hovered.contains(node_id);
+    let tracks_press = targets.pressed.contains(node_id);
+    let tracks_focus = targets.focused.contains(node_id);
+    if tracks_focus {
+        let _ = write!(
+            modifier,
+            ".onFocusChanged {{ __refinelFocused = if (it.isFocused) {test_tag} else if (__refinelFocused == {test_tag}) null else __refinelFocused }}"
+        );
+    }
+    if tracks_hover || tracks_press {
+        let mut cases = String::new();
+        if tracks_hover {
+            let _ = write!(
+                cases,
+                "PointerEventType.Enter -> __refinelHovered[{test_tag}] = true; PointerEventType.Exit -> __refinelHovered[{test_tag}] = false; "
+            );
+        }
+        if tracks_press {
+            let _ = write!(
+                cases,
+                "PointerEventType.Press -> __refinelPressed[{test_tag}] = true; PointerEventType.Release -> __refinelPressed[{test_tag}] = false; "
+            );
+        }
+        let _ = write!(
+            modifier,
+            ".pointerInput({test_tag}) {{ awaitPointerEventScope {{ while (true) {{ when (awaitPointerEvent().type) {{ {cases}else -> Unit }} }} }} }}"
+        );
+    }
+}
+
+fn compose_icon_expr(icon_name: &str, icon_dp: &str, fg: &str) -> String {
+    match compose_material_icon(icon_name) {
+        Some(mat_icon) => format!(
+            "Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
+        ),
+        None => {
+            let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+            let path_data = compose_vector_icon_path(canonical);
+            format!(
+                "RefinelVectorIcon(pathData = {}, size = {icon_dp}, color = {fg})",
+                kotlin_string_literal(&path_data)
+            )
+        }
+    }
+}
+
+fn emit_compose_extra_text_style(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    size_sp: &str,
+) -> Result<Vec<String>, CompileError> {
+    let mut fields = Vec::new();
+    if node_has_prop_or_state(node, "line-height") {
+        let emit_lh = |v: &PropValue| -> Result<String, CompileError> {
+            match v {
+                PropValue::Literal(LiteralValue::Percent(p)) => {
+                    Ok(format!("(({size_sp}).value * {}f).sp", format_number(p / 100.0)))
+                }
+                _ => emit_sp_prop(ctx, v, env),
+            }
+        };
+        let base = match node.prop("line-height") {
+            Some(p) => emit_lh(&p.value)?,
+            None => format!("(({size_sp}).value * 1.24f).sp"),
+        };
+        let lh = emit_stateful_expr_kt(ctx, node, "line-height", env, base, emit_lh)?;
+        fields.push(format!("lineHeight = {lh}"));
+    }
+    if node_has_prop_or_state(node, "letter-spacing") {
+        let base = match node.prop("letter-spacing") {
+            Some(p) => format!("({}).sp", emit_float_kt(ctx, &p.value, env)?),
+            None => "0f.sp".to_string(),
+        };
+        let ls = emit_stateful_expr_kt(ctx, node, "letter-spacing", env, base, |v| {
+            Ok(format!("({}).sp", emit_float_kt(ctx, v, env)?))
+        })?;
+        fields.push(format!("letterSpacing = {ls}"));
+    }
+    let has_ul = node_has_prop_or_state(node, "underline");
+    let has_st = node_has_prop_or_state(node, "strikethrough");
+    if has_ul || has_st {
+        let ul = emit_stateful_bool_prop(ctx, node, "underline", env, false)?;
+        let st = emit_stateful_bool_prop(ctx, node, "strikethrough", env, false)?;
+        fields.push(format!(
+            "textDecoration = when {{ ({ul}) && ({st}) -> TextDecoration.combine(listOf(TextDecoration.Underline, TextDecoration.LineThrough)); ({ul}) -> TextDecoration.Underline; ({st}) -> TextDecoration.LineThrough; else -> TextDecoration.None }}"
+        ));
+    }
+    Ok(fields)
+}
+
+fn emit_compose_text_wrap_or_max_lines(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    if node_has_prop_or_state(node, "max-lines") {
+        let ml = emit_stateful_int_prop(ctx, node, "max-lines", env, "1")?;
+        let _ = writeln!(out, "{pad}maxLines = ({ml}).toInt().coerceAtLeast(1),");
+        let _ = writeln!(out, "{pad}overflow = TextOverflow.Ellipsis,");
+        return Ok(());
+    }
+    emit_compose_text_wrap(out, node, pad);
+    Ok(())
+}
+
+fn emit_compose_span_append(
+    buf: &mut String,
+    ctx: &EmitCtx<'_>,
+    _parent: &ViewNode,
+    child: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    parent_size: &str,
+    parent_fg: &str,
+) -> Result<(), CompileError> {
+    match child.kind {
+        ViewKind::Span => {
+            let text_expr = emit_stateful_string_prop(ctx, child, "value", env, "\"\"")?;
+            let mut style_args = Vec::new();
+            if node_has_prop_or_state(child, "color") || node_has_prop_or_state(child, "opacity") {
+                let mut col = if node_has_prop_or_state(child, "color") {
+                    emit_stateful_color_prop(ctx, child, "color", env, parent_fg)?
+                } else {
+                    parent_fg.to_string()
+                };
+                if node_has_prop_or_state(child, "opacity") {
+                    let base = match child.prop("opacity") {
+                        Some(p) => emit_opacity_float_kt(ctx, &p.value, env)?,
+                        None => "1f".to_string(),
+                    };
+                    let op = emit_stateful_expr_kt(ctx, child, "opacity", env, base, |v| {
+                        emit_opacity_float_kt(ctx, v, env)
+                    })?;
+                    col = format!("({col}).copy(alpha = {op})");
+                }
+                style_args.push(format!("color = {col}"));
+            }
+            if node_has_prop_or_state(child, "bg") {
+                let bg = emit_stateful_color_prop(ctx, child, "bg", env, "Color.Transparent")?;
+                style_args.push(format!("background = {bg}"));
+            }
+            if node_has_prop_or_state(child, "size") {
+                let sz = emit_stateful_sp_prop(ctx, child, "size", env, parent_size)?;
+                style_args.push(format!("fontSize = {sz}"));
+            }
+            if let Some(kw) = prop_keyword(child, "weight") {
+                style_args.push(format!("fontWeight = {}", kotlin_font_weight(kw)));
+            }
+            if child.prop("font").is_some() {
+                style_args.push(format!("fontFamily = {}", emit_font_family(child)));
+            }
+            if node_has_prop_or_state(child, "letter-spacing") {
+                let base = match child.prop("letter-spacing") {
+                    Some(p) => format!("({}).sp", emit_float_kt(ctx, &p.value, env)?),
+                    None => "0f.sp".to_string(),
+                };
+                let ls = emit_stateful_expr_kt(ctx, child, "letter-spacing", env, base, |v| {
+                    Ok(format!("({}).sp", emit_float_kt(ctx, v, env)?))
+                })?;
+                style_args.push(format!("letterSpacing = {ls}"));
+            }
+            let has_ul = node_has_prop_or_state(child, "underline");
+            let has_st = node_has_prop_or_state(child, "strikethrough");
+            if has_ul || has_st {
+                let ul = emit_stateful_bool_prop(ctx, child, "underline", env, false)?;
+                let st = emit_stateful_bool_prop(ctx, child, "strikethrough", env, false)?;
+                style_args.push(format!(
+                    "textDecoration = when {{ ({ul}) && ({st}) -> TextDecoration.combine(listOf(TextDecoration.Underline, TextDecoration.LineThrough)); ({ul}) -> TextDecoration.Underline; ({st}) -> TextDecoration.LineThrough; else -> TextDecoration.None }}"
+                ));
+            }
+            if style_args.is_empty() {
+                let _ = write!(buf, "append({text_expr}); ");
+            } else {
+                let _ = write!(
+                    buf,
+                    "withStyle(SpanStyle({})) {{ append({text_expr}) }}; ",
+                    style_args.join(", ")
+                );
+            }
+            Ok(())
+        }
+        ViewKind::If => {
+            if let Some(cond) = &child.condition {
+                let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), true, ctx)?;
+                let _ = write!(buf, "if ({cond_code}) {{ ");
+                if let Some(then_child) = child.children.first() {
+                    emit_compose_span_append(buf, ctx, _parent, then_child, env, parent_size, parent_fg)?;
+                }
+                buf.push_str("} ");
+                if let Some(else_child) = child.children.get(1) {
+                    buf.push_str("else { ");
+                    emit_compose_span_append(buf, ctx, _parent, else_child, env, parent_size, parent_fg)?;
+                    buf.push_str("}; ");
+                }
+            }
+            Ok(())
+        }
+        ViewKind::For => {
+            if let Some(fl) = &child.for_loop
+                && let Some(body) = child.children.first()
+            {
+                let items_code = emit_expr(&fl.items, env, None, true, ctx)?;
+                let item_ident = kotlin_ident(&fl.item_name);
+                let mut loop_env = env.clone();
+                if let Some(ValueType::List(elem_ty)) =
+                    infer_expr_type(ctx.app, ctx.screen, &fl.items, env, None)
+                {
+                    loop_env.insert(fl.item_name.as_str(), *elem_ty);
+                }
+                let _ = write!(buf, "for ({item_ident} in {items_code}) {{ ");
+                emit_compose_span_append(buf, ctx, _parent, body, &loop_env, parent_size, parent_fg)?;
+                buf.push_str("}; ");
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn emit_compose_rich_text_expr(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    parent_size: &str,
+    parent_fg: &str,
+) -> Result<String, CompileError> {
+    let mut buf = String::from("buildAnnotatedString { ");
+    if let Some(val_prop) = node.prop("value") {
+        let val_code = emit_string_prop(ctx, &val_prop.value, env)?;
+        let _ = write!(buf, "append({val_code}); ");
+    }
+    for child in &node.children {
+        emit_compose_span_append(&mut buf, ctx, node, child, env, parent_size, parent_fg)?;
+    }
+    buf.push('}');
+    Ok(buf)
 }

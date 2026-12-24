@@ -195,6 +195,9 @@ const RESERVED_FORMS: &[&str] = &[
     "state",
     "action",
     "on-tick",
+    "on-appear",
+    "on-disappear",
+    "on-change",
     "view",
     "do",
     "set!",
@@ -380,6 +383,9 @@ fn component_check_app(app: &App, comp: &ComponentDecl) -> App {
         functions: Vec::new(),
         actions,
         ticks: Vec::new(),
+        on_appear: Vec::new(),
+        on_disappear: Vec::new(),
+        on_change: Vec::new(),
         view: component_check_view(comp),
         span: comp.span,
     }];
@@ -481,6 +487,7 @@ pub fn infer_expr_type(
     let ctx = CheckCtx {
         screen_fns: &screen_fns,
         allow_capabilities: true,
+        allow_interaction_queries: true,
         enclosing_fn: None,
         forbidden_states: None,
     };
@@ -549,6 +556,7 @@ pub fn expr_contains_async_capability(expr: &Expr) -> bool {
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::Var(_, _)
+        | Expr::InteractionQuery { .. }
         | Expr::None { .. } => false,
     }
 }
@@ -645,6 +653,7 @@ pub fn expr_contains_any_capability(expr: &Expr) -> bool {
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::Var(_, _)
+        | Expr::InteractionQuery { .. }
         | Expr::None { .. } => false,
     }
 }
@@ -745,6 +754,7 @@ impl InferredType {
 struct CheckCtx<'b, 'a> {
     screen_fns: &'b HashMap<&'a str, &'a FnDecl>,
     allow_capabilities: bool,
+    allow_interaction_queries: bool,
     enclosing_fn: Option<&'a str>,
     forbidden_states: Option<&'b HashSet<&'a str>>,
 }
@@ -1245,6 +1255,9 @@ impl<'a> Verifier<'a> {
                         );
                     }
                 }
+                PropValue::LinearGradient(grad) if prop.name == "bg" => {
+                    self.verify_linear_gradient(grad);
+                }
                 _ => self.error(
                     "invalid_style_value",
                     format!(
@@ -1295,9 +1308,21 @@ impl<'a> Verifier<'a> {
             | "min-height"
             | "max-height"
             | "radius"
+            | "radius-top"
+            | "radius-bottom"
+            | "radius-top-left"
+            | "radius-top-right"
+            | "radius-bottom-right"
+            | "radius-bottom-left"
             | "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "backdrop-blur"
+            | "blur"
             | "size" => {
-                let is_radius = prop.name == "radius";
+                let is_radius = prop.name == "radius" || prop.name.starts_with("radius-");
                 let strictly_positive = prop.name == "size";
                 let expected_name = if is_radius { "radius" } else { "space" };
                 match &prop.value {
@@ -1432,6 +1457,97 @@ impl<'a> Verifier<'a> {
                     format!(
                         "property ':shadow' in style ':style/{}' must be a number from 0 to 100",
                         style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "opacity" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if (0..=1).contains(i) => {}
+                PropValue::Literal(LiteralValue::Float(f))
+                    if f.is_finite() && (0.0..=1.0).contains(f) => {}
+                PropValue::Literal(LiteralValue::Percent(p))
+                    if p.is_finite() && (0.0..=100.0).contains(p) => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':opacity' in style ':style/{}' must be a number from 0 to 1 or percentage from 0% to 100%",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "scale" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i >= 0 => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f >= 0.0 => {}
+                PropValue::Literal(LiteralValue::Percent(p)) if p.is_finite() && *p >= 0.0 => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':scale' in style ':style/{}' must be a non-negative number or percentage",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "rotate" | "letter-spacing" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(_)) => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':{}' in style ':style/{}' must be a finite number",
+                        prop.name, style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "line-height" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f > 0.0 => {}
+                PropValue::Literal(LiteralValue::Percent(p)) if p.is_finite() && *p > 0.0 => {}
+                PropValue::TokenRef {
+                    category: TokenCategory::Space,
+                    name,
+                    raw,
+                } => {
+                    if self.app.tokens.find_space(name).is_none() {
+                        self.error(
+                            "unknown_token_ref",
+                            format!(
+                                "undefined space token '{raw}' in style ':style/{}'",
+                                style.name
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':line-height' in style ':style/{}' must be a positive number, percentage, or :space/* token",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "max-lines" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i >= 1 => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':max-lines' in style ':style/{}' must be a positive integer",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "underline" | "strikethrough" => match &prop.value {
+                PropValue::Literal(LiteralValue::Bool(_)) => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':{}' in style ':style/{}' must be a boolean",
+                        prop.name, style.name
                     ),
                     prop.value_span,
                 ),
@@ -1778,6 +1894,7 @@ impl<'a> Verifier<'a> {
         let pure_ctx = CheckCtx {
             screen_fns: &empty_screen_fns,
             allow_capabilities: false,
+            allow_interaction_queries: false,
             enclosing_fn: None,
             forbidden_states: None,
         };
@@ -1952,6 +2069,7 @@ impl<'a> Verifier<'a> {
         let ctx = CheckCtx {
             screen_fns,
             allow_capabilities: false,
+            allow_interaction_queries: false,
             enclosing_fn: Some(f.name.as_str()),
             forbidden_states,
         };
@@ -2059,6 +2177,7 @@ impl<'a> Verifier<'a> {
         let action_ctx = CheckCtx {
             screen_fns: &empty_screen_fns,
             allow_capabilities: true,
+            allow_interaction_queries: false,
             enclosing_fn: None,
             forbidden_states: None,
         };
@@ -2173,6 +2292,7 @@ impl<'a> Verifier<'a> {
         let pure_ctx = CheckCtx {
             screen_fns: &screen_fns,
             allow_capabilities: false,
+            allow_interaction_queries: false,
             enclosing_fn: None,
             forbidden_states: None,
         };
@@ -2281,6 +2401,7 @@ impl<'a> Verifier<'a> {
         let action_ctx = CheckCtx {
             screen_fns: &screen_fns,
             allow_capabilities: true,
+            allow_interaction_queries: false,
             enclosing_fn: None,
             forbidden_states: None,
         };
@@ -2390,17 +2511,263 @@ impl<'a> Verifier<'a> {
             }
         }
 
+        // 5c. Validate on-appear and on-disappear lifecycle hooks
+        for (kind_label, hooks) in [
+            ("on-appear", &screen.on_appear),
+            ("on-disappear", &screen.on_disappear),
+        ] {
+            for hook in hooks {
+                let Some(action) = actions_by_name.get(hook.action.as_str()) else {
+                    self.error(
+                        "unknown_action",
+                        format!(
+                            "{kind_label} references unknown action '{}' in screen '{}'",
+                            hook.action, screen.name
+                        ),
+                        hook.call_span,
+                    );
+                    continue;
+                };
+                if hook.args.len() != action.params.len() {
+                    self.error(
+                        "action_arity_mismatch",
+                        format!(
+                            "action '{}' expects {} argument(s), got {}",
+                            hook.action,
+                            action.params.len(),
+                            hook.args.len()
+                        ),
+                        hook.call_span,
+                    );
+                }
+                for (idx, arg) in hook.args.iter().enumerate() {
+                    let expected_ty = action.params.get(idx).and_then(|p| p.ty.as_ref());
+                    let actual = self.check_expr(arg, &base_env, &pure_ctx, expected_ty);
+                    if let Some(exp) = expected_ty {
+                        self.expect_assignable(
+                            &actual,
+                            exp,
+                            arg.span(),
+                            &format!(
+                                "argument {} of action '{}' in {kind_label}",
+                                idx + 1,
+                                hook.action
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5d. Validate on-change hooks
+        for hook in &screen.on_change {
+            let watch_ty = self.check_expr(&hook.watch, &base_env, &pure_ctx, None);
+            if matches!(watch_ty, InferredType::Known(ValueType::Unit)) {
+                self.error(
+                    "type_mismatch",
+                    "on-change watch expression cannot have type :unit",
+                    hook.watch.span(),
+                );
+            }
+            let Some(action) = actions_by_name.get(hook.action.as_str()) else {
+                self.error(
+                    "unknown_action",
+                    format!(
+                        "on-change references unknown action '{}' in screen '{}'",
+                        hook.action, screen.name
+                    ),
+                    hook.call_span,
+                );
+                continue;
+            };
+            if hook.args.len() != action.params.len() {
+                self.error(
+                    "action_arity_mismatch",
+                    format!(
+                        "action '{}' expects {} argument(s), got {}",
+                        hook.action,
+                        action.params.len(),
+                        hook.args.len()
+                    ),
+                    hook.call_span,
+                );
+            }
+            for (idx, arg) in hook.args.iter().enumerate() {
+                let expected_ty = action.params.get(idx).and_then(|p| p.ty.as_ref());
+                let actual = self.check_expr(arg, &base_env, &pure_ctx, expected_ty);
+                if let Some(exp) = expected_ty {
+                    self.expect_assignable(
+                        &actual,
+                        exp,
+                        arg.span(),
+                        &format!(
+                            "argument {} of action '{}' in on-change",
+                            idx + 1,
+                            hook.action
+                        ),
+                    );
+                }
+            }
+        }
+
         // 6. Validate view tree
+        let view_ctx = CheckCtx {
+            screen_fns: &screen_fns,
+            allow_capabilities: false,
+            allow_interaction_queries: true,
+            enclosing_fn: None,
+            forbidden_states: None,
+        };
         let mut seen_ids: HashSet<String> = HashSet::new();
         self.verify_view_node(
             &screen.view,
             &state_types,
             &base_env,
             &actions_by_name,
-            &pure_ctx,
+            &view_ctx,
             &mut seen_ids,
         );
         self.verify_animation_triggers(&screen.view);
+        self.verify_interaction_query_targets(&screen.view, &seen_ids);
+        self.verify_span_placement(&screen.view, false);
+    }
+
+    fn verify_interaction_query_targets(
+        &mut self,
+        node: &'a ViewNode,
+        known_ids: &HashSet<String>,
+    ) {
+        fn check_expr_targets<'a>(
+            verifier: &mut Verifier<'a>,
+            expr: &'a Expr,
+            known_ids: &HashSet<String>,
+        ) {
+            match expr {
+                Expr::InteractionQuery {
+                    kind,
+                    target_id: Some(target),
+                    target_span,
+                    span,
+                } => {
+                    if !known_ids.contains(target) {
+                        verifier.error(
+                            "unknown_interaction_target",
+                            format!(
+                                "interaction query '({} \"{}\")' references unknown view node id '{}'",
+                                kind.as_fn_name(),
+                                target,
+                                target
+                            ),
+                            target_span.unwrap_or(*span),
+                        );
+                    }
+                }
+                Expr::Unary { expr, .. }
+                | Expr::Some(expr, _)
+                | Expr::Ok(expr, _)
+                | Expr::Err(expr, _)
+                | Expr::FieldAccess { target: expr, .. }
+                | Expr::Lambda { body: expr, .. } => check_expr_targets(verifier, expr, known_ids),
+                Expr::Binary { left, right, .. } => {
+                    check_expr_targets(verifier, left, known_ids);
+                    check_expr_targets(verifier, right, known_ids);
+                }
+                Expr::ListLiteral { items, .. }
+                | Expr::StrConcat { args: items, .. }
+                | Expr::CallCapability { args: items, .. }
+                | Expr::Call { args: items, .. } => {
+                    for item in items {
+                        check_expr_targets(verifier, item, known_ids);
+                    }
+                }
+                Expr::RecordConstruct { fields, .. } => {
+                    for f in fields {
+                        check_expr_targets(verifier, &f.value, known_ids);
+                    }
+                }
+                Expr::RecordUpdate { base, updates, .. } => {
+                    check_expr_targets(verifier, base, known_ids);
+                    for u in updates {
+                        check_expr_targets(verifier, &u.value, known_ids);
+                    }
+                }
+                Expr::EnumConstruct { payload, .. } => {
+                    if let Some(p) = payload.as_deref() {
+                        check_expr_targets(verifier, p, known_ids);
+                    }
+                }
+                Expr::Let { bindings, body, .. } => {
+                    for b in bindings {
+                        check_expr_targets(verifier, &b.value, known_ids);
+                    }
+                    check_expr_targets(verifier, body, known_ids);
+                }
+                Expr::Match {
+                    scrutinee, arms, ..
+                } => {
+                    check_expr_targets(verifier, scrutinee, known_ids);
+                    for a in arms {
+                        check_expr_targets(verifier, &a.body, known_ids);
+                    }
+                }
+                Expr::If {
+                    cond,
+                    then_expr,
+                    else_expr,
+                    ..
+                } => {
+                    check_expr_targets(verifier, cond, known_ids);
+                    check_expr_targets(verifier, then_expr, known_ids);
+                    check_expr_targets(verifier, else_expr, known_ids);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(cond) = &node.condition {
+            check_expr_targets(self, cond, known_ids);
+        }
+        for prop in &node.props {
+            if let PropValue::Expr { expr, .. } = &prop.value {
+                check_expr_targets(self, expr, known_ids);
+            }
+        }
+        for st in &node.states {
+            check_expr_targets(self, &st.condition, known_ids);
+            for prop in &st.props {
+                if let PropValue::Expr { expr, .. } = &prop.value {
+                    check_expr_targets(self, expr, known_ids);
+                }
+            }
+        }
+        for child in &node.children {
+            self.verify_interaction_query_targets(child, known_ids);
+        }
+    }
+
+    fn verify_span_placement(&mut self, node: &'a ViewNode, inside_text: bool) {
+        if node.kind == ViewKind::Span && !inside_text {
+            self.error(
+                "invalid_span_parent",
+                "'span' node can only be used inside a 'text' node",
+                node.span,
+            );
+        }
+        if inside_text && !matches!(node.kind, ViewKind::Span | ViewKind::If | ViewKind::For) {
+            self.error(
+                "unexpected_children",
+                format!(
+                    "'text' node can only contain 'span' children (or 'if'/'for' producing 'span'), got '{}'",
+                    node.kind.as_str()
+                ),
+                node.span,
+            );
+        }
+        let child_inside_text = node.kind == ViewKind::Text
+            || (inside_text && matches!(node.kind, ViewKind::If | ViewKind::For));
+        for child in &node.children {
+            self.verify_span_placement(child, child_inside_text);
+        }
     }
 
     fn verify_animation_triggers(&mut self, root: &'a ViewNode) {
@@ -3300,6 +3667,19 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 InferredType::Known(ValueType::String)
+            }
+            Expr::InteractionQuery { kind, span, .. } => {
+                if !ctx.allow_interaction_queries {
+                    self.error(
+                        "invalid_interaction_query",
+                        format!(
+                            "interaction state query '({})' can only be used inside a view node",
+                            kind.as_fn_name()
+                        ),
+                        *span,
+                    );
+                }
+                InferredType::Known(ValueType::Bool)
             }
             Expr::If {
                 cond,
@@ -4575,6 +4955,7 @@ impl<'a> Verifier<'a> {
         let pure_ctx = CheckCtx {
             screen_fns: ctx.screen_fns,
             allow_capabilities: false,
+            allow_interaction_queries: ctx.allow_interaction_queries,
             enclosing_fn: ctx.enclosing_fn,
             forbidden_states: ctx.forbidden_states,
         };
@@ -4666,6 +5047,7 @@ impl<'a> Verifier<'a> {
         let pure_ctx = CheckCtx {
             screen_fns: ctx.screen_fns,
             allow_capabilities: false,
+            allow_interaction_queries: ctx.allow_interaction_queries,
             enclosing_fn: ctx.enclosing_fn,
             forbidden_states: ctx.forbidden_states,
         };
@@ -5240,10 +5622,17 @@ impl<'a> Verifier<'a> {
 
         // 3. Required props
         match node.kind {
-            ViewKind::Text if node.prop("value").is_none() => {
+            ViewKind::Text if node.prop("value").is_none() && node.children.is_empty() => {
                 self.error(
                     "missing_required_prop",
-                    "text node requires ':value' property",
+                    "text node requires ':value' property or child 'span' nodes",
+                    node.span,
+                );
+            }
+            ViewKind::Span if node.prop("value").is_none() => {
+                self.error(
+                    "missing_required_prop",
+                    "span node requires ':value' property",
                     node.span,
                 );
             }
@@ -5315,7 +5704,7 @@ impl<'a> Verifier<'a> {
 
         // 4. Children & condition validation
         match node.kind {
-            ViewKind::Text
+            ViewKind::Span
             | ViewKind::TextField
             | ViewKind::TextArea
             | ViewKind::PasswordField
@@ -5435,6 +5824,7 @@ impl<'a> Verifier<'a> {
             | ViewKind::ZStack
             | ViewKind::Box
             | ViewKind::Grid
+            | ViewKind::Text
             | ViewKind::Button => {}
         }
 
@@ -5491,7 +5881,7 @@ impl<'a> Verifier<'a> {
                         .to_string()
                 }
                 "on-submit" => " (only text-field and password-field nodes support :on-submit)".to_string(),
-                "on-change" => " (only toggle, checkbox, slider, select, and date-picker nodes support :on-change)".to_string(),
+                "on-change" => " (only text-field, text-area, password-field, toggle, checkbox, slider, select, and date-picker nodes support :on-change)".to_string(),
                 "bind" => " (only interactive input nodes support :bind)".to_string(),
                 name if name.contains("animate") || name.contains("tick") => format!(
                     " (for UI transitions use :animate, :animate-on, :duration, :delay, :loop, :easing, :keyframes, or (animate \"<node-id>\"); for continuous motion/loops use screen on-tick with :offset-x/:offset-y; allowed on '{}': {})",
@@ -5975,6 +6365,9 @@ impl<'a> Verifier<'a> {
                         );
                     }
                 }
+                PropValue::LinearGradient(grad) if prop.name == "bg" => {
+                    self.verify_linear_gradient(grad);
+                }
                 _ => {
                     self.error(
                         "invalid_prop_value",
@@ -6078,7 +6471,13 @@ impl<'a> Verifier<'a> {
             | "margin"
             | "margin-x"
             | "margin-y"
-            | "border" => {
+            | "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "backdrop-blur"
+            | "blur" => {
                 self.verify_dimension_prop(
                     prop,
                     TokenCategory::Space,
@@ -6111,10 +6510,22 @@ impl<'a> Verifier<'a> {
                     pure_ctx,
                 );
             }
-            "offset-x" | "offset-y" => {
+            "offset-x" | "offset-y" | "rotate" | "letter-spacing" => {
                 self.verify_offset_prop(prop, env, pure_ctx);
             }
-            "clip" | "visible" => match &prop.value {
+            "opacity" => {
+                self.verify_opacity_prop(prop, env, pure_ctx);
+            }
+            "scale" => {
+                self.verify_scale_prop(prop, env, pure_ctx);
+            }
+            "line-height" => {
+                self.verify_line_height_prop(prop, env, pure_ctx);
+            }
+            "max-lines" => {
+                self.verify_max_lines_prop(prop, env, pure_ctx);
+            }
+            "clip" | "visible" | "underline" | "strikethrough" => match &prop.value {
                 PropValue::Literal(LiteralValue::Bool(_)) => {}
                 PropValue::Expr { expr, .. } => {
                     let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Bool));
@@ -6147,7 +6558,13 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "radius" => {
+            "radius"
+            | "radius-top"
+            | "radius-bottom"
+            | "radius-top-left"
+            | "radius-top-right"
+            | "radius-bottom-right"
+            | "radius-bottom-left" => {
                 self.verify_dimension_prop(
                     prop,
                     TokenCategory::Radius,
@@ -6335,6 +6752,213 @@ impl<'a> Verifier<'a> {
                 self.error(
                     "invalid_prop_value",
                     format!("property ':{}' must be a number", prop.name),
+                    prop.value_span,
+                );
+            }
+        }
+    }
+
+    fn verify_linear_gradient(&mut self, grad: &crate::ast::LinearGradient) {
+        if !grad.angle.is_finite() {
+            self.error(
+                "invalid_prop_value",
+                "linear-gradient angle must be a finite number",
+                grad.angle_span,
+            );
+        }
+        if grad.stops.len() < 2 {
+            self.error(
+                "invalid_prop_value",
+                "linear-gradient requires at least 2 color stops",
+                grad.span,
+            );
+        }
+        for stop in &grad.stops {
+            match &stop.color {
+                crate::ast::GradientColor::Hex(hex) => {
+                    if !is_valid_hex_color(hex) {
+                        self.error(
+                            "invalid_color_hex",
+                            format!(
+                                "invalid color literal '{hex}' in linear-gradient (expected #RRGGBB or #RRGGBBAA)"
+                            ),
+                            stop.color_span,
+                        );
+                    }
+                }
+                crate::ast::GradientColor::Token { name, raw } => {
+                    if self.app.tokens.find_color(name).is_none() {
+                        self.error(
+                            "unknown_token_ref",
+                            format!("undefined color token '{raw}' in linear-gradient"),
+                            stop.color_span,
+                        );
+                    }
+                }
+            }
+            if let Some(pos) = stop.position
+                && (!pos.is_finite() || !(0.0..=1.0).contains(&pos))
+            {
+                self.error(
+                    "invalid_prop_value",
+                    "linear-gradient stop position must be between 0% and 100%",
+                    stop.position_span.unwrap_or(stop.span),
+                );
+            }
+        }
+    }
+
+    fn verify_opacity_prop(
+        &mut self,
+        prop: &'a PropEntry,
+        env: &HashMap<&'a str, InferredType>,
+        pure_ctx: &CheckCtx<'_, 'a>,
+    ) {
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Int(i)) if (0..=1).contains(i) => {}
+            PropValue::Literal(LiteralValue::Float(f))
+                if f.is_finite() && (0.0..=1.0).contains(f) => {}
+            PropValue::Literal(LiteralValue::Percent(p))
+                if p.is_finite() && (0.0..=100.0).contains(p) => {}
+            PropValue::Expr { expr, .. } => {
+                let ty = self.check_expr(expr, env, pure_ctx, None);
+                match ty {
+                    InferredType::Known(ValueType::Int | ValueType::Float)
+                    | InferredType::Any
+                    | InferredType::Error => {}
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "property ':opacity' expects a numeric value, got {}",
+                                other.display()
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+            }
+            _ => {
+                self.error(
+                    "invalid_prop_value",
+                    "property ':opacity' must be a number from 0 to 1, percentage from 0% to 100%, or numeric expression",
+                    prop.value_span,
+                );
+            }
+        }
+    }
+
+    fn verify_scale_prop(
+        &mut self,
+        prop: &'a PropEntry,
+        env: &HashMap<&'a str, InferredType>,
+        pure_ctx: &CheckCtx<'_, 'a>,
+    ) {
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Int(i)) if *i >= 0 => {}
+            PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f >= 0.0 => {}
+            PropValue::Literal(LiteralValue::Percent(p)) if p.is_finite() && *p >= 0.0 => {}
+            PropValue::Expr { expr, .. } => {
+                let ty = self.check_expr(expr, env, pure_ctx, None);
+                match ty {
+                    InferredType::Known(ValueType::Int | ValueType::Float)
+                    | InferredType::Any
+                    | InferredType::Error => {}
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "property ':scale' expects a numeric value, got {}",
+                                other.display()
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+            }
+            _ => {
+                self.error(
+                    "invalid_prop_value",
+                    "property ':scale' must be a non-negative number, percentage, or numeric expression",
+                    prop.value_span,
+                );
+            }
+        }
+    }
+
+    fn verify_line_height_prop(
+        &mut self,
+        prop: &'a PropEntry,
+        env: &HashMap<&'a str, InferredType>,
+        pure_ctx: &CheckCtx<'_, 'a>,
+    ) {
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => {}
+            PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f > 0.0 => {}
+            PropValue::Literal(LiteralValue::Percent(p)) if p.is_finite() && *p > 0.0 => {}
+            PropValue::TokenRef {
+                category,
+                name,
+                raw,
+            } => {
+                if *category != TokenCategory::Space {
+                    self.error(
+                        "token_category_mismatch",
+                        format!("property ':line-height' expects a :space/* token, got '{raw}'"),
+                        prop.value_span,
+                    );
+                } else if self.app.tokens.find_space(name).is_none() {
+                    self.error(
+                        "unknown_token_ref",
+                        format!("undefined space token '{raw}'"),
+                        prop.value_span,
+                    );
+                }
+            }
+            PropValue::Expr { expr, .. } => {
+                let ty = self.check_expr(expr, env, pure_ctx, None);
+                match ty {
+                    InferredType::Known(ValueType::Int | ValueType::Float)
+                    | InferredType::Any
+                    | InferredType::Error => {}
+                    other => {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "property ':line-height' expects a numeric value, got {}",
+                                other.display()
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+            }
+            _ => {
+                self.error(
+                    "invalid_prop_value",
+                    "property ':line-height' must be a positive number, percentage, :space/* token, or numeric expression",
+                    prop.value_span,
+                );
+            }
+        }
+    }
+
+    fn verify_max_lines_prop(
+        &mut self,
+        prop: &'a PropEntry,
+        env: &HashMap<&'a str, InferredType>,
+        pure_ctx: &CheckCtx<'_, 'a>,
+    ) {
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Int(i)) if *i >= 1 => {}
+            PropValue::Expr { expr, .. } => {
+                let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Int));
+                self.expect_assignable(&ty, &ValueType::Int, prop.value_span, "property ':max-lines'");
+            }
+            _ => {
+                self.error(
+                    "invalid_prop_value",
+                    "property ':max-lines' must be a positive integer or :int expression",
                     prop.value_span,
                 );
             }
@@ -6764,6 +7388,7 @@ fn collect_pure_fn_callees<'a>(
         | Expr::Bool(_, _)
         | Expr::Str(_, _)
         | Expr::Var(_, _)
+        | Expr::InteractionQuery { .. }
         | Expr::None { .. } => {}
     }
 }
@@ -7054,7 +7679,8 @@ fn align_choices(kind: ViewKind) -> &'static str {
         | ViewKind::TextArea
         | ViewKind::PasswordField
         | ViewKind::Select => ":leading, :left, :center, :trailing, :right",
-        ViewKind::Button
+        ViewKind::Span
+        | ViewKind::Button
         | ViewKind::Image
         | ViewKind::Toggle
         | ViewKind::Checkbox

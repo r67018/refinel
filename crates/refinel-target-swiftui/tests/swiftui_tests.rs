@@ -1334,6 +1334,196 @@ fn compile_swiftui_supports_platform_standard_layout_primitives_and_typecheck() 
 }
 
 #[test]
+fn compile_swiftui_visual_and_interaction_expression_and_typecheck() {
+    let source = r##"
+(app VisualSwiftShowcase
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :accent :light "#7C3AED" :dark "#A78BFA")
+    (color :border :light "#CBD5E1" :dark "#334155")
+    (space :md 16)
+    (radius :lg 20))
+  (screen Home
+    (state query :string "")
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md :gap 12
+        (box :id "hero" :width :fill :padding 20 :radius 16
+             :bg (linear-gradient 135 :color/primary (stop :color/accent 60%) "#EC4899")
+          (vstack :id "glass" :padding 14 :backdrop-blur 16 :opacity 0.92 :radius-top :radius/lg
+            (text :id "rotated_icon" :value "Star" :icon :icon/star :rotate 15 :scale 1.15 :color :color/text)
+            (text :id "blurred_hint" :value "Soft" :blur 3 :opacity 60% :color :color/text)))
+        (text :id "rich_copy" :size 16 :line-height 26 :letter-spacing 0.8 :max-lines 3 :color :color/text
+          (span :id "s1" :value "Normal ")
+          (span :id "s2" :value "Bold Accent" :weight :bold :color :color/primary :underline true)
+          (span :id "s3" :value " Old" :strikethrough true))
+        (box :id "sheet_header" :width :fill :padding 12 :bg :color/surface
+             :radius-top-left 16 :radius-top-right 16 :radius-bottom 4
+             :border-top 1 :border-bottom 3 :border-color :color/primary
+          (text :id "sheet_title" :value "Top Rounded" :color :color/text))
+        (box :id "hover_card" :width :fill :padding 14 :radius 12 :bg :color/surface
+             :border 1 :border-color :color/border
+          (when :hovered (hovered?)
+            :bg :color/primary
+            :scale 1.03)
+          (when :pressed (pressed?)
+            :opacity 0.85)
+          (text :id "hover_status" :color :color/text
+                :value (if (hovered? "hover_card") "Hovered!" "Idle")))
+        (text-field :id "search_input" :placeholder "Search..." :bind query
+                    :bg :color/surface :color :color/text :radius 10
+                    :border 1 :border-color :color/border
+          (when :focused (focused?)
+            :border 2
+            :border-color :color/primary))))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui");
+    let home = &bundle.files["HomeView.swift"];
+
+    assert!(home.contains("LinearGradient("), "missing LinearGradient:\n{home}");
+    assert!(home.contains(".regularMaterial") || home.contains(".thinMaterial"), "missing backdrop blur:\n{home}");
+    assert!(home.contains(".blur(radius: 3)"), "missing blur:\n{home}");
+    assert!(home.contains(".rotationEffect(.degrees(15))"), "missing rotationEffect:\n{home}");
+    assert!(home.contains(".scaleEffect(1.15)"), "missing scaleEffect:\n{home}");
+    assert!(home.contains("AttributedString"), "missing rich text AttributedString:\n{home}");
+    assert!(home.contains(".tracking(CGFloat(0.8))"), "missing letter-spacing tracking:\n{home}");
+    assert!(home.contains(".lineLimit(Swift.max(1, Int(3)))"), "missing max-lines lineLimit:\n{home}");
+    assert!(home.contains("UnevenRoundedRectangle("), "missing per-corner UnevenRoundedRectangle:\n{home}");
+    assert!(home.contains("__refinelHovered"), "missing hover tracking:\n{home}");
+    assert!(home.contains("__refinelPressed"), "missing press tracking:\n{home}");
+    assert!(home.contains("__refinelFocused"), "missing focus tracking:\n{home}");
+
+    swiftc_typecheck_bundle(&bundle.files, "visual_and_interaction_expression");
+}
+
+#[test]
+fn compile_swiftui_screen_lifecycle_hooks_single_and_multi_screen_typecheck() {
+    let single_src = r##"
+(app SingleLifecycleSwift
+  (capabilities
+    (use http/get))
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (state body-text :string "Loading...")
+    (state cleaned :bool false)
+    (action load []
+      (match (http/get "https://api.example.com/items")
+        (case (ok res) (set! body-text (. res body)))
+        (case (err e) (set! body-text "Error"))))
+    (action cleanup []
+      (set! cleaned true))
+    (on-appear (call load))
+    (on-disappear (call cleanup))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (text :id "status" :value body-text :color :color/text)))))
+"##;
+    let single_app = parse_app(single_src).expect("parse single");
+    let single_bundle = compile_swiftui(&single_app).expect("compile single");
+    let single_home = &single_bundle.files["HomeView.swift"];
+    assert!(single_home.contains(".onAppear {"));
+    assert!(single_home.contains("await load()"));
+    assert!(single_home.contains(".onDisappear {"));
+    assert!(single_home.contains("cleanup()"));
+    assert!(!single_home.contains("isActive"));
+    swiftc_typecheck_bundle(&single_bundle.files, "single_lifecycle_swift");
+
+    let multi_src = r##"
+(app MultiLifecycleSwift
+  (capabilities
+    (use http/get))
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (state log :string "")
+  (action append-log [msg :string]
+    (set! log (str log msg ";")))
+  (screen Home
+    (action open-detail [] (navigate Detail 7))
+    (on-appear (call append-log "home-in"))
+    (on-disappear (call append-log "home-out"))
+    (view
+      (vstack :id "home_root" :bg :color/bg
+        (text :id "log_txt" :value log :color :color/text)
+        (button :id "open_btn" :label "Detail" :on-tap (call open-detail)))))
+  (screen Detail [item-id :int]
+    (state detail-body :string "")
+    (action fetch-detail [id :int]
+      (match (http/get (str "https://api.example.com/items/" id))
+        (case (ok res) (set! detail-body (. res body)))
+        (case (err e) (set! detail-body "Failed"))))
+    (action go-back [] (back))
+    (on-appear (call fetch-detail item-id))
+    (on-disappear (call append-log "detail-out"))
+    (view
+      (vstack :id "detail_root" :bg :color/bg
+        (text :id "detail_txt" :value detail-body :color :color/text)
+        (button :id "back_btn" :label "Back" :on-tap (call go-back))))))
+"##;
+    let multi_app = parse_app(multi_src).expect("parse multi");
+    let multi_bundle = compile_swiftui(&multi_app).expect("compile multi");
+    let app_file = &multi_bundle.files["MultiLifecycleSwift.swift"];
+    assert!(app_file.contains("routeView(for: entry.route, isActive: isTop)"));
+    assert!(app_file.contains("HomeView(store: store, isActive: isActive)"));
+    assert!(app_file.contains("DetailView(store: store, itemId: itemId, isActive: isActive)"));
+
+    let multi_home = &multi_bundle.files["HomeView.swift"];
+    assert!(multi_home.contains("public init(store: RefinelAppStore, isActive: Bool = true)"));
+    assert!(multi_home.contains(".onChange(of: isActive) { _, active in"));
+    assert!(multi_home.contains("refinelStore.appendLog(\"home-in\")"));
+    assert!(multi_home.contains("refinelStore.appendLog(\"home-out\")"));
+
+    let multi_detail = &multi_bundle.files["DetailView.swift"];
+    assert!(multi_detail.contains("await fetchDetail(itemId)"));
+    assert!(multi_detail.contains("refinelStore.appendLog(\"detail-out\")"));
+
+    swiftc_typecheck_bundle(&multi_bundle.files, "multi_lifecycle_swift");
+}
+
+#[test]
+fn compile_swiftui_node_and_screen_on_change_hooks_typecheck() {
+    let source = r##"
+(app OnChangeSwift
+  (capabilities
+    (use http/get))
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (state query :string "")
+    (state notes :string "")
+    (state secret :string "")
+    (state status :string "")
+    (action fetch-results [q :string]
+      (match (http/get (str "https://api.example.com/search?q=" q))
+        (case (ok res) (set! status (. res body)))
+        (case (err e) (set! status "err"))))
+    (action mark-edited []
+      (set! status "edited"))
+    (on-change query (call fetch-results query))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (text-field :id "q" :bind query :on-change (call mark-edited))
+        (text-area :id "notes" :bind notes :on-change (call mark-edited))
+        (password-field :id "pw" :bind secret :on-change (call mark-edited))
+        (text :id "status" :value status :color :color/text)))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_swiftui(&app).expect("compile");
+    let home = &bundle.files["HomeView.swift"];
+    assert!(home.contains(".onChange(of: query) { _, _ in"));
+    assert!(home.contains("await fetchResults(query)"));
+    assert!(home.contains(".onChange(of: notes) { _, _ in"));
+    assert!(home.contains(".onChange(of: secret) { _, _ in"));
+    swiftc_typecheck_bundle(&bundle.files, "on_change_swift");
+}
+
+#[test]
 fn compile_swiftui_grid_constraints_aspect_ratio_and_viewport_typecheck() {
     let source = r##"
 (app ResponsiveSwiftApp

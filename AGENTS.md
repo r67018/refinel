@@ -1,21 +1,25 @@
-# UIデザイン
+## UI Design
 
-- 要素を線で囲まない
-- メインの文章の下にサブの文章を書かない
-- 文字と同じ色の背景色を使わない
-- デザイナーにも使えるよう、内部的な仕組みや実装詳細はUIから隠す
-  - Lisp風のDSLやS式、内部ツール名、内部キーワード記法を画面に表示しない
-- 編集内容は基本的にリアルタイムで保存し、適用ボタンや保存ボタンはできるだけ省略する
+- Do not wrap elements with borders.
+- Do not place secondary text underneath primary text.
+- Do not use the same color or hue for a background as its text.
+- Hide internal mechanics and implementation details from the UI so designers can use the app comfortably.
+  - Never display Lisp-like DSLs, S-expressions, internal tool names, or internal keyword syntax in the UI.
+- Save edits in real time by default, and omit Apply or Save buttons whenever possible.
+- Provide only one entry point per feature by default.
+  - Add additional entry points for the same feature only when explicitly requested by the user.
+- When adding a new feature, do not force it onto the existing layout; design the best overall UI/UX with the new feature included.
+  - If that requires changing the UI/UX of existing features, propose the changes and get user confirmation before implementing them.
 
-## 人間が読む文章の書き方
+## Writing for Humans
 
-- 括弧書きは本当に必要な時以外使わない
-- 本当に必要な情報のみ記載する
+- Avoid parentheses unless truly necessary.
+- Include only essential information.
 
-## テストと画面確認
+## Testing and Visual Verification
 
-- 機能の検証やテストを行う際は `.agents/skills/testing/SKILL.md` の手順に従う
-- UIに関わる機能や見た目を変更した場合は、必ず実際のアプリを起動してスクリーンショットを撮影し、画像を確認する
-- Studio を手動起動して確認するときは `scripts/dev-studio.sh studio <file.rfl> --port 4190` を使う
-- `scripts/dev-studio.sh` はビルド後に固定の署名IDで `.app` を作り、キーチェーンの再入力プロンプトを避ける
-- `scripts/dev-studio.sh` で起動した Studio では `Cmd+R` か `Ctrl+R` で再ビルドして再起動できる
+- Follow the procedure in `.agents/skills/testing/SKILL.md` when testing or verifying features.
+- Whenever you change UI behavior or appearance, launch the real app, take screenshots, and visually inspect them.
+- Use `scripts/dev-studio.sh studio <file.rfl> --port 4190` when manually launching Studio for verification.
+- `scripts/dev-studio.sh` builds the `.app` bundle with a fixed signing identity to avoid repeated Keychain prompts.
+- In Studio launched via `scripts/dev-studio.sh`, press `Cmd+R` or `Ctrl+R` to rebuild and restart.

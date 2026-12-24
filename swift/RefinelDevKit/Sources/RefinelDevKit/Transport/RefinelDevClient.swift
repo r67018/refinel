@@ -219,6 +219,10 @@ public final class RefinelDevClient {
         sendClientMessage(.invokeEvent(event: event, sourceId: sourceId))
     }
 
+    private var hoveredNodeIds: Set<String> = []
+    private var pressedNodeIds: Set<String> = []
+    private var focusedNodeId: String? = nil
+
     public func setState(name: String, value: RuntimeValue) {
         sendClientMessage(.setState(name: name, value: value))
     }
@@ -226,6 +230,48 @@ public final class RefinelDevClient {
     public func setViewport(width: Double, height: Double) {
         guard width.isFinite, height.isFinite, width > 0, height > 0 else { return }
         sendClientMessage(.setViewport(width: width, height: height))
+    }
+
+    public func setNodeHovered(_ nodeID: String, active: Bool) {
+        let changed: Bool
+        if active {
+            changed = hoveredNodeIds.insert(nodeID).inserted
+        } else {
+            changed = hoveredNodeIds.remove(nodeID) != nil
+        }
+        if changed {
+            sendInteractionState()
+        }
+    }
+
+    public func setNodePressed(_ nodeID: String, active: Bool) {
+        let changed: Bool
+        if active {
+            changed = pressedNodeIds.insert(nodeID).inserted
+        } else {
+            changed = pressedNodeIds.remove(nodeID) != nil
+        }
+        if changed {
+            sendInteractionState()
+        }
+    }
+
+    public func setNodeFocused(_ nodeID: String, active: Bool) {
+        let next: String? = active ? nodeID : (focusedNodeId == nodeID ? nil : focusedNodeId)
+        if next != focusedNodeId {
+            focusedNodeId = next
+            sendInteractionState()
+        }
+    }
+
+    private func sendInteractionState() {
+        sendClientMessage(
+            .setInteractionState(
+                hovered: hoveredNodeIds.sorted(),
+                pressed: pressedNodeIds.sorted(),
+                focused: focusedNodeId
+            )
+        )
     }
 
     public func resolveEditableNodeId(_ nodeID: String) -> String {

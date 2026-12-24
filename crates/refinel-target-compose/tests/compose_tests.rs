@@ -1151,6 +1151,202 @@ fn compile_compose_supports_platform_standard_layout_primitives() {
 }
 
 #[test]
+fn compile_compose_visual_and_interaction_expression() {
+    let source = r##"
+(app VisualComposeShowcase
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :accent :light "#7C3AED" :dark "#A78BFA")
+    (color :border :light "#CBD5E1" :dark "#334155")
+    (space :md 16)
+    (radius :lg 20))
+  (screen Home
+    (state query :string "")
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md :gap 12
+        (box :id "hero" :width :fill :padding 20 :radius 16
+             :bg (linear-gradient 135 :color/primary (stop :color/accent 60%) "#EC4899")
+          (vstack :id "glass" :padding 14 :backdrop-blur 16 :opacity 0.92 :radius-top :radius/lg
+            (text :id "rotated_icon" :value "Star" :icon :icon/star :rotate 15 :scale 1.15 :color :color/text)
+            (text :id "blurred_hint" :value "Soft" :blur 3 :opacity 60% :color :color/text)))
+        (text :id "rich_copy" :size 16 :line-height 26 :letter-spacing 0.8 :max-lines 3 :color :color/text
+          (span :id "s1" :value "Normal ")
+          (span :id "s2" :value "Bold Accent" :weight :bold :color :color/primary :underline true)
+          (span :id "s3" :value " Old" :strikethrough true))
+        (box :id "sheet_header" :width :fill :padding 12 :bg :color/surface
+             :radius-top-left 16 :radius-top-right 16 :radius-bottom 4
+             :border-top 1 :border-bottom 3 :border-color :color/primary
+          (text :id "sheet_title" :value "Top Rounded" :color :color/text))
+        (box :id "hover_card" :width :fill :padding 14 :radius 12 :bg :color/surface
+             :border 1 :border-color :color/border
+          (when :hovered (hovered?)
+            :bg :color/primary
+            :scale 1.03)
+          (when :pressed (pressed?)
+            :opacity 0.85)
+          (text :id "hover_status" :color :color/text
+                :value (if (hovered? "hover_card") "Hovered!" "Idle")))
+        (text-field :id "search_input" :placeholder "Search..." :bind query
+                    :bg :color/surface :color :color/text :radius 10
+                    :border 1 :border-color :color/border
+          (when :focused (focused?)
+            :border 2
+            :border-color :color/primary))))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_compose(&app).expect("compile_compose");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("Brush.linearGradient("), "missing linearGradient:\n{screen}");
+    assert!(screen.contains(".blur(3.dp)"), "missing blur:\n{screen}");
+    assert!(screen.contains("rotationZ = 15f"), "missing rotationZ:\n{screen}");
+    assert!(screen.contains("scaleX = 1.15f"), "missing scaleX:\n{screen}");
+    assert!(screen.contains("buildAnnotatedString"), "missing rich text AnnotatedString:\n{screen}");
+    assert!(screen.contains("lineHeight = 26.sp"), "missing lineHeight:\n{screen}");
+    assert!(screen.contains("letterSpacing = (0.8f).sp"), "missing letterSpacing:\n{screen}");
+    assert!(screen.contains("maxLines = (3).toInt().coerceAtLeast(1)"), "missing maxLines:\n{screen}");
+    assert!(screen.contains("TextDecoration.Underline"), "missing Underline:\n{screen}");
+    assert!(screen.contains("TextDecoration.LineThrough"), "missing LineThrough:\n{screen}");
+    assert!(screen.contains("RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomEnd = 4.dp, bottomStart = 4.dp)"), "missing per-corner RoundedCornerShape:\n{screen}");
+    assert!(screen.contains("drawWithContent"), "missing per-side border drawWithContent:\n{screen}");
+    assert!(screen.contains("__refinelHovered"), "missing hover tracking:\n{screen}");
+    assert!(screen.contains("__refinelPressed"), "missing press tracking:\n{screen}");
+    assert!(screen.contains("__refinelFocused"), "missing focus tracking:\n{screen}");
+}
+
+#[test]
+fn compile_compose_screen_lifecycle_hooks_single_and_multi_screen() {
+    let single_src = r##"
+(app SingleLifecycleCompose
+  (capabilities
+    (use http/get))
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (state body-text :string "Loading...")
+    (state cleaned :bool false)
+    (action load []
+      (match (http/get "https://api.example.com/items")
+        (case (ok res) (set! body-text (. res body)))
+        (case (err e) (set! body-text "Error"))))
+    (action cleanup []
+      (set! cleaned true))
+    (on-appear (call load))
+    (on-disappear (call cleanup))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (text :id "status" :value body-text :color :color/text)))))
+"##;
+    let single_app = parse_app(single_src).expect("parse single");
+    let single_bundle = compile_compose(&single_app).expect("compile single");
+    let single_home = &single_bundle.files["HomeScreen.kt"];
+    assert!(single_home.contains("import androidx.compose.runtime.LaunchedEffect"));
+    assert!(single_home.contains("import androidx.compose.runtime.DisposableEffect"));
+    assert!(single_home.contains("LaunchedEffect(Unit) {\n        load()\n    }"));
+    assert!(single_home.contains("DisposableEffect(Unit) {\n        onDispose {\n            cleanup()\n        }\n    }"));
+    assert!(!single_home.contains("isActive"));
+
+    let multi_src = r##"
+(app MultiLifecycleCompose
+  (capabilities
+    (use http/get))
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (state log :string "")
+  (action append-log [msg :string]
+    (set! log (str log msg ";")))
+  (screen Home
+    (action open-detail [] (navigate Detail 7))
+    (on-appear (call append-log "home-in"))
+    (on-disappear (call append-log "home-out"))
+    (view
+      (vstack :id "home_root" :bg :color/bg
+        (text :id "log_txt" :value log :color :color/text)
+        (button :id "open_btn" :label "Detail" :on-tap (call open-detail)))))
+  (screen Detail [item-id :int]
+    (state detail-body :string "")
+    (action fetch-detail [id :int]
+      (match (http/get (str "https://api.example.com/items/" id))
+        (case (ok res) (set! detail-body (. res body)))
+        (case (err e) (set! detail-body "Failed"))))
+    (action flush-detail []
+      (match (http/get "https://api.example.com/leave")
+        (case (ok res) (set! detail-body (. res body)))
+        (case (err e) (set! detail-body "Done"))))
+    (action go-back [] (back))
+    (on-appear (call fetch-detail item-id))
+    (on-disappear (call flush-detail))
+    (view
+      (vstack :id "detail_root" :bg :color/bg
+        (text :id "detail_txt" :value detail-body :color :color/text)
+        (button :id "back_btn" :label "Back" :on-tap (call go-back))))))
+"##;
+    let multi_app = parse_app(multi_src).expect("parse multi");
+    let multi_bundle = compile_compose(&multi_app).expect("compile multi");
+    let entry = &multi_bundle.files["MultiLifecycleCompose.kt"];
+    assert!(entry.contains("is RefinelRoute.Home -> HomeScreen(store, isActive = isTop)"));
+    assert!(entry.contains("is RefinelRoute.Detail -> DetailScreen(store, route.itemId, isActive = isTop)"));
+
+    let multi_home = &multi_bundle.files["HomeScreen.kt"];
+    assert!(multi_home.contains("fun HomeScreen(__refinelStore: RefinelAppStore, isActive: Boolean = true)"));
+    assert!(multi_home.contains("LaunchedEffect(isActive)"));
+    assert!(multi_home.contains("__refinelStore.appendLog(\"home-in\")"));
+    assert!(multi_home.contains("DisposableEffect(isActive)"));
+    assert!(multi_home.contains("__refinelStore.appendLog(\"home-out\")"));
+
+    let multi_detail = &multi_bundle.files["DetailScreen.kt"];
+    assert!(multi_detail.contains("import kotlinx.coroutines.MainScope"));
+    assert!(multi_detail.contains("fetchDetail(itemId)"));
+    assert!(multi_detail.contains("MainScope().launch"));
+    assert!(multi_detail.contains("flushDetail()"));
+}
+
+#[test]
+fn compile_compose_node_and_screen_on_change_hooks() {
+    let source = r##"
+(app OnChangeCompose
+  (capabilities
+    (use http/get))
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (state query :string "")
+    (state notes :string "")
+    (state secret :string "")
+    (state status :string "")
+    (action fetch-results [q :string]
+      (match (http/get (str "https://api.example.com/search?q=" q))
+        (case (ok res) (set! status (. res body)))
+        (case (err e) (set! status "err"))))
+    (action mark-edited []
+      (set! status "edited"))
+    (on-change query (call fetch-results query))
+    (view
+      (vstack :id "root" :bg :color/bg
+        (text-field :id "q" :bind query :on-change (call mark-edited))
+        (text-area :id "notes" :bind notes :on-change (call mark-edited))
+        (password-field :id "pw" :bind secret :on-change (call mark-edited))
+        (text :id "status" :value status :color :color/text)))))
+"##;
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_compose(&app).expect("compile");
+    let home = &bundle.files["HomeScreen.kt"];
+    assert!(home.contains("import androidx.compose.runtime.LaunchedEffect"));
+    assert!(home.contains("var __refinelWatchInit0 by remember { mutableStateOf(false) }"));
+    assert!(home.contains("LaunchedEffect(query)"));
+    assert!(home.contains("fetchResults(query)"));
+    assert!(home.contains("onValueChange = { query = it; markEdited() }"));
+    assert!(home.contains("onValueChange = { notes = it; markEdited() }"));
+    assert!(home.contains("onValueChange = { secret = it; markEdited() }"));
+}
+
+#[test]
 fn compile_compose_grid_constraints_aspect_ratio_and_viewport() {
     let source = r##"
 (app ResponsiveComposeApp
