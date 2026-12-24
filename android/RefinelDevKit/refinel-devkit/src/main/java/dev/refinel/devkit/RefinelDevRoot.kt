@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,9 +16,12 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -76,11 +80,23 @@ fun RefinelDevRoot(
         onDispose { client.disconnect() }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(fallbackBg),
     ) {
+        val vpW = kotlin.math.round(maxWidth.value.toDouble())
+        val vpH = kotlin.math.round(maxHeight.value.toDouble())
+        var lastSent by remember { mutableStateOf<Pair<Double, Double>?>(null) }
+        LaunchedEffect(vpW, vpH, uiState.connectionState.isConnected) {
+            if (uiState.connectionState.isConnected && vpW > 0.0 && vpH > 0.0) {
+                val next = Pair(vpW, vpH)
+                if (lastSent != next) {
+                    lastSent = next
+                    client.setViewport(vpW, vpH)
+                }
+            }
+        }
         val snapshot = uiState.snapshot
         if (snapshot != null) {
             RefinelNodeRenderer(

@@ -537,6 +537,9 @@ impl StudioView {
         raw: &str,
         percent_mode: bool,
     ) -> Option<(f64, LiteralValue)> {
+        if prop == "aspect-ratio" {
+            return parse_aspect_ratio_input(raw);
+        }
         let trimmed = raw.trim();
         let (body, explicit_percent) = match trimmed.strip_suffix('%') {
             Some(rest) => (rest.trim(), true),
@@ -554,8 +557,6 @@ impl StudioView {
         if !parsed.is_finite() {
             return None;
         }
-        let is_percent = explicit_percent
-            || (percent_mode && matches!(prop, "width" | "height" | "line-height"));
         if prop == "opacity" {
             let pct = parsed.clamp(0.0, 100.0);
             let frac = (pct.round() / 100.0).clamp(0.0, 1.0);
@@ -576,8 +577,19 @@ impl StudioView {
             };
             return Some((factor, lit));
         }
+        let supports_percent = matches!(
+            prop,
+            "width"
+                | "height"
+                | "min-width"
+                | "max-width"
+                | "min-height"
+                | "max-height"
+                | "line-height"
+        );
+        let is_percent = explicit_percent || (percent_mode && supports_percent);
         if is_percent {
-            if !matches!(prop, "width" | "height" | "line-height") {
+            if !supports_percent {
                 return None;
             }
             let (p_lo, p_hi) = match prop {
@@ -588,6 +600,7 @@ impl StudioView {
             return Some((clamped, LiteralValue::Percent(clamped)));
         }
         let (lo, hi) = match prop {
+            "columns" => (1.0, 12.0),
             "size" => (1.0, 240.0),
             "line-height" => (1.0, 300.0),
             "letter-spacing" => (-20.0, 100.0),
@@ -609,7 +622,11 @@ impl StudioView {
         } else {
             parsed.clamp(lo, hi)
         };
-        let lit = if (clamped - clamped.round()).abs() < 1e-6 {
+        let lit = if prop == "columns"
+            || prop == "rows"
+            || prop == "max-lines"
+            || (clamped - clamped.round()).abs() < 1e-6
+        {
             LiteralValue::Int(clamped.round() as i64)
         } else {
             LiteralValue::Float(clamped)
@@ -643,6 +660,116 @@ impl StudioView {
         let (nid, prop) = rest.rsplit_once(':')?;
         let idx = idx_str.parse::<usize>().ok()?;
         Some((nid.to_string(), prop.to_string(), idx))
+    }
+
+    fn current_state_viewport_condition(
+        &self,
+        node_id: &str,
+        state_name: &str,
+    ) -> Option<ViewportCondition> {
+        let edit_id = self.client.resolve_editable_node_id(node_id);
+        if let Some(live) = self
+            .inspector_ui
+            .live_state_bp
+            .get(&(edit_id.clone(), state_name.to_string()))
+            .copied()
+        {
+            return Some(live);
+        }
+        if let Some(pending) = &self.inspector_ui.pending_responsive_state
+            && pending.matches(&edit_id, state_name)
+        {
+            return Some(pending.condition);
+        }
+        let node = self.client.selected_node()?;
+        if editable_node_id(node) != edit_id {
+            return None;
+        }
+        let state = node.states.iter().find(|s| s.name == state_name)?;
+        ViewportCondition::parse(&state.condition_source)
+    }
+
+    fn apply_viewport_slot(cond: ViewportCondition, slot: &str, width: f64) -> ViewportCondition {
+        let w = clamp_breakpoint(width);
+        match (cond, slot) {
+            (ViewportCondition::Below { inclusive, .. }, _) => ViewportCondition::Below {
+                width: w,
+                inclusive,
+            },
+            (ViewportCondition::AtLeast { exclusive, .. }, _) => ViewportCondition::AtLeast {
+                width: w,
+                exclusive,
+            },
+            (
+                ViewportCondition::Between {
+                    min_exclusive,
+                    max,
+                    max_inclusive,
+                    ..
+                },
+                "min",
+            ) => {
+                let lo = w.min(max - 1.0).max(240.0);
+                ViewportCondition::Between {
+                    min: lo,
+                    min_exclusive,
+                    max,
+                    max_inclusive,
+                }
+            }
+            (
+                ViewportCondition::Between {
+                    min,
+                    min_exclusive,
+                    max_inclusive,
+                    ..
+                },
+                "max",
+            ) => {
+                let hi = w.max(min + 1.0);
+                ViewportCondition::Between {
+                    min,
+                    min_exclusive,
+                    max: hi,
+                    max_inclusive,
+                }
+            }
+            (other, _) => other,
+        }
+    }
+
+    fn clamp_constraint_pair(&self, node_id: &str, prop: &str, val: f64, percent: bool) -> f64 {
+        if percent {
+            return val.clamp(0.0, 100.0);
+        }
+        let partner = match prop {
+            "min-width" => Some(("max-width", true)),
+            "max-width" => Some(("min-width", false)),
+            "min-height" => Some(("max-height", true)),
+            "max-height" => Some(("min-height", false)),
+            _ => None,
+        };
+        let Some((other_prop, is_min)) = partner else {
+            return val;
+        };
+        let edit_id = self.client.resolve_editable_node_id(node_id);
+        let other_val = self
+            .client
+            .live_node_prop_override(&edit_id, None, other_prop)
+            .or_else(|| {
+                self.client
+                    .committed_node_prop(&edit_id, other_prop)
+                    .map(|p| &p.value)
+            })
+            .and_then(|v| match v {
+                ResolvedPropValue::Number { value } => Some(*value),
+                _ => None,
+            });
+        match (other_val, is_min) {
+            (Some(max_v), true) => val.min(max_v),
+            (Some(min_v), false) => val.max(min_v),
+            _ => val,
+        }
     }
 
     pub(super) fn apply_live_hex_for_picker_key(&mut self, picker_key: &str, hex: &str) {
@@ -1096,10 +1223,17 @@ impl StudioView {
                     && let Some((nid, prop)) = rest.rsplit_once(':')
                 {
                     let percent_mode = self.prop_input_is_percent(nid, prop);
-                    if let Some((clamped, lit)) =
+                    if let Some((raw_clamped, raw_lit)) =
                         Self::parse_clamped_inspector_number(prop, val, percent_mode)
                     {
-                        let live_value = if matches!(lit, LiteralValue::Percent(_)) {
+                        let is_pct = matches!(raw_lit, LiteralValue::Percent(_));
+                        let clamped = self.clamp_constraint_pair(nid, prop, raw_clamped, is_pct);
+                        let lit = if is_pct || (clamped - raw_clamped).abs() < 1e-6 {
+                            raw_lit
+                        } else {
+                            LiteralValue::Int(clamped.round() as i64)
+                        };
+                        let live_value = if is_pct {
                             ResolvedPropValue::Percent { value: clamped }
                         } else {
                             ResolvedPropValue::Number { value: clamped }
@@ -1123,6 +1257,45 @@ impl StudioView {
                                     node_id: nid.to_string(),
                                     prop: prop.to_string(),
                                     value: lit,
+                                }],
+                            );
+                        }
+                    } else {
+                        self.client.cancel_debounced_commit(key);
+                    }
+                } else if let Some(rest) = key.strip_prefix("state_vp:")
+                    && let Some((rest, slot)) = rest.rsplit_once(':')
+                    && let Some((nid, sname)) = rest.rsplit_once(':')
+                {
+                    if let Ok(parsed) = val.trim().parse::<f64>()
+                        && parsed.is_finite()
+                        && let Some(cur) = self.current_state_viewport_condition(nid, sname)
+                    {
+                        let next = Self::apply_viewport_slot(cur, slot, parsed);
+                        let edit_id = self.client.resolve_editable_node_id(nid);
+                        if let Some(pending) =
+                            self.inspector_ui.pending_responsive_state.as_mut()
+                            && pending.matches(&edit_id, sname)
+                            && !pending.upsert_sent
+                        {
+                            pending.condition = next;
+                        } else {
+                            if let Some(pending) =
+                                self.inspector_ui.pending_responsive_state.as_mut()
+                                && pending.matches(&edit_id, sname)
+                            {
+                                pending.condition = next;
+                            }
+                            self.inspector_ui
+                                .live_state_bp
+                                .insert((edit_id.clone(), sname.to_string()), next);
+                            self.client.schedule_debounced_commit(
+                                key,
+                                350,
+                                vec![RewriteOp::SetNodeStateCondition {
+                                    node_id: edit_id,
+                                    state_name: sname.to_string(),
+                                    when: next.to_expr_spec(),
                                 }],
                             );
                         }
@@ -1291,10 +1464,17 @@ impl StudioView {
                     && let Some((nid, prop)) = rest.rsplit_once(':')
                 {
                     let percent_mode = self.prop_input_is_percent(nid, prop);
-                    if let Some((clamped, lit)) =
+                    if let Some((raw_clamped, raw_lit)) =
                         Self::parse_clamped_inspector_number(prop, val, percent_mode)
                     {
-                        let redundant = if matches!(lit, LiteralValue::Percent(_)) {
+                        let is_pct = matches!(raw_lit, LiteralValue::Percent(_));
+                        let clamped = self.clamp_constraint_pair(nid, prop, raw_clamped, is_pct);
+                        let lit = if is_pct || (clamped - raw_clamped).abs() < 1e-6 {
+                            raw_lit
+                        } else {
+                            LiteralValue::Int(clamped.round() as i64)
+                        };
+                        let redundant = if is_pct {
                             self.is_redundant_literal_percent(nid, prop, clamped)
                         } else {
                             self.is_redundant_literal_number(nid, prop, clamped)
@@ -1304,6 +1484,39 @@ impl StudioView {
                                 node_id: nid.to_string(),
                                 prop: prop.to_string(),
                                 value: lit,
+                            }]);
+                        }
+                    }
+                } else if let Some(rest) = key.strip_prefix("state_vp:")
+                    && let Some((rest, slot)) = rest.rsplit_once(':')
+                    && let Some((nid, sname)) = rest.rsplit_once(':')
+                {
+                    if let Ok(parsed) = trimmed.parse::<f64>()
+                        && parsed.is_finite()
+                        && let Some(cur) = self.current_state_viewport_condition(nid, sname)
+                    {
+                        let next = Self::apply_viewport_slot(cur, slot, parsed);
+                        let edit_id = self.client.resolve_editable_node_id(nid);
+                        if let Some(pending) =
+                            self.inspector_ui.pending_responsive_state.as_mut()
+                            && pending.matches(&edit_id, sname)
+                            && !pending.upsert_sent
+                        {
+                            pending.condition = next;
+                        } else {
+                            if let Some(pending) =
+                                self.inspector_ui.pending_responsive_state.as_mut()
+                                && pending.matches(&edit_id, sname)
+                            {
+                                pending.condition = next;
+                            }
+                            self.inspector_ui
+                                .live_state_bp
+                                .remove(&(edit_id.clone(), sname.to_string()));
+                            self.send_commit_ops(vec![RewriteOp::SetNodeStateCondition {
+                                node_id: edit_id,
+                                state_name: sname.to_string(),
+                                when: next.to_expr_spec(),
                             }]);
                         }
                     }
@@ -1414,22 +1627,21 @@ impl StudioView {
                     let pct = raw.round().clamp(*min, *max);
                     let factor = (pct / 100.0).clamp(if prop == "scale" { 0.1 } else { 0.0 }, 3.0);
                     (pct, ResolvedPropValue::Number { value: factor })
-                } else if matches!(prop.as_str(), "letter-spacing" | "step") {
-                    let snapped = ((raw * 100.0).round() / 100.0).clamp(*min, *max);
-                    let lv = if *percent {
-                        ResolvedPropValue::Percent { value: snapped }
-                    } else {
-                        ResolvedPropValue::Number { value: snapped }
-                    };
-                    (snapped, lv)
                 } else {
-                    let snapped = raw.round().clamp(*min, *max);
-                    let lv = if *percent {
-                        ResolvedPropValue::Percent { value: snapped }
+                    let raw_val = if prop == "aspect-ratio" {
+                        snap_aspect_ratio_slider_literal(slider_t_to_aspect_ratio(frac)).0
+                    } else if matches!(prop.as_str(), "letter-spacing" | "step") {
+                        ((raw * 100.0).round() / 100.0).clamp(*min, *max)
                     } else {
-                        ResolvedPropValue::Number { value: snapped }
+                        raw.round().clamp(*min, *max)
                     };
-                    (snapped, lv)
+                    let val = self.clamp_constraint_pair(node_id, prop, raw_val, *percent);
+                    let lv = if *percent {
+                        ResolvedPropValue::Percent { value: val }
+                    } else {
+                        ResolvedPropValue::Number { value: val }
+                    };
+                    (val, lv)
                 };
                 self.client.set_live_node_override(node_id, prop, live_value);
                 if let Some(patch) = self.client.take_throttled_preview_patch() {
@@ -1541,6 +1753,47 @@ impl StudioView {
                 }
                 applied
             }
+            SliderTarget::StateViewportBreakpoint {
+                node_id,
+                state_name,
+                condition,
+                slot,
+            } => {
+                let raw_val = 240.0 + frac * (1600.0 - 240.0);
+                let stepped = (raw_val / 4.0).round() * 4.0;
+                let base = self
+                    .inspector_ui
+                    .live_state_bp
+                    .get(&(node_id.clone(), state_name.clone()))
+                    .copied()
+                    .unwrap_or(*condition);
+                let next = Self::apply_viewport_slot(base, slot, stepped);
+                if let Some(pending) = self.inspector_ui.pending_responsive_state.as_mut()
+                    && pending.matches(node_id, state_name)
+                    && !pending.upsert_sent
+                {
+                    pending.condition = next;
+                } else {
+                    if let Some(pending) = self.inspector_ui.pending_responsive_state.as_mut()
+                        && pending.matches(node_id, state_name)
+                    {
+                        pending.condition = next;
+                    }
+                    self.inspector_ui
+                        .live_state_bp
+                        .insert((node_id.clone(), state_name.clone()), next);
+                }
+                match (next, *slot) {
+                    (ViewportCondition::Between { min, .. }, "min") => min,
+                    (ViewportCondition::Between { max, .. }, "max") => max,
+                    (
+                        ViewportCondition::Below { width, .. }
+                        | ViewportCondition::AtLeast { width, .. },
+                        _,
+                    ) => width,
+                    _ => stepped,
+                }
+            }
         }
     }
 
@@ -1564,8 +1817,9 @@ impl StudioView {
                 percent,
                 ..
             } => {
+                let clamped = self.clamp_constraint_pair(&node_id, &prop, final_value, percent);
                 let value = if matches!(prop.as_str(), "opacity" | "scale") {
-                    let factor = (final_value.round() / 100.0)
+                    let factor = (clamped.round() / 100.0)
                         .clamp(if prop == "scale" { 0.1 } else { 0.0 }, 3.0);
                     if (factor - factor.round()).abs() < 1e-6 {
                         LiteralValue::Int(factor.round() as i64)
@@ -1573,16 +1827,20 @@ impl StudioView {
                         LiteralValue::Float(factor)
                     }
                 } else if percent {
-                    LiteralValue::Percent(final_value.clamp(0.0, 100.0))
+                    LiteralValue::Percent(clamped.clamp(0.0, 100.0))
+                } else if prop == "aspect-ratio" {
+                    snap_aspect_ratio_slider_literal(clamped).1
+                } else if prop == "columns" {
+                    LiteralValue::Int(clamped.round().clamp(1.0, 12.0) as i64)
                 } else if matches!(prop.as_str(), "letter-spacing" | "step") {
-                    let snapped = (final_value * 100.0).round() / 100.0;
+                    let snapped = (clamped * 100.0).round() / 100.0;
                     if (snapped - snapped.round()).abs() < 1e-6 {
                         LiteralValue::Int(snapped.round() as i64)
                     } else {
                         LiteralValue::Float(snapped)
                     }
                 } else {
-                    LiteralValue::Int(final_value.round() as i64)
+                    LiteralValue::Int(clamped.round() as i64)
                 };
                 vec![RewriteOp::SetNodePropLiteral {
                     node_id,
@@ -1657,8 +1915,40 @@ impl StudioView {
                     value: LiteralValue::Str(format_keyframes(&keyframes)),
                 }]
             }
+            SliderTarget::StateViewportBreakpoint {
+                node_id,
+                state_name,
+                condition,
+                slot,
+            } => {
+                if let Some(pending) = self.inspector_ui.pending_responsive_state.as_mut()
+                    && pending.matches(&node_id, &state_name)
+                    && !pending.upsert_sent
+                {
+                    pending.condition = Self::apply_viewport_slot(pending.condition, slot, final_value);
+                    Vec::new()
+                } else {
+                    let next = self
+                        .inspector_ui
+                        .live_state_bp
+                        .remove(&(node_id.clone(), state_name.clone()))
+                        .unwrap_or_else(|| Self::apply_viewport_slot(condition, slot, final_value));
+                    if let Some(pending) = self.inspector_ui.pending_responsive_state.as_mut()
+                        && pending.matches(&node_id, &state_name)
+                    {
+                        pending.condition = next;
+                    }
+                    vec![RewriteOp::SetNodeStateCondition {
+                        node_id,
+                        state_name,
+                        when: next.to_expr_spec(),
+                    }]
+                }
+            }
         };
-        self.send_commit_ops(ops);
+        if !ops.is_empty() {
+            self.send_commit_ops(ops);
+        }
     }
 
     pub(super) fn apply_hsv_update(

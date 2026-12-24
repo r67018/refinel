@@ -1522,3 +1522,52 @@ fn compile_swiftui_node_and_screen_on_change_hooks_typecheck() {
     assert!(home.contains(".onChange(of: secret) { _, _ in"));
     swiftc_typecheck_bundle(&bundle.files, "on_change_swift");
 }
+
+#[test]
+fn compile_swiftui_grid_constraints_aspect_ratio_and_viewport_typecheck() {
+    let source = r##"
+(app ResponsiveSwiftApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state items (list :string) ["One" "Two" "Three"])
+    (state last-width :float 0.0)
+    (action record [] (set! last-width viewport-width))
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md :gap :space/md :align :top
+        (hstack :id "shell" :width :fill :gap :space/md
+          (if :id "sidebar_if" (>= viewport-width 768)
+            (vstack :id "sidebar" :width 220 :min-width 180 :max-width 280 :bg :color/surface :padding :space/md :radius :radius/md
+              (text :id "nav_title" :value "Sidebar" :color :color/text)))
+          (vstack :id "main" :width :fill :max-width 720 :min-height 120 :max-height 90% :gap :space/md
+            (image :id "hero" :src "hero.png" :width :fill :aspect-ratio "16:9" :radius :radius/md)
+            (box :id "square" :width 120 :aspect-ratio 1 :bg :color/surface :radius :radius/md)
+            (grid :id "cards"
+                  :columns (if (< viewport-width 640) 1 2)
+                  :gap :space/md
+                  :column-gap 12
+                  :row-gap 20
+              (for :id "cards_loop" [item items] :key item
+                (box :id "card" :width :fill :padding :space/md :bg :color/surface :radius :radius/md
+                  (text :id "card_txt" :value item :color :color/text))))
+            (button :id "rec_btn" :label (str last-width) :on-tap (call record))))))))
+"##;
+
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_swiftui(&app).expect("compile_swiftui");
+    let home = &bundle.files["HomeView.swift"];
+
+    assert!(home.contains("GeometryReader { refinelViewportProxy in"));
+    assert!(home.contains("let refinelViewportWidth = Double(refinelViewportProxy.size.width)"));
+    assert!(home.contains("LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12"));
+    assert!(home.contains("maxWidth: 720"));
+    assert!(home.contains("minWidth: 180, maxWidth: 280"));
+    assert!(home.contains(".refinelSizeConstraints(maxHeightPercent: 90"));
+    assert!(home.contains(".aspectRatio(CGFloat("));
+
+    swiftc_typecheck_bundle(&bundle.files, "responsive_grid_aspect_ratio");
+}

@@ -8,8 +8,10 @@ use refinel_core::ast::{
 use refinel_core::sexpr::format_number;
 use refinel_core::{
     AlignAnchor, AxisAlign, CompileError, CompiledBundle, MainAxisJustify, ScrollAxis,
-    TargetCompiler, TargetId, TextWrap, capability_supported_on, format_decimal, infer_expr_type,
-    is_builtin_pure_fn, stmt_contains_async_capability, verify_app_for_target,
+    TargetCompiler, TargetId, TextWrap, VIEWPORT_HEIGHT_VAR, VIEWPORT_WIDTH_VAR,
+    capability_supported_on, format_decimal, infer_expr_type, is_builtin_pure_fn,
+    parse_aspect_ratio_str, screen_uses_viewport, stmt_contains_async_capability,
+    verify_app_for_target,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -71,9 +73,10 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
         files.insert("RefinelLogic.kt".to_string(), emit_logic_file(app)?);
     }
 
-    // 3b. RefinelIcon.kt (vector fallback for arbitrary Lucide icons)
+    // 3b. RefinelIcon.kt, RefinelAnimation.kt, RefinelLayout.kt
     files.insert("RefinelIcon.kt".to_string(), emit_icons_file());
     files.insert("RefinelAnimation.kt".to_string(), emit_animation_file());
+    files.insert("RefinelLayout.kt".to_string(), emit_layout_file());
 
     // 3c. RefinelAppStore.kt (when app uses shared states, multiple screens, or navigation)
     let use_app_store = app_uses_store(app);
@@ -107,6 +110,132 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
         files,
         permissions,
     })
+}
+
+fn emit_layout_file() -> String {
+    r#"import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+
+@Composable
+fun RefinelGrid(
+    columns: Int,
+    columnGap: Dp = 0.dp,
+    rowGap: Dp = 0.dp,
+    horizontalAlignment: Int = 0,
+    verticalAlignment: Int = 0,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val cols = columns.coerceAtLeast(1)
+    Layout(content = content, modifier = modifier) { measurables, constraints ->
+        val colGapPx = columnGap.roundToPx().coerceAtLeast(0)
+        val rowGapPx = rowGap.roundToPx().coerceAtLeast(0)
+        val totalWidth = if (constraints.hasBoundedWidth) constraints.maxWidth else constraints.minWidth
+        val colWidth = if (totalWidth > 0) {
+            ((totalWidth - colGapPx * (cols - 1)) / cols).coerceAtLeast(0)
+        } else {
+            0
+        }
+        val cellConstraints = if (constraints.hasBoundedWidth) {
+            Constraints(
+                minWidth = 0,
+                maxWidth = colWidth,
+                minHeight = 0,
+                maxHeight = Constraints.Infinity,
+            )
+        } else {
+            constraints.copy(minWidth = 0, minHeight = 0)
+        }
+        val placeables = measurables.map { it.measure(cellConstraints) }
+        val rowCount = if (placeables.isEmpty()) 0 else (placeables.size + cols - 1) / cols
+        val rowHeights = IntArray(rowCount)
+        for (i in placeables.indices) {
+            val r = i / cols
+            if (placeables[i].height > rowHeights[r]) {
+                rowHeights[r] = placeables[i].height
+            }
+        }
+        val contentHeight = rowHeights.sum() + if (rowCount > 1) rowGapPx * (rowCount - 1) else 0
+        val layoutWidth = if (constraints.hasBoundedWidth) {
+            totalWidth.coerceIn(constraints.minWidth, constraints.maxWidth)
+        } else {
+            val maxCellW = placeables.maxOfOrNull { it.width } ?: 0
+            (maxCellW * cols + colGapPx * (cols - 1)).coerceIn(constraints.minWidth, constraints.maxWidth)
+        }
+        val layoutHeight = contentHeight.coerceIn(constraints.minHeight, constraints.maxHeight)
+        val effectiveColW = ((layoutWidth - colGapPx * (cols - 1)) / cols).coerceAtLeast(0)
+        layout(layoutWidth, layoutHeight) {
+            var y = 0
+            for (r in 0 until rowCount) {
+                val rowH = rowHeights[r]
+                for (c in 0 until cols) {
+                    val idx = r * cols + c
+                    if (idx >= placeables.size) break
+                    val p = placeables[idx]
+                    val cellX = c * (effectiveColW + colGapPx)
+                    val dx = when (horizontalAlignment) {
+                        1 -> ((effectiveColW - p.width) / 2).coerceAtLeast(0)
+                        2 -> (effectiveColW - p.width).coerceAtLeast(0)
+                        else -> 0
+                    }
+                    val dy = when (verticalAlignment) {
+                        1 -> ((rowH - p.height) / 2).coerceAtLeast(0)
+                        2 -> (rowH - p.height).coerceAtLeast(0)
+                        else -> 0
+                    }
+                    p.placeRelative(cellX + dx, y + dy)
+                }
+                y += rowH + rowGapPx
+            }
+        }
+    }
+}
+
+fun Modifier.refinelPercentConstraints(
+    minWidthFraction: Float? = null,
+    maxWidthFraction: Float? = null,
+    minHeightFraction: Float? = null,
+    maxHeightFraction: Float? = null,
+): Modifier {
+    if (minWidthFraction == null && maxWidthFraction == null && minHeightFraction == null && maxHeightFraction == null) {
+        return this
+    }
+    return this.layout { measurable, constraints ->
+        val minW = if (minWidthFraction != null && constraints.hasBoundedWidth) {
+            (constraints.maxWidth * minWidthFraction).toInt().coerceIn(constraints.minWidth, constraints.maxWidth)
+        } else {
+            constraints.minWidth
+        }
+        val maxW = if (maxWidthFraction != null && constraints.hasBoundedWidth) {
+            (constraints.maxWidth * maxWidthFraction).toInt().coerceIn(minW, constraints.maxWidth)
+        } else {
+            constraints.maxWidth
+        }
+        val minH = if (minHeightFraction != null && constraints.hasBoundedHeight) {
+            (constraints.maxHeight * minHeightFraction).toInt().coerceIn(constraints.minHeight, constraints.maxHeight)
+        } else {
+            constraints.minHeight
+        }
+        val maxH = if (maxHeightFraction != null && constraints.hasBoundedHeight) {
+            (constraints.maxHeight * maxHeightFraction).toInt().coerceIn(minH, constraints.maxHeight)
+        } else {
+            constraints.maxHeight
+        }
+        val placeable = measurable.measure(
+            Constraints(minWidth = minW, maxWidth = maxW, minHeight = minH, maxHeight = maxH)
+        )
+        layout(placeable.width, placeable.height) {
+            placeable.placeRelative(0, 0)
+        }
+    }
+}
+"#
+    .to_string()
 }
 
 fn emit_tokens_file(app: &App) -> String {
@@ -1023,6 +1152,10 @@ struct ScreenUsage {
     has_flow_row: bool,
     has_v_scroll: bool,
     has_h_scroll: bool,
+    has_width_in: bool,
+    has_height_in: bool,
+    has_aspect_ratio: bool,
+    has_viewport: bool,
     has_graphics_layer: bool,
     has_blur: bool,
     has_gradient: bool,
@@ -1040,6 +1173,22 @@ struct ScreenUsage {
     has_async_disappear: bool,
     used_icons: BTreeSet<&'static str>,
     used_vector_icons: BTreeSet<String>,
+}
+
+fn effective_stack_kind(node: &ViewNode) -> ViewKind {
+    match (node.kind, prop_keyword(node, "direction")) {
+        (ViewKind::VStack | ViewKind::HStack, Some(dir))
+            if dir.eq_ignore_ascii_case("horizontal") =>
+        {
+            ViewKind::HStack
+        }
+        (ViewKind::VStack | ViewKind::HStack, Some(dir))
+            if dir.eq_ignore_ascii_case("vertical") =>
+        {
+            ViewKind::VStack
+        }
+        _ => node.kind,
+    }
 }
 
 fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
@@ -1083,7 +1232,7 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
     if node_has_prop_or_state(node, "max-lines") {
         usage.has_text_overflow = true;
     }
-    match node.kind {
+    match effective_stack_kind(node) {
         ViewKind::VStack => {
             usage.has_column = true;
             if node.prop("on-tap").is_some() {
@@ -1102,6 +1251,11 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
         }
         ViewKind::Box | ViewKind::ZStack => {
             usage.has_box = true;
+            if node.prop("on-tap").is_some() {
+                usage.has_clickable = true;
+            }
+        }
+        ViewKind::Grid => {
             if node.prop("on-tap").is_some() {
                 usage.has_clickable = true;
             }
@@ -1209,6 +1363,19 @@ fn collect_usage(node: &ViewNode, usage: &mut ScreenUsage) {
     if node.prop("shadow").is_some() {
         usage.has_shadow = true;
     }
+    if node.prop("min-width").is_some_and(|p| p.percent().is_none())
+        || node.prop("max-width").is_some_and(|p| p.percent().is_none())
+    {
+        usage.has_width_in = true;
+    }
+    if node.prop("min-height").is_some_and(|p| p.percent().is_none())
+        || node.prop("max-height").is_some_and(|p| p.percent().is_none())
+    {
+        usage.has_height_in = true;
+    }
+    if node.prop("aspect-ratio").is_some() {
+        usage.has_aspect_ratio = true;
+    }
     for child in &node.children {
         collect_usage(child, usage);
     }
@@ -1237,6 +1404,12 @@ fn emit_screen_file(
     for st in &screen.states {
         state_types.insert(st.name.as_str(), st.ty.clone());
     }
+    state_types
+        .entry(VIEWPORT_WIDTH_VAR)
+        .or_insert(ValueType::Float);
+    state_types
+        .entry(VIEWPORT_HEIGHT_VAR)
+        .or_insert(ValueType::Float);
     let mut actions: HashMap<&str, &ActionDecl> = app
         .actions
         .iter()
@@ -1246,6 +1419,7 @@ fn emit_screen_file(
         actions.insert(a.name.as_str(), a);
     }
 
+    let uses_viewport = screen_uses_viewport(screen);
     let has_on_appear = !screen.on_appear.is_empty();
     let has_on_disappear = !screen.on_disappear.is_empty();
     let has_on_change = !screen.on_change.is_empty();
@@ -1261,6 +1435,7 @@ fn emit_screen_file(
         has_capabilities: !app.capabilities.is_empty(),
         has_animation_trigger: screen.actions.iter().any(|a| a.body.contains_animate())
             || refinel_core::view_has_animation_trigger(&screen.view),
+        has_viewport: uses_viewport,
         has_on_appear,
         has_on_disappear,
         has_on_change,
@@ -1374,32 +1549,79 @@ fn emit_screen_file(
         out.push('\n');
     }
 
-    for action in &screen.actions {
-        emit_action_fn(&mut out, action, &ctx.state_types, &ctx.emit)?;
-        out.push('\n');
-    }
-
-    if has_lifecycle_hooks || has_on_change {
-        emit_compose_lifecycle_effects(
+    if uses_viewport {
+        out.push_str("    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {\n");
+        out.push_str("        val refinelViewportWidth = maxWidth.value.toDouble()\n");
+        out.push_str("        val refinelViewportHeight = maxHeight.value.toDouble()\n\n");
+        for action in &screen.actions {
+            let mut action_buf = String::new();
+            emit_action_fn(&mut action_buf, action, &ctx.state_types, &ctx.emit)?;
+            for line in action_buf.lines() {
+                if line.is_empty() {
+                    out.push('\n');
+                } else {
+                    let _ = writeln!(out, "    {line}");
+                }
+            }
+            out.push('\n');
+        }
+        if has_lifecycle_hooks || has_on_change {
+            let mut hook_buf = String::new();
+            emit_compose_lifecycle_effects(
+                &mut hook_buf,
+                screen,
+                use_app_store,
+                usage.has_async_disappear,
+                &ctx,
+            )?;
+            for line in hook_buf.lines() {
+                if line.is_empty() {
+                    out.push('\n');
+                } else {
+                    let _ = writeln!(out, "    {line}");
+                }
+            }
+            out.push('\n');
+        }
+        emit_view_node(
             &mut out,
-            screen,
-            use_app_store,
-            usage.has_async_disappear,
             &ctx,
+            &screen.view,
+            &ctx.state_types,
+            None,
+            2,
+            true,
+            None,
         )?;
-        out.push('\n');
-    }
+        out.push_str("    }\n");
+    } else {
+        for action in &screen.actions {
+            emit_action_fn(&mut out, action, &ctx.state_types, &ctx.emit)?;
+            out.push('\n');
+        }
 
-    emit_view_node(
-        &mut out,
-        &ctx,
-        &screen.view,
-        &ctx.state_types,
-        None,
-        1,
-        true,
-        None,
-    )?;
+        if has_lifecycle_hooks || has_on_change {
+            emit_compose_lifecycle_effects(
+                &mut out,
+                screen,
+                use_app_store,
+                usage.has_async_disappear,
+                &ctx,
+            )?;
+            out.push('\n');
+        }
+
+        emit_view_node(
+            &mut out,
+            &ctx,
+            &screen.view,
+            &ctx.state_types,
+            None,
+            1,
+            true,
+            None,
+        )?;
+    }
     out.push_str("}\n");
 
     Ok(out)
@@ -1435,6 +1657,9 @@ fn emit_screen_imports(
     if usage.has_box {
         out.push_str("import androidx.compose.foundation.layout.Box\n");
     }
+    if usage.has_viewport {
+        out.push_str("import androidx.compose.foundation.layout.BoxWithConstraints\n");
+    }
     if usage.has_column {
         out.push_str("import androidx.compose.foundation.layout.Column\n");
     }
@@ -1457,6 +1682,18 @@ fn emit_screen_imports(
         out.push_str("import androidx.compose.foundation.layout.size\n");
     }
     out.push_str("import androidx.compose.foundation.layout.width\n");
+    if usage.has_width_in {
+        out.push_str("import androidx.compose.foundation.layout.widthIn\n");
+    }
+    if usage.has_height_in {
+        out.push_str("import androidx.compose.foundation.layout.heightIn\n");
+    }
+    if usage.has_aspect_ratio {
+        out.push_str("import androidx.compose.foundation.layout.aspectRatio\n");
+    }
+    if usage.has_width_in || usage.has_height_in {
+        out.push_str("import androidx.compose.ui.unit.Dp\n");
+    }
     out.push_str("import androidx.compose.foundation.shape.RoundedCornerShape\n");
     if usage.has_basic_text {
         out.push_str("import androidx.compose.foundation.text.BasicText\n");
@@ -1929,6 +2166,54 @@ fn emit_view_node(
     is_root: bool,
     parent_stack: Option<ViewKind>,
 ) -> Result<(), CompileError> {
+    if let Some(vis_prop) = node.prop("visible") {
+        match &vis_prop.value {
+            PropValue::Literal(LiteralValue::Bool(false)) => {
+                return Ok(());
+            }
+            PropValue::Expr { expr, .. } => {
+                let pad = "    ".repeat(indent);
+                let cond_code = emit_expr(expr, env, Some(&ValueType::Bool), true, &ctx.emit)?;
+                let _ = writeln!(out, "{pad}if ({cond_code}) {{");
+                emit_view_node_inner(
+                    out,
+                    ctx,
+                    node,
+                    env,
+                    key_suffix,
+                    indent + 1,
+                    is_root,
+                    parent_stack,
+                )?;
+                let _ = writeln!(out, "{pad}}}");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    emit_view_node_inner(
+        out,
+        ctx,
+        node,
+        env,
+        key_suffix,
+        indent,
+        is_root,
+        parent_stack,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_view_node_inner(
+    out: &mut String,
+    ctx: &ScreenCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    key_suffix: Option<&str>,
+    indent: usize,
+    is_root: bool,
+    parent_stack: Option<ViewKind>,
+) -> Result<(), CompileError> {
     let pad = "    ".repeat(indent);
     let node_id = node.id.as_deref().unwrap_or("");
     let test_tag = emit_test_tag_expr(node_id, key_suffix);
@@ -1937,7 +2222,7 @@ fn emit_view_node(
         .emit
         .current_key_suffix
         .replace(key_suffix.map(ToOwned::to_owned));
-    let result = emit_view_node_inner(
+    let result = emit_view_node_body(
         out,
         ctx,
         node,
@@ -1956,7 +2241,7 @@ fn emit_view_node(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_view_node_inner(
+fn emit_view_node_body(
     out: &mut String,
     ctx: &ScreenCtx<'_>,
     node: &ViewNode,
@@ -1969,7 +2254,7 @@ fn emit_view_node_inner(
     node_id: &str,
     test_tag: &str,
 ) -> Result<(), CompileError> {
-    match node.kind {
+    match effective_stack_kind(node) {
         ViewKind::VStack => {
             let anchor = AlignAnchor::from_keyword_for_kind(
                 ViewKind::VStack,
@@ -2096,6 +2381,75 @@ fn emit_view_node_inner(
                     indent + 1,
                     false,
                     Some(ViewKind::Box),
+                )?;
+            }
+            let _ = writeln!(out, "{pad}}}");
+        }
+        ViewKind::Grid => {
+            let anchor = AlignAnchor::from_keyword_for_kind(
+                ViewKind::Grid,
+                prop_keyword(node, "align"),
+            );
+            let h_align = match anchor.horizontal {
+                AxisAlign::Center => 1,
+                AxisAlign::End => 2,
+                AxisAlign::Start => 0,
+            };
+            let v_align = match anchor.vertical {
+                AxisAlign::Center => 1,
+                AxisAlign::End => 2,
+                AxisAlign::Start => 0,
+            };
+            let base_gap = match node.prop("gap") {
+                Some(g) => emit_dp_prop(&ctx.emit, &g.value, env)?,
+                None => "0.dp".to_string(),
+            };
+            let col_gap = match node.prop("column-gap") {
+                Some(g) => emit_dp_prop(&ctx.emit, &g.value, env)?,
+                None => base_gap.clone(),
+            };
+            let row_gap = match node.prop("row-gap") {
+                Some(g) => emit_dp_prop(&ctx.emit, &g.value, env)?,
+                None => base_gap,
+            };
+            let cols_expr = match node.prop("columns") {
+                Some(c) => match &c.value {
+                    PropValue::Literal(LiteralValue::Int(i)) => (*i).max(1).to_string(),
+                    PropValue::Expr { expr, .. } => {
+                        let code = emit_expr_coerced(expr, env, Some(&ValueType::Int), &ctx.emit)?;
+                        format!("({code}).toInt().coerceAtLeast(1)")
+                    }
+                    _ => "2".to_string(),
+                },
+                None => "2".to_string(),
+            };
+            let modifier = build_container_modifier(
+                ctx,
+                node,
+                env,
+                is_root,
+                test_tag,
+                node_id,
+                parent_stack,
+            )?;
+            let _ = writeln!(out, "{pad}RefinelGrid(");
+            let _ = writeln!(out, "{pad}    columns = {cols_expr},");
+            let _ = writeln!(out, "{pad}    columnGap = {col_gap},");
+            let _ = writeln!(out, "{pad}    rowGap = {row_gap},");
+            let _ = writeln!(out, "{pad}    horizontalAlignment = {h_align},");
+            let _ = writeln!(out, "{pad}    verticalAlignment = {v_align},");
+            let _ = writeln!(out, "{pad}    modifier = {modifier},");
+            let _ = writeln!(out, "{pad}) {{");
+            for child in &node.children {
+                emit_view_node(
+                    out,
+                    ctx,
+                    child,
+                    env,
+                    key_suffix,
+                    indent + 1,
+                    false,
+                    Some(ViewKind::Grid),
                 )?;
             }
             let _ = writeln!(out, "{pad}}}");
@@ -3369,7 +3723,80 @@ fn append_size_modifiers(
         return Ok(());
     }
 
-    let width_fill = node.prop("width").is_some_and(|p| p.is_fill());
+    let min_w_pct = node.prop("min-width").and_then(|p| p.percent());
+    let max_w_pct = node.prop("max-width").and_then(|p| p.percent());
+    let min_h_pct = node.prop("min-height").and_then(|p| p.percent());
+    let max_h_pct = node.prop("max-height").and_then(|p| p.percent());
+    let min_w = if min_w_pct.is_some() {
+        None
+    } else {
+        node.prop("min-width")
+            .map(|p| emit_dp_prop(ctx, &p.value, env))
+            .transpose()?
+    };
+    let max_w = if max_w_pct.is_some() {
+        None
+    } else {
+        node.prop("max-width")
+            .map(|p| emit_dp_prop(ctx, &p.value, env))
+            .transpose()?
+    };
+    let min_h = if min_h_pct.is_some() {
+        None
+    } else {
+        node.prop("min-height")
+            .map(|p| emit_dp_prop(ctx, &p.value, env))
+            .transpose()?
+    };
+    let max_h = if max_h_pct.is_some() {
+        None
+    } else {
+        node.prop("max-height")
+            .map(|p| emit_dp_prop(ctx, &p.value, env))
+            .transpose()?
+    };
+
+    if min_w.is_some() || max_w.is_some() {
+        let min_arg = min_w.unwrap_or_else(|| "Dp.Unspecified".to_string());
+        let max_arg = max_w.unwrap_or_else(|| "Dp.Unspecified".to_string());
+        let _ = write!(modifier, ".widthIn(min = {min_arg}, max = {max_arg})");
+    }
+    if min_h.is_some() || max_h.is_some() {
+        let min_arg = min_h.unwrap_or_else(|| "Dp.Unspecified".to_string());
+        let max_arg = max_h.unwrap_or_else(|| "Dp.Unspecified".to_string());
+        let _ = write!(modifier, ".heightIn(min = {min_arg}, max = {max_arg})");
+    }
+    if min_w_pct.is_some() || max_w_pct.is_some() || min_h_pct.is_some() || max_h_pct.is_some() {
+        let mut args = Vec::new();
+        if let Some(p) = min_w_pct {
+            args.push(format!(
+                "minWidthFraction = {}f",
+                format_number((p / 100.0).clamp(0.0, 1.0))
+            ));
+        }
+        if let Some(p) = max_w_pct {
+            args.push(format!(
+                "maxWidthFraction = {}f",
+                format_number((p / 100.0).clamp(0.0, 1.0))
+            ));
+        }
+        if let Some(p) = min_h_pct {
+            args.push(format!(
+                "minHeightFraction = {}f",
+                format_number((p / 100.0).clamp(0.0, 1.0))
+            ));
+        }
+        if let Some(p) = max_h_pct {
+            args.push(format!(
+                "maxHeightFraction = {}f",
+                format_number((p / 100.0).clamp(0.0, 1.0))
+            ));
+        }
+        let _ = write!(modifier, ".refinelPercentConstraints({})", args.join(", "));
+    }
+
+    let width_fill = node.prop("width").is_some_and(|p| p.is_fill())
+        || (node.kind == ViewKind::Grid && node.prop("width").is_none());
     let height_fill = node.prop("height").is_some_and(|p| p.is_fill());
 
     if width_fill {
@@ -3404,6 +3831,25 @@ fn append_size_modifiers(
         .transpose()?
     {
         let _ = write!(modifier, ".height({h})");
+    }
+
+    if let Some(ar_prop) = node.prop("aspect-ratio") {
+        let ratio_code = match &ar_prop.value {
+            PropValue::Literal(LiteralValue::Int(i)) => format!("{}f", (*i).max(1)),
+            PropValue::Literal(LiteralValue::Float(f)) => format!("{}f", format_number(*f)),
+            PropValue::Literal(LiteralValue::Str(s)) => {
+                let r = parse_aspect_ratio_str(s).unwrap_or(1.0);
+                format!("{}f", format_number(r))
+            }
+            PropValue::Expr { expr, .. } => {
+                let code = emit_expr(expr, env, None, true, ctx)?;
+                format!("({code}).toFloat().coerceAtLeast(0.0001f)")
+            }
+            _ => String::new(),
+        };
+        if !ratio_code.is_empty() {
+            let _ = write!(modifier, ".aspectRatio({ratio_code})");
+        }
     }
     Ok(())
 }
@@ -3623,7 +4069,15 @@ fn emit_expr(
         Expr::Float(f, _) => Ok(format_kotlin_float(*f)),
         Expr::Bool(b, _) => Ok(b.to_string()),
         Expr::Str(s, _) => Ok(kotlin_string_literal(s)),
-        Expr::Var(name, _) => Ok(kotlin_ident(name)),
+        Expr::Var(name, _) => {
+            if name == VIEWPORT_WIDTH_VAR {
+                Ok("refinelViewportWidth".to_string())
+            } else if name == VIEWPORT_HEIGHT_VAR {
+                Ok("refinelViewportHeight".to_string())
+            } else {
+                Ok(kotlin_ident(name))
+            }
+        }
         Expr::ListLiteral { items, elem_ty, .. } => {
             let resolved_elem = elem_ty.as_ref().or_else(|| match expected {
                 Some(ValueType::List(inner)) => Some(inner.as_ref()),

@@ -1534,4 +1534,15 @@ final class RefinelDevKitTests: XCTestCase {
             revision: 1
         )
     }
+
+    func testClientMessageSetViewportWireFormatRoundtrip() throws {
+        let msg = ClientMessage.setViewport(width: 393, height: 852)
+        let data = try JSONEncoder().encode(msg)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(obj["type"] as? String, "set_viewport")
+        XCTAssertEqual(obj["width"] as? Double, 393)
+        XCTAssertEqual(obj["height"] as? Double, 852)
+        let decoded = try JSONDecoder().decode(ClientMessage.self, from: data)
+        XCTAssertEqual(decoded, msg)
+    }
 }

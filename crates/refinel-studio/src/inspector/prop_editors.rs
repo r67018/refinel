@@ -157,8 +157,105 @@ pub(super) fn render_literal_editor(
             inputs,
             callbacks,
         ),
-        "size" | "padding" | "margin" | "gap" | "radius" | "radius-top" | "radius-bottom"
-        | "radius-top-left" | "radius-top-right" | "radius-bottom-right"
+        "visible" => {
+            let current = match effective {
+                ResolvedPropValue::Bool { value } => *value,
+                _ => true,
+            };
+            let on_commit = Rc::clone(&callbacks.on_commit_ops);
+            let nid = editable_node_id(node).to_string();
+            widgets::segmented_control(
+                "visible_seg",
+                &format!("visible:{}", node.id),
+                &["非表示", "表示"],
+                usize::from(current),
+                card_inner_w,
+                28.0,
+                11.5,
+                false,
+                SegmentStyle::Accent,
+                theme,
+                motion,
+                move |idx, window, cx| {
+                    on_commit(
+                        vec![RewriteOp::SetNodePropLiteral {
+                            node_id: nid.clone(),
+                            prop: "visible".to_string(),
+                            value: LiteralValue::Bool(idx == 1),
+                        }],
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .into_any_element()
+        }
+        "direction" => {
+            let is_horizontal = match effective {
+                ResolvedPropValue::Keyword { value } => {
+                    fonts::normalize_keyword(value).eq_ignore_ascii_case("horizontal")
+                }
+                _ => node.kind == "hstack",
+            };
+            let on_commit = Rc::clone(&callbacks.on_commit_ops);
+            let nid = editable_node_id(node).to_string();
+            widgets::segmented_control(
+                "dir_seg",
+                &format!("dir:{}", node.id),
+                &["縦並び", "横並び"],
+                usize::from(is_horizontal),
+                card_inner_w,
+                28.0,
+                11.5,
+                false,
+                SegmentStyle::Accent,
+                theme,
+                motion,
+                move |idx, window, cx| {
+                    let kw = if idx == 1 { "horizontal" } else { "vertical" };
+                    on_commit(
+                        vec![RewriteOp::SetNodePropLiteral {
+                            node_id: nid.clone(),
+                            prop: "direction".to_string(),
+                            value: LiteralValue::Keyword(kw.to_string()),
+                        }],
+                        window,
+                        cx,
+                    );
+                },
+            )
+            .into_any_element()
+        }
+        "min-width" | "max-width" | "min-height" | "max-height" => {
+            render_dimension_constraint_editor(
+                node,
+                prop_name,
+                effective,
+                is_set_or_live,
+                tokens,
+                None,
+                theme,
+                preview_is_dark,
+                fonts,
+                motion,
+                card_inner_w,
+                inputs,
+                callbacks,
+            )
+        }
+        "aspect-ratio" => render_aspect_ratio_editor(
+            node,
+            effective,
+            is_set_or_live,
+            theme,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        "size" | "padding" | "padding-x" | "padding-y" | "margin" | "margin-x" | "margin-y"
+        | "gap" | "column-gap" | "row-gap" | "columns" | "radius" | "radius-top"
+        | "radius-bottom" | "radius-top-left" | "radius-top-right" | "radius-bottom-right"
         | "radius-bottom-left" | "shadow" | "border" | "border-top" | "border-right"
         | "border-bottom" | "border-left" | "thickness" | "rows" | "step" | "opacity" | "scale"
         | "rotate" | "backdrop-blur" | "blur" | "line-height" | "letter-spacing" | "max-lines" => {
@@ -191,7 +288,7 @@ pub(super) fn render_literal_editor(
             inputs,
             callbacks,
         ),
-        "align" if matches!(node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box") => {
+        "align" if matches!(node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box" | "grid") => {
             render_align_editor(
                 node,
                 prop_name,
@@ -316,7 +413,7 @@ pub(super) fn render_literal_editor(
             | ResolvedPropValue::StringList { .. }
             | ResolvedPropValue::Action { .. }
             | ResolvedPropValue::StateBind { .. } => {
-                render_expression_editor(effective, theme, preview_is_dark, fonts)
+                render_expression_editor(prop_name, effective, theme, preview_is_dark, fonts)
             }
         },
     }
@@ -826,8 +923,10 @@ pub(super) fn render_numeric_editor(
 ) -> AnyElement {
     let ui_id = node.id.as_str();
     let edit_id = editable_node_id(node);
-    let is_percent_dimension =
-        matches!(prop_name, "width" | "height") && size_unit_is_percent(effective);
+    let is_percent_dimension = matches!(
+        prop_name,
+        "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
+    ) && size_unit_is_percent(effective);
     let (min_v, max_v) = if is_percent_dimension {
         (0.0, 100.0)
     } else {
@@ -902,15 +1001,21 @@ pub(super) fn render_numeric_editor(
             "行"
         } else if matches!(prop_name, "shadow" | "opacity" | "scale") || is_percent_dimension {
             "%"
+        } else if prop_name == "columns" {
+            "列"
+        } else if prop_name == "aspect-ratio" {
+            ""
         } else {
             "pt"
         };
-        num_box = num_box.child(
-            div()
-                .text_size(px(10.5))
-                .text_color(theme.text_secondary)
-                .child(unit),
-        );
+        if !unit.is_empty() {
+            num_box = num_box.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme.text_secondary)
+                    .child(unit),
+            );
+        }
     }
 
     let mut col = div().flex().flex_col().gap(px(7.0)).w_full().child(
@@ -936,7 +1041,9 @@ pub(super) fn render_numeric_editor(
             .child(num_box),
     );
 
-    if let Some(cat) = suggested_token_category(prop_name, tokens) {
+    if let Some(cat) = suggested_token_category(prop_name, tokens)
+        && !is_percent_dimension
+    {
         col = col.child(render_token_picker_strip(
             node,
             prop_name,
@@ -949,6 +1056,539 @@ pub(super) fn render_numeric_editor(
         ));
     }
 
+    col.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_dimension_constraint_editor(
+    node: &RenderNode,
+    prop_name: &str,
+    effective: &ResolvedPropValue,
+    is_set_or_live: bool,
+    tokens: &TokensSnapshot,
+    active_token: Option<&str>,
+    theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let edit_id = editable_node_id(node);
+    let is_percent = size_unit_is_percent(effective);
+    let on_commit_unit = Rc::clone(&callbacks.on_commit_ops);
+    let unit_nid = edit_id.to_string();
+    let unit_pname = prop_name.to_string();
+    let unit_effective = effective.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(7.0))
+        .w_full()
+        .child(widgets::segmented_control(
+            "constraint_unit",
+            &format!("constraint_unit:{}:{}", node.id, prop_name),
+            &["ポイント", "割合"],
+            usize::from(is_percent),
+            card_inner_w,
+            26.0,
+            11.0,
+            false,
+            SegmentStyle::Accent,
+            theme,
+            motion,
+            move |idx, window, cx| {
+                let ops = size_unit_ops(&unit_nid, &unit_pname, idx == 1, &unit_effective);
+                if !ops.is_empty() {
+                    on_commit_unit(ops, window, cx);
+                }
+            },
+        ))
+        .child(render_numeric_editor(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            tokens,
+            active_token,
+            theme,
+            preview_is_dark,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_aspect_ratio_editor(
+    node: &RenderNode,
+    effective: &ResolvedPropValue,
+    is_set_or_live: bool,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let ui_id = node.id.as_str();
+    let edit_id = editable_node_id(node);
+    let current = match effective {
+        ResolvedPropValue::Number { value } => *value,
+        _ => 16.0 / 9.0,
+    };
+    let active_preset = is_set_or_live
+        .then(|| matching_aspect_ratio_preset(current))
+        .flatten();
+
+    let mut presets_row = div().flex().flex_row().flex_wrap().gap(px(5.0)).w_full();
+    for preset in ASPECT_RATIO_PRESETS {
+        let selected = active_preset == Some(preset.label);
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let nid = edit_id.to_string();
+        let ratio_str = preset.label.to_string();
+        presets_row = presets_row.child(widgets::pill_button(
+            format!("ar_preset:{ui_id}:{}", preset.label),
+            preset.label,
+            None,
+            selected,
+            true,
+            true,
+            None,
+            25.0,
+            11.0,
+            theme,
+            move |window, cx| {
+                on_commit(
+                    vec![RewriteOp::SetNodePropLiteral {
+                        node_id: nid.clone(),
+                        prop: "aspect-ratio".to_string(),
+                        value: LiteralValue::Str(ratio_str.clone()),
+                    }],
+                    window,
+                    cx,
+                );
+            },
+        ));
+    }
+
+    let (min_v, max_v) = (0.0_f64, 1.0_f64);
+    let slider_val = if is_set_or_live {
+        aspect_ratio_to_slider_t(current)
+    } else {
+        aspect_ratio_to_slider_t(1.0)
+    };
+    let key = format!("{ui_id}:aspect-ratio");
+    let input_key = format!("num:{key}");
+    let num_box_w = 72.0_f32;
+    let gap = 8.0_f32;
+    let slider_w = (card_inner_w - num_box_w - gap).max(70.0);
+    let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
+    let target = SliderTarget::NodeNumber {
+        node_id: edit_id.to_string(),
+        prop: "aspect-ratio".to_string(),
+        min: min_v,
+        max: max_v,
+        percent: false,
+    };
+
+    let mut num_box = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .w(px(num_box_w))
+        .h(px(26.0))
+        .px(px(6.0))
+        .rounded(px(7.0))
+        .bg(theme.recessed_fill)
+        .flex_shrink_0();
+    if let Some(entity) = inputs.entities.get(&input_key) {
+        num_box = num_box.child(div().flex_1().min_w_0().child(entity.clone()));
+    } else if !is_set_or_live {
+        num_box = num_box.child(
+            div()
+                .text_size(px(11.0))
+                .text_color(theme.text_tertiary)
+                .child("自動"),
+        );
+    } else {
+        num_box = num_box.child(
+            div()
+                .font_family(fonts.mono())
+                .text_size(px(11.5))
+                .text_color(theme.text_primary)
+                .child(format_aspect_ratio_display(current)),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .w_full()
+        .child(presets_row)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(gap))
+                .w_full()
+                .child(widgets::swiftui_slider(
+                    format!("num_slider:{key}"),
+                    slider_w,
+                    slider_val,
+                    min_v,
+                    max_v,
+                    None,
+                    is_set_or_live,
+                    theme,
+                    move |ev, bounds, window, cx| {
+                        on_drag(target.clone(), bounds, ev, window, cx);
+                    },
+                ))
+                .child(num_box),
+        )
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_grid_gap_editor(
+    node: &RenderNode,
+    gap_slot: &PropertySlot,
+    tokens: &TokensSnapshot,
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let edit_id = editable_node_id(node);
+    let col_prop = node.props.iter().find(|p| p.name == "column-gap").cloned();
+    let row_prop = node.props.iter().find(|p| p.name == "row-gap").cloned();
+    let has_col_live = live_override_value(client, node, "column-gap").is_some();
+    let has_row_live = live_override_value(client, node, "row-gap").is_some();
+    let is_split = col_prop.is_some() || row_prop.is_some() || has_col_live || has_row_live;
+
+    let gap_effective = effective_slot_value(client, node, gap_slot, preview_is_dark);
+    let gap_val = match &gap_effective {
+        ResolvedPropValue::Number { value } => *value,
+        _ => 12.0,
+    };
+    let gap_token = match gap_slot.prop.as_ref().map(|p| &p.provenance) {
+        Some(PropProvenance::Token {
+            category,
+            token_name,
+            ..
+        }) if category == "space" => Some(token_name.clone()),
+        _ => None,
+    };
+    let col_slot = PropertySlot {
+        name: "column-gap".to_string(),
+        prop: col_prop.clone(),
+    };
+    let row_slot = PropertySlot {
+        name: "row-gap".to_string(),
+        prop: row_prop.clone(),
+    };
+    let col_effective = effective_slot_value(client, node, &col_slot, preview_is_dark);
+    let row_effective = effective_slot_value(client, node, &row_slot, preview_is_dark);
+    let col_val = match &col_effective {
+        ResolvedPropValue::Number { value } if col_prop.is_some() || has_col_live => *value,
+        _ => gap_val,
+    };
+    let col_token = match col_prop.as_ref().map(|p| &p.provenance) {
+        Some(PropProvenance::Token {
+            category,
+            token_name,
+            ..
+        }) if category == "space" => Some(token_name.clone()),
+        _ => None,
+    };
+
+    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+    let nid = edit_id.to_string();
+    let has_gap_prop = gap_slot.prop.is_some();
+    let has_col_prop = col_prop.is_some();
+    let has_row_prop = row_prop.is_some();
+
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(px(9.0))
+        .w_full()
+        .child(widgets::segmented_control(
+            "grid_gap_mode",
+            &format!("grid_gap_mode:{}", node.id),
+            &["共通", "列・行別"],
+            usize::from(is_split),
+            card_inner_w,
+            26.0,
+            11.0,
+            false,
+            SegmentStyle::Accent,
+            theme,
+            motion,
+            move |idx, window, cx| {
+                let want_split = idx == 1;
+                if want_split == is_split {
+                    return;
+                }
+                let mut ops = Vec::new();
+                if want_split {
+                    if has_gap_prop {
+                        ops.push(RewriteOp::RemoveNodeProp {
+                            node_id: nid.clone(),
+                            prop: "gap".to_string(),
+                        });
+                    }
+                    if let Some(tok) = &gap_token {
+                        let tref = format!(":space/{tok}");
+                        ops.push(RewriteOp::SetNodePropToken {
+                            node_id: nid.clone(),
+                            prop: "column-gap".to_string(),
+                            token_ref: tref.clone(),
+                        });
+                        ops.push(RewriteOp::SetNodePropToken {
+                            node_id: nid.clone(),
+                            prop: "row-gap".to_string(),
+                            token_ref: tref,
+                        });
+                    } else {
+                        let seed = if has_gap_prop && gap_val > 0.0 {
+                            gap_val.round() as i64
+                        } else {
+                            12
+                        };
+                        ops.push(RewriteOp::SetNodePropLiteral {
+                            node_id: nid.clone(),
+                            prop: "column-gap".to_string(),
+                            value: LiteralValue::Int(seed),
+                        });
+                        ops.push(RewriteOp::SetNodePropLiteral {
+                            node_id: nid.clone(),
+                            prop: "row-gap".to_string(),
+                            value: LiteralValue::Int(seed),
+                        });
+                    }
+                } else {
+                    if has_col_prop {
+                        ops.push(RewriteOp::RemoveNodeProp {
+                            node_id: nid.clone(),
+                            prop: "column-gap".to_string(),
+                        });
+                    }
+                    if has_row_prop {
+                        ops.push(RewriteOp::RemoveNodeProp {
+                            node_id: nid.clone(),
+                            prop: "row-gap".to_string(),
+                        });
+                    }
+                    if let Some(tok) = &col_token {
+                        ops.push(RewriteOp::SetNodePropToken {
+                            node_id: nid.clone(),
+                            prop: "gap".to_string(),
+                            token_ref: format!(":space/{tok}"),
+                        });
+                    } else {
+                        ops.push(RewriteOp::SetNodePropLiteral {
+                            node_id: nid.clone(),
+                            prop: "gap".to_string(),
+                            value: LiteralValue::Int(col_val.round() as i64),
+                        });
+                    }
+                }
+                if !ops.is_empty() {
+                    on_commit(ops, window, cx);
+                }
+            },
+        ));
+
+    if !is_split {
+        let active_token = match gap_slot.prop.as_ref().map(|p| &p.provenance) {
+            Some(PropProvenance::Token {
+                category,
+                token_name,
+                ..
+            }) if category == "space" => Some(token_name.as_str()),
+            _ => None,
+        };
+        let is_set_or_live =
+            gap_slot.prop.is_some() || live_override_value(client, node, "gap").is_some();
+        col = col.child(render_numeric_editor(
+            node,
+            "gap",
+            &gap_effective,
+            is_set_or_live,
+            tokens,
+            active_token,
+            theme,
+            preview_is_dark,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ));
+    } else {
+        let states_ref = client
+            .selected_node()
+            .map(|n| n.states.as_slice())
+            .unwrap_or(&[]);
+        for (label, prop_name, slot_ref, eff_ref, has_live) in [
+            ("列間隔", "column-gap", &col_slot, &col_effective, has_col_live),
+            ("行間隔", "row-gap", &row_slot, &row_effective, has_row_live),
+        ] {
+            let editor = if let Some(PropProvenance::Expression { source }) =
+                slot_ref.prop.as_ref().map(|p| &p.provenance)
+            {
+                if let Some(rule) = ResponsiveNumericRule::parse(source) {
+                    render_responsive_expression_bridge(
+                        node,
+                        prop_name,
+                        &rule,
+                        eff_ref,
+                        states_ref,
+                        theme,
+                        preview_is_dark,
+                        fonts,
+                        callbacks,
+                    )
+                } else {
+                    render_expression_editor(prop_name, eff_ref, theme, preview_is_dark, fonts)
+                }
+            } else {
+                let active_token = match slot_ref.prop.as_ref().map(|p| &p.provenance) {
+                    Some(PropProvenance::Token {
+                        category,
+                        token_name,
+                        ..
+                    }) if category == "space" => Some(token_name.as_str()),
+                    _ => None,
+                };
+                render_numeric_editor(
+                    node,
+                    prop_name,
+                    eff_ref,
+                    slot_ref.prop.is_some() || has_live,
+                    tokens,
+                    active_token,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    card_inner_w,
+                    inputs,
+                    callbacks,
+                )
+            };
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .child(label),
+                    )
+                    .child(editor),
+            );
+        }
+    }
+
+    col.into_any_element()
+}
+
+/// Bridge for existing viewport-width conditional expressions (`(if (>= viewport-width ...) ...)`)
+/// so all manual responsive editing flows through the single State Bar entry point.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_responsive_expression_bridge(
+    node: &RenderNode,
+    prop_name: &str,
+    rule: &ResponsiveNumericRule,
+    effective: &ResolvedPropValue,
+    existing_states: &[refinel_core::RenderNodeState],
+    theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    fonts: &FontCatalog,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let ui_id = node.id.as_str();
+    let edit_id = editable_node_id(node).to_string();
+    let convert_ops = rule.to_responsive_state_ops(&edit_id, prop_name, existing_states);
+    let target_state = convert_ops.iter().rev().find_map(|op| match op {
+        RewriteOp::SetNodeStatePropLiteral { state_name, .. } => Some(state_name.clone()),
+        _ => None,
+    });
+    let target_cond = rule.normalized().tiers.first().map(|tier| match tier.op {
+        BreakpointOp::AtLeast => ViewportCondition::AtLeast {
+            width: tier.width,
+            exclusive: false,
+        },
+        BreakpointOp::Above => ViewportCondition::AtLeast {
+            width: tier.width,
+            exclusive: true,
+        },
+        BreakpointOp::Below => ViewportCondition::Below {
+            width: tier.width,
+            inclusive: false,
+        },
+        BreakpointOp::AtMost => ViewportCondition::Below {
+            width: tier.width,
+            inclusive: true,
+        },
+    });
+    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+    let on_select = Rc::clone(&callbacks.on_select_node_state);
+    let on_arm = Rc::clone(&callbacks.on_arm_responsive_state);
+    let nid_sel = edit_id.clone();
+
+    let mut col = div().flex().flex_col().gap(px(7.0)).w_full();
+    if let Some(preview_row) =
+        render_dynamic_value_preview(prop_name, effective, theme, preview_is_dark, fonts)
+    {
+        col = col.child(preview_row);
+    }
+    col = col.child(
+        div()
+            .id(SharedString::from(format!(
+                "resp_to_states:{ui_id}:{prop_name}"
+            )))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .w_full()
+            .h(px(28.0))
+            .rounded(px(8.0))
+            .bg(theme.control_fill)
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme.text_primary)
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                on_commit(convert_ops.clone(), window, cx);
+                if let Some(sname) = target_state.clone() {
+                    if let Some(cond) = target_cond {
+                        on_arm(nid_sel.clone(), sname, cond, true, window, cx);
+                    } else {
+                        on_select(nid_sel.clone(), Some(sname), window, cx);
+                    }
+                }
+            })
+            .child("状態タブで編集"),
+    );
     col.into_any_element()
 }
 
@@ -1071,10 +1711,17 @@ pub(super) fn render_size_editor(
     let pname = prop_name.to_string();
     let effective_for_cb = effective.clone();
     let mut col = div().flex().flex_col().gap(px(8.0)).w_full();
+    let auto_label = if prop_name == "height"
+        && node.props.iter().any(|p| p.name == "aspect-ratio")
+    {
+        "比率に合わせる"
+    } else {
+        "中身に合わせる"
+    };
     col = col.child(widgets::segmented_control(
         "size_mode",
         &format!("size_mode:{}:{}", node.id, prop_name),
-        &["中身に合わせる", "親要素に合わせる", "サイズ指定"],
+        &[auto_label, "親要素に合わせる", "サイズ指定"],
         mode,
         card_inner_w,
         29.0,
@@ -1363,12 +2010,14 @@ pub(super) fn render_icon_editor(
 
 
 pub(super) fn render_expression_editor(
+    prop_name: &str,
     effective: &ResolvedPropValue,
     theme: &ResolvedTheme,
     preview_is_dark: bool,
     fonts: &FontCatalog,
 ) -> AnyElement {
-    if let Some(preview_row) = render_dynamic_value_preview(effective, theme, preview_is_dark, fonts)
+    if let Some(preview_row) =
+        render_dynamic_value_preview(prop_name, effective, theme, preview_is_dark, fonts)
     {
         preview_row
     } else {
@@ -1403,6 +2052,7 @@ pub(super) fn render_expression_editor(
 }
 
 pub(super) fn render_dynamic_value_preview(
+    prop_name: &str,
     effective: &ResolvedPropValue,
     theme: &ResolvedTheme,
     preview_is_dark: bool,
@@ -1431,13 +2081,22 @@ pub(super) fn render_dynamic_value_preview(
                 )
                 .into_any_element()
         }
-        ResolvedPropValue::Number { value } => div()
-            .font_family(fonts.mono())
-            .text_size(px(11.5))
-            .text_color(theme.text_primary)
-            .whitespace_nowrap()
-            .child(format!("{} pt", format_number(*value)))
-            .into_any_element(),
+        ResolvedPropValue::Number { value } => {
+            let formatted = match prop_name {
+                "columns" => format!("{} 列", format_number(*value)),
+                "aspect-ratio" => format_aspect_ratio_display(*value),
+                "duration" | "delay" => format!("{} ms", format_number(*value)),
+                "shadow" => format!("{}%", format_number(*value)),
+                _ => format!("{} pt", format_number(*value)),
+            };
+            div()
+                .font_family(fonts.mono())
+                .text_size(px(11.5))
+                .text_color(theme.text_primary)
+                .whitespace_nowrap()
+                .child(formatted)
+                .into_any_element()
+        }
         ResolvedPropValue::Percent { value } => div()
             .font_family(fonts.mono())
             .text_size(px(11.5))
@@ -1541,10 +2200,8 @@ pub(super) fn render_dynamic_value_preview(
             .justify_between()
             .gap(px(10.0))
             .w_full()
-            .h(px(32.0))
-            .px(px(10.0))
-            .rounded(px(8.0))
-            .bg(theme.recessed_fill)
+            .h(px(24.0))
+            .px(px(2.0))
             .overflow_hidden()
             .child(
                 div()

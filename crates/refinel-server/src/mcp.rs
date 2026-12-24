@@ -208,7 +208,7 @@ fn node_schema() -> Value {
     let view_kinds = all_view_kind_tags();
     json!({
         "type": "object",
-        "description": format!("View node {{id,kind,props?,states?,condition?,for?,children?}}. kind: built-in ({}), imported component, or slot. states: [{{name,when,props?}}] overrides appearance/label. Non-root nodes hug content by default; use width ':fill' for full-width rows/cards. Default align: :top-leading (vstack/box/zstack), :leading (hstack/text). Use spacer or justify ':space-between', padding-x/padding-y, scroll, wrap, on-tap on containers, or children inside button. if: condition+1 or 2 children; for: {{item,items,key?}}+1 child.", view_kinds.join(", ")),
+        "description": format!("View node {{id,kind,props?,states?,condition?,for?,children?}}. kind: built-in ({}), imported component, or slot. states: [{{name,when,props?}}] overrides appearance/label. Non-root nodes hug content by default; use width ':fill' for full-width rows/cards. Default align: :top-leading (vstack/box/zstack/grid), :leading (hstack/text). Use grid (:columns, :gap, :column-gap, :row-gap) for equal-width multi-column layouts, min-width/max-width/min-height/max-height & aspect-ratio (e.g. \"16:9\") for sizing constraints, and viewport-width/viewport-height (:float) for responsive branching. Use spacer or justify ':space-between', padding-x/padding-y, scroll, wrap, on-tap on containers, or children inside button. if: condition+1 or 2 children; for: {{item,items,key?}}+1 child.", view_kinds.join(", ")),
         "properties": {
             "id": { "type": "string" },
             "kind": { "type": "string" },
@@ -338,7 +338,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "apply_edits",
-            "description": "Apply 1-50 document and component edits atomically in order in one commit. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, replace_screen, upsert_component, remove_component, set_capabilities, upsert (target: token|style|asset|record|enum|function|state|action|tick|on_appear|on_disappear|on_change; pass shared:true for app-wide state/action), rename (target: app|screen|node|style|token|state|action|function|record|enum; auto-updates references), remove (target: screen|node|style|token|asset|state|action|function|record|enum|tick|on_appear|on_disappear|on_change). Node {id,kind,props?,condition?,for?,children?}; screen {name,params?,view,states?,functions?,actions?,ticks?,on_appear?,on_disappear?,on_change?}; replace_screen {op:\"replace_screen\",screen_name:\"Name\",screen:{name:\"Name\",view,...}}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}; on_appear/on_disappear {action,args?}; on_change {watch,action,args?}. Action statements use kind set, await, animate, navigate ({kind:\"navigate\",screen:\"Name\",args?:[]}), replace ({kind:\"replace\",screen:\"Name\",args?:[]}), back ({kind:\"back\"}), do, if, let, match, expr.",
+            "description": "Apply 1-50 document and component edits atomically in order in one commit. Proactively split distinct app flows into ~2-4 connected screens and reusable UI blocks via upsert_component in one commit; don't over-split simple screens. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, replace_screen, upsert_component, remove_component, set_capabilities, upsert (target: token|style|asset|record|enum|function|state|action|tick|on_appear|on_disappear|on_change; pass shared:true for app-wide state/action), rename (target: app|screen|node|style|token|state|action|function|record|enum; auto-updates references), remove (target: screen|node|style|token|asset|state|action|function|record|enum|tick|on_appear|on_disappear|on_change). Node {id,kind,props?,condition?,for?,children?}; screen {name,params?,view,states?,functions?,actions?,ticks?,on_appear?,on_disappear?,on_change?}; replace_screen {op:\"replace_screen\",screen_name:\"Name\",screen:{name:\"Name\",view,...}}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}; on_appear/on_disappear {action,args?}; on_change {watch,action,args?}. Action statements use kind set, await, animate, navigate ({kind:\"navigate\",screen:\"Name\",args?:[]}), replace ({kind:\"replace\",screen:\"Name\",args?:[]}), back ({kind:\"back\"}), do, if, let, match, expr.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -406,7 +406,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "upsert_component",
-            "description": "Create/replace a reusable component in a separate .rfl file and import it (can also be batched inside apply_edits). Always use this for shared app chrome (navigation bars, tab bars, sidebars, headers) reused across screens instead of duplicating nodes per screen. Components can directly read app-level shared states and call app-level shared actions (upsert with target 'action' and shared:true). In view, reference params by prop name and use kind 'slot' for children. Params: {name, type?, default?}; types string, int, float, bool, color, space, radius, action, or a record name.",
+            "description": "Create/replace a component in a separate .rfl file and import it (batchable in apply_edits). Proactively extract shared chrome (nav/tab bars, sidebars, headers) and repeated/reusable UI blocks (cards, rows, tiles, badges) instead of duplicating nodes; keep granularity moderate and skip trivial one-off elements. Can directly read shared states and call shared actions (upsert action, shared:true). Use prop names for params and kind 'slot' for children. Params: {name, type?, default?}; types string, int, float, bool, color, space, radius, action, or record name.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1889,7 +1889,8 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             | RewriteOp::SetNodeStateCondition { node_id, .. }
             | RewriteOp::UpsertNodeState { node_id, .. }
             | RewriteOp::RemoveNodeState { node_id, .. }
-            | RewriteOp::ToggleStackAxis { node_id } => push_unique_node(&mut nodes, node_id),
+            | RewriteOp::ToggleStackAxis { node_id }
+            | RewriteOp::SetContainerLayout { node_id, .. } => push_unique_node(&mut nodes, node_id),
             RewriteOp::MoveNode {
                 node_id,
                 target_parent_id,
@@ -2666,7 +2667,10 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
             })
         }
         Value::String(s) => {
-            if matches!(prop.as_str(), "width" | "height")
+            if matches!(
+                prop.as_str(),
+                "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
+            )
                 && let Some(number) = s.trim().strip_suffix('%')
                 && let Ok(value) = number.trim().parse::<f64>()
                 && value.is_finite()
@@ -2765,13 +2769,24 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
 fn is_numeric_prop(prop: &str) -> bool {
     matches!(
         prop,
-        "size"
+        "columns"
+            | "size"
             | "radius"
             | "padding"
+            | "padding-x"
+            | "padding-y"
             | "margin"
+            | "margin-x"
+            | "margin-y"
             | "gap"
+            | "column-gap"
+            | "row-gap"
             | "width"
             | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
             | "border"
             | "shadow"
             | "offset-x"

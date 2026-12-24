@@ -260,6 +260,11 @@ class RefinelDevClient(
         sendClientMessage(ClientMessage.SetState(name = name, value = value))
     }
 
+    fun setViewport(width: Double, height: Double) {
+        if (!width.isFinite() || !height.isFinite() || width <= 0.0 || height <= 0.0) return
+        sendClientMessage(ClientMessage.SetViewport(width = width, height = height))
+    }
+
     fun setInteractionState(hovered: List<String>, pressed: List<String>, focused: String?) {
         sendClientMessage(
             ClientMessage.SetInteractionState(

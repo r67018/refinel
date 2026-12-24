@@ -1531,3 +1531,239 @@ fn can_delete_node_enforces_structural_boundaries() {
     assert!(client.node_contains_id("cond", "cond_inner"));
     assert!(!client.node_contains_id("cond", "heading"));
 }
+
+#[test]
+fn preserves_selection_and_edits_when_viewport_switch_hides_node_in_responsive_if_branch() {
+    let source = r##"(app ResponsiveBranchSelectionTest
+  (screen Home
+    (view
+      (vstack :id "root" :padding 16 :gap 12 :width :fill :height :fill
+        (if :id "resp_branch" (>= viewport-width 768)
+          (hstack :id "desktop_layout" :gap 16 :width :fill
+            (vstack :id "sidebar" :width 200 :padding 12 :bg "#E2E8F0"
+              (text :id "side_label" :value "Sidebar" :size 16))
+            (vstack :id "desktop_main" :width :fill :padding 12 :bg "#FFFFFF"
+              (text :id "main_label" :value "Desktop Main" :size 18)))
+          (vstack :id "mobile_layout" :gap 8 :width :fill
+            (text :id "mobile_label" :value "Mobile Layout" :size 18)))))))"##;
+
+    let app = refinel_core::parse_app(source).expect("parse");
+    let mut rt = Runtime::new(app).expect("runtime");
+    rt.set_viewport_size(1280.0, 800.0).expect("wide viewport");
+
+    let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+    client.last_viewport_size = (1280.0, 800.0);
+    client.apply_server_message(ServerMessage::Snapshot {
+        snapshot: rt.snapshot(),
+        source: source.to_string(),
+        can_undo: false,
+        can_redo: false,
+    });
+
+    let _ = client.select_node(Some("sidebar".to_string()), None, None);
+    assert_eq!(client.selected_node_id.as_deref(), Some("sidebar"));
+    assert_eq!(client.selected_node().map(|n| n.id.as_str()), Some("sidebar"));
+
+    // Switch viewport to narrow (390x800), which flips `(if (>= viewport-width 768) ...)` to
+    // the mobile branch so `sidebar` is no longer in the active rendered tree.
+    client.viewport = crate::viewport::ViewportConfig::Responsive {
+        width: 390,
+        height: 800,
+    };
+    client.last_viewport_size = (390.0, 800.0);
+    let narrow_diff = rt
+        .set_viewport_size(390.0, 800.0)
+        .expect("narrow viewport")
+        .expect("diff on branch flip");
+    assert!(rt.tree().find_by_id("sidebar").is_none());
+
+    client.apply_server_message(ServerMessage::Diff {
+        diff: narrow_diff,
+        source: None,
+        can_undo: false,
+        can_redo: false,
+    });
+
+    // Selection must remain intact and inspectable via fallback!
+    assert_eq!(client.selected_node_id.as_deref(), Some("sidebar"));
+    let selected = client
+        .selected_node()
+        .expect("sidebar must remain inspectable while hidden in inactive branch");
+    assert_eq!(selected.id, "sidebar");
+    assert_eq!(selected.kind, "vstack");
+
+    // Commit a `compact` responsive state override on `sidebar` while viewport stays narrow.
+    let updated_source = refinel_core::apply_rewrites(
+        source,
+        &[
+            RewriteOp::UpsertNodeState {
+                node_id: "sidebar".to_string(),
+                state: refinel_core::NodeStateSpec {
+                    name: "compact".to_string(),
+                    when: refinel_core::document::ExprSpec::Binary {
+                        op: "<".to_string(),
+                        left: Box::new(refinel_core::document::ExprSpec::Var(
+                            "viewport-width".to_string(),
+                        )),
+                        right: Box::new(refinel_core::document::ExprSpec::Int(600)),
+                    },
+                    props: BTreeMap::new(),
+                },
+            },
+            RewriteOp::SetNodeStatePropLiteral {
+                node_id: "sidebar".to_string(),
+                state_name: "compact".to_string(),
+                prop: "padding".to_string(),
+                value: refinel_core::ast::LiteralValue::Int(8),
+            },
+        ],
+    )
+    .expect("rewrite sidebar compact state");
+    let edit_diff = rt
+        .reload(refinel_core::parse_app(&updated_source).expect("parse updated"))
+        .expect("reload updated");
+    client.apply_server_message(ServerMessage::Diff {
+        diff: edit_diff,
+        source: Some(updated_source.clone()),
+        can_undo: true,
+        can_redo: false,
+    });
+
+    assert_eq!(client.selected_node_id.as_deref(), Some("sidebar"));
+    let refreshed = client.selected_node().expect("refreshed sidebar");
+    assert!(
+        refreshed.states.iter().any(|s| s.name == "compact"),
+        "inspector fallback must reflect newly committed responsive state"
+    );
+    assert_eq!(
+        client
+            .committed_node_prop(&state_target_node_id("sidebar", "compact"), "padding")
+            .map(|p| &p.value),
+        Some(&ResolvedPropValue::Number { value: 8.0 })
+    );
+
+    // Switching back to wide viewport restores the live rendered node seamlessly.
+    client.viewport = crate::viewport::ViewportConfig::Responsive {
+        width: 1280,
+        height: 800,
+    };
+    client.last_viewport_size = (1280.0, 800.0);
+    let wide_diff = rt
+        .set_viewport_size(1280.0, 800.0)
+        .expect("wide viewport")
+        .expect("diff back to desktop");
+    client.apply_server_message(ServerMessage::Diff {
+        diff: wide_diff,
+        source: None,
+        can_undo: true,
+        can_redo: false,
+    });
+    assert_eq!(client.selected_node_id.as_deref(), Some("sidebar"));
+    assert!(
+        client
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .tree
+            .find_by_id("sidebar")
+            .is_some()
+    );
+
+    // Truly deleting the selected node clears selection as expected.
+    let deleted_source = refinel_core::apply_rewrites(
+        &updated_source,
+        &[RewriteOp::Remove {
+            target: RemoveTarget::Node,
+            name: "sidebar".to_string(),
+            screen_name: None,
+            category: None,
+            shared: false,
+        }],
+    )
+    .expect("remove sidebar");
+    let del_diff = rt
+        .reload(refinel_core::parse_app(&deleted_source).expect("parse deleted"))
+        .expect("reload deleted");
+    client.apply_server_message(ServerMessage::Diff {
+        diff: del_diff,
+        source: Some(deleted_source),
+        can_undo: true,
+        can_redo: false,
+    });
+    assert_eq!(client.selected_node_id, None);
+    assert!(client.selected_node().is_none());
+}
+
+#[test]
+fn active_for_loop_item_removal_clears_selection_while_inactive_branch_loop_keeps_selection() {
+    let source = r#"(app LoopSelectionTest
+  (record Item (id :int) (name :string))
+  (screen Home
+    (state items (list Item) [(Item :id 1 :name "One") (Item :id 2 :name "Two")])
+    (action drop-second []
+      (set! items [(Item :id 1 :name "One")]))
+    (view
+      (vstack :id "root" :padding 16
+        (if :id "resp_branch" (>= viewport-width 768)
+          (for :id "item_list" [item items] :key (. item id)
+            (text :id "item_text" :value (. item name) :size 14))
+          (text :id "compact_only" :value "Compact" :size 14))))))"#;
+
+    let app = refinel_core::parse_app(source).expect("parse");
+    let mut rt = Runtime::new(app).expect("runtime");
+    rt.set_viewport_size(1280.0, 800.0).expect("wide");
+
+    let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+    client.last_viewport_size = (1280.0, 800.0);
+    client.apply_server_message(ServerMessage::Snapshot {
+        snapshot: rt.snapshot(),
+        source: source.to_string(),
+        can_undo: false,
+        can_redo: false,
+    });
+
+    let _ = client.select_node(Some("item_text#2".to_string()), None, None);
+    assert_eq!(client.selected_node_id.as_deref(), Some("item_text#2"));
+
+    // Hiding the entire loop behind the inactive responsive branch keeps the selection.
+    client.last_viewport_size = (390.0, 800.0);
+    let narrow_diff = rt.set_viewport_size(390.0, 800.0).unwrap().unwrap();
+    client.apply_server_message(ServerMessage::Diff {
+        diff: narrow_diff,
+        source: None,
+        can_undo: false,
+        can_redo: false,
+    });
+    assert_eq!(client.selected_node_id.as_deref(), Some("item_text#2"));
+    assert!(client.selected_node().is_some());
+
+    // Return to wide viewport, then delete item #2 while the `for` loop IS active.
+    client.last_viewport_size = (1280.0, 800.0);
+    let wide_diff = rt.set_viewport_size(1280.0, 800.0).unwrap().unwrap();
+    client.apply_server_message(ServerMessage::Diff {
+        diff: wide_diff,
+        source: None,
+        can_undo: false,
+        can_redo: false,
+    });
+    assert_eq!(client.selected_node_id.as_deref(), Some("item_text#2"));
+
+    let drop_diff = rt.set_state(
+        "items",
+        RuntimeValue::List(vec![RuntimeValue::Record {
+            type_name: "Item".to_string(),
+            fields: BTreeMap::from([
+                ("id".to_string(), RuntimeValue::Int(1)),
+                ("name".to_string(), RuntimeValue::Str("One".to_string())),
+            ]),
+        }]),
+    )
+    .expect("set state");
+    client.apply_server_message(ServerMessage::Diff {
+        diff: drop_diff,
+        source: None,
+        can_undo: false,
+        can_redo: false,
+    });
+    assert_eq!(client.selected_node_id, None);
+}

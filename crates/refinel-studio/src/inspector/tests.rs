@@ -2114,3 +2114,184 @@ fn state_override_groups_include_visual_and_transform_props_and_flatten_skips_sp
     let field_addable = addable_interaction_states(&field, false);
     assert!(field_addable.contains(&refinel_core::InteractionQueryKind::Focused));
 }
+
+#[test]
+fn viewport_condition_responsive_rule_and_aspect_ratio_helpers_roundtrip() {
+    assert_eq!(
+        ViewportCondition::parse("(< viewport-width 600)"),
+        Some(ViewportCondition::below(600.0))
+    );
+    assert_eq!(
+        ViewportCondition::parse("(<= viewport-width 600)"),
+        Some(ViewportCondition::Below {
+            width: 600.0,
+            inclusive: true
+        })
+    );
+    assert_eq!(
+        ViewportCondition::parse("(>= viewport-width 960)"),
+        Some(ViewportCondition::at_least(960.0))
+    );
+    assert_eq!(
+        ViewportCondition::parse("(> viewport-width 960)"),
+        Some(ViewportCondition::AtLeast {
+            width: 960.0,
+            exclusive: true
+        })
+    );
+    assert_eq!(
+        ViewportCondition::parse("(and (>= viewport-width 600) (< viewport-width 960))"),
+        Some(ViewportCondition::between(600.0, 960.0))
+    );
+    // Impossible ranges (min >= max) are rejected instead of silently rewritten.
+    assert_eq!(
+        ViewportCondition::parse("(and (>= viewport-width 960) (< viewport-width 600))"),
+        None
+    );
+    assert_eq!(ViewportCondition::parse("active"), None);
+
+    // Dynamic state labels match actual condition direction rather than stale preset names.
+    assert_eq!(
+        ViewportCondition::below(600.0).display_label_ja("compact"),
+        "狭い画面"
+    );
+    assert_eq!(
+        ViewportCondition::at_least(1200.0).display_label_ja("compact"),
+        "1200pt 以上"
+    );
+    assert_eq!(ViewportCondition::below(600.0).representative_viewport_width(), 390.0);
+    assert_eq!(ViewportCondition::between(600.0, 960.0).representative_viewport_width(), 780.0);
+    assert_eq!(ViewportCondition::at_least(960.0).representative_viewport_width(), 1040.0);
+
+    let rule = ResponsiveNumericRule::parse(
+        "(if (>= viewport-width 960) 3 (if (>= viewport-width 640) 2 1))",
+    )
+    .expect("parse responsive columns rule");
+    assert_eq!(rule.tiers.len(), 2);
+    assert_eq!(rule.active_tier_index(1200.0), Some(0));
+    assert_eq!(rule.active_tier_index(700.0), Some(1));
+    assert_eq!(rule.active_tier_index(400.0), None);
+
+    // Adding tiers never duplicates existing widths and keeps descending order for >=.
+    let added = rule.with_added_tier("columns");
+    assert_eq!(added.tiers.len(), 3);
+    assert!(added.tiers[0].width > added.tiers[1].width);
+    assert!(added.tiers[1].width > added.tiers[2].width);
+
+    // Converting expression rule to unified responsive states emits base + state overrides.
+    let state_ops = rule.to_responsive_state_ops("cards", "columns", &[]);
+    assert!(matches!(
+        &state_ops[0],
+        RewriteOp::SetNodePropLiteral {
+            prop,
+            value: LiteralValue::Int(1),
+            ..
+        } if prop == "columns"
+    ));
+    assert!(state_ops.iter().any(|op| matches!(
+        op,
+        RewriteOp::SetNodeStatePropLiteral {
+            prop,
+            value: LiteralValue::Int(3),
+            ..
+        } if prop == "columns"
+    )));
+
+    let collapsed = rule.with_removed_tier(0).with_removed_tier(0);
+    assert!(matches!(
+        collapsed.to_rewrite_op("cards", "columns"),
+        RewriteOp::SetNodePropLiteral {
+            value: LiteralValue::Int(1),
+            ..
+        }
+    ));
+
+    // Aspect ratio log slider & preset snapping.
+    let t_square = aspect_ratio_to_slider_t(1.0);
+    assert!((slider_t_to_aspect_ratio(t_square) - 1.0).abs() < 0.02);
+    let (_, snapped_16_9) = snap_aspect_ratio_slider_literal(1.77);
+    assert_eq!(snapped_16_9, LiteralValue::Str("16:9".to_string()));
+
+    let (ratio, lit) = parse_aspect_ratio_input("16:9").expect("parse 16:9");
+    assert!((ratio - 16.0 / 9.0).abs() < 1e-6);
+    assert_eq!(lit, LiteralValue::Str("16:9".to_string()));
+    assert_eq!(format_aspect_ratio_display(16.0 / 9.0), "16:9");
+    assert_eq!(format_aspect_ratio_display(1.5), "3:2");
+    assert_eq!(format_aspect_ratio_display(2.35), "2.35");
+    assert!(parse_aspect_ratio_input("0:9").is_none());
+}
+
+#[test]
+fn inspector_specs_and_state_overrides_cover_grid_constraints_aspect_ratio_and_responsive_rules() {
+    let src = r##"(app ManualResponsiveUi
+  (screen Home
+    (view
+      (vstack :id "root" :padding 16 :gap 12
+        (grid :id "cards"
+              :columns (if (>= viewport-width 960) 3 (if (>= viewport-width 640) 2 1))
+              :column-gap 16 :row-gap 12
+              :max-width 720 :aspect-ratio "16:9"
+          (when :compact (< viewport-width 600)
+            :gap 8)
+          (box :id "item_a" :height 80)
+          (box :id "item_b" :height 80))))))
+"##;
+    let runtime =
+        refinel_core::Runtime::new(refinel_core::parse_app(src).expect("parse")).expect("rt");
+    let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".to_string(), true);
+    client.apply_server_message(refinel_server::ServerMessage::Snapshot {
+        snapshot: runtime.snapshot(),
+        source: src.to_string(),
+        can_undo: false,
+        can_redo: false,
+    });
+    client.selected_node_id = Some("cards".to_string());
+
+    let mut ui = InspectorUiState::default();
+    ui.set_category(InspectorCategory::Layout);
+    let specs = collect_inspector_input_specs(&client, &ui, false);
+    assert!(specs.iter().any(|s| s.key == "num:cards:column-gap" && s.initial_value == "16"));
+    assert!(specs.iter().any(|s| s.key == "num:cards:row-gap" && s.initial_value == "12"));
+    assert!(specs.iter().any(|s| s.key == "num:cards:max-width" && s.initial_value == "720"));
+    assert!(specs.iter().any(|s| s.key == "num:cards:aspect-ratio" && s.initial_value == "16:9"));
+
+    // Switching to the :compact responsive state tab emits the viewport breakpoint input spec
+    // and allows adding max-width / column-gap / aspect-ratio overrides.
+    ui.set_node_state("cards", Some("compact".to_string()));
+    let state_specs = collect_inspector_input_specs(&client, &ui, false);
+    assert!(state_specs.iter().any(|s| s.key == "state_vp:cards:compact:w" && s.initial_value == "600"));
+
+    let node = client.selected_node().expect("cards").clone();
+    let (base_node, _) = resolve_editing_node(&node, None);
+    let (state_node, overridden) = resolve_editing_node(&node, Some("compact"));
+    let overridden = overridden.expect("overridden");
+    let groups = available_state_override_groups(
+        &base_node,
+        &overridden,
+        &ui.armed_state_overrides,
+        "cards",
+        "compact",
+        false,
+        false,
+    );
+    let addable: Vec<&str> = groups.iter().flat_map(|(_, ps)| ps.iter().copied()).collect();
+    assert!(addable.contains(&"max-width"));
+    assert!(addable.contains(&"column-gap"));
+    assert!(addable.contains(&"row-gap"));
+    assert!(addable.contains(&"aspect-ratio"));
+
+    ui.armed_state_overrides.insert((
+        "cards".to_string(),
+        "compact".to_string(),
+        "max-width".to_string(),
+    ));
+    let slots = state_override_slots(
+        &state_node,
+        &overridden,
+        &ui.armed_state_overrides,
+        "cards",
+        "compact",
+        false,
+    );
+    assert!(slots.iter().any(|s| s.name == "max-width"));
+}

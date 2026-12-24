@@ -297,6 +297,27 @@ impl Render for StudioView {
 
         let (chrome_theme, preview_theme) = self.resolve_themes(window);
         self.last_resolved_is_dark = preview_theme.is_dark;
+        if let Some((vw, _)) = self
+            .client
+            .viewport
+            .active_size()
+            .or(self.last_sent_viewport)
+        {
+            self.inspector_ui.preview_viewport_width = vw as f64;
+        }
+        self.inspector_ui.selected_node_size = self
+            .client
+            .selected_node_id
+            .as_deref()
+            .and_then(|sel_id| {
+                let reg = self.bounds_reg.borrow();
+                reg.nodes.get(sel_id).map(|g| {
+                    (
+                        f32::from(g.bounds.size.width) as f64,
+                        f32::from(g.bounds.size.height) as f64,
+                    )
+                })
+            });
         self.sync_text_inputs(&chrome_theme, &preview_theme, window, cx);
 
         let is_comparing = self.client.is_comparing_variants();
@@ -345,6 +366,25 @@ impl Render for StudioView {
         let right_side_w = layout.right_width;
         let canvas_w = layout.canvas_width;
         let canvas_h = total_h;
+
+        if self.client.snapshot.is_some() && !is_component_preview {
+            let effective_vp = match active_viewport_size {
+                Some((w, h)) => (w, h),
+                None => (
+                    canvas_w.round().max(1.0) as u32,
+                    canvas_h.round().max(1.0) as u32,
+                ),
+            };
+            if self.last_sent_viewport != Some(effective_vp) {
+                self.last_sent_viewport = Some(effective_vp);
+                self.client.last_viewport_size =
+                    (f64::from(effective_vp.0), f64::from(effective_vp.1));
+                self.backend.send(ClientMessage::SetViewport {
+                    width: f64::from(effective_vp.0),
+                    height: f64::from(effective_vp.1),
+                });
+            }
+        }
 
         self.sync_preview_node_state();
         let view_handle = cx.entity();
@@ -1000,19 +1040,58 @@ impl Render for StudioView {
                     vh.update(cx, |this, cx| {
                         window.focus(&this.focus_handle);
                         let edit_id = this.client.resolve_editable_node_id(&node_id);
+                        let resp_cond = state_name.as_deref().and_then(|sname| {
+                            this.inspector_ui
+                                .pending_responsive_state
+                                .as_ref()
+                                .filter(|p| p.matches(&edit_id, sname))
+                                .map(|p| p.condition)
+                                .or_else(|| {
+                                    this.client
+                                        .selected_node()
+                                        .filter(|n| editable_node_id(n) == edit_id)
+                                        .and_then(|n| n.states.iter().find(|s| s.name == sname))
+                                        .and_then(|s| ViewportCondition::parse(&s.condition_source))
+                                })
+                        });
                         this.inspector_ui.set_node_state(&edit_id, state_name);
+                        if let Some(cond) = resp_cond {
+                            this.sync_viewport_to_responsive_condition(cond);
+                        }
                         this.close_trigger_target_menu(cx);
                         this.sync_preview_node_state();
                         cx.notify();
                     });
                 })
             },
-            on_toggle_add_state_menu: {
+            on_arm_responsive_state: {
+                let vh = view_handle.clone();
+                Rc::new(move |node_id, state_name, cond, upsert_sent, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        let edit_id = this.client.resolve_editable_node_id(&node_id);
+                        this.inspector_ui.pending_responsive_state =
+                            Some(PendingResponsiveState {
+                                node_id: edit_id.clone(),
+                                state_name: state_name.clone(),
+                                condition: cond,
+                                upsert_sent,
+                            });
+                        this.inspector_ui.set_node_state(&edit_id, Some(state_name));
+                        this.sync_viewport_to_responsive_condition(cond);
+                        this.close_trigger_target_menu(cx);
+                        this.sync_preview_node_state();
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_responsive_state_menu: {
                 let vh = view_handle.clone();
                 Rc::new(move |_window, cx| {
                     vh.update(cx, |this, cx| {
-                        this.inspector_ui.add_state_menu_open =
-                            !this.inspector_ui.add_state_menu_open;
+                        this.inspector_ui.add_responsive_state_menu_open =
+                            !this.inspector_ui.add_responsive_state_menu_open;
+                        this.inspector_ui.state_menu_open = false;
                         cx.notify();
                     });
                 })
@@ -1029,7 +1108,7 @@ impl Render for StudioView {
                             refinel_core::InteractionQueryKind::Focused => "focused",
                         }
                         .to_string();
-                        this.inspector_ui.add_state_menu_open = false;
+                        this.inspector_ui.add_responsive_state_menu_open = false;
                         this.inspector_ui
                             .set_node_state(&edit_id, Some(state_name.clone()));
                         this.send_commit_ops(vec![RewriteOp::UpsertNodeState {

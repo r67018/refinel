@@ -1,8 +1,9 @@
 use crate::ast::{
     App, AssetDecl, BinaryOp, Expr, FnDecl, GradientColor, InteractionQueryKind,
     InteractionTargetSet, LiteralValue, Pattern, PropEntry, PropValue, Screen, ScreenHookKind,
-    Stmt, StyleDef, TextWrap, TickMode, TokenCategory, Tokens, UnaryOp, ValueType, ViewKind,
-    ViewNode, collect_view_interaction_targets, is_builtin_pure_fn,
+    Stmt, StyleDef, TextWrap, TickMode, TokenCategory, Tokens, UnaryOp, VIEWPORT_HEIGHT_VAR,
+    VIEWPORT_WIDTH_VAR, ValueType, ViewKind, ViewNode, collect_view_interaction_targets,
+    is_builtin_pure_fn, parse_aspect_ratio_str, screen_uses_viewport,
 };
 use crate::sexpr::{escape_string, format_number};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,8 @@ const MAX_PURE_CALL_DEPTH: usize = 64;
 const MAX_CATCHUP_STEPS_PER_TICK: usize = 4;
 const MIN_TICK_INTERVAL_MS: f64 = 1.0;
 const MAX_NAVIGATION_STACK_DEPTH: usize = 64;
+pub const DEFAULT_VIEWPORT_WIDTH: f64 = 1280.0;
+pub const DEFAULT_VIEWPORT_HEIGHT: f64 = 800.0;
 const MAX_LIFECYCLE_CHAIN_DEPTH: usize = 16;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -1368,6 +1371,8 @@ pub struct Runtime {
     screen_stack: Vec<ScreenInstance>,
     last_screen_params: HashMap<String, BTreeMap<String, RuntimeValue>>,
     state: BTreeMap<String, RuntimeValue>,
+    viewport_width: f64,
+    viewport_height: f64,
     interaction: InteractionState,
     tokens: TokensSnapshot,
     tree: RenderNode,
@@ -1387,9 +1392,18 @@ impl Runtime {
         let params = default_screen_params(&app, screen);
         let local_state = init_screen_state(&app, screen, &shared_state, &params)?;
         let state = combine_state(&shared_state, &params, &local_state);
+        let viewport_width = DEFAULT_VIEWPORT_WIDTH;
+        let viewport_height = DEFAULT_VIEWPORT_HEIGHT;
         let interaction = InteractionState::default();
         let tokens = TokensSnapshot::from_app(&app, &screen.view);
-        let tree = render_view(&app, screen, &state, &interaction)?;
+        let tree = render_view(
+            &app,
+            screen,
+            &state,
+            viewport_width,
+            viewport_height,
+            &interaction,
+        )?;
         let tick_states = vec![TickRuntimeState::default(); screen.ticks.len()];
         let change_watch_values = eval_change_watch_values(&app, screen, &state);
         let screen_stack = vec![ScreenInstance {
@@ -1405,6 +1419,8 @@ impl Runtime {
             screen_stack,
             last_screen_params: HashMap::new(),
             state,
+            viewport_width,
+            viewport_height,
             interaction,
             tokens,
             tree,
@@ -1414,6 +1430,77 @@ impl Runtime {
         };
         runtime.sync_tick_states();
         Ok(runtime)
+    }
+
+    pub fn viewport_size(&self) -> (f64, f64) {
+        (self.viewport_width, self.viewport_height)
+    }
+
+    /// Updates the current logical viewport dimensions (in points/dp).
+    /// Re-renders the active screen only if it references `viewport-width` or `viewport-height`
+    /// and returns `Some(RenderDiff)` if the rendered tree or node properties changed.
+    pub fn set_viewport_size(
+        &mut self,
+        width: f64,
+        height: f64,
+    ) -> Result<Option<RenderDiff>, RuntimeError> {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return Ok(None);
+        }
+        if (self.viewport_width - width).abs() < 0.5 && (self.viewport_height - height).abs() < 0.5
+        {
+            return Ok(None);
+        }
+        self.viewport_width = width;
+        self.viewport_height = height;
+
+        let active = self.active_screen().to_string();
+        let Some(screen) = self.app.screens.iter().find(|s| s.name == active).cloned() else {
+            return Ok(None);
+        };
+        if !screen_uses_viewport(&screen) {
+            return Ok(None);
+        }
+
+        let new_tree = render_view(
+            &self.app,
+            &screen,
+            &self.state,
+            self.viewport_width,
+            self.viewport_height,
+            &self.interaction,
+        )?;
+        let mut node_patches = Vec::new();
+        let structure_changed = diff_trees(&self.tree, &new_tree, &mut node_patches);
+        if !structure_changed && node_patches.is_empty() {
+            self.sync_tick_states();
+            return Ok(None);
+        }
+        let full_tree = if structure_changed {
+            node_patches.clear();
+            Some(new_tree.clone())
+        } else {
+            None
+        };
+        self.revision += 1;
+        self.tree = new_tree;
+        self.sync_tick_states();
+        Ok(Some(RenderDiff {
+            revision: self.revision,
+            app_name: None,
+            screen: None,
+            screens: None,
+            can_go_back: None,
+            replace_state: false,
+            state_changes: BTreeMap::new(),
+            shared_state: None,
+            tokens_changed: false,
+            tokens: None,
+            node_patches,
+            full_tree,
+            animations: Vec::new(),
+            component_prop_links: component_prop_links_for(&self.app, &screen.name),
+        }))
     }
 
     pub fn interaction_state(&self) -> &InteractionState {
@@ -1437,7 +1524,14 @@ impl Runtime {
             .find(|s| s.name == top.screen_name)
             .ok_or_else(|| RuntimeError::ScreenNotFound(top.screen_name.clone()))?
             .clone();
-        let new_tree = render_view(&self.app, &active_screen, &self.state, &interaction)?;
+        let new_tree = render_view(
+            &self.app,
+            &active_screen,
+            &self.state,
+            self.viewport_width,
+            self.viewport_height,
+            &interaction,
+        )?;
         self.interaction = interaction;
 
         let mut node_patches = Vec::new();
@@ -1536,7 +1630,6 @@ impl Runtime {
         )?;
         Ok(Some(diff))
     }
-
     fn resolve_screen_params(&self, screen: &Screen) -> BTreeMap<String, RuntimeValue> {
         let cached = self.last_screen_params.get(&screen.name);
         let mut out = BTreeMap::new();
@@ -1577,7 +1670,14 @@ impl Runtime {
 
         let tokens = TokensSnapshot::from_app(&self.app, &target_screen.view);
         let empty_interaction = InteractionState::default();
-        let tree = render_view(&self.app, target_screen, &preview_state, &empty_interaction)?;
+        let tree = render_view(
+            &self.app,
+            target_screen,
+            &preview_state,
+            self.viewport_width,
+            self.viewport_height,
+            &empty_interaction,
+        )?;
 
         Ok(RuntimeSnapshot {
             app_name: self.app.name.clone(),
@@ -1746,7 +1846,14 @@ impl Runtime {
         let new_tokens = TokensSnapshot::from_app(&self.app, &target_screen.view);
         let tokens_changed = new_tokens != self.tokens;
         self.interaction = InteractionState::default();
-        let new_tree = render_view(&self.app, &target_screen, &new_state, &self.interaction)?;
+        let new_tree = render_view(
+            &self.app,
+            &target_screen,
+            &new_state,
+            self.viewport_width,
+            self.viewport_height,
+            &self.interaction,
+        )?;
 
         self.revision += 1;
         self.state = new_state.clone();
@@ -1900,7 +2007,14 @@ impl Runtime {
         let new_tokens = TokensSnapshot::from_app(&self.app, &target_screen.view);
         let tokens_changed = new_tokens != self.tokens;
         self.interaction = InteractionState::default();
-        let new_tree = render_view(&self.app, &target_screen, &new_state, &self.interaction)?;
+        let new_tree = render_view(
+            &self.app,
+            &target_screen,
+            &new_state,
+            self.viewport_width,
+            self.viewport_height,
+            &self.interaction,
+        )?;
 
         self.revision += 1;
         self.state = new_state.clone();
@@ -2040,7 +2154,14 @@ impl Runtime {
         if screen_changed {
             self.interaction = InteractionState::default();
         }
-        let new_tree = render_view(&new_app, screen, &new_state, &self.interaction)?;
+        let new_tree = render_view(
+            &new_app,
+            screen,
+            &new_state,
+            self.viewport_width,
+            self.viewport_height,
+            &self.interaction,
+        )?;
         let state_keys_removed = self.state.keys().any(|k| !new_state.contains_key(k));
         let replace_state = screen_changed || state_keys_removed;
         let state_changes = if replace_state {
@@ -2132,10 +2253,11 @@ impl Runtime {
             self.tick_states
                 .resize(screen.ticks.len(), TickRuntimeState::default());
         }
+        let tick_env = with_viewport_env(&self.state, self.viewport_width, self.viewport_height);
         for (idx, tick) in screen.ticks.iter().enumerate() {
             let is_enabled = match &tick.when {
                 None => true,
-                Some(expr) => eval_expr_pure(expr, &self.app, Some(screen), &self.state, 0)
+                Some(expr) => eval_expr_pure(expr, &self.app, Some(screen), &tick_env, 0)
                     .ok()
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
@@ -2146,7 +2268,7 @@ impl Runtime {
             }
             if let Some(key_expr) = &tick.key {
                 let current_key =
-                    eval_expr_pure(key_expr, &self.app, Some(screen), &self.state, 0).ok();
+                    eval_expr_pure(key_expr, &self.app, Some(screen), &tick_env, 0).ok();
                 if self.tick_states[idx].last_key != current_key {
                     self.tick_states[idx].last_key = current_key;
                     self.tick_states[idx].accum_ms = 0.0;
@@ -2173,10 +2295,11 @@ impl Runtime {
         let Some(screen) = self.app.screens.iter().find(|s| s.name == active) else {
             return false;
         };
+        let tick_env = with_viewport_env(&self.state, self.viewport_width, self.viewport_height);
         screen.ticks.iter().enumerate().any(|(idx, tick)| {
             let is_enabled = match &tick.when {
                 None => true,
-                Some(expr) => eval_expr_pure(expr, &self.app, Some(screen), &self.state, 0)
+                Some(expr) => eval_expr_pure(expr, &self.app, Some(screen), &tick_env, 0)
                     .ok()
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
@@ -2195,7 +2318,7 @@ impl Runtime {
                     }
                     if let Some(key_expr) = &tick.key {
                         let current_key =
-                            eval_expr_pure(key_expr, &self.app, Some(screen), &self.state, 0).ok();
+                            eval_expr_pure(key_expr, &self.app, Some(screen), &tick_env, 0).ok();
                         return st.last_key != current_key;
                     }
                     false
@@ -2544,7 +2667,14 @@ impl Runtime {
         if navigated {
             self.interaction = InteractionState::default();
         }
-        let new_tree = render_view(&self.app, &active_screen, &next_state, &self.interaction)?;
+        let new_tree = render_view(
+            &self.app,
+            &active_screen,
+            &next_state,
+            self.viewport_width,
+            self.viewport_height,
+            &self.interaction,
+        )?;
         let next_can_go_back = self.can_go_back();
 
         let (tokens_changed, new_tokens) = if navigated {
@@ -2709,7 +2839,11 @@ impl Runtime {
         let top = self.screen_stack.last().unwrap().clone();
         let mut working_shared = self.shared_state.clone();
         let mut working_local = top.local_state.clone();
-        let mut working_state = combine_state(&working_shared, &top.params, &working_local);
+        let mut working_state = with_viewport_env(
+            &combine_state(&working_shared, &top.params, &working_local),
+            self.viewport_width,
+            self.viewport_height,
+        );
         let mut animations = Vec::new();
         let mut pending_nav: Option<NavigationCommand> = None;
         let mut executed_any = false;
@@ -2926,7 +3060,11 @@ impl Runtime {
         let top = self.screen_stack.last().unwrap().clone();
         let mut working_shared = self.shared_state.clone();
         let mut working_local = top.local_state.clone();
-        let mut working_state = combine_state(&working_shared, &top.params, &working_local);
+        let mut working_state = with_viewport_env(
+            &combine_state(&working_shared, &top.params, &working_local),
+            self.viewport_width,
+            self.viewport_height,
+        );
         let mut animations = Vec::new();
         let mut pending_nav: Option<NavigationCommand> = None;
 
@@ -3271,6 +3409,19 @@ fn diff_trees(old: &RenderNode, new: &RenderNode, patches: &mut Vec<NodePatch>) 
     false
 }
 
+fn with_viewport_env(
+    state: &BTreeMap<String, RuntimeValue>,
+    viewport_width: f64,
+    viewport_height: f64,
+) -> BTreeMap<String, RuntimeValue> {
+    let mut env = state.clone();
+    env.entry(VIEWPORT_WIDTH_VAR.to_string())
+        .or_insert(RuntimeValue::Float(viewport_width));
+    env.entry(VIEWPORT_HEIGHT_VAR.to_string())
+        .or_insert(RuntimeValue::Float(viewport_height));
+    env
+}
+
 #[derive(Debug, Clone)]
 struct InteractionEvalCtx {
     interaction: InteractionState,
@@ -3332,10 +3483,22 @@ fn render_view(
     app: &App,
     screen: &Screen,
     state: &BTreeMap<String, RuntimeValue>,
+    viewport_width: f64,
+    viewport_height: f64,
     interaction: &InteractionState,
 ) -> Result<RenderNode, RuntimeError> {
     let targets = collect_view_interaction_targets(&screen.view);
-    render_node(app, screen, &screen.view, state, state, interaction, &targets, "")
+    let env = with_viewport_env(state, viewport_width, viewport_height);
+    render_node(
+        app,
+        screen,
+        &screen.view,
+        &env,
+        state,
+        interaction,
+        &targets,
+        "",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3363,7 +3526,7 @@ fn render_node(
 
     let mut base_resolved_props = Vec::with_capacity(node.props.len());
     for prop in &node.props {
-        base_resolved_props.push(resolve_prop(app, screen, prop, env, state)?);
+        base_resolved_props.push(resolve_prop(app, Some(screen), prop, env, state)?);
     }
 
     let mut effective_props = base_resolved_props.clone();
@@ -3379,7 +3542,7 @@ fn render_node(
             })?;
         let mut state_props = Vec::with_capacity(state_override.props.len());
         for prop in &state_override.props {
-            let resolved = resolve_prop(app, screen, prop, env, state)?;
+            let resolved = resolve_prop(app, Some(screen), prop, env, state)?;
             if active {
                 if let Some(existing) = effective_props.iter_mut().find(|p| p.name == resolved.name)
                 {
@@ -3563,9 +3726,184 @@ fn render_node(
     })
 }
 
+/// Renders a single view node from `source` by `selected_id` even when it currently sits
+/// inside an inactive `(if ...)` branch (for example after changing viewport width to edit
+/// `狭い画面` / `広い画面`). Returns `(node, enclosing_for_id)` or `None` when the node does not
+/// exist in the active screen or component AST.
+#[allow(clippy::too_many_arguments)]
+pub fn render_detached_node_from_source(
+    source: &str,
+    screen_name: Option<&str>,
+    component_name: Option<&str>,
+    selected_id: &str,
+    state: &BTreeMap<String, RuntimeValue>,
+    viewport_width: f64,
+    viewport_height: f64,
+    previous: Option<&RenderNode>,
+) -> Option<(RenderNode, Option<String>)> {
+    if source.trim().is_empty() || selected_id.is_empty() {
+        return None;
+    }
+    let parsed_app =
+        crate::components::resolve_app(source, None, |_| Err("detached lookup".to_string()))
+            .map(|resolved| resolved.app)
+            .ok()
+            .or_else(|| crate::ast::parse_app(source).ok())?;
+    let app = parsed_app.with_resolved_styles();
+
+    let (screen, root_view): (Option<&Screen>, &ViewNode) = if let Some(comp) = component_name {
+        let decl = app.find_component(comp)?;
+        (None, &decl.view)
+    } else {
+        let scr = screen_name
+            .and_then(|name| app.screens.iter().find(|s| s.name == name))
+            .or_else(|| app.screens.first())?;
+        (Some(scr), &scr.view)
+    };
+
+    let (view_node, source_id) = if let Some(found) = root_view.find_by_id(selected_id) {
+        (found, None)
+    } else if let Some((base_id, _)) = selected_id.split_once('#') {
+        let found = root_view.find_by_id(base_id)?;
+        (found, Some(base_id.to_string()))
+    } else {
+        return None;
+    };
+
+    let ast_id = source_id.as_deref().unwrap_or(selected_id);
+    let enclosing_for_id = find_enclosing_for_loop_id(root_view, ast_id, None);
+    let env = with_viewport_env(state, viewport_width, viewport_height);
+
+    let prev_base_props = previous.map(|prev| {
+        if !prev.base_props.is_empty() {
+            prev.base_props.as_slice()
+        } else {
+            prev.props.as_slice()
+        }
+    });
+
+    let mut base_resolved_props = Vec::with_capacity(view_node.props.len());
+    for prop in &view_node.props {
+        let resolved = resolve_prop(&app, screen, prop, &env, state)
+            .ok()
+            .or_else(|| {
+                prev_base_props
+                    .and_then(|props| props.iter().find(|p| p.name == prop.name).cloned())
+            })
+            .unwrap_or_else(|| fallback_unresolved_prop(prop));
+        base_resolved_props.push(resolved);
+    }
+
+    let mut effective_props = base_resolved_props.clone();
+    let mut rendered_states = Vec::with_capacity(view_node.states.len());
+    for state_override in &view_node.states {
+        let active = eval_expr_pure(&state_override.condition, &app, screen, &env, 0)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let prev_state = previous
+            .and_then(|prev| prev.states.iter().find(|s| s.name == state_override.name));
+        let mut state_props = Vec::with_capacity(state_override.props.len());
+        for prop in &state_override.props {
+            let resolved = resolve_prop(&app, screen, prop, &env, state)
+                .ok()
+                .or_else(|| {
+                    prev_state.and_then(|st| st.props.iter().find(|p| p.name == prop.name).cloned())
+                })
+                .unwrap_or_else(|| fallback_unresolved_prop(prop));
+            if active {
+                if let Some(existing) = effective_props.iter_mut().find(|p| p.name == resolved.name)
+                {
+                    *existing = resolved.clone();
+                } else {
+                    effective_props.push(resolved.clone());
+                }
+            }
+            state_props.push(resolved);
+        }
+        rendered_states.push(RenderNodeState {
+            name: state_override.name.clone(),
+            active,
+            condition_source: state_override.condition_raw.clone(),
+            props: state_props,
+        });
+    }
+    let stored_base_props = if rendered_states.is_empty() {
+        Vec::new()
+    } else {
+        base_resolved_props
+    };
+
+    let comp_name = view_node
+        .instance
+        .as_ref()
+        .map(|inst| inst.component.clone())
+        .or_else(|| view_node.component.clone());
+
+    Some((
+        RenderNode {
+            id: selected_id.to_string(),
+            source_id,
+            component_name: comp_name,
+            kind: view_node.kind.as_str().to_string(),
+            props: effective_props,
+            base_props: stored_base_props,
+            states: rendered_states,
+            active_branch: None,
+            tracks_hover: previous.is_some_and(|p| p.tracks_hover),
+            tracks_press: previous.is_some_and(|p| p.tracks_press),
+            tracks_focus: previous.is_some_and(|p| p.tracks_focus),
+            children: Vec::new(),
+        },
+        enclosing_for_id,
+    ))
+}
+
+fn find_enclosing_for_loop_id(
+    node: &ViewNode,
+    target_id: &str,
+    current_for: Option<&str>,
+) -> Option<String> {
+    if node.id.as_deref() == Some(target_id) {
+        return current_for.map(ToOwned::to_owned);
+    }
+    let next_for = if node.kind == ViewKind::For {
+        node.id.as_deref().or(current_for)
+    } else {
+        current_for
+    };
+    for child in &node.children {
+        if let Some(found) = find_enclosing_for_loop_id(child, target_id, next_for) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn fallback_unresolved_prop(prop: &PropEntry) -> ResolvedProp {
+    let source = match &prop.value {
+        PropValue::Literal(lit) => lit.to_sexpr_string(),
+        PropValue::TokenRef { raw, .. }
+        | PropValue::StyleRef { raw, .. }
+        | PropValue::IconRef { raw, .. }
+        | PropValue::AssetRef { raw, .. } => raw.clone(),
+        PropValue::ActionCall { name, .. } => format!("(call {name})"),
+        PropValue::StateBind { name } => name.clone(),
+        PropValue::LinearGradient(g) => g.to_sexpr_string(),
+        PropValue::Expr { raw_source, .. } => raw_source.clone(),
+    };
+    ResolvedProp {
+        name: prop.name.clone(),
+        value: ResolvedPropValue::String {
+            value: String::new(),
+        },
+        provenance: PropProvenance::Expression { source },
+    }
+}
+
 fn resolve_prop(
     app: &App,
-    screen: &Screen,
+    screen: Option<&Screen>,
     prop: &PropEntry,
     env: &BTreeMap<String, RuntimeValue>,
     state: &BTreeMap<String, RuntimeValue>,
@@ -3585,6 +3923,13 @@ fn resolve_prop(
                     light: s.clone(),
                     dark: s.clone(),
                 },
+                LiteralValue::Str(s) if prop.name == "aspect-ratio" => {
+                    if let Some(ratio) = parse_aspect_ratio_str(s) {
+                        ResolvedPropValue::Number { value: ratio }
+                    } else {
+                        ResolvedPropValue::String { value: s.clone() }
+                    }
+                }
                 LiteralValue::Str(s) => ResolvedPropValue::String { value: s.clone() },
                 LiteralValue::Int(i) => ResolvedPropValue::Number { value: *i as f64 },
                 LiteralValue::Float(f) => ResolvedPropValue::Number { value: *f },
@@ -3697,7 +4042,7 @@ fn resolve_prop(
         PropValue::ActionCall { name, args } => {
             let mut resolved_args = Vec::with_capacity(args.len());
             for arg in args {
-                resolved_args.push(eval_expr_pure(arg, app, Some(screen), env, 0)?);
+                resolved_args.push(eval_expr_pure(arg, app, screen, env, 0)?);
             }
             let source = if args.is_empty() {
                 format!("(call {name})")
@@ -3740,7 +4085,7 @@ fn resolve_prop(
             )
         }
         PropValue::Expr { expr, raw_source } => {
-            let evaluated = eval_expr_pure(expr, app, Some(screen), env, 0)?;
+            let evaluated = eval_expr_pure(expr, app, screen, env, 0)?;
             let value = match evaluated {
                 RuntimeValue::Str(s) if is_color_prop => ResolvedPropValue::Color {
                     light: s.clone(),

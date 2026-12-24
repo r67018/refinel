@@ -192,15 +192,15 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                 .filter(|name| !name.is_empty())
             {
                 Some(name) => format!(
-                    "対象スコープ: 画面全体。表示中画面は {name}。replace_screen は screen_name と screen.name に {name}。遷移依頼時のみ画面追加可。"
+                    "対象スコープ: 画面全体。表示中画面は {name}。replace_screen は screen_name と screen.name に {name} を使い、別役割の画面が必要なら2〜4画面程度に積極的に分割して {name} から遷移を繋ぐ。"
                 ),
-                None => "対象スコープ: 画面全体。".to_string(),
+                None => "対象スコープ: 画面全体。別役割の画面が必要なら2〜4画面程度に積極的に分割して遷移を繋ぐ。".to_string(),
             };
             format!(
                 "Refinel StudioのUI編集AI。日本語で簡潔に、括弧や内部記法・ツール名を書かず見た目だけ伝える。\n\
                  画面情報は同梱済み。確認用の get_document・verify は不要、即編集。出力依頼のみ compile。\n\
-                 共通UIは upsert_component。共通遷移・データは upsert(action/state) を shared:true に。改名は rename、削除は remove。状態別は states で英語標準ID。\n\
-                 {screen_scope}単発は update_node、複数は apply_edits、比較のみ propose_variants。1回で整えて即適用。\n\
+                 共通ナビや反復カード・行など再利用UIは積極的に upsert_component で分離し、単発の小要素は細分化しない。共通遷移・データは upsert(action/state) を shared:true に。改名は rename、削除は remove。状態別は states で英語標準ID。\n\
+                 {screen_scope}単機能や軽微修正は1画面のまま。単発は update_node、複数は apply_edits、比較のみ propose_variants。1回で整えて即適用。\n\
                  {language_summary}\n"
             )
         }
@@ -217,8 +217,8 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
             AiEditScope::Screen => {
                 prompt.push_str(
                     "\nツール呼び出しは <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>。複数同時可。\n\
-                     ツール: get_document {screen?,node_id?,summary?}, get_language_reference {topic?}, update_node {node_id,state?,when?,upsert_state?,remove_state?,props?|prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node,ops?}, apply_edits {edits:[{op,...}]}, propose_variants {variants:[{title,screen}]}, list_components {}, get_component {name}, upsert_component {name,file?,params?,view,import?}, remove_component {name,file?}, verify {target?}, compile {target?,output_dir?}\n\
-                     apply_edits の op: update_node, insert_node, replace_node, replace_screen, upsert_component, remove_component, set_capabilities, upsert (target: token/style/asset/record/enum/function/state/action/tick), rename (target: app/screen/node/style/token/state/action/function/record/enum), remove (target: screen/node/style/token/asset/state/action/function/record/enum/tick)。各 edit は {\"op\":\"名前\",...引数}。props は一括指定、null で削除。\n\
+                     ツール: get_document {screen?,node_id?,summary?}, get_language_reference {topic?}, update_node {node_id,state?,when?,upsert_state?,remove_state?,props?|prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node,ops?}, apply_edits {edits:[{op,...}]}, propose_variants {variants:[{title,screen}]}, list_assets {}, list_components {}, get_component {name}, upsert_component {name,file?,params?,view,import?}, remove_component {name,file?}, verify {target?}, compile {target?,output_dir?}\n\
+                     apply_edits の op: update_node, insert_node, replace_node, replace_screen, upsert_component, remove_component, set_capabilities, upsert (target: token/style/asset/record/enum/function/state/action/tick/on_appear/on_disappear/on_change), rename (target: app/screen/node/style/token/state/action/function/record/enum), remove (target: screen/node または upsert と同 target)。各 edit は {\"op\":\"名前\",...引数}。props は一括指定、null で削除。\n\
                      コンポーネントは params を view で参照し子要素位置に kind \"slot\"。共有 state と shared:true の action も直接参照・呼出可。画面は kind にコンポーネント名を指定。\n\
                      値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式 {\"kind\":...}。ノード {id,kind,props,states?,children?,condition?,for?}、状態 {name,when,props?}、画面 {name,view,states?,functions?,actions?,ticks?,on_appear?,on_disappear?,on_change?}。最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
                 );
@@ -2162,10 +2162,34 @@ where
     }
 
     let mut acc = OpenAiStreamAccumulator::default();
-    let status = stream_openai_sse(&url, &headers, &body, cancel, |data| {
+    let mut status = stream_openai_sse(&url, &headers, &body, cancel, |data| {
         acc.feed_sse_data(data, on_text_delta, &on_stream_event);
     })
     .await?;
+
+    if is_transient_http_status(status.http_code) && acc.is_empty() {
+        let backoff = status
+            .retry_after_ms
+            .map(|ms| Duration::from_millis(ms.clamp(200, 2_000)))
+            .unwrap_or_else(|| Duration::from_millis(600));
+        warn!(
+            model = %model,
+            base_url = %base,
+            http_code = status.http_code,
+            backoff_ms = backoff.as_millis() as u64,
+            "transient OpenAI-compatible HTTP status; retrying once"
+        );
+        tokio::select! {
+            biased;
+            _ = cancel.wait_cancelled() => return Err(ProviderError::Cancelled),
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        acc = OpenAiStreamAccumulator::default();
+        status = stream_openai_sse(&url, &headers, &body, cancel, |data| {
+            acc.feed_sse_data(data, on_text_delta, &on_stream_event);
+        })
+        .await?;
+    }
 
     if status.http_code >= 400 {
         let msg = extract_http_error_message(&status.non_sse_body, status.http_code);
@@ -2520,6 +2544,11 @@ fn extract_json_error_message(val: &Value) -> Option<String> {
 struct HttpStreamResult {
     http_code: u16,
     non_sse_body: String,
+    retry_after_ms: Option<u64>,
+}
+
+fn is_transient_http_status(code: u16) -> bool {
+    matches!(code, 429 | 502 | 503 | 504)
 }
 
 async fn stream_openai_sse<F>(
@@ -2558,6 +2587,12 @@ where
     };
 
     let http_code = resp.status().as_u16();
+    let retry_after_ms = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|val| val.to_str().ok())
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|secs| secs.saturating_mul(1000));
     if http_code >= 400 {
         let non_sse_body = tokio::select! {
             biased;
@@ -2570,6 +2605,7 @@ where
         return Ok(HttpStreamResult {
             http_code,
             non_sse_body,
+            retry_after_ms,
         });
     }
 
@@ -2646,6 +2682,7 @@ where
     Ok(HttpStreamResult {
         http_code,
         non_sse_body,
+        retry_after_ms,
     })
 }
 
@@ -3452,7 +3489,7 @@ mod tests {
             false,
         );
         assert!(
-            screen.chars().count() < 750,
+            screen.chars().count() < 850,
             "screen prompt too long: {}",
             screen.chars().count()
         );
@@ -3464,6 +3501,10 @@ mod tests {
         assert!(screen.contains("shared:true"));
         assert!(screen.contains("画面は Home"));
         assert!(screen.contains("screen_name と screen.name に Home"));
+        assert!(screen.contains("積極的に upsert_component で分離"));
+        assert!(screen.contains("単発の小要素は細分化しない"));
+        assert!(screen.contains("2〜4画面程度に積極的に分割"));
+        assert!(screen.contains("単機能や軽微修正は1画面のまま"));
         assert!(screen.contains("width :fill"));
         assert!(!screen.contains("ドキュメントの形式"));
         assert!(!screen.contains("S式ルール"));
@@ -3477,6 +3518,8 @@ mod tests {
         );
         assert!(screen_cli.contains("apply_edits"));
         assert!(screen_cli.contains("<refinel_tool>"));
+        assert!(screen_cli.contains("list_assets"));
+        assert!(screen_cli.contains("on_appear/on_disappear/on_change"));
         assert!(
             screen_cli.chars().count() < 2200,
             "CLI screen prompt too long"

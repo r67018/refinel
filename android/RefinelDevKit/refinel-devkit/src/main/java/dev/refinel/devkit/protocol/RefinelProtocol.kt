@@ -899,6 +899,13 @@ sealed interface ClientMessage {
     ) : ClientMessage
 
     @Serializable
+    @SerialName("set_viewport")
+    data class SetViewport(
+        val width: Double,
+        val height: Double,
+    ) : ClientMessage
+
+    @Serializable
     @SerialName("set_interaction_state")
     data class SetInteractionState(
         val hovered: List<String> = emptyList(),

@@ -1345,3 +1345,55 @@ fn compile_compose_node_and_screen_on_change_hooks() {
     assert!(home.contains("onValueChange = { notes = it; markEdited() }"));
     assert!(home.contains("onValueChange = { secret = it; markEdited() }"));
 }
+
+#[test]
+fn compile_compose_grid_constraints_aspect_ratio_and_viewport() {
+    let source = r##"
+(app ResponsiveComposeApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (space :md 16)
+    (radius :md 12))
+  (screen Home
+    (state items (list :string) ["One" "Two" "Three"])
+    (state last-width :float 0.0)
+    (action record [] (set! last-width viewport-width))
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md :gap :space/md :align :top
+        (hstack :id "shell" :width :fill :gap :space/md
+          (if :id "sidebar_if" (>= viewport-width 768)
+            (vstack :id "sidebar" :width 220 :min-width 180 :max-width 280 :bg :color/surface :padding :space/md :radius :radius/md
+              (text :id "nav_title" :value "Sidebar" :color :color/text)))
+          (vstack :id "main" :width :fill :max-width 720 :min-height 120 :max-height 90% :gap :space/md
+            (box :id "hero" :width :fill :aspect-ratio "16:9" :bg :color/surface :radius :radius/md)
+            (grid :id "cards"
+                  :columns (if (< viewport-width 640) 1 2)
+                  :gap :space/md
+                  :column-gap 12
+                  :row-gap 20
+              (for :id "cards_loop" [item items] :key item
+                (box :id "card" :width :fill :padding :space/md :bg :color/surface :radius :radius/md
+                  (text :id "card_txt" :value item :color :color/text))))
+            (button :id "rec_btn" :label (str last-width) :on-tap (call record))))))))
+"##;
+
+    let app = parse_app(source).expect("parse");
+    let bundle = compile_compose(&app).expect("compile_compose");
+    assert!(bundle.files.contains_key("RefinelLayout.kt"));
+    let layout = &bundle.files["RefinelLayout.kt"];
+    assert!(layout.contains("fun RefinelGrid("));
+    assert!(layout.contains("fun Modifier.refinelPercentConstraints("));
+
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(screen.contains("BoxWithConstraints(modifier = Modifier.fillMaxSize())"));
+    assert!(screen.contains("val refinelViewportWidth = maxWidth.value.toDouble()"));
+    assert!(screen.contains("RefinelGrid("));
+    assert!(screen.contains("columnGap = 12.dp"));
+    assert!(screen.contains("rowGap = 20.dp"));
+    assert!(screen.contains(".widthIn(min = Dp.Unspecified, max = 720.dp)"));
+    assert!(screen.contains(".widthIn(min = 180.dp, max = 280.dp)"));
+    assert!(screen.contains(".refinelPercentConstraints(maxHeightFraction = 0.9f)"));
+    assert!(screen.contains(".aspectRatio("));
+}

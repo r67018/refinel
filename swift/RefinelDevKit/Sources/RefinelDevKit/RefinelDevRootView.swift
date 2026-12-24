@@ -9,6 +9,7 @@ import AppKit
 /// without any desktop editing UI or always-visible HUD overlays.
 public struct RefinelDevRootView: View {
     @State private var client: RefinelDevClient
+    @State private var lastSentViewport: CGSize = .zero
 
     public init(wsURL: URL = URL(string: "ws://127.0.0.1:4190/ws")!) {
         _client = State(initialValue: RefinelDevClient(wsURL: wsURL))
@@ -42,17 +43,32 @@ public struct RefinelDevRootView: View {
     }
 
     private var runtimeWorkspace: some View {
-        ZStack {
-            if let snapshot = client.snapshot {
-                RefinelNodeRenderer(
-                    node: snapshot.tree,
-                    client: client,
-                    isRoot: true
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                connectingPlaceholder
-                    .transition(.opacity)
+        GeometryReader { proxy in
+            ZStack {
+                if let snapshot = client.snapshot {
+                    RefinelNodeRenderer(
+                        node: snapshot.tree,
+                        client: client,
+                        isRoot: true
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    connectingPlaceholder
+                        .transition(.opacity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onAppear {
+                reportViewportIfChanged(proxy.size)
+            }
+            .onChange(of: proxy.size) { _, newSize in
+                reportViewportIfChanged(newSize)
+            }
+            .onChange(of: client.connectionState) { _, newState in
+                if newState == .connected {
+                    lastSentViewport = .zero
+                    reportViewportIfChanged(proxy.size)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -64,6 +80,16 @@ public struct RefinelDevRootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: client.connectionState.isConnected)
+    }
+
+    private func reportViewportIfChanged(_ size: CGSize) {
+        let w = Double(size.width.rounded())
+        let h = Double(size.height.rounded())
+        guard w > 0, h > 0 else { return }
+        let rounded = CGSize(width: w, height: h)
+        guard rounded != lastSentViewport else { return }
+        lastSentViewport = rounded
+        client.setViewport(width: w, height: h)
     }
 
     private var connectingPlaceholder: some View {
