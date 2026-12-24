@@ -23,3 +23,7 @@
 - Use `scripts/dev-studio.sh studio <file.rfl> --port 4190` when manually launching Studio for verification.
 - `scripts/dev-studio.sh` builds the `.app` bundle with a fixed signing identity to avoid repeated Keychain prompts.
 - In Studio launched via `scripts/dev-studio.sh`, press `Cmd+R` or `Ctrl+R` to rebuild and restart.
+
+## Performance
+
+- Whenever making changes to improve performance, always run benchmarks before and after and adopt the change only after confirming an actual improvement.
