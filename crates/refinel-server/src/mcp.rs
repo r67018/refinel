@@ -2028,6 +2028,7 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             RewriteOp::SetStylePropLiteral { .. }
             | RewriteOp::SetStylePropToken { .. }
             | RewriteOp::SetStylePropIcon { .. }
+            | RewriteOp::SetStylePropValue { .. }
             | RewriteOp::RemoveStyleProp { .. }
             | RewriteOp::UpdateColorToken { .. }
             | RewriteOp::UpdateNumberToken { .. }

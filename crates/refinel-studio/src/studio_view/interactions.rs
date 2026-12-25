@@ -610,6 +610,26 @@ impl StudioView {
         if !parsed.is_finite() {
             return None;
         }
+        if prop == "opacity" {
+            let pct = parsed.clamp(0.0, 100.0);
+            let frac = (pct.round() / 100.0).clamp(0.0, 1.0);
+            let lit = if (frac - frac.round()).abs() < 1e-6 {
+                LiteralValue::Int(frac.round() as i64)
+            } else {
+                LiteralValue::Float(frac)
+            };
+            return Some((frac, lit));
+        }
+        if prop == "scale" {
+            let pct = parsed.clamp(10.0, 300.0);
+            let factor = (pct.round() / 100.0).clamp(0.1, 3.0);
+            let lit = if (factor - factor.round()).abs() < 1e-6 {
+                LiteralValue::Int(factor.round() as i64)
+            } else {
+                LiteralValue::Float(factor)
+            };
+            return Some((factor, lit));
+        }
         let supports_percent = matches!(
             prop,
             "width"
@@ -618,8 +638,6 @@ impl StudioView {
                 | "max-width"
                 | "min-height"
                 | "max-height"
-                | "opacity"
-                | "scale"
                 | "line-height"
         );
         let is_percent = explicit_percent || (percent_mode && supports_percent);
@@ -628,8 +646,6 @@ impl StudioView {
                 return None;
             }
             let (p_lo, p_hi) = match prop {
-                "opacity" => (0.0, 100.0),
-                "scale" => (0.0, 1000.0),
                 "line-height" => (10.0, 500.0),
                 _ => (0.0, 100.0),
             };
@@ -642,10 +658,9 @@ impl StudioView {
             "line-height" => (1.0, 300.0),
             "letter-spacing" => (-20.0, 100.0),
             "max-lines" => (1.0, 100.0),
-            "opacity" => (0.0, 1.0),
-            "scale" => (0.0, 10.0),
-            "rotate" => (-360.0, 360.0),
-            "backdrop-blur" | "blur" => (0.0, 120.0),
+            "rotate" => (-180.0, 180.0),
+            "backdrop-blur" => (0.0, 48.0),
+            "blur" => (0.0, 32.0),
             "thickness" => (0.5, 32.0),
             "rows" => (1.0, 24.0),
             "step" => (0.01, 1000.0),
@@ -672,6 +687,46 @@ impl StudioView {
             LiteralValue::Float(clamped)
         };
         Some((clamped, lit))
+    }
+
+    pub(super) fn current_gradient_for_node(
+        &self,
+        node_id: &str,
+        prop: &str,
+    ) -> Option<(Option<f64>, Vec<refinel_core::ResolvedGradientStop>)> {
+        if let Some(val) = self.client.live_node_prop_override(node_id, None, prop) {
+            match val {
+                ResolvedPropValue::LinearGradient { angle, stops } => {
+                    return Some((Some(*angle), stops.clone()));
+                }
+                ResolvedPropValue::RadialGradient { stops } => {
+                    return Some((None, stops.clone()));
+                }
+                _ => {}
+            }
+        }
+        if let Some(p) = self.client.committed_node_prop(node_id, prop) {
+            match &p.value {
+                ResolvedPropValue::LinearGradient { angle, stops } => {
+                    return Some((Some(*angle), stops.clone()));
+                }
+                ResolvedPropValue::RadialGradient { stops } => {
+                    return Some((None, stops.clone()));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub(super) fn parse_grad_stop_picker_key(
+        picker_key: &str,
+    ) -> Option<(String, String, usize)> {
+        let rest = picker_key.strip_prefix("grad_stop:")?;
+        let (rest, idx_str) = rest.rsplit_once(':')?;
+        let (nid, prop) = rest.rsplit_once(':')?;
+        let idx = idx_str.parse::<usize>().ok()?;
+        Some((nid.to_string(), prop.to_string(), idx))
     }
 
     fn current_state_viewport_condition(
@@ -785,6 +840,26 @@ impl StudioView {
     }
 
     pub(super) fn apply_live_hex_for_picker_key(&mut self, picker_key: &str, hex: &str) {
+        if let Some((nid, prop, stop_idx)) = Self::parse_grad_stop_picker_key(picker_key) {
+            let edit_id = self.client.resolve_editable_node_id(&nid);
+            if let Some((angle, mut stops)) = self.current_gradient_for_node(&edit_id, &prop)
+                && stop_idx < stops.len()
+            {
+                stops[stop_idx].light = hex.to_string();
+                stops[stop_idx].dark = hex.to_string();
+                stops[stop_idx].token = None;
+                let next_val = match angle {
+                    Some(a) => ResolvedPropValue::LinearGradient { angle: a, stops },
+                    None => ResolvedPropValue::RadialGradient { stops },
+                };
+                self.client.set_live_node_override(&edit_id, &prop, next_val);
+                self.inspector_ui.sync_color_picker_external(picker_key, hex);
+                if let Some(patch) = self.client.take_throttled_preview_patch() {
+                    self.backend.send(patch);
+                }
+            }
+            return;
+        }
         if let Some(rest) = picker_key
             .strip_prefix("lit_color:")
             .or_else(|| picker_key.strip_prefix("detach_color:"))
@@ -838,6 +913,26 @@ impl StudioView {
         picker_key: &str,
         hex: &str,
     ) -> Option<(Vec<RewriteOp>, bool)> {
+        if let Some((nid, prop, stop_idx)) = Self::parse_grad_stop_picker_key(picker_key) {
+            let edit_id = self.client.resolve_editable_node_id(&nid);
+            if let Some((angle, mut stops)) = self.current_gradient_for_node(&edit_id, &prop)
+                && stop_idx < stops.len()
+            {
+                stops[stop_idx].light = hex.to_string();
+                stops[stop_idx].dark = hex.to_string();
+                stops[stop_idx].token = None;
+                let spec = inspector::gradient_kind_to_prop_value_spec(angle, &stops);
+                return Some((
+                    vec![RewriteOp::SetNodePropValue {
+                        node_id: edit_id,
+                        prop,
+                        value: spec,
+                    }],
+                    false,
+                ));
+            }
+            return None;
+        }
         if let Some(rest) = picker_key
             .strip_prefix("lit_color:")
             .or_else(|| picker_key.strip_prefix("detach_color:"))
@@ -1595,24 +1690,94 @@ impl StudioView {
                 percent,
             } => {
                 let raw = min + frac * (max - min);
-                let raw_val = if prop == "aspect-ratio" {
-                    snap_aspect_ratio_slider_literal(slider_t_to_aspect_ratio(frac)).0
-                } else if matches!(prop.as_str(), "opacity" | "scale" | "letter-spacing" | "step") {
-                    ((raw * 100.0).round() / 100.0).clamp(*min, *max)
+                let (val, live_value) = if matches!(prop.as_str(), "opacity" | "scale") {
+                    let pct = raw.round().clamp(*min, *max);
+                    let factor = (pct / 100.0).clamp(if prop == "scale" { 0.1 } else { 0.0 }, 3.0);
+                    (pct, ResolvedPropValue::Number { value: factor })
                 } else {
-                    raw.round().clamp(*min, *max)
-                };
-                let val = self.clamp_constraint_pair(node_id, prop, raw_val, *percent);
-                let live_value = if *percent {
-                    ResolvedPropValue::Percent { value: val }
-                } else {
-                    ResolvedPropValue::Number { value: val }
+                    let raw_val = if prop == "aspect-ratio" {
+                        snap_aspect_ratio_slider_literal(slider_t_to_aspect_ratio(frac)).0
+                    } else if matches!(prop.as_str(), "letter-spacing" | "step") {
+                        ((raw * 100.0).round() / 100.0).clamp(*min, *max)
+                    } else {
+                        raw.round().clamp(*min, *max)
+                    };
+                    let val = self.clamp_constraint_pair(node_id, prop, raw_val, *percent);
+                    let lv = if *percent {
+                        ResolvedPropValue::Percent { value: val }
+                    } else {
+                        ResolvedPropValue::Number { value: val }
+                    };
+                    (val, lv)
                 };
                 self.client.set_live_node_override(node_id, prop, live_value);
                 if let Some(patch) = self.client.take_throttled_preview_patch() {
                     self.backend.send(patch);
                 }
                 val
+            }
+            SliderTarget::BgAlpha {
+                node_id,
+                prop,
+                base_hex,
+            } => {
+                let alpha_pct = (frac * 100.0).round().clamp(0.0, 100.0);
+                let mut rgba = theme::parse_hex_rgba(base_hex).unwrap_or(gpui::Rgba {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                });
+                rgba.a = (alpha_pct / 100.0) as f32;
+                let hex = theme::rgba_to_hex(rgba);
+                self.client.set_live_node_override(
+                    node_id,
+                    prop,
+                    ResolvedPropValue::Color {
+                        light: hex.clone(),
+                        dark: hex,
+                    },
+                );
+                if let Some(patch) = self.client.take_throttled_preview_patch() {
+                    self.backend.send(patch);
+                }
+                alpha_pct
+            }
+            SliderTarget::GradientAngle { node_id, prop } => {
+                let deg = (frac * 360.0).round().clamp(0.0, 360.0);
+                if let Some((_, stops)) = self.current_gradient_for_node(node_id, prop) {
+                    self.client.set_live_node_override(
+                        node_id,
+                        prop,
+                        ResolvedPropValue::LinearGradient { angle: deg, stops },
+                    );
+                    if let Some(patch) = self.client.take_throttled_preview_patch() {
+                        self.backend.send(patch);
+                    }
+                }
+                deg
+            }
+            SliderTarget::GradientStopPosition {
+                node_id,
+                prop,
+                stop_index,
+            } => {
+                let pct = (frac * 100.0).round().clamp(0.0, 100.0);
+                if let Some((angle, mut stops)) = self.current_gradient_for_node(node_id, prop)
+                    && *stop_index < stops.len()
+                {
+                    stops[*stop_index].position = pct / 100.0;
+                    stops[*stop_index].explicit_position = true;
+                    let next_val = match angle {
+                        Some(a) => ResolvedPropValue::LinearGradient { angle: a, stops },
+                        None => ResolvedPropValue::RadialGradient { stops },
+                    };
+                    self.client.set_live_node_override(node_id, prop, next_val);
+                    if let Some(patch) = self.client.take_throttled_preview_patch() {
+                        self.backend.send(patch);
+                    }
+                }
+                pct
             }
             SliderTarget::TokenNumber {
                 category,
@@ -1725,13 +1890,21 @@ impl StudioView {
                 ..
             } => {
                 let clamped = self.clamp_constraint_pair(&node_id, &prop, final_value, percent);
-                let value = if percent {
+                let value = if matches!(prop.as_str(), "opacity" | "scale") {
+                    let factor = (clamped.round() / 100.0)
+                        .clamp(if prop == "scale" { 0.1 } else { 0.0 }, 3.0);
+                    if (factor - factor.round()).abs() < 1e-6 {
+                        LiteralValue::Int(factor.round() as i64)
+                    } else {
+                        LiteralValue::Float(factor)
+                    }
+                } else if percent {
                     LiteralValue::Percent(clamped.clamp(0.0, 100.0))
                 } else if prop == "aspect-ratio" {
                     snap_aspect_ratio_slider_literal(clamped).1
                 } else if prop == "columns" {
                     LiteralValue::Int(clamped.round().clamp(1.0, 12.0) as i64)
-                } else if matches!(prop.as_str(), "opacity" | "scale" | "letter-spacing" | "step") {
+                } else if matches!(prop.as_str(), "letter-spacing" | "step") {
                     let snapped = (clamped * 100.0).round() / 100.0;
                     if (snapped - snapped.round()).abs() < 1e-6 {
                         LiteralValue::Int(snapped.round() as i64)
@@ -1746,6 +1919,54 @@ impl StudioView {
                     prop,
                     value,
                 }]
+            }
+            SliderTarget::BgAlpha {
+                node_id,
+                prop,
+                base_hex,
+            } => {
+                let mut rgba = theme::parse_hex_rgba(&base_hex).unwrap_or(gpui::Rgba {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                });
+                rgba.a = (final_value.round().clamp(0.0, 100.0) / 100.0) as f32;
+                vec![RewriteOp::SetNodePropLiteral {
+                    node_id,
+                    prop,
+                    value: LiteralValue::Str(theme::rgba_to_hex(rgba)),
+                }]
+            }
+            SliderTarget::GradientAngle { node_id, prop } => {
+                if let Some((_, stops)) = self.current_gradient_for_node(&node_id, &prop) {
+                    vec![RewriteOp::SetNodePropValue {
+                        node_id,
+                        prop,
+                        value: inspector::gradient_to_prop_value_spec(final_value, &stops),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            SliderTarget::GradientStopPosition {
+                node_id,
+                prop,
+                stop_index,
+            } => {
+                if let Some((angle, mut stops)) = self.current_gradient_for_node(&node_id, &prop)
+                    && stop_index < stops.len()
+                {
+                    stops[stop_index].position = (final_value.round().clamp(0.0, 100.0)) / 100.0;
+                    stops[stop_index].explicit_position = true;
+                    vec![RewriteOp::SetNodePropValue {
+                        node_id,
+                        prop,
+                        value: inspector::gradient_kind_to_prop_value_spec(angle, &stops),
+                    }]
+                } else {
+                    Vec::new()
+                }
             }
             SliderTarget::TokenNumber {
                 category,
@@ -1851,6 +2072,31 @@ impl StudioView {
                 self.client
                     .set_live_color_token_override(token_name, light, dark);
             }
+            ColorTarget::GradientStop {
+                picker_key,
+                node_id,
+                prop,
+                stop_index,
+            } => {
+                self.inspector_ui
+                    .hsv_cache
+                    .insert(picker_key.clone(), (h, s, v));
+                self.inspector_ui
+                    .color_last_synced_hex
+                    .insert(picker_key.clone(), hex.clone());
+                if let Some((angle, mut stops)) = self.current_gradient_for_node(node_id, prop)
+                    && *stop_index < stops.len()
+                {
+                    stops[*stop_index].light = hex.clone();
+                    stops[*stop_index].dark = hex.clone();
+                    stops[*stop_index].token = None;
+                    let next_val = match angle {
+                        Some(a) => ResolvedPropValue::LinearGradient { angle: a, stops },
+                        None => ResolvedPropValue::RadialGradient { stops },
+                    };
+                    self.client.set_live_node_override(node_id, prop, next_val);
+                }
+            }
         }
         if let Some(patch) = self.client.take_throttled_preview_patch() {
             self.backend.send(patch);
@@ -1876,8 +2122,31 @@ impl StudioView {
                 light: (!is_dark).then(|| final_hex.clone()),
                 dark: is_dark.then_some(final_hex),
             }],
+            ColorTarget::GradientStop {
+                node_id,
+                prop,
+                stop_index,
+                ..
+            } => {
+                if let Some((angle, mut stops)) = self.current_gradient_for_node(&node_id, &prop)
+                    && stop_index < stops.len()
+                {
+                    stops[stop_index].light = final_hex.clone();
+                    stops[stop_index].dark = final_hex;
+                    stops[stop_index].token = None;
+                    vec![RewriteOp::SetNodePropValue {
+                        node_id,
+                        prop,
+                        value: inspector::gradient_kind_to_prop_value_spec(angle, &stops),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
         };
-        self.send_commit_ops(ops);
+        if !ops.is_empty() {
+            self.send_commit_ops(ops);
+        }
     }
 
     pub(super) fn on_root_mouse_move(
@@ -1923,7 +2192,8 @@ impl StudioView {
                 ActivePointerDrag::HsvSv { target, bounds, .. } => {
                     let pk = match &target {
                         ColorTarget::LiteralNodeProp { picker_key, .. }
-                        | ColorTarget::TokenColor { picker_key, .. } => picker_key.as_str(),
+                        | ColorTarget::TokenColor { picker_key, .. }
+                        | ColorTarget::GradientStop { picker_key, .. } => picker_key.as_str(),
                     };
                     let (h, _, _) = *self.inspector_ui.hsv_cache.get(pk).unwrap_or(&(0.6, 0.7, 0.9));
                     let s = ((f32::from(event.position.x) - f32::from(bounds.origin.x))
@@ -1945,7 +2215,8 @@ impl StudioView {
                 ActivePointerDrag::HsvHue { target, bounds, .. } => {
                     let pk = match &target {
                         ColorTarget::LiteralNodeProp { picker_key, .. }
-                        | ColorTarget::TokenColor { picker_key, .. } => picker_key.as_str(),
+                        | ColorTarget::TokenColor { picker_key, .. }
+                        | ColorTarget::GradientStop { picker_key, .. } => picker_key.as_str(),
                     };
                     let (_, s, v) = *self.inspector_ui.hsv_cache.get(pk).unwrap_or(&(0.6, 0.7, 0.9));
                     let h = ((f32::from(event.position.x) - f32::from(bounds.origin.x))
@@ -2155,7 +2426,6 @@ impl StudioView {
                 self.hovered_canvas_node = hit_node;
                 cx.notify();
             }
-            self.clear_runtime_interaction_state();
         } else {
             if self.hovered_canvas_node.is_some() || self.hovered_spacing_handle.is_some() {
                 self.hovered_canvas_node = None;

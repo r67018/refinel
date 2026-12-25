@@ -2075,6 +2075,93 @@ fn next_new_tokens_pick_minimal_human_readable_presets_and_avoid_collisions() {
 }
 
 #[test]
+fn gradient_spec_preserves_tokens_and_omitted_positions_and_sorts() {
+    let stops = vec![
+        refinel_core::ResolvedGradientStop {
+            light: "#7C3AED".to_string(),
+            dark: "#A78BFA".to_string(),
+            position: 1.0,
+            token: Some("accent".to_string()),
+            explicit_position: false,
+        },
+        refinel_core::ResolvedGradientStop {
+            light: "#EC4899".to_string(),
+            dark: "#EC4899".to_string(),
+            position: 0.5,
+            token: None,
+            explicit_position: true,
+        },
+        refinel_core::ResolvedGradientStop {
+            light: "#2563EB".to_string(),
+            dark: "#60A5FA".to_string(),
+            position: 0.0,
+            token: Some("primary".to_string()),
+            explicit_position: false,
+        },
+    ];
+    let spec = gradient_to_prop_value_spec(135.0, &stops);
+    match spec {
+        refinel_core::document::PropValueSpec::LinearGradient { angle, stops } => {
+            assert!((angle - 135.0).abs() < 1e-6);
+            assert_eq!(stops.len(), 3);
+            assert!(matches!(
+                &stops[0].color,
+                refinel_core::ast::GradientColor::Token { name, .. } if name == "primary"
+            ));
+            assert_eq!(stops[0].position, None);
+            assert!(matches!(
+                &stops[1].color,
+                refinel_core::ast::GradientColor::Hex(h) if h == "#EC4899"
+            ));
+            assert_eq!(stops[1].position, Some(0.5));
+            assert!(matches!(
+                &stops[2].color,
+                refinel_core::ast::GradientColor::Token { name, .. } if name == "accent"
+            ));
+            assert_eq!(stops[2].position, None);
+        }
+        other => panic!("expected LinearGradient spec, got {other:?}"),
+    }
+}
+
+#[test]
+fn state_override_groups_include_visual_and_transform_props_and_flatten_skips_spans() {
+    let btn = sample_node("button", Vec::new());
+    let empty = HashSet::new();
+    let armed = HashSet::new();
+    let groups = available_state_override_groups(&btn, &empty, &armed, "btn", "hovered", false, false);
+    let all_props: Vec<&str> = groups
+        .iter()
+        .flat_map(|(_, names)| names.iter().copied())
+        .collect();
+    assert!(all_props.contains(&"opacity"));
+    assert!(all_props.contains(&"scale"));
+    assert!(all_props.contains(&"rotate"));
+    assert!(all_props.contains(&"blur"));
+    assert!(all_props.contains(&"backdrop-blur"));
+    assert!(all_props.contains(&"underline"));
+    assert!(all_props.contains(&"strikethrough"));
+
+    // Flatten skips inline `span` children so layer tree never creates a duplicate entry point.
+    let mut text = sample_node("text", Vec::new());
+    text.children.push(sample_node("span", Vec::new()));
+    let mut flat = Vec::new();
+    flatten_nodes(&text, &mut flat);
+    assert_eq!(flat.len(), 1);
+    assert_eq!(flat[0].kind, "text");
+
+    // Focused interaction state is only addable on text input controls.
+    let btn_addable = addable_interaction_states(&btn, false);
+    assert!(btn_addable.contains(&refinel_core::InteractionQueryKind::Pressed));
+    assert!(btn_addable.contains(&refinel_core::InteractionQueryKind::Hovered));
+    assert!(!btn_addable.contains(&refinel_core::InteractionQueryKind::Focused));
+
+    let field = sample_node("text-field", Vec::new());
+    let field_addable = addable_interaction_states(&field, false);
+    assert!(field_addable.contains(&refinel_core::InteractionQueryKind::Focused));
+}
+
+#[test]
 fn viewport_condition_responsive_rule_and_aspect_ratio_helpers_roundtrip() {
     assert_eq!(
         ViewportCondition::parse("(< viewport-width 600)"),

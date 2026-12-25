@@ -1113,6 +1113,100 @@ impl Render for StudioView {
                     });
                 })
             },
+            on_add_interaction_state: {
+                let vh = view_handle.clone();
+                Rc::new(move |node_id, kind, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        let edit_id = this.client.resolve_editable_node_id(&node_id);
+                        let state_name = match kind {
+                            refinel_core::InteractionQueryKind::Hovered => "hovered",
+                            refinel_core::InteractionQueryKind::Pressed => "pressed",
+                            refinel_core::InteractionQueryKind::Focused => "focused",
+                        }
+                        .to_string();
+                        this.inspector_ui.add_responsive_state_menu_open = false;
+                        this.inspector_ui
+                            .set_node_state(&edit_id, Some(state_name.clone()));
+                        this.send_commit_ops(vec![RewriteOp::UpsertNodeState {
+                            node_id: edit_id,
+                            state: refinel_core::NodeStateSpec {
+                                name: state_name,
+                                when: refinel_core::document::ExprSpec::InteractionQuery {
+                                    kind,
+                                    target: None,
+                                },
+                                props: std::collections::BTreeMap::new(),
+                            },
+                        }]);
+                        this.sync_preview_node_state();
+                        cx.notify();
+                    });
+                })
+            },
+            on_remove_node_state: {
+                let vh = view_handle.clone();
+                Rc::new(move |node_id, state_name, window, cx| {
+                    vh.update(cx, |this, cx| {
+                        window.focus(&this.focus_handle);
+                        let edit_id = this.client.resolve_editable_node_id(&node_id);
+                        this.inspector_ui.set_node_state(&edit_id, None);
+                        this.send_commit_ops(vec![RewriteOp::RemoveNodeState {
+                            node_id: edit_id,
+                            state_name,
+                        }]);
+                        this.sync_preview_node_state();
+                        cx.notify();
+                    });
+                })
+            },
+            on_select_gradient_stop: {
+                let vh = view_handle.clone();
+                Rc::new(move |grad_key, idx, _window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.inspector_ui
+                            .selected_gradient_stop
+                            .insert(grad_key, idx);
+                        cx.notify();
+                    });
+                })
+            },
+            on_cache_gradient: {
+                let vh = view_handle.clone();
+                Rc::new(move |grad_key, angle, stops, _window, cx| {
+                    vh.update(cx, |this, _cx| {
+                        this.inspector_ui
+                            .last_gradients
+                            .insert(grad_key, (angle, stops));
+                    });
+                })
+            },
+            on_set_individual_mode: {
+                let vh = view_handle.clone();
+                Rc::new(move |node_key, is_border, individual, _window, cx| {
+                    vh.update(cx, |this, cx| {
+                        if is_border {
+                            this.inspector_ui
+                                .individual_border_nodes
+                                .insert(node_key, individual);
+                        } else {
+                            this.inspector_ui
+                                .individual_radius_nodes
+                                .insert(node_key, individual);
+                        }
+                        cx.notify();
+                    });
+                })
+            },
+            on_set_focused_edge_prop: {
+                let vh = view_handle.clone();
+                Rc::new(move |prop_name, _window, cx| {
+                    vh.update(cx, |this, cx| {
+                        this.inspector_ui.focused_edge_prop = Some(prop_name);
+                        cx.notify();
+                    });
+                })
+            },
             on_toggle_prop_state_override: {
                 let vh = view_handle.clone();
                 Rc::new(move |node_id, state_name, prop, enabled, window, cx| {
@@ -1349,7 +1443,8 @@ impl Render for StudioView {
                         this.backend.send(ClientMessage::SetDragLock { active: true });
                         let pk = match &target {
                             ColorTarget::LiteralNodeProp { picker_key, .. }
-                            | ColorTarget::TokenColor { picker_key, .. } => picker_key.as_str(),
+                            | ColorTarget::TokenColor { picker_key, .. }
+                            | ColorTarget::GradientStop { picker_key, .. } => picker_key.as_str(),
                         };
                         let (h, _, _) = *this.inspector_ui.hsv_cache.get(pk).unwrap_or(&(0.6, 0.7, 0.9));
                         let s = ((f32::from(ev.position.x) - f32::from(bounds.origin.x))
@@ -1376,7 +1471,8 @@ impl Render for StudioView {
                         this.backend.send(ClientMessage::SetDragLock { active: true });
                         let pk = match &target {
                             ColorTarget::LiteralNodeProp { picker_key, .. }
-                            | ColorTarget::TokenColor { picker_key, .. } => picker_key.as_str(),
+                            | ColorTarget::TokenColor { picker_key, .. }
+                            | ColorTarget::GradientStop { picker_key, .. } => picker_key.as_str(),
                         };
                         let (_, s, v) = *this.inspector_ui.hsv_cache.get(pk).unwrap_or(&(0.6, 0.7, 0.9));
                         let h = ((f32::from(ev.position.x) - f32::from(bounds.origin.x))
@@ -2208,6 +2304,180 @@ impl Render for StudioView {
                     .right(px(12.0))
                     .child(menu_el),
             );
+        }
+
+        // Floating Inline Rich Text Formatting Bar when a range is selected during inline text editing
+        if let Some(ref edit) = self.inline_text_edit
+            && edit.is_text_node
+        {
+            let text = edit.input.read(cx).text().to_string();
+            let sel_bytes = edit.input.read(cx).selected_range();
+            let char_range = byte_range_to_char_range(&text, sel_bytes);
+            if !char_range.is_empty()
+                && let Some(geom) = self.bounds_reg.borrow().nodes.get(&edit.node_id).cloned()
+            {
+                let (ws_x, ws_y) = *self.workspace_origin.borrow();
+                let bar_left = (f32::from(geom.bounds.origin.x) - ws_x).clamp(12.0, (canvas_w - 260.0).max(12.0));
+                let raw_top = f32::from(geom.bounds.origin.y) - ws_y - 40.0;
+                let bar_top = if raw_top >= 8.0 {
+                    raw_top
+                } else {
+                    (f32::from(geom.bounds.origin.y) - ws_y + f32::from(geom.bounds.size.height) + 8.0)
+                        .min((canvas_h - 44.0).max(8.0))
+                };
+                let slice = if char_range.end <= edit.char_styles.len() {
+                    &edit.char_styles[char_range]
+                } else {
+                    &[]
+                };
+                let all_bold = !slice.is_empty() && slice.iter().all(|s| s.bold);
+                let all_ul = !slice.is_empty() && slice.iter().all(|s| s.underline);
+                let all_st = !slice.is_empty() && slice.iter().all(|s| s.strikethrough);
+                let all_hl = !slice.is_empty() && slice.iter().all(|s| s.bg.is_some());
+
+                let mut bar = div()
+                    .id("inline_rich_toolbar")
+                    .absolute()
+                    .left(px(bar_left))
+                    .top(px(bar_top))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .h(px(34.0))
+                    .px(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(chrome_theme.hud_surface)
+                    .shadow(chrome_theme.hud_shadows())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+                let make_fmt_btn = |id: &'static str,
+                                    label: &'static str,
+                                    active: bool,
+                                    patch: InlineRichStylePatch| {
+                    let vh = view_handle.clone();
+                    let mut el = div()
+                        .id(id)
+                        .w(px(26.0))
+                        .h(px(24.0))
+                        .rounded(px(6.0))
+                        .bg(if active {
+                            chrome_theme.accent
+                        } else {
+                            chrome_theme.control_fill
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .font_weight(if id == "rich_bold" {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::SEMIBOLD
+                        })
+                        .text_color(if active {
+                            chrome_theme.on_accent
+                        } else {
+                            chrome_theme.text_primary
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            vh.update(cx, |this, cx| {
+                                this.apply_inline_rich_format(patch.clone(), window, cx);
+                            });
+                        });
+                    if id == "rich_ul" {
+                        el = el.underline();
+                    } else if id == "rich_st" {
+                        el = el.line_through();
+                    }
+                    el.child(label)
+                };
+
+                bar = bar
+                    .child(make_fmt_btn(
+                        "rich_bold",
+                        "B",
+                        all_bold,
+                        InlineRichStylePatch::ToggleBold,
+                    ))
+                    .child(make_fmt_btn(
+                        "rich_ul",
+                        "U",
+                        all_ul,
+                        InlineRichStylePatch::ToggleUnderline,
+                    ))
+                    .child(make_fmt_btn(
+                        "rich_st",
+                        "S",
+                        all_st,
+                        InlineRichStylePatch::ToggleStrikethrough,
+                    ))
+                    .child(make_fmt_btn(
+                        "rich_hl",
+                        "H",
+                        all_hl,
+                        InlineRichStylePatch::ToggleHighlight,
+                    ));
+
+                // Theme color swatches (up to 4) + color reset
+                if let Some(snap) = self.client.snapshot.as_ref() {
+                    let is_dark = preview_theme.is_dark;
+                    for tok in snap.tokens.colors.iter().take(4) {
+                        let hex = if is_dark { &tok.dark } else { &tok.light };
+                        let swatch = theme::parse_hex_hsla(hex).unwrap_or(chrome_theme.accent);
+                        let tok_ref = format!(":color/{}", tok.name);
+                        let vh = view_handle.clone();
+                        bar = bar.child(
+                            div()
+                                .id(SharedString::from(format!("rich_col:{}", tok.name)))
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded_full()
+                                .bg(swatch)
+                                .shadow(chrome_theme.knob_shadows())
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    vh.update(cx, |this, cx| {
+                                        this.apply_inline_rich_format(
+                                            InlineRichStylePatch::SetColor(Some(tok_ref.clone())),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }),
+                        );
+                    }
+                }
+                let vh_reset = view_handle.clone();
+                bar = bar.child(
+                    div()
+                        .id("rich_col_reset")
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded_full()
+                        .bg(chrome_theme.control_fill)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            vh_reset.update(cx, |this, cx| {
+                                this.apply_inline_rich_format(
+                                    InlineRichStylePatch::SetColor(None),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(lucide_icon(Icon::CloseX, 11.0, chrome_theme.text_secondary)),
+                );
+
+                canvas_col = canvas_col.child(bar);
+            }
         }
 
         // Right-Click Context Menu (`この要素を編集`)

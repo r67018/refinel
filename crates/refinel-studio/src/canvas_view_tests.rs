@@ -1873,11 +1873,15 @@ fn styled_border_paints_after_radial_gradient_and_backdrop_blur() {
                 light: "#FFF8E1".to_string(),
                 dark: "#2C2410".to_string(),
                 position: 0.0,
+                token: None,
+                explicit_position: true,
             },
             refinel_core::ResolvedGradientStop {
                 light: "#FFE082".to_string(),
                 dark: "#4A3A14".to_string(),
                 position: 1.0,
+                token: None,
+                explicit_position: true,
             },
         ],
     };

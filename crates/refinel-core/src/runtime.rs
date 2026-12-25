@@ -891,6 +891,10 @@ pub struct ResolvedGradientStop {
     pub light: String,
     pub dark: String,
     pub position: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_position: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -4456,20 +4460,22 @@ fn resolve_prop(
             let positions = grad.resolved_positions();
             let mut stops = Vec::with_capacity(grad.stops.len());
             for (stop, pos) in grad.stops.iter().zip(positions) {
-                let (light, dark) = match &stop.color {
-                    GradientColor::Hex(hex) => (hex.clone(), hex.clone()),
+                let (light, dark, token) = match &stop.color {
+                    GradientColor::Hex(hex) => (hex.clone(), hex.clone(), None),
                     GradientColor::Token { name, raw } => {
                         let c = app
                             .tokens
                             .find_color(name)
                             .ok_or_else(|| RuntimeError::UnknownToken(raw.clone()))?;
-                        (c.light.clone(), c.dark.clone())
+                        (c.light.clone(), c.dark.clone(), Some(name.clone()))
                     }
                 };
                 stops.push(ResolvedGradientStop {
                     light,
                     dark,
                     position: pos,
+                    token,
+                    explicit_position: stop.position.is_some(),
                 });
             }
             (
@@ -4486,20 +4492,22 @@ fn resolve_prop(
             let positions = grad.resolved_positions();
             let mut stops = Vec::with_capacity(grad.stops.len());
             for (stop, pos) in grad.stops.iter().zip(positions) {
-                let (light, dark) = match &stop.color {
-                    GradientColor::Hex(hex) => (hex.clone(), hex.clone()),
+                let (light, dark, token) = match &stop.color {
+                    GradientColor::Hex(hex) => (hex.clone(), hex.clone(), None),
                     GradientColor::Token { name, raw } => {
                         let c = app
                             .tokens
                             .find_color(name)
                             .ok_or_else(|| RuntimeError::UnknownToken(raw.clone()))?;
-                        (c.light.clone(), c.dark.clone())
+                        (c.light.clone(), c.dark.clone(), Some(name.clone()))
                     }
                 };
                 stops.push(ResolvedGradientStop {
                     light,
                     dark,
                     position: pos,
+                    token,
+                    explicit_position: stop.position.is_some(),
                 });
             }
             (

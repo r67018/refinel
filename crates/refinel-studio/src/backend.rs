@@ -1102,6 +1102,7 @@ impl StudioClientState {
             | RewriteOp::SetStylePropLiteral { .. }
             | RewriteOp::SetStylePropToken { .. }
             | RewriteOp::SetStylePropIcon { .. }
+            | RewriteOp::SetStylePropValue { .. }
             | RewriteOp::RemoveStyleProp { .. }
             | RewriteOp::ReplaceScreen { .. }
             | RewriteOp::UpsertScreen { .. }
@@ -1836,6 +1837,31 @@ impl StudioClientState {
                 return value;
             }
         }
+        if let ResolvedPropValue::LinearGradient { angle, stops } = &prop.value {
+            let mut changed = false;
+            let resolved_stops: Vec<refinel_core::ResolvedGradientStop> = stops
+                .iter()
+                .map(|stop| {
+                    if let Some(tok) = stop.token.as_deref()
+                        && let Some(ResolvedPropValue::Color { light, dark }) =
+                            self.resolve_token_override(TokenCategory::Color, tok)
+                    {
+                        changed = true;
+                        let mut updated = stop.clone();
+                        updated.light = light;
+                        updated.dark = dark;
+                        return updated;
+                    }
+                    stop.clone()
+                })
+                .collect();
+            if changed {
+                return ResolvedPropValue::LinearGradient {
+                    angle: *angle,
+                    stops: resolved_stops,
+                };
+            }
+        }
         prop.value.clone()
     }
 
@@ -2497,7 +2523,13 @@ fn translate_style_target_op(op: RewriteOp) -> RewriteOp {
             prop,
             value,
         } => {
-            if let Some((inner_id, state_name)) = parse_state_target_node_id(&node_id) {
+            if let Some(style_name) = style_target_name(&node_id) {
+                RewriteOp::SetStylePropValue {
+                    style_name: style_name.to_string(),
+                    prop,
+                    value,
+                }
+            } else if let Some((inner_id, state_name)) = parse_state_target_node_id(&node_id) {
                 RewriteOp::SetNodeStatePropValue {
                     node_id: inner_id.to_string(),
                     state_name: state_name.to_string(),

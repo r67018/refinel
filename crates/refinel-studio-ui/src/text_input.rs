@@ -142,6 +142,16 @@ impl Default for TextInputStyle {
     }
 }
 
+/// Optional per-byte-range rich text styling used during inline canvas text editing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RichSpanStyle {
+    pub bold: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub color: Option<Hsla>,
+    pub bg: Option<Hsla>,
+}
+
 /// Borderless, IME-capable GPUI text input supporting both single-line horizontal auto-scroll
 /// (text fields) and multi-line soft-wrapping with vertical scrolling (text areas).
 pub struct StudioTextInput {
@@ -151,6 +161,7 @@ pub struct StudioTextInput {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
+    rich_spans: Vec<(Range<usize>, RichSpanStyle)>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     last_wrapped_lines: Vec<WrappedLine>,
@@ -188,6 +199,7 @@ impl StudioTextInput {
             selected_range: len..len,
             selection_reversed: false,
             marked_range: None,
+            rich_spans: Vec::new(),
             last_layout: None,
             last_bounds: None,
             last_wrapped_lines: Vec::new(),
@@ -209,6 +221,19 @@ impl StudioTextInput {
 
     pub fn text(&self) -> &str {
         self.content.as_ref()
+    }
+
+    pub fn selected_range(&self) -> Range<usize> {
+        self.selected_range.clone()
+    }
+
+    pub fn set_rich_spans(
+        &mut self,
+        spans: Vec<(Range<usize>, RichSpanStyle)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.rich_spans = spans;
+        cx.notify();
     }
 
     pub fn set_text(&mut self, next: impl Into<String>, cx: &mut Context<Self>) {
@@ -970,6 +995,7 @@ struct InputPrepaint {
     text: Option<PrepaintText>,
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
+    decorations: Vec<PaintQuad>,
     scroll_x: f32,
     scroll_y: f32,
     max_scroll_x: f32,
@@ -1155,6 +1181,35 @@ impl Element for InputTextElement {
                 None
             };
 
+            let mut decorations = Vec::new();
+            if !is_empty && !masked && !input.rich_spans.is_empty() {
+                let deco_h = px((st.font_size * 0.075).clamp(1.0, 2.5));
+                for (range, span_st) in &input.rich_spans {
+                    if !span_st.strikethrough || range.is_empty() {
+                        continue;
+                    }
+                    let col = span_st.color.unwrap_or(st.text_color);
+                    let mut tmp = Vec::new();
+                    build_multiline_selection_quads(
+                        &lines,
+                        range.start.min(content.len())..range.end.min(content.len()),
+                        bounds,
+                        line_h,
+                        scroll_y,
+                        col,
+                        &mut tmp,
+                    );
+                    for mut q in tmp {
+                        let mid_y = q.bounds.top() + q.bounds.size.height * 0.5;
+                        q.bounds = Bounds::new(
+                            point(q.bounds.left(), mid_y - deco_h * 0.5),
+                            size(q.bounds.size.width, deco_h),
+                        );
+                        decorations.push(q);
+                    }
+                }
+            }
+
             let text_align = match st.align {
                 TextHorizontalAlign::Leading => TextAlign::Left,
                 TextHorizontalAlign::Center => TextAlign::Center,
@@ -1169,6 +1224,7 @@ impl Element for InputTextElement {
                 }),
                 cursor: cursor_quad,
                 selections,
+                decorations,
                 scroll_x: 0.0,
                 scroll_y,
                 max_scroll_x: 0.0,
@@ -1249,6 +1305,31 @@ impl Element for InputTextElement {
             )
         };
 
+        let mut decorations = Vec::new();
+        if !is_empty && !masked && !input.rich_spans.is_empty() {
+            let deco_h = px((st.font_size * 0.075).clamp(1.0, 2.5));
+            let mid_y = bounds.top() + bounds.size.height * 0.5 - deco_h * 0.5;
+            for (range, span_st) in &input.rich_spans {
+                if !span_st.strikethrough || range.is_empty() {
+                    continue;
+                }
+                let s = range.start.min(content.len());
+                let e = range.end.min(content.len());
+                if s >= e {
+                    continue;
+                }
+                let x0 = bounds.left() + line_x_offset + line.x_for_index(s);
+                let x1 = bounds.left() + line_x_offset + line.x_for_index(e);
+                let col = span_st.color.unwrap_or(st.text_color);
+                if x1 > x0 {
+                    decorations.push(fill(
+                        Bounds::new(point(x0, mid_y), size(x1 - x0, deco_h)),
+                        col,
+                    ));
+                }
+            }
+        }
+
         InputPrepaint {
             text: Some(PrepaintText::SingleLine {
                 line: Box::new(line),
@@ -1256,6 +1337,7 @@ impl Element for InputTextElement {
             }),
             cursor: cursor_quad,
             selections,
+            decorations,
             scroll_x,
             scroll_y: 0.0,
             max_scroll_x,
@@ -1281,6 +1363,7 @@ impl Element for InputTextElement {
         );
         let is_focused = focus_handle.is_focused(window);
         let selections = std::mem::take(&mut prepaint.selections);
+        let decorations = std::mem::take(&mut prepaint.decorations);
         let cursor = prepaint.cursor.take();
         let text = prepaint.text.take();
 
@@ -1301,6 +1384,9 @@ impl Element for InputTextElement {
                         window.paint_quad(sel);
                     }
                     let _ = line.paint(origin, bounds.size.height, window, cx);
+                    for deco in decorations {
+                        window.paint_quad(deco);
+                    }
                     if is_focused
                         && let Some(cursor_quad) = cursor
                     {
@@ -1356,6 +1442,9 @@ impl Element for InputTextElement {
                             );
                         }
                         y_offset += para_h;
+                    }
+                    for deco in decorations {
+                        window.paint_quad(deco);
                     }
                     if is_focused
                         && let Some(cursor_quad) = cursor
@@ -1507,7 +1596,67 @@ fn build_display_text_and_runs(
         strikethrough: None,
     };
 
-    let runs = if !is_empty
+    let runs = if display_text.is_empty() {
+        Vec::new()
+    } else if !is_empty && !masked && !input.rich_spans.is_empty() {
+        let total = display_text.len();
+        let mut cuts: Vec<usize> = vec![0, total];
+        for (r, _) in &input.rich_spans {
+            cuts.push(r.start.min(total));
+            cuts.push(r.end.min(total));
+        }
+        if let Some(marked) = input.marked_range.as_ref()
+            && marked.end <= total
+        {
+            cuts.push(marked.start);
+            cuts.push(marked.end);
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let deco_thick = px((st.font_size * 0.075).clamp(1.0, 2.5));
+        let mut out = Vec::with_capacity(cuts.len());
+        for pair in cuts.windows(2) {
+            let s = pair[0];
+            let e = pair[1];
+            if s >= e {
+                continue;
+            }
+            let span_st = input
+                .rich_spans
+                .iter()
+                .find(|(r, _)| s >= r.start && e <= r.end)
+                .map(|(_, st)| st);
+            let in_marked = input
+                .marked_range
+                .as_ref()
+                .is_some_and(|m| m.end <= total && s >= m.start && e <= m.end);
+            let mut f = run.font.clone();
+            let col = span_st.and_then(|sp| sp.color).unwrap_or(text_color);
+            if let Some(sp) = span_st {
+                f.weight = if sp.bold {
+                    FontWeight::BOLD
+                } else {
+                    FontWeight::NORMAL
+                };
+            }
+            let ul = in_marked || span_st.is_some_and(|sp| sp.underline);
+            out.push(TextRun {
+                len: e - s,
+                font: f,
+                color: col,
+                background_color: span_st.and_then(|sp| sp.bg),
+                underline: ul.then_some(UnderlineStyle {
+                    color: Some(col),
+                    thickness: if in_marked { px(1.0) } else { deco_thick },
+                    wavy: false,
+                }),
+                // Strikethrough is painted explicitly via `decorations` quads so multi-run
+                // GPUI `WrappedLine::paint` never drops strikethrough on non-first runs.
+                strikethrough: None,
+            });
+        }
+        out
+    } else if !is_empty
         && !masked
         && let Some(marked) = input.marked_range.as_ref()
         && marked.end <= display_text.len()
@@ -1534,8 +1683,6 @@ fn build_display_text_and_runs(
         .into_iter()
         .filter(|r| r.len > 0)
         .collect()
-    } else if display_text.is_empty() {
-        Vec::new()
     } else {
         vec![run]
     };

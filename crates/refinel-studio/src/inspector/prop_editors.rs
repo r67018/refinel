@@ -40,27 +40,23 @@ pub(super) fn render_literal_editor(
             card_inner_w,
             callbacks,
         ),
-        "bg" if matches!(
+        "bg" => render_background_editor(
+            node,
+            prop_name,
             effective,
-            ResolvedPropValue::LinearGradient { .. } | ResolvedPropValue::RadialGradient { .. }
-        ) =>
-        {
-            let bg_prop = node.props.iter().find(|p| p.name == "bg");
-            render_gradient_editor(
-                node,
-                bg_prop,
-                effective,
-                tokens,
-                ui_state,
-                theme,
-                preview_is_dark,
-                fonts,
-                motion,
-                card_inner_w,
-                callbacks,
-            )
-        }
-        "bg" | "color" | "border-color" | "accent" | "shadow-color" => render_literal_color_editor(
+            is_set_or_live,
+            tokens,
+            None,
+            ui_state,
+            theme,
+            preview_is_dark,
+            fonts,
+            motion,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        "color" | "border-color" | "accent" | "shadow-color" => render_literal_color_editor(
             node,
             prop_name,
             effective,
@@ -961,9 +957,13 @@ pub(super) fn render_numeric_editor(
     } else {
         slider_range(prop_name)
     };
-    let current = match effective {
-        ResolvedPropValue::Number { value } | ResolvedPropValue::Percent { value } => *value,
-        _ => 0.0,
+    let current = match prop_name {
+        "opacity" => opacity_as_ui_percent(effective),
+        "scale" => scale_as_ui_percent(effective),
+        _ => match effective {
+            ResolvedPropValue::Number { value } | ResolvedPropValue::Percent { value } => *value,
+            _ => 0.0,
+        },
     };
     let clamped = current.clamp(min_v, max_v);
     let key = format!("{ui_id}:{prop_name}");
@@ -1023,18 +1023,19 @@ pub(super) fn render_numeric_editor(
                 .child(format_number(current)),
         );
     }
-    if !is_auto || matches!(prop_name, "shadow" | "shadow-x" | "shadow-y" | "shadow-blur") {
+    if !is_auto
+        || matches!(
+            prop_name,
+            "shadow" | "shadow-x" | "shadow-y" | "shadow-blur" | "opacity" | "scale"
+        )
+    {
         let unit = if matches!(prop_name, "duration" | "delay") {
             "ms"
         } else if prop_name == "rotate" {
             "°"
-        } else if prop_name == "scale" {
-            "×"
         } else if prop_name == "max-lines" {
             "行"
-        } else if prop_name == "opacity" && !is_percent_dimension {
-            ""
-        } else if prop_name == "shadow" || is_percent_dimension {
+        } else if matches!(prop_name, "shadow" | "opacity" | "scale") || is_percent_dimension {
             "%"
         } else if prop_name == "columns" {
             "列"
@@ -3211,10 +3212,10 @@ pub(super) fn render_token_picker_strip(
         .id(SharedString::from(format!("tok_strip:{ui_id}:{prop_name}")))
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap(px(5.0))
-        .w_full()
-        .overflow_x_scroll();
+        .w_full();
 
     match category {
         TokenCategory::Color => {
@@ -3972,383 +3973,4 @@ pub fn gradient_reverse_stops_ops(
     }]
 }
 
-const GRADIENT_QUICK_SWATCHES: [&str; 8] = [
-    "#2563EB", "#7C3AED", "#EC4899", "#EF4444", "#F59E0B", "#10B981", "#0F172A", "#FFFFFF",
-];
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_gradient_editor(
-    node: &RenderNode,
-    prop: Option<&ResolvedProp>,
-    effective: &ResolvedPropValue,
-    tokens: &TokensSnapshot,
-    ui_state: &InspectorUiState,
-    theme: &ResolvedTheme,
-    preview_is_dark: bool,
-    fonts: &FontCatalog,
-    motion: &mut MotionStore,
-    card_inner_w: f32,
-    callbacks: &InspectorCallbacks,
-) -> AnyElement {
-    let Some((angle_opt, stops)) = resolved_gradient_stops(effective) else {
-        return render_expression_editor("bg", effective, theme, preview_is_dark, fonts);
-    };
-    let is_radial = angle_opt.is_none();
-    let edit_id = editable_node_id(node).to_string();
-    let ui_id = node.id.as_str();
-    let is_style_node = crate::backend::style_target_name(&node.id).is_some();
-
-    let mut col = div().flex().flex_col().gap(px(8.0)).w_full();
-
-    // 1. Swatch pill with non-DSL label + color stop dots
-    let first_hex = stops
-        .first()
-        .map(|s| if preview_is_dark { &s.dark } else { &s.light })
-        .map(String::as_str)
-        .unwrap_or("#2563EB");
-    let last_hex = stops
-        .last()
-        .map(|s| if preview_is_dark { &s.dark } else { &s.light })
-        .map(String::as_str)
-        .unwrap_or(first_hex);
-    let c0 = theme::parse_hex_hsla(first_hex).unwrap_or(theme.accent);
-    let c1 = theme::parse_hex_hsla(last_hex).unwrap_or(c0);
-
-    let mut stop_dots = div().flex().flex_row().items_center().gap(px(4.0));
-    for stop in stops.iter().take(5) {
-        let hex = if preview_is_dark { &stop.dark } else { &stop.light };
-        let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.accent);
-        stop_dots = stop_dots.child(
-            div()
-                .w(px(12.0))
-                .h(px(12.0))
-                .rounded_full()
-                .bg(swatch)
-                .shadow(theme.knob_shadows()),
-        );
-    }
-
-    let badge_label = match angle_opt {
-        Some(angle) => format!("線形グラデーション {}°", format_number(angle)),
-        None => "放射グラデーション".to_string(),
-    };
-    col = col.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .w_full()
-            .h(px(30.0))
-            .px(px(9.0))
-            .rounded(px(8.0))
-            .bg(theme.recessed_fill)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(stop_dots)
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_primary)
-                            .child(badge_label),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(46.0))
-                    .h(px(14.0))
-                    .rounded(px(5.0))
-                    .bg(gpui::linear_gradient(
-                        90.0,
-                        gpui::linear_color_stop(c0, 0.0),
-                        gpui::linear_color_stop(c1, 1.0),
-                    ))
-                    .shadow(theme.knob_shadows()),
-            ),
-    );
-
-    if is_style_node {
-        return col.into_any_element();
-    }
-
-    // 2. Linear / Radial mode switcher
-    {
-        let on_commit = Rc::clone(&callbacks.on_commit_ops);
-        let nid = edit_id.clone();
-        let prop_clone = prop.cloned();
-        let eff_clone = effective.clone();
-        col = col.child(widgets::segmented_control(
-            "grad_kind",
-            &format!("grad_kind:{ui_id}"),
-            &["線形", "放射"],
-            usize::from(is_radial),
-            card_inner_w,
-            27.0,
-            11.5,
-            false,
-            SegmentStyle::Accent,
-            theme,
-            motion,
-            move |idx, window, cx| {
-                let ops = gradient_mode_switch_ops(
-                    &nid,
-                    prop_clone.as_ref(),
-                    &eff_clone,
-                    idx == 1,
-                    preview_is_dark,
-                );
-                if !ops.is_empty() {
-                    on_commit(ops, window, cx);
-                }
-            },
-        ));
-    }
-
-    // 3. Linear angle presets
-    if let Some(current_angle) = angle_opt {
-        let mut angles_row = div().flex().flex_row().flex_wrap().gap(px(5.0)).w_full();
-        for angle in [0.0_f64, 45.0, 90.0, 135.0, 180.0] {
-            let selected = (current_angle.rem_euclid(360.0) - angle).abs() < 1.0;
-            let on_commit = Rc::clone(&callbacks.on_commit_ops);
-            let nid = edit_id.clone();
-            let prop_clone = prop.cloned();
-            let eff_clone = effective.clone();
-            angles_row = angles_row.child(widgets::pill_button(
-                format!("grad_angle:{ui_id}:{}", angle as i64),
-                format!("{}°", angle as i64),
-                None,
-                selected,
-                true,
-                true,
-                None,
-                24.0,
-                11.0,
-                theme,
-                move |window, cx| {
-                    let ops = gradient_angle_ops(
-                        &nid,
-                        prop_clone.as_ref(),
-                        &eff_clone,
-                        angle,
-                        preview_is_dark,
-                    );
-                    if !ops.is_empty() {
-                        on_commit(ops, window, cx);
-                    }
-                },
-            ));
-        }
-        col = col.child(angles_row);
-    }
-
-    // 4. Live stop list + reverse action
-    let mut stops_header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .w_full()
-        .child(
-            div()
-                .text_size(px(11.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme.text_secondary)
-                .child("色の構成"),
-        );
-    {
-        let on_commit = Rc::clone(&callbacks.on_commit_ops);
-        let nid = edit_id.clone();
-        let prop_clone = prop.cloned();
-        let eff_clone = effective.clone();
-        stops_header = stops_header.child(widgets::pill_button(
-            format!("grad_rev:{ui_id}"),
-            "反転",
-            None,
-            false,
-            true,
-            true,
-            None,
-            22.0,
-            10.5,
-            theme,
-            move |window, cx| {
-                let ops = gradient_reverse_stops_ops(
-                    &nid,
-                    prop_clone.as_ref(),
-                    &eff_clone,
-                    preview_is_dark,
-                );
-                if !ops.is_empty() {
-                    on_commit(ops, window, cx);
-                }
-            },
-        ));
-    }
-    col = col.child(stops_header);
-
-    let parsed_specs = parse_gradient_stops_from_prop(prop, stops, preview_is_dark);
-    for (idx, stop) in stops.iter().enumerate() {
-        let hex = if preview_is_dark { &stop.dark } else { &stop.light };
-        let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.accent);
-        let stop_key = format!("grad_stop:{ui_id}:{idx}");
-        let is_open = ui_state.expanded_color_pickers.contains(&stop_key);
-        let on_toggle = Rc::clone(&callbacks.on_toggle_color_picker);
-        let toggle_key = stop_key.clone();
-        let display_name = match parsed_specs.get(idx).map(|s| &s.color) {
-            Some(refinel_core::ast::GradientColor::Token { name, .. }) => name.clone(),
-            _ => hex.clone(),
-        };
-
-        let mut stop_block = div().flex().flex_col().gap(px(6.0)).w_full().child(
-            div()
-                .id(SharedString::from(format!("grad_stop_row:{ui_id}:{idx}")))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .h(px(28.0))
-                .px(px(9.0))
-                .rounded(px(8.0))
-                .bg(theme.recessed_fill)
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_toggle(toggle_key.clone(), window, cx);
-                })
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(theme.text_secondary)
-                        .child(format!("色 {}", idx + 1)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(7.0))
-                        .child(
-                            div()
-                                .font_family(fonts.mono())
-                                .text_size(px(11.0))
-                                .text_color(theme.text_badge)
-                                .child(display_name),
-                        )
-                        .child(
-                            div()
-                                .w(px(15.0))
-                                .h(px(15.0))
-                                .rounded_full()
-                                .bg(swatch)
-                                .shadow(theme.knob_shadows()),
-                        ),
-                ),
-        );
-
-        if is_open {
-            let mut palette = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
-            for tok in &tokens.colors {
-                let tok_hex = if preview_is_dark { &tok.dark } else { &tok.light };
-                let tok_col = theme::parse_hex_hsla(tok_hex).unwrap_or(theme.accent);
-                let on_commit = Rc::clone(&callbacks.on_commit_ops);
-                let nid = edit_id.clone();
-                let prop_clone = prop.cloned();
-                let eff_clone = effective.clone();
-                let color_spec = refinel_core::ast::GradientColor::Token {
-                    name: tok.name.clone(),
-                    raw: format!(":color/{}", tok.name),
-                };
-                palette = palette.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "grad_tok:{ui_id}:{idx}:{}",
-                            tok.name
-                        )))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .h(px(23.0))
-                        .px(px(8.0))
-                        .rounded(px(7.0))
-                        .bg(theme.control_fill)
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            let ops = gradient_replace_stop_color_ops(
-                                &nid,
-                                prop_clone.as_ref(),
-                                &eff_clone,
-                                idx,
-                                color_spec.clone(),
-                                preview_is_dark,
-                            );
-                            if !ops.is_empty() {
-                                on_commit(ops, window, cx);
-                            }
-                        })
-                        .child(
-                            div()
-                                .w(px(10.0))
-                                .h(px(10.0))
-                                .rounded_full()
-                                .bg(tok_col),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_primary)
-                                .child(tok.name.clone()),
-                        ),
-                );
-            }
-            for &quick_hex in &GRADIENT_QUICK_SWATCHES {
-                let sw_col = theme::parse_hex_hsla(quick_hex).unwrap_or(theme.accent);
-                let on_commit = Rc::clone(&callbacks.on_commit_ops);
-                let nid = edit_id.clone();
-                let prop_clone = prop.cloned();
-                let eff_clone = effective.clone();
-                let color_spec = refinel_core::ast::GradientColor::Hex(quick_hex.to_string());
-                palette = palette.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "grad_sw:{ui_id}:{idx}:{quick_hex}"
-                        )))
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .rounded_full()
-                        .bg(sw_col)
-                        .shadow(theme.knob_shadows())
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            let ops = gradient_replace_stop_color_ops(
-                                &nid,
-                                prop_clone.as_ref(),
-                                &eff_clone,
-                                idx,
-                                color_spec.clone(),
-                                preview_is_dark,
-                            );
-                            if !ops.is_empty() {
-                                on_commit(ops, window, cx);
-                            }
-                        }),
-                );
-            }
-            stop_block = stop_block.child(palette);
-        }
-
-        col = col.child(stop_block);
-    }
-
-    col.into_any_element()
-}
 

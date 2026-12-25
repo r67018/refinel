@@ -8310,6 +8310,109 @@ fn appearance_and_interaction_verification_rejects_invalid_usage() {
 }
 
 #[test]
+fn gradient_token_metadata_style_value_rewrite_and_canonical_state_order() {
+    use refinel_core::ast::{GradientColor, InteractionQueryKind};
+    use refinel_core::document::{ExprSpec, GradientStopSpec, NodeStateSpec, PropValueSpec};
+    use refinel_core::rewrite::{RewriteOp, apply_and_verify};
+    use std::collections::BTreeMap;
+
+    let src = r##"(app GradStyleOrder
+  (tokens
+    (color :start :light "#2563EB" :dark "#60A5FA")
+    (color :end :light "#7C3AED" :dark "#A78BFA"))
+  (styles
+    (style :hero-card :padding 16))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "card" :style :style/hero-card
+             :bg (linear-gradient 135 :color/start (stop :color/end 80%))
+          (button :id "cta" :label "Go"))))))
+"##;
+    let app = parse_app(src).expect("parse");
+    let rt = Runtime::new(app).expect("runtime");
+    let card = rt.find_rendered_node("card").expect("card");
+    let bg = card.props.iter().find(|p| p.name == "bg").expect("bg");
+    match &bg.value {
+        ResolvedPropValue::LinearGradient { stops, .. } => {
+            assert_eq!(stops[0].token.as_deref(), Some("start"));
+            assert!(!stops[0].explicit_position);
+            assert_eq!(stops[1].token.as_deref(), Some("end"));
+            assert!(stops[1].explicit_position);
+        }
+        other => panic!("expected LinearGradient, got {other:?}"),
+    }
+
+    // SetStylePropValue writes a linear-gradient into a style definition and verifies cleanly.
+    let (updated, _) = apply_and_verify(
+        src,
+        &[RewriteOp::SetStylePropValue {
+            style_name: "hero-card".to_string(),
+            prop: "bg".to_string(),
+            value: PropValueSpec::LinearGradient {
+                angle: 90.0,
+                stops: vec![
+                    GradientStopSpec {
+                        color: GradientColor::Token {
+                            name: "start".to_string(),
+                            raw: ":color/start".to_string(),
+                        },
+                        position: None,
+                    },
+                    GradientStopSpec {
+                        color: GradientColor::Token {
+                            name: "end".to_string(),
+                            raw: ":color/end".to_string(),
+                        },
+                        position: Some(1.0),
+                    },
+                ],
+            },
+        }],
+    )
+    .expect("style gradient rewrite");
+    assert!(updated.contains("(linear-gradient 90 :color/start (stop :color/end 100%))"));
+
+    // Adding pressed first then hovered inserts hovered BEFORE pressed for canonical specificity.
+    let (with_pressed, _) = apply_and_verify(
+        &updated,
+        &[RewriteOp::UpsertNodeState {
+            node_id: "cta".to_string(),
+            state: NodeStateSpec {
+                name: "pressed".to_string(),
+                when: ExprSpec::InteractionQuery {
+                    kind: InteractionQueryKind::Pressed,
+                    target: None,
+                },
+                props: BTreeMap::new(),
+            },
+        }],
+    )
+    .expect("add pressed");
+    let (with_both, _) = apply_and_verify(
+        &with_pressed,
+        &[RewriteOp::UpsertNodeState {
+            node_id: "cta".to_string(),
+            state: NodeStateSpec {
+                name: "hovered".to_string(),
+                when: ExprSpec::InteractionQuery {
+                    kind: InteractionQueryKind::Hovered,
+                    target: None,
+                },
+                props: BTreeMap::new(),
+            },
+        }],
+    )
+    .expect("add hovered");
+    let hovered_pos = with_both.find("(when :hovered").expect("hovered state");
+    let pressed_pos = with_both.find("(when :pressed").expect("pressed state");
+    assert!(
+        hovered_pos < pressed_pos,
+        "hovered should precede pressed in source:\n{with_both}"
+    );
+}
+
+#[test]
 fn screen_lifecycle_hooks_parse_verify_print_and_rewrite() {
     use refinel_core::document::{DocumentSpec, ExprSpec, ScreenHookSpec, ScreenSpec};
     use refinel_core::{RemoveTarget, RenameTarget, UpsertTarget};

@@ -275,12 +275,110 @@ struct PendingLongPress {
     tap_event_source: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct InlineCharStyle {
+    pub bold: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    /// Either a token ref (`":color/primary"`) or hex literal (`"#2563EB"`).
+    pub color: Option<String>,
+    /// Optional highlight background hex literal.
+    pub bg: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum InlineRichStylePatch {
+    ToggleBold,
+    ToggleUnderline,
+    ToggleStrikethrough,
+    ToggleHighlight,
+    SetColor(Option<String>),
+}
+
 struct InlineTextEditState {
     node_id: String,
     edit_node_id: String,
     prop: String,
+    is_text_node: bool,
+    was_rich: bool,
+    last_text: String,
+    char_styles: Vec<InlineCharStyle>,
     input: Entity<StudioTextInput>,
     _sub: Subscription,
+}
+
+impl InlineTextEditState {
+    pub(super) fn has_any_rich_style(&self) -> bool {
+        self.char_styles
+            .iter()
+            .any(|s| *s != InlineCharStyle::default())
+    }
+}
+
+fn byte_range_to_char_range(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let start_b = range.start.min(text.len());
+    let end_b = range.end.min(text.len());
+    let start_c = text[..start_b].chars().count();
+    let end_c = text[..end_b].chars().count();
+    start_c..end_c
+}
+
+fn sync_char_styles_for_text_change(
+    old_text: &str,
+    old_styles: &[InlineCharStyle],
+    new_text: &str,
+) -> Vec<InlineCharStyle> {
+    let old_chars: Vec<char> = old_text.chars().collect();
+    let new_chars: Vec<char> = new_text.chars().collect();
+    let mut prefix = 0usize;
+    while prefix < old_chars.len()
+        && prefix < new_chars.len()
+        && old_chars[prefix] == new_chars[prefix]
+    {
+        prefix += 1;
+    }
+    let mut old_tail = old_chars.len();
+    let mut new_tail = new_chars.len();
+    while old_tail > prefix
+        && new_tail > prefix
+        && old_chars[old_tail - 1] == new_chars[new_tail - 1]
+    {
+        old_tail -= 1;
+        new_tail -= 1;
+    }
+    let inherit = if prefix > 0 {
+        old_styles.get(prefix - 1).cloned().unwrap_or_default()
+    } else if old_tail < old_styles.len() {
+        old_styles[old_tail].clone()
+    } else {
+        InlineCharStyle::default()
+    };
+    let mut out = Vec::with_capacity(new_chars.len());
+    for i in 0..prefix {
+        out.push(old_styles.get(i).cloned().unwrap_or_default());
+    }
+    for _ in prefix..new_tail {
+        out.push(inherit.clone());
+    }
+    for i in old_tail..old_chars.len() {
+        out.push(old_styles.get(i).cloned().unwrap_or_default());
+    }
+    out
+}
+
+fn find_node_spec_in_tree<'a>(
+    node: &'a refinel_core::document::NodeSpec,
+    target_id: &str,
+) -> Option<&'a refinel_core::document::NodeSpec> {
+    if node.id.as_deref() == Some(target_id) {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(found) = find_node_spec_in_tree(child, target_id) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 pub struct StudioView {
@@ -1025,9 +1123,50 @@ impl StudioView {
             && !node.states.is_empty()
         {
             let active_state = self.inspector_ui.active_node_state(&node);
+            if let Some(ref sname) = active_state
+                && let Some(st) = node.states.iter().find(|s| &s.name == sname)
+            {
+                let cond = st.condition_source.trim();
+                let mut synthetic = refinel_core::InteractionState::default();
+                let is_interaction_state = match cond {
+                    "(hovered?)" => {
+                        synthetic.hovered.insert(node.id.clone());
+                        if let Some(src) = &node.source_id {
+                            synthetic.hovered.insert(src.clone());
+                        }
+                        true
+                    }
+                    "(pressed?)" => {
+                        synthetic.hovered.insert(node.id.clone());
+                        synthetic.pressed.insert(node.id.clone());
+                        if let Some(src) = &node.source_id {
+                            synthetic.hovered.insert(src.clone());
+                            synthetic.pressed.insert(src.clone());
+                        }
+                        true
+                    }
+                    "(focused?)" => {
+                        synthetic.focused = Some(node.id.clone());
+                        true
+                    }
+                    _ => false,
+                };
+                if is_interaction_state {
+                    self.client.set_preview_node_state(None, None);
+                    if self.runtime_interaction != synthetic {
+                        self.runtime_interaction = synthetic;
+                        self.sync_runtime_interaction_state();
+                    }
+                    return;
+                }
+            }
+            self.clear_runtime_interaction_state();
             self.client.set_preview_node_state(Some(node.id), active_state);
         } else {
             self.client.set_preview_node_state(None, None);
+            if self.client.is_edit_mode() {
+                self.clear_runtime_interaction_state();
+            }
         }
     }
 
@@ -1566,9 +1705,11 @@ impl StudioView {
         else {
             return;
         };
-        let can_inline_text = canvas_view::inline_editable_text_prop(&node)
-            .and_then(|prop| node.props.iter().find(|p| p.name == prop))
-            .is_some_and(|p| matches!(p.provenance, PropProvenance::Literal { .. }));
+        let is_rich = canvas_view::inline_editable_rich_text(&node);
+        let can_inline_text = is_rich
+            || canvas_view::inline_editable_text_prop(&node)
+                .and_then(|prop| node.props.iter().find(|p| p.name == prop))
+                .is_some_and(|p| matches!(p.provenance, PropProvenance::Literal { .. }));
         if !can_inline_text
             && let Some(comp_name) = node
                 .component_name
@@ -1583,34 +1724,123 @@ impl StudioView {
             );
             return;
         }
-        let Some(prop) = canvas_view::inline_editable_text_prop(&node).map(ToOwned::to_owned)
-        else {
-            return;
+        let prop = if is_rich {
+            "value".to_string()
+        } else {
+            let Some(p) = canvas_view::inline_editable_text_prop(&node).map(ToOwned::to_owned)
+            else {
+                return;
+            };
+            let Some(prop_resolved) = node.props.iter().find(|pr| pr.name == p) else {
+                return;
+            };
+            if !matches!(prop_resolved.provenance, PropProvenance::Literal { .. }) {
+                return;
+            }
+            p
         };
-        let Some(prop_resolved) = node.props.iter().find(|p| p.name == prop) else {
-            return;
-        };
-        if !matches!(prop_resolved.provenance, PropProvenance::Literal { .. }) {
-            return;
-        }
         let (_, preview_theme) = self.resolve_themes(window);
         let Some(style) =
             canvas_view::inline_text_edit_style(&node, &self.client, &preview_theme, &self.fonts)
         else {
             return;
         };
-        let current_value = self
-            .client
-            .effective_props(&node)
-            .get(&prop)
-            .and_then(|value| canvas_view::string_val(Some(value)))
-            .unwrap_or_default();
+        let mut current_value = String::new();
+        let mut char_styles: Vec<InlineCharStyle> = Vec::new();
+        let eff_props = self.client.effective_props(&node);
+        let parent_bold = canvas_view::keyword_val(eff_props.get("weight")).is_some_and(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "bold" | "semibold" | "heavy" | "black"
+            )
+        });
+        let parent_underline = canvas_view::bool_val(eff_props.get("underline")).unwrap_or(false);
+        let parent_strikethrough =
+            canvas_view::bool_val(eff_props.get("strikethrough")).unwrap_or(false);
+        let base_style = InlineCharStyle {
+            bold: parent_bold,
+            underline: parent_underline,
+            strikethrough: parent_strikethrough,
+            color: None,
+            bg: None,
+        };
+        if is_rich {
+            for span in &node.children {
+                if span.kind != "span" {
+                    continue;
+                }
+                let stxt = span
+                    .props
+                    .iter()
+                    .find(|p| p.name == "value")
+                    .and_then(|p| canvas_view::string_val(Some(&p.value)))
+                    .unwrap_or_default();
+                let mut st = base_style.clone();
+                if let Some(w) = span
+                    .props
+                    .iter()
+                    .find(|p| p.name == "weight")
+                    .and_then(|p| canvas_view::keyword_val(Some(&p.value)))
+                {
+                    st.bold = matches!(
+                        w.to_ascii_lowercase().as_str(),
+                        "bold" | "semibold" | "heavy" | "black"
+                    );
+                }
+                if let Some(p) = span.props.iter().find(|p| p.name == "underline") {
+                    st.underline = canvas_view::bool_val(Some(&p.value)).unwrap_or(parent_underline);
+                }
+                if let Some(p) = span.props.iter().find(|p| p.name == "strikethrough") {
+                    st.strikethrough =
+                        canvas_view::bool_val(Some(&p.value)).unwrap_or(parent_strikethrough);
+                }
+                if let Some(p) = span.props.iter().find(|p| p.name == "color") {
+                    st.color = match &p.provenance {
+                        PropProvenance::Token { token_ref, .. } => Some(token_ref.clone()),
+                        _ => match &p.value {
+                            ResolvedPropValue::Color { light, .. } => Some(light.clone()),
+                            ResolvedPropValue::String { value } => Some(value.clone()),
+                            _ => None,
+                        },
+                    };
+                }
+                if let Some(p) = span.props.iter().find(|p| p.name == "bg") {
+                    st.bg = match &p.provenance {
+                        PropProvenance::Token { token_ref, .. } => Some(token_ref.clone()),
+                        _ => match &p.value {
+                            ResolvedPropValue::Color { light, .. } => Some(light.clone()),
+                            ResolvedPropValue::String { value } => Some(value.clone()),
+                            _ => None,
+                        },
+                    };
+                }
+                for _ in stxt.chars() {
+                    char_styles.push(st.clone());
+                }
+                current_value.push_str(&stxt);
+            }
+        } else {
+            current_value = eff_props
+                .get(&prop)
+                .and_then(|value| canvas_view::string_val(Some(value)))
+                .unwrap_or_default();
+            char_styles = vec![base_style; current_value.chars().count()];
+        }
         if self.client.selected_node_id.as_deref() != Some(node_id.as_str()) {
             self.select_node(Some(node_id.clone()), None, None);
         }
         let edit_node_id = editable_node_id(&node).to_string();
+        let is_text_node = node.kind == "text";
+        let initial_rich_spans = if is_text_node {
+            self.resolve_inline_rich_spans(&current_value, &char_styles, preview_theme.is_dark)
+        } else {
+            Vec::new()
+        };
         let input = cx.new(|cx| {
-            let mut input = StudioTextInput::new(cx, current_value, "", style);
+            let mut input = StudioTextInput::new(cx, current_value.clone(), "", style);
+            if !initial_rich_spans.is_empty() {
+                input.set_rich_spans(initial_rich_spans, cx);
+            }
             input.select_all_content(cx);
             input
         });
@@ -1623,6 +1853,10 @@ impl StudioView {
             node_id,
             edit_node_id,
             prop,
+            is_text_node,
+            was_rich: is_rich,
+            last_text: current_value,
+            char_styles,
             input,
             _sub: sub,
         });
@@ -1643,16 +1877,469 @@ impl StudioView {
         }
     }
 
+    fn resolve_inline_color_spec(&self, spec: &str, preview_is_dark: bool) -> Option<gpui::Hsla> {
+        if let Some(tok_name) = spec.strip_prefix(":color/") {
+            if let Some(pair) = self.client.effective_color_token(tok_name) {
+                let hex = if preview_is_dark { &pair.dark } else { &pair.light };
+                return theme::parse_hex_hsla(hex);
+            }
+            if let Some(tok) = self
+                .client
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.tokens.colors.iter().find(|c| c.name == tok_name))
+            {
+                let hex = if preview_is_dark { &tok.dark } else { &tok.light };
+                return theme::parse_hex_hsla(hex);
+            }
+            return None;
+        }
+        theme::parse_hex_hsla(spec)
+    }
+
+    fn resolve_inline_rich_spans(
+        &self,
+        text: &str,
+        char_styles: &[InlineCharStyle],
+        preview_is_dark: bool,
+    ) -> Vec<(std::ops::Range<usize>, crate::text_input::RichSpanStyle)> {
+        if text.is_empty() || char_styles.is_empty() {
+            return Vec::new();
+        }
+        let char_indices: Vec<(usize, char)> = text.char_indices().collect();
+        let n = char_indices.len();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        while i < n {
+            let st = char_styles.get(i).cloned().unwrap_or_default();
+            let mut j = i + 1;
+            while j < n && char_styles.get(j).cloned().unwrap_or_default() == st {
+                j += 1;
+            }
+            let start_byte = char_indices[i].0;
+            let end_byte = if j < n {
+                char_indices[j].0
+            } else {
+                text.len()
+            };
+            let resolved = crate::text_input::RichSpanStyle {
+                bold: st.bold,
+                underline: st.underline,
+                strikethrough: st.strikethrough,
+                color: st
+                    .color
+                    .as_deref()
+                    .and_then(|c| self.resolve_inline_color_spec(c, preview_is_dark)),
+                bg: st
+                    .bg
+                    .as_deref()
+                    .and_then(|c| self.resolve_inline_color_spec(c, preview_is_dark)),
+            };
+            out.push((start_byte..end_byte, resolved));
+            i = j;
+        }
+        out
+    }
+
+    fn build_rich_text_replace_op(
+        &self,
+        edit_node_id: &str,
+        text: &str,
+        char_styles: &[InlineCharStyle],
+    ) -> Option<RewriteOp> {
+        let app = refinel_core::parse_app(&self.client.source_code).ok()?;
+        let doc = refinel_core::document::DocumentSpec::from_app(&app);
+        let bare_id = edit_node_id
+            .rsplit_once("::")
+            .map(|(_, id)| id)
+            .unwrap_or(edit_node_id);
+        let active_comp = self.client.active_component_name();
+        let active_screen = self
+            .client
+            .snapshot
+            .as_ref()
+            .map(|s| s.screen.as_str())
+            .unwrap_or("");
+        let mut node_spec = active_comp
+            .and_then(|cname| doc.components.iter().find(|c| c.name == cname))
+            .and_then(|c| find_node_spec_in_tree(&c.view, bare_id))
+            .or_else(|| {
+                doc.screens
+                    .iter()
+                    .find(|s| s.name == active_screen)
+                    .and_then(|s| find_node_spec_in_tree(&s.view, bare_id))
+            })
+            .or_else(|| {
+                doc.screens
+                    .iter()
+                    .find_map(|s| find_node_spec_in_tree(&s.view, bare_id))
+            })
+            .or_else(|| {
+                doc.components
+                    .iter()
+                    .find_map(|c| find_node_spec_in_tree(&c.view, bare_id))
+            })?
+            .clone();
+
+        let first_style = char_styles.first().cloned().unwrap_or_default();
+        let all_uniform =
+            !text.is_empty() && char_styles.iter().all(|s| *s == first_style);
+        if text.is_empty() || (all_uniform && first_style.bg.is_none()) {
+            node_spec.children.clear();
+            node_spec.props.insert(
+                "value".to_string(),
+                refinel_core::document::PropValueSpec::Literal(LiteralValue::Str(
+                    text.to_string(),
+                )),
+            );
+            if !text.is_empty() {
+                if first_style.bold {
+                    node_spec.props.insert(
+                        "weight".to_string(),
+                        refinel_core::document::PropValueSpec::Literal(LiteralValue::Keyword(
+                            "bold".to_string(),
+                        )),
+                    );
+                } else if matches!(
+                    node_spec.props.get("weight"),
+                    Some(refinel_core::document::PropValueSpec::Literal(
+                        LiteralValue::Keyword(w)
+                    )) if matches!(
+                        w.to_ascii_lowercase().as_str(),
+                        "bold" | "semibold" | "heavy" | "black"
+                    )
+                ) {
+                    node_spec.props.remove("weight");
+                }
+                if first_style.underline {
+                    node_spec.props.insert(
+                        "underline".to_string(),
+                        refinel_core::document::PropValueSpec::Literal(LiteralValue::Bool(true)),
+                    );
+                } else {
+                    node_spec.props.remove("underline");
+                }
+                if first_style.strikethrough {
+                    node_spec.props.insert(
+                        "strikethrough".to_string(),
+                        refinel_core::document::PropValueSpec::Literal(LiteralValue::Bool(true)),
+                    );
+                } else {
+                    node_spec.props.remove("strikethrough");
+                }
+                if let Some(ref c) = first_style.color {
+                    let val = if let Some(tok) = c.strip_prefix(":color/") {
+                        refinel_core::document::PropValueSpec::TokenRef {
+                            category: TokenCategory::Color,
+                            name: tok.to_string(),
+                        }
+                    } else {
+                        refinel_core::document::PropValueSpec::Literal(LiteralValue::Str(c.clone()))
+                    };
+                    node_spec.props.insert("color".to_string(), val);
+                }
+            }
+        } else {
+            node_spec.props.remove("value");
+            // Move whole-text bold/underline/strikethrough down to individual spans so partial
+            // un-bolding or un-underlining works predictably.
+            if matches!(
+                node_spec.props.get("weight"),
+                Some(refinel_core::document::PropValueSpec::Literal(
+                    LiteralValue::Keyword(w)
+                )) if matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "bold" | "semibold" | "heavy" | "black"
+                )
+            ) {
+                node_spec.props.remove("weight");
+            }
+            node_spec.props.remove("underline");
+            node_spec.props.remove("strikethrough");
+            let chars: Vec<char> = text.chars().collect();
+            let mut spans: Vec<refinel_core::document::NodeSpec> = Vec::new();
+            let mut i = 0usize;
+            let mut span_idx = 0usize;
+            while i < chars.len() {
+                let st = char_styles.get(i).cloned().unwrap_or_default();
+                let mut j = i + 1;
+                while j < chars.len()
+                    && char_styles.get(j).cloned().unwrap_or_default() == st
+                {
+                    j += 1;
+                }
+                let chunk: String = chars[i..j].iter().collect();
+                let mut props = std::collections::BTreeMap::new();
+                props.insert(
+                    "value".to_string(),
+                    refinel_core::document::PropValueSpec::Literal(LiteralValue::Str(chunk)),
+                );
+                if st.bold {
+                    props.insert(
+                        "weight".to_string(),
+                        refinel_core::document::PropValueSpec::Literal(LiteralValue::Keyword(
+                            "bold".to_string(),
+                        )),
+                    );
+                }
+                if st.underline {
+                    props.insert(
+                        "underline".to_string(),
+                        refinel_core::document::PropValueSpec::Literal(LiteralValue::Bool(true)),
+                    );
+                }
+                if st.strikethrough {
+                    props.insert(
+                        "strikethrough".to_string(),
+                        refinel_core::document::PropValueSpec::Literal(LiteralValue::Bool(true)),
+                    );
+                }
+                if let Some(ref c) = st.color {
+                    let val = if let Some(tok) = c.strip_prefix(":color/") {
+                        refinel_core::document::PropValueSpec::TokenRef {
+                            category: TokenCategory::Color,
+                            name: tok.to_string(),
+                        }
+                    } else {
+                        refinel_core::document::PropValueSpec::Literal(LiteralValue::Str(c.clone()))
+                    };
+                    props.insert("color".to_string(), val);
+                }
+                if let Some(ref bg) = st.bg {
+                    let val = if let Some(tok) = bg.strip_prefix(":color/") {
+                        refinel_core::document::PropValueSpec::TokenRef {
+                            category: TokenCategory::Color,
+                            name: tok.to_string(),
+                        }
+                    } else {
+                        refinel_core::document::PropValueSpec::Literal(LiteralValue::Str(
+                            bg.clone(),
+                        ))
+                    };
+                    props.insert("bg".to_string(), val);
+                }
+                span_idx += 1;
+                spans.push(refinel_core::document::NodeSpec {
+                    id: Some(format!("{bare_id}_sp{span_idx}")),
+                    kind: "span".to_string(),
+                    props,
+                    states: Vec::new(),
+                    condition: None,
+                    for_loop: None,
+                    children: Vec::new(),
+                });
+                i = j;
+            }
+            node_spec.children = spans;
+        }
+
+        Some(RewriteOp::ReplaceNodeTree {
+            node_id: edit_node_id.to_string(),
+            node: node_spec,
+        })
+    }
+
+    fn build_uniform_text_prop_ops(
+        &self,
+        edit_node_id: &str,
+        prop: &str,
+        text: &str,
+        style: &InlineCharStyle,
+    ) -> Vec<RewriteOp> {
+        let mut ops = Vec::new();
+        if !self.is_redundant_literal_string(edit_node_id, prop, text) {
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: edit_node_id.to_string(),
+                prop: prop.to_string(),
+                value: LiteralValue::Str(text.to_string()),
+            });
+        }
+        let cur_weight_bold = self
+            .client
+            .committed_node_prop(edit_node_id, "weight")
+            .and_then(|p| canvas_view::keyword_val(Some(&p.value)))
+            .is_some_and(|w| {
+                matches!(
+                    w.to_ascii_lowercase().as_str(),
+                    "bold" | "semibold" | "heavy" | "black"
+                )
+            });
+        if style.bold && !cur_weight_bold {
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: edit_node_id.to_string(),
+                prop: "weight".to_string(),
+                value: LiteralValue::Keyword("bold".to_string()),
+            });
+        } else if !style.bold && cur_weight_bold {
+            ops.push(RewriteOp::RemoveNodeProp {
+                node_id: edit_node_id.to_string(),
+                prop: "weight".to_string(),
+            });
+        }
+        let cur_ul = self
+            .client
+            .committed_node_prop(edit_node_id, "underline")
+            .and_then(|p| canvas_view::bool_val(Some(&p.value)))
+            .unwrap_or(false);
+        if style.underline && !cur_ul {
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: edit_node_id.to_string(),
+                prop: "underline".to_string(),
+                value: LiteralValue::Bool(true),
+            });
+        } else if !style.underline && cur_ul {
+            ops.push(RewriteOp::RemoveNodeProp {
+                node_id: edit_node_id.to_string(),
+                prop: "underline".to_string(),
+            });
+        }
+        let cur_st = self
+            .client
+            .committed_node_prop(edit_node_id, "strikethrough")
+            .and_then(|p| canvas_view::bool_val(Some(&p.value)))
+            .unwrap_or(false);
+        if style.strikethrough && !cur_st {
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: edit_node_id.to_string(),
+                prop: "strikethrough".to_string(),
+                value: LiteralValue::Bool(true),
+            });
+        } else if !style.strikethrough && cur_st {
+            ops.push(RewriteOp::RemoveNodeProp {
+                node_id: edit_node_id.to_string(),
+                prop: "strikethrough".to_string(),
+            });
+        }
+        if let Some(ref c) = style.color {
+            if c.starts_with(":color/") {
+                ops.push(RewriteOp::SetNodePropToken {
+                    node_id: edit_node_id.to_string(),
+                    prop: "color".to_string(),
+                    token_ref: c.clone(),
+                });
+            } else {
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: edit_node_id.to_string(),
+                    prop: "color".to_string(),
+                    value: LiteralValue::Str(c.clone()),
+                });
+            }
+        }
+        ops
+    }
+
+    pub(super) fn apply_inline_rich_format(
+        &mut self,
+        patch: InlineRichStylePatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edit) = self.inline_text_edit.as_mut() else {
+            return;
+        };
+        if !edit.is_text_node {
+            return;
+        }
+        let text = edit.input.read(cx).text().to_string();
+        let byte_range = edit.input.read(cx).selected_range();
+        let char_range = byte_range_to_char_range(&text, byte_range);
+        if char_range.is_empty() {
+            return;
+        }
+        if edit.char_styles.len() != text.chars().count() {
+            edit.char_styles =
+                sync_char_styles_for_text_change(&edit.last_text, &edit.char_styles, &text);
+            edit.last_text = text.clone();
+        }
+        let slice = &edit.char_styles[char_range.clone()];
+        match patch {
+            InlineRichStylePatch::ToggleBold => {
+                let target = !slice.iter().all(|s| s.bold);
+                for s in &mut edit.char_styles[char_range] {
+                    s.bold = target;
+                }
+            }
+            InlineRichStylePatch::ToggleUnderline => {
+                let target = !slice.iter().all(|s| s.underline);
+                for s in &mut edit.char_styles[char_range] {
+                    s.underline = target;
+                }
+            }
+            InlineRichStylePatch::ToggleStrikethrough => {
+                let target = !slice.iter().all(|s| s.strikethrough);
+                for s in &mut edit.char_styles[char_range] {
+                    s.strikethrough = target;
+                }
+            }
+            InlineRichStylePatch::ToggleHighlight => {
+                let target = if slice.iter().all(|s| s.bg.is_some()) {
+                    None
+                } else {
+                    Some("#FEF08A".to_string())
+                };
+                for s in &mut edit.char_styles[char_range] {
+                    s.bg = target.clone();
+                }
+            }
+            InlineRichStylePatch::SetColor(col) => {
+                for s in &mut edit.char_styles[char_range] {
+                    s.color = col.clone();
+                }
+            }
+        }
+        let first_style = edit.char_styles.first().cloned().unwrap_or_default();
+        let all_uniform =
+            !text.is_empty() && edit.char_styles.iter().all(|s| *s == first_style);
+        let needs_spans = !text.is_empty() && (!all_uniform || first_style.bg.is_some());
+        let had_spans = edit.was_rich;
+        edit.was_rich = needs_spans;
+        let edit_node_id = edit.edit_node_id.clone();
+        let prop = edit.prop.clone();
+        let styles_snapshot = edit.char_styles.clone();
+        let input_entity = edit.input.clone();
+        let input_handle = input_entity.read(cx).focus_handle(cx);
+        let (_, preview_theme) = self.resolve_themes(window);
+        let rich_spans =
+            self.resolve_inline_rich_spans(&text, &styles_snapshot, preview_theme.is_dark);
+        input_entity.update(cx, |inp, cx| {
+            inp.set_rich_spans(rich_spans, cx);
+        });
+        if !had_spans && !needs_spans {
+            let ops = self.build_uniform_text_prop_ops(&edit_node_id, &prop, &text, &first_style);
+            if !ops.is_empty() {
+                self.send_commit_ops(ops);
+            }
+        } else if let Some(op) =
+            self.build_rich_text_replace_op(&edit_node_id, &text, &styles_snapshot)
+        {
+            self.send_commit_ops(vec![op]);
+        }
+        window.focus(&input_handle);
+        cx.notify();
+    }
+
     fn handle_inline_text_edit_event(
         &mut self,
         node_id: &str,
         ev: &TextInputEvent,
         cx: &mut Context<Self>,
     ) {
-        let Some((current_node_id, edit_node_id, prop)) = self
+        let Some((current_node_id, edit_node_id, prop, use_rich_commit)) = self
             .inline_text_edit
-            .as_ref()
-            .map(|e| (e.node_id.clone(), e.edit_node_id.clone(), e.prop.clone()))
+            .as_mut()
+            .map(|e| {
+                if let TextInputEvent::Changed(val) = ev {
+                    e.char_styles =
+                        sync_char_styles_for_text_change(&e.last_text, &e.char_styles, val);
+                    e.last_text = val.clone();
+                }
+                (
+                    e.node_id.clone(),
+                    e.edit_node_id.clone(),
+                    e.prop.clone(),
+                    e.was_rich || e.has_any_rich_style(),
+                )
+            })
         else {
             return;
         };
@@ -1661,21 +2348,47 @@ impl StudioView {
         }
         match ev {
             TextInputEvent::Changed(val) => {
+                if let Some((input_entity, styles, is_text_node)) = self
+                    .inline_text_edit
+                    .as_ref()
+                    .map(|e| (e.input.clone(), e.char_styles.clone(), e.is_text_node))
+                    && is_text_node
+                {
+                    let is_dark = self.client.color_scheme_pref
+                        == crate::theme::ColorSchemePreference::Dark;
+                    let spans = self.resolve_inline_rich_spans(val, &styles, is_dark);
+                    input_entity.update(cx, |inp, cx| {
+                        inp.set_rich_spans(spans, cx);
+                    });
+                }
                 let key = format!("inline:{edit_node_id}:{prop}");
-                self.apply_inline_text_live_update(&edit_node_id, &prop, val);
-                if self.is_redundant_literal_string(&edit_node_id, &prop, val) {
-                    self.client.cancel_debounced_commit(&key);
-                    self.client.clear_live_node_override(&edit_node_id, &prop);
+                if use_rich_commit {
+                    let styles = self
+                        .inline_text_edit
+                        .as_ref()
+                        .map(|e| e.char_styles.clone())
+                        .unwrap_or_default();
+                    if let Some(op) =
+                        self.build_rich_text_replace_op(&edit_node_id, val, &styles)
+                    {
+                        self.client.schedule_debounced_commit(key, 350, vec![op]);
+                    }
                 } else {
-                    self.client.schedule_debounced_commit(
-                        key,
-                        350,
-                        vec![RewriteOp::SetNodePropLiteral {
-                            node_id: edit_node_id,
-                            prop,
-                            value: LiteralValue::Str(val.clone()),
-                        }],
-                    );
+                    self.apply_inline_text_live_update(&edit_node_id, &prop, val);
+                    if self.is_redundant_literal_string(&edit_node_id, &prop, val) {
+                        self.client.cancel_debounced_commit(&key);
+                        self.client.clear_live_node_override(&edit_node_id, &prop);
+                    } else {
+                        self.client.schedule_debounced_commit(
+                            key,
+                            350,
+                            vec![RewriteOp::SetNodePropLiteral {
+                                node_id: edit_node_id,
+                                prop,
+                                value: LiteralValue::Str(val.clone()),
+                            }],
+                        );
+                    }
                 }
                 cx.notify();
             }
@@ -1692,7 +2405,28 @@ impl StudioView {
         let key = format!("inline:{}:{}", edit.edit_node_id, edit.prop);
         self.client.cancel_debounced_commit(&key);
         let text = edit.input.read(cx).text().to_string();
-        if self.is_redundant_literal_string(&edit.edit_node_id, &edit.prop, &text) {
+        let styles = sync_char_styles_for_text_change(&edit.last_text, &edit.char_styles, &text);
+        let first_style = styles.first().cloned().unwrap_or_default();
+        let all_uniform = !text.is_empty() && styles.iter().all(|s| *s == first_style);
+        let needs_spans = !text.is_empty() && (!all_uniform || first_style.bg.is_some());
+        if edit.was_rich || needs_spans {
+            if let Some(op) = self.build_rich_text_replace_op(&edit.edit_node_id, &text, &styles) {
+                self.send_commit_ops(vec![op]);
+            }
+        } else if edit.is_text_node && !text.is_empty() {
+            let ops = self.build_uniform_text_prop_ops(
+                &edit.edit_node_id,
+                &edit.prop,
+                &text,
+                &first_style,
+            );
+            if ops.is_empty() {
+                self.client
+                    .clear_live_node_override(&edit.edit_node_id, &edit.prop);
+            } else {
+                self.send_commit_ops(ops);
+            }
+        } else if self.is_redundant_literal_string(&edit.edit_node_id, &edit.prop, &text) {
             self.client
                 .clear_live_node_override(&edit.edit_node_id, &edit.prop);
         } else {

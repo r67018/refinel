@@ -3727,7 +3727,8 @@ pub(crate) fn render_node(
             let on_sel = Rc::clone(&callbacks.on_select_node);
             let on_drag = Rc::clone(&callbacks.on_start_node_drag);
             let on_edit_text = Rc::clone(&callbacks.on_edit_text_node);
-            let can_inline_edit = inline_editable_text_prop(node).is_some();
+            let can_inline_edit =
+                inline_editable_text_prop(node).is_some() || inline_editable_rich_text(node);
             let nid = node.id.clone();
             let nid_for_edit = node.id.clone();
             el = el.cursor_pointer().on_mouse_down(
@@ -4851,8 +4852,9 @@ pub(crate) fn render_node(
                 .unwrap_or(16.0)
                 .clamp(6.0, 240.0);
             let size_pt = (base_size_pt * scale).clamp(4.0, 360.0);
-            let line_height_pt = resolved_line_height(&props, size_pt);
-            let letter_spacing = number_val(props.get("letter-spacing")).unwrap_or(0.0) * scale;
+            let line_height_pt = resolved_line_height(&props, base_size_pt);
+            let letter_spacing = number_val(props.get("letter-spacing")).unwrap_or(0.0);
+            let blur_r = number_val(props.get("blur")).unwrap_or(0.0).max(0.0);
             let max_lines = number_val(props.get("max-lines")).map(|v| (v.round() as usize).max(1));
             let underline = bool_val(props.get("underline")).unwrap_or(false);
             let strikethrough = bool_val(props.get("strikethrough")).unwrap_or(false);
@@ -4971,6 +4973,7 @@ pub(crate) fn render_node(
                     || letter_spacing.abs() > 0.01
                     || underline
                     || strikethrough
+                    || blur_r > 0.01
                     || wrap_mode == TextWrap::Ellipsis;
                 if needs_rich {
                     let align = rtl_text_align;
@@ -4982,6 +4985,8 @@ pub(crate) fn render_node(
                             weight: weight.to_gpui(),
                             italic,
                             tabular_nums,
+                            font_size: None,
+                            letter_spacing: None,
                             color: fg,
                             bg: None,
                             underline,
@@ -5007,6 +5012,9 @@ pub(crate) fn render_node(
                         } else {
                             weight
                         };
+                        let s_size = number_val(sp.get("size"))
+                            .map(|v| px((v * scale).clamp(4.0, 360.0)));
+                        let s_ls = number_val(sp.get("letter-spacing")).map(px);
                         let mut s_fg = color_val(sp.get("color"), theme).unwrap_or(fg);
                         if let Some(op) = opacity_val(sp.get("opacity")) {
                             s_fg = s_fg.opacity(op);
@@ -5022,6 +5030,8 @@ pub(crate) fn render_node(
                             weight: s_weight.to_gpui(),
                             italic: s_italic,
                             tabular_nums: s_tnum,
+                            font_size: s_size,
+                            letter_spacing: s_ls,
                             color: s_fg,
                             bg: s_bg,
                             underline: s_ul,
@@ -5039,6 +5049,7 @@ pub(crate) fn render_node(
                         font_size: px(size_pt),
                         line_height: px(line_height_pt),
                         letter_spacing: px(letter_spacing),
+                        blur_radius: blur_r,
                         align,
                         allow_wrap,
                         max_lines: effective_max_lines,
@@ -5164,7 +5175,10 @@ pub(crate) fn render_node(
             d = apply_div_typography_flags(d, italic, tabular_nums);
             d = apply_corner_radii(d, corner_radii);
 
-            if has_gradient_bg {
+            let uses_custom_surface = node_uses_custom_surface_paint(&props);
+            if uses_custom_surface {
+                // Painted via transformed/multi-stop canvas layer so scale/rotate never shifts layout.
+            } else if has_gradient_bg {
                 d = apply_background_fill_with_rotation(d, &props, rotate_deg, theme);
             } else if let Some(base_bg) = bg {
                 let hover_bg = if theme.is_dark {
@@ -6137,23 +6151,204 @@ pub(crate) fn radial_gradient_radius(width: f32, height: f32) -> f32 {
 
 /// Samples a sorted list of `(Hsla, position)` gradient stops at `t` in `[0.0, 1.0]`.
 pub(crate) fn sample_gradient_stops(stops: &[(Hsla, f32)], t: f32) -> Hsla {
+    sample_gradient_rgba(stops, t)
+}
+
+fn node_uses_custom_surface_paint(props: &HashMap<String, ResolvedPropValue>) -> bool {
+    let rotate_deg = rotate_val(props.get("rotate"));
+    let scale = scale_val(props.get("scale"));
+    let multi_stop_grad = matches!(
+        props.get("bg"),
+        Some(ResolvedPropValue::LinearGradient { stops, .. }) if stops.len() > 2
+    );
+    rotate_deg.abs() > 0.01 || (scale - 1.0).abs() > 0.005 || multi_stop_grad
+}
+
+fn build_rounded_rect_polygon(
+    bounds: Bounds<Pixels>,
+    radii: (f32, f32, f32, f32),
+    scale: f32,
+    rotate_deg: f32,
+) -> Vec<(f32, f32)> {
+    let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+    let w = (f32::from(bounds.size.width) * scale).max(0.0);
+    let h = (f32::from(bounds.size.height) * scale).max(0.0);
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let max_r = hw.min(hh);
+    let tl = (radii.0 * scale).clamp(0.0, max_r);
+    let tr = (radii.1 * scale).clamp(0.0, max_r);
+    let br = (radii.2 * scale).clamp(0.0, max_r);
+    let bl = (radii.3 * scale).clamp(0.0, max_r);
+
+    let (sin_r, cos_r) = rotate_deg.to_radians().sin_cos();
+    let transform = |dx: f32, dy: f32| -> (f32, f32) {
+        (cx + dx * cos_r - dy * sin_r, cy + dx * sin_r + dy * cos_r)
+    };
+
+    let mut pts = Vec::with_capacity(32);
+    let mut push_arc = |acx: f32, acy: f32, r: f32, start_a: f32, end_a: f32| {
+        if r <= 0.25 {
+            pts.push(transform(acx, acy));
+            return;
+        }
+        const STEPS: usize = 6;
+        for i in 0..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let a = start_a + (end_a - start_a) * t;
+            pts.push(transform(acx + r * a.cos(), acy + r * a.sin()));
+        }
+    };
+    // Top-right, bottom-right, bottom-left, top-left (clockwise in screen coords)
+    push_arc(hw - tr, -hh + tr, tr, -PI * 0.5, 0.0);
+    push_arc(hw - br, hh - br, br, 0.0, PI * 0.5);
+    push_arc(-hw + bl, hh - bl, bl, PI * 0.5, PI);
+    push_arc(-hw + tl, -hh + tl, tl, PI, PI * 1.5);
+    pts
+}
+
+fn clip_polygon_half_plane(
+    poly: &[(f32, f32)],
+    nx: f32,
+    ny: f32,
+    min_dot: f32,
+    keep_greater: bool,
+) -> Vec<(f32, f32)> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let inside = |p: (f32, f32)| -> bool {
+        let d = p.0 * nx + p.1 * ny;
+        if keep_greater {
+            d >= min_dot - 1e-4
+        } else {
+            d <= min_dot + 1e-4
+        }
+    };
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    let mut prev = *poly.last().unwrap();
+    let mut prev_in = inside(prev);
+    for &curr in poly {
+        let curr_in = inside(curr);
+        if curr_in != prev_in {
+            let d0 = prev.0 * nx + prev.1 * ny;
+            let d1 = curr.0 * nx + curr.1 * ny;
+            let denom = d1 - d0;
+            if denom.abs() > 1e-6 {
+                let t = ((min_dot - d0) / denom).clamp(0.0, 1.0);
+                out.push((prev.0 + (curr.0 - prev.0) * t, prev.1 + (curr.1 - prev.1) * t));
+            }
+        }
+        if curr_in {
+            out.push(curr);
+        }
+        prev = curr;
+        prev_in = curr_in;
+    }
+    out
+}
+
+fn sample_gradient_rgba(stops: &[(Hsla, f32)], t: f32) -> Hsla {
     if stops.is_empty() {
         return gpui::transparent_black();
     }
     let t = t.clamp(0.0, 1.0);
-    if t <= stops[0].1 {
+    if t <= stops[0].1 || stops.len() == 1 {
         return stops[0].0;
+    }
+    let last = stops.len() - 1;
+    if t >= stops[last].1 {
+        return stops[last].0;
     }
     for pair in stops.windows(2) {
         let (c0, p0) = pair[0];
         let (c1, p1) = pair[1];
         if t <= p1 {
-            let span = (p1 - p0).max(1e-6);
+            let span = (p1 - p0).max(1e-5);
             let frac = ((t - p0) / span).clamp(0.0, 1.0);
-            return theme::lerp_hsla(c0, c1, frac);
+            let r0: gpui::Rgba = c0.into();
+            let r1: gpui::Rgba = c1.into();
+            let blended = gpui::Rgba {
+                r: r0.r + (r1.r - r0.r) * frac,
+                g: r0.g + (r1.g - r0.g) * frac,
+                b: r0.b + (r1.b - r0.b) * frac,
+                a: r0.a + (r1.a - r0.a) * frac,
+            };
+            return blended.into();
         }
     }
-    stops[stops.len() - 1].0
+    stops[last].0
+}
+
+fn paint_polygon_fill(window: &mut Window, poly: &[(f32, f32)], color: Hsla) {
+    if poly.len() < 3 {
+        return;
+    }
+    let mut b = PathBuilder::fill();
+    b.move_to(point(px(poly[0].0), px(poly[0].1)));
+    for &(x, y) in &poly[1..] {
+        b.line_to(point(px(x), px(y)));
+    }
+    b.close();
+    if let Ok(path) = b.build() {
+        window.paint_path(path, color);
+    }
+}
+
+fn paint_multi_stop_gradient_in_polygon(
+    window: &mut Window,
+    poly: &[(f32, f32)],
+    angle_deg: f32,
+    stops: &[(Hsla, f32)],
+) {
+    if poly.len() < 3 || stops.is_empty() {
+        return;
+    }
+    if stops.len() == 1 {
+        paint_polygon_fill(window, poly, stops[0].0);
+        return;
+    }
+    let rad = angle_deg.to_radians();
+    let nx = rad.sin();
+    let ny = -rad.cos();
+    let mut min_d = f32::INFINITY;
+    let mut max_d = f32::NEG_INFINITY;
+    for &(x, y) in poly {
+        let d = x * nx + y * ny;
+        min_d = min_d.min(d);
+        max_d = max_d.max(d);
+    }
+    let span = max_d - min_d;
+    if span <= 0.5 {
+        paint_polygon_fill(window, poly, stops[0].0);
+        return;
+    }
+    const BANDS: usize = 48;
+    let overlap = (span / BANDS as f32) * 0.08 + 0.35;
+    for i in 0..BANDS {
+        let t0 = i as f32 / BANDS as f32;
+        let t1 = (i + 1) as f32 / BANDS as f32;
+        let d0 = min_d + span * t0 - if i > 0 { overlap } else { 0.0 };
+        let d1 = min_d + span * t1 + if i + 1 < BANDS { overlap } else { 0.0 };
+        let clipped_lo = clip_polygon_half_plane(poly, nx, ny, d0, true);
+        let slab = clip_polygon_half_plane(&clipped_lo, nx, ny, d1, false);
+        if slab.len() >= 3 {
+            let col = sample_gradient_rgba(stops, (t0 + t1) * 0.5);
+            paint_polygon_fill(window, &slab, col);
+        }
+    }
+}
+
+pub(crate) fn paint_multi_stop_gradient_in_polygon_pub(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    radii: (f32, f32, f32, f32),
+    angle_deg: f32,
+    stops: &[(Hsla, f32)],
+) {
+    let poly = build_rounded_rect_polygon(bounds, radii, 1.0, 0.0);
+    paint_multi_stop_gradient_in_polygon(window, &poly, angle_deg, stops);
 }
 
 fn resolved_radial_stops(
@@ -6184,14 +6379,14 @@ pub(crate) fn apply_background_fill_with_rotation(
     rotate_deg: f32,
     theme: &ResolvedTheme,
 ) -> gpui::Stateful<gpui::Div> {
-    if rotate_deg.abs() > 0.01 {
-        // Rotated shapes paint their background via rotated PathBuilder canvas.
+    if node_uses_custom_surface_paint(props) || rotate_deg.abs() > 0.01 {
+        // Painted via transformed/multi-stop canvas layer in `apply_backdrop_and_border_with_rotation`.
         return d;
     }
     match props.get("bg") {
-        Some(ResolvedPropValue::LinearGradient { angle, stops }) if stops.len() >= 2 => {
+        Some(ResolvedPropValue::LinearGradient { angle, stops }) if stops.len() == 2 => {
             let first = &stops[0];
-            let last = &stops[stops.len() - 1];
+            let last = &stops[1];
             let c0 = theme::parse_hex_hsla(if theme.is_dark {
                 &first.dark
             } else {
@@ -6417,8 +6612,130 @@ pub(crate) fn apply_backdrop_and_border_with_rotation(
     rotate_deg: f32,
     theme: &ResolvedTheme,
 ) -> gpui::Stateful<gpui::Div> {
-    d = apply_solid_border_if_needed(d, props, rotate_deg, theme);
-    for layer in decoration_overlay_order(props, rotate_deg, theme) {
+    let scale = scale_val(props.get("scale"));
+    let eff_rotate = if rotate_deg.abs() > 0.01 {
+        rotate_deg
+    } else {
+        rotate_val(props.get("rotate"))
+    };
+    let is_transformed = eff_rotate.abs() > 0.01 || (scale - 1.0).abs() > 0.005;
+    let grad_data: Option<(f32, Vec<(Hsla, f32)>)> = match props.get("bg") {
+        Some(ResolvedPropValue::LinearGradient { angle, stops }) if stops.len() >= 2 => {
+            let mut resolved: Vec<(Hsla, f32)> = stops
+                .iter()
+                .map(|s| {
+                    let c = theme::parse_hex_hsla(if theme.is_dark { &s.dark } else { &s.light })
+                        .unwrap_or_else(gpui::transparent_black);
+                    (c, (s.position as f32).clamp(0.0, 1.0))
+                })
+                .collect();
+            resolved.sort_by(|a, b| a.1.total_cmp(&b.1));
+            Some((*angle as f32, resolved))
+        }
+        _ => None,
+    };
+    let needs_custom_linear_bg =
+        (is_transformed && !matches!(props.get("bg"), Some(ResolvedPropValue::RadialGradient { .. })))
+            || grad_data.as_ref().is_some_and(|(_, s)| s.len() > 2);
+
+    d = apply_solid_border_if_needed(d, props, eff_rotate, theme);
+
+    if needs_custom_linear_bg {
+        let solid_bg = if grad_data.is_none()
+            && !matches!(props.get("bg"), Some(ResolvedPropValue::RadialGradient { .. }))
+        {
+            color_val(props.get("bg"), theme)
+        } else {
+            None
+        };
+        let (b_top, b_right, b_bottom, b_left) = resolved_border_widths(props);
+        let has_border = is_transformed
+            && (b_top > 0.0 || b_right > 0.0 || b_bottom > 0.0 || b_left > 0.0);
+        let border_color =
+            color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
+        if grad_data.is_some() || solid_bg.is_some() || has_border {
+            d = d.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let poly = build_rounded_rect_polygon(bounds, radii, scale, eff_rotate);
+                        if let Some((angle, ref stops)) = grad_data {
+                            paint_multi_stop_gradient_in_polygon(
+                                window,
+                                &poly,
+                                angle + eff_rotate,
+                                stops,
+                            );
+                        } else if let Some(bg) = solid_bg {
+                            paint_polygon_fill(window, &poly, bg);
+                        }
+                        if has_border {
+                            let min_r = radii.0.min(radii.1).min(radii.2).min(radii.3);
+                            let bw = f32::from(bounds.size.width);
+                            let bh = f32::from(bounds.size.height);
+                            let is_circle = min_r > 0.0 && min_r >= bw.min(bh) * 0.45;
+                            if is_circle {
+                                paint_circular_border_arcs(
+                                    window,
+                                    bounds,
+                                    (b_top, b_right, b_bottom, b_left),
+                                    eff_rotate.to_radians(),
+                                    border_color,
+                                );
+                                return;
+                            }
+                            let uniform = (b_top - b_right).abs() < 0.05
+                                && (b_top - b_bottom).abs() < 0.05
+                                && (b_top - b_left).abs() < 0.05;
+                            if uniform && b_top > 0.0 {
+                                let mut b = PathBuilder::stroke(px(b_top * scale));
+                                b.move_to(point(px(poly[0].0), px(poly[0].1)));
+                                for &(x, y) in &poly[1..] {
+                                    b.line_to(point(px(x), px(y)));
+                                }
+                                b.close();
+                                if let Ok(path) = b.build() {
+                                    window.paint_path(path, border_color);
+                                }
+                            } else {
+                                let cx = f32::from(bounds.origin.x) + bw * 0.5;
+                                let cy = f32::from(bounds.origin.y) + bh * 0.5;
+                                let hw = bw * scale * 0.5;
+                                let hh = bh * scale * 0.5;
+                                let (sin_r, cos_r) = eff_rotate.to_radians().sin_cos();
+                                let rp = |dx: f32, dy: f32| {
+                                    point(
+                                        px(cx + dx * cos_r - dy * sin_r),
+                                        px(cy + dx * sin_r + dy * cos_r),
+                                    )
+                                };
+                                let edges = [
+                                    (b_top, rp(-hw, -hh), rp(hw, -hh)),
+                                    (b_right, rp(hw, -hh), rp(hw, hh)),
+                                    (b_bottom, rp(hw, hh), rp(-hw, hh)),
+                                    (b_left, rp(-hw, hh), rp(-hw, -hh)),
+                                ];
+                                for (edge_w, p0, p1) in edges {
+                                    if edge_w > 0.0 {
+                                        let mut b = PathBuilder::stroke(px(edge_w * scale));
+                                        b.move_to(p0);
+                                        b.line_to(p1);
+                                        if let Ok(path) = b.build() {
+                                            window.paint_path(path, border_color);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            );
+        }
+    }
+
+    for layer in decoration_overlay_order(props, eff_rotate, theme) {
         match layer {
             DecorationOverlayLayer::RadialGradient => {
                 if let Some(stops) = resolved_radial_stops(props, theme) {
@@ -6427,18 +6744,26 @@ pub(crate) fn apply_backdrop_and_border_with_rotation(
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, _| {
-                                let bw = f32::from(bounds.size.width);
-                                let bh = f32::from(bounds.size.height);
+                                let bw = f32::from(bounds.size.width) * scale;
+                                let bh = f32::from(bounds.size.height) * scale;
                                 if bw <= 0.5 || bh <= 0.5 {
                                     return;
                                 }
+                                let cx =
+                                    f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+                                let cy = f32::from(bounds.origin.y)
+                                    + f32::from(bounds.size.height) * 0.5;
+                                let scaled_bounds = Bounds::new(
+                                    point(px(cx - bw * 0.5), px(cy - bh * 0.5)),
+                                    size(px(bw), px(bh)),
+                                );
                                 let outer_color = sample_gradient_stops(&stops, 1.0);
-                                let mut base_q = fill(bounds, outer_color);
+                                let mut base_q = fill(scaled_bounds, outer_color);
                                 base_q.corner_radii = Corners {
-                                    top_left: px(tl),
-                                    top_right: px(tr),
-                                    bottom_right: px(br),
-                                    bottom_left: px(bl),
+                                    top_left: px(tl * scale),
+                                    top_right: px(tr * scale),
+                                    bottom_right: px(br * scale),
+                                    bottom_left: px(bl * scale),
                                 };
                                 window.paint_quad(base_q);
 
@@ -6446,8 +6771,6 @@ pub(crate) fn apply_backdrop_and_border_with_rotation(
                                 if radius <= 0.5 {
                                     return;
                                 }
-                                let cx = f32::from(bounds.origin.x) + bw * 0.5;
-                                let cy = f32::from(bounds.origin.y) + bh * 0.5;
                                 const RINGS: usize = 24;
                                 for step in (1..=RINGS).rev() {
                                     let t = (step as f32 - 0.5) / RINGS as f32;
@@ -6469,85 +6792,7 @@ pub(crate) fn apply_backdrop_and_border_with_rotation(
                 }
             }
             DecorationOverlayLayer::RotatedFillAndBorder => {
-                let fill_color = rotated_fill_color(props, theme);
-                let widths = resolved_border_widths(props);
-                let has_any_border =
-                    widths.0 > 0.0 || widths.1 > 0.0 || widths.2 > 0.0 || widths.3 > 0.0;
-                let border_w = number_val(props.get("border")).unwrap_or(0.0);
-                let border_color =
-                    color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
-                if fill_color.is_some() || has_any_border {
-                    let rad = rotate_deg.to_radians();
-                    let (sin_r, cos_r) = rad.sin_cos();
-                    let min_r = radii.0.min(radii.1).min(radii.2).min(radii.3);
-                    d = d.child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, _| {
-                                let bw = f32::from(bounds.size.width);
-                                let bh = f32::from(bounds.size.height);
-                                let is_circle = min_r > 0.0 && min_r >= bw.min(bh) * 0.45;
-                                if is_circle {
-                                    if let Some(bg) = fill_color {
-                                        let mut q = fill(bounds, bg);
-                                        q.corner_radii = Corners::all(px(bw.min(bh) * 0.5));
-                                        window.paint_quad(q);
-                                    }
-                                    if has_any_border {
-                                        paint_circular_border_arcs(
-                                            window,
-                                            bounds,
-                                            widths,
-                                            rad,
-                                            border_color,
-                                        );
-                                    }
-                                    return;
-                                }
-                                let cx = f32::from(bounds.origin.x) + bw * 0.5;
-                                let cy = f32::from(bounds.origin.y) + bh * 0.5;
-                                let hw = bw * 0.5;
-                                let hh = bh * 0.5;
-                                let rot_pt = |dx: f32, dy: f32| {
-                                    point(
-                                        px(cx + dx * cos_r - dy * sin_r),
-                                        px(cy + dx * sin_r + dy * cos_r),
-                                    )
-                                };
-                                let corners = [
-                                    rot_pt(-hw, -hh),
-                                    rot_pt(hw, -hh),
-                                    rot_pt(hw, hh),
-                                    rot_pt(-hw, hh),
-                                ];
-                                if let Some(bg) = fill_color {
-                                    let mut b = PathBuilder::fill();
-                                    b.move_to(corners[0]);
-                                    b.line_to(corners[1]);
-                                    b.line_to(corners[2]);
-                                    b.line_to(corners[3]);
-                                    b.close();
-                                    if let Ok(path) = b.build() {
-                                        window.paint_path(path, bg);
-                                    }
-                                }
-                                if border_w > 0.0 {
-                                    let mut b = PathBuilder::stroke(px(border_w));
-                                    b.move_to(corners[0]);
-                                    b.line_to(corners[1]);
-                                    b.line_to(corners[2]);
-                                    b.line_to(corners[3]);
-                                    b.close();
-                                    if let Ok(path) = b.build() {
-                                        window.paint_path(path, border_color);
-                                    }
-                                }
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
-                    );
-                }
+                // Already handled by `needs_custom_linear_bg` above when linear/solid.
             }
             DecorationOverlayLayer::BackdropBlur => {
                 let backdrop_blur = number_val(props.get("backdrop-blur")).unwrap_or(0.0);
@@ -6568,21 +6813,37 @@ pub(crate) fn apply_backdrop_and_border_with_rotation(
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, _| {
-                                let mut q = fill(
-                                    bounds,
-                                    linear_gradient(
-                                        180.0,
-                                        linear_color_stop(top_sheen, 0.0),
-                                        linear_color_stop(glass_tint, 0.35),
-                                    ),
-                                );
-                                q.corner_radii = Corners {
-                                    top_left: px(tl),
-                                    top_right: px(tr),
-                                    bottom_right: px(br),
-                                    bottom_left: px(bl),
-                                };
-                                window.paint_quad(q);
+                                if is_transformed {
+                                    let poly = build_rounded_rect_polygon(
+                                        bounds, radii, scale, eff_rotate,
+                                    );
+                                    paint_multi_stop_gradient_in_polygon(
+                                        window,
+                                        &poly,
+                                        180.0 + eff_rotate,
+                                        &[
+                                            (top_sheen, 0.0),
+                                            (glass_tint, 0.35),
+                                            (glass_tint, 1.0),
+                                        ],
+                                    );
+                                } else {
+                                    let mut q = fill(
+                                        bounds,
+                                        linear_gradient(
+                                            180.0,
+                                            linear_color_stop(top_sheen, 0.0),
+                                            linear_color_stop(glass_tint, 0.35),
+                                        ),
+                                    );
+                                    q.corner_radii = Corners {
+                                        top_left: px(tl),
+                                        top_right: px(tr),
+                                        bottom_right: px(br),
+                                        bottom_left: px(bl),
+                                    };
+                                    window.paint_quad(q);
+                                }
                             },
                         )
                         .absolute()
@@ -6591,24 +6852,57 @@ pub(crate) fn apply_backdrop_and_border_with_rotation(
                 }
             }
             DecorationOverlayLayer::PartialCircularBorder => {
-                let widths = resolved_border_widths(props);
-                let border_color =
-                    color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
-                d = d.child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            paint_circular_border_arcs(window, bounds, widths, 0.0, border_color);
-                        },
-                    )
-                    .absolute()
-                    .inset_0(),
-                );
+                if !is_transformed {
+                    let widths = resolved_border_widths(props);
+                    let border_color =
+                        color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
+                    d = d.child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                paint_circular_border_arcs(
+                                    window,
+                                    bounds,
+                                    widths,
+                                    0.0,
+                                    border_color,
+                                );
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    );
+                }
             }
             DecorationOverlayLayer::StyledBorder => {
                 d = append_styled_border_canvas(d, props, theme);
             }
         }
+    }
+
+    let blur_r = number_val(props.get("blur")).unwrap_or(0.0).max(0.0);
+    if blur_r > 0.0 && props.contains_key("bg") {
+        let frost_alpha = (blur_r / 28.0).clamp(0.08, 0.34);
+        let veil = color_val(props.get("bg"), theme)
+            .map(|c| c.opacity(frost_alpha))
+            .unwrap_or_else(|| {
+                if theme.is_dark {
+                    hsla(0.0, 0.0, 1.0, frost_alpha * 0.5)
+                } else {
+                    hsla(0.0, 0.0, 1.0, frost_alpha)
+                }
+            });
+        d = d.child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let poly = build_rounded_rect_polygon(bounds, radii, scale, eff_rotate);
+                    paint_polygon_fill(window, &poly, veil);
+                },
+            )
+            .absolute()
+            .inset_0(),
+        );
     }
     d
 }
@@ -6783,11 +7077,22 @@ pub(crate) fn resolve_element_shadows(
     if let Some(blur_r) = number_val(props.get("blur"))
         && blur_r > 0.0
     {
+        let tint = match props.get("bg") {
+            Some(ResolvedPropValue::Color { light, .. }) => theme::parse_hex_hsla(light)
+                .map(|c| c.opacity((blur_r / 22.0).clamp(0.18, 0.45)))
+                .unwrap_or_else(|| hsla(0.0, 0.0, 0.5, 0.14)),
+            Some(ResolvedPropValue::LinearGradient { stops, .. }) if !stops.is_empty() => {
+                theme::parse_hex_hsla(&stops[0].light)
+                    .map(|c| c.opacity((blur_r / 22.0).clamp(0.18, 0.45)))
+                    .unwrap_or_else(|| hsla(0.0, 0.0, 0.5, 0.14))
+            }
+            _ => hsla(0.0, 0.0, 0.5, (blur_r / 32.0).clamp(0.06, 0.18)),
+        };
         shadows.push(BoxShadow {
-            color: hsla(0.0, 0.0, 0.5, (blur_r / 20.0).clamp(0.12, 0.38)),
+            color: tint,
             offset: point(px(0.0), px(0.0)),
-            blur_radius: px(blur_r * 1.5),
-            spread_radius: px(blur_r * 0.25),
+            blur_radius: px(blur_r * 1.8),
+            spread_radius: px(blur_r * 0.2),
         });
     }
     shadows
@@ -6901,6 +7206,7 @@ fn apply_solid_border_if_needed(
     theme: &ResolvedTheme,
 ) -> gpui::Stateful<gpui::Div> {
     if rotate_deg.abs() > 0.01
+        || (scale_val(props.get("scale")) - 1.0).abs() > 0.005
         || border_style_val(props) != "solid"
         || has_partial_circular_solid_border(props, resolved_corner_radii(props, 0.0))
     {
@@ -7188,12 +7494,15 @@ impl Element for CanvasWrappedText {
     }
 }
 
+#[derive(Clone)]
 struct RichTextSegment {
     text: String,
     font_family: SharedString,
     weight: FontWeight,
     italic: bool,
     tabular_nums: bool,
+    font_size: Option<Pixels>,
+    letter_spacing: Option<Pixels>,
     color: Hsla,
     bg: Option<Hsla>,
     underline: bool,
@@ -7205,6 +7514,7 @@ struct CanvasRichText {
     font_size: Pixels,
     line_height: Pixels,
     letter_spacing: Pixels,
+    blur_radius: f32,
     align: TextAlign,
     allow_wrap: bool,
     max_lines: Option<usize>,
@@ -7215,6 +7525,7 @@ struct SpacedGlyph {
     shaped: ShapedLine,
     x: Pixels,
     width: Pixels,
+    font_size: Pixels,
     color: Hsla,
     bg: Option<Hsla>,
     underline: bool,
@@ -7237,9 +7548,28 @@ struct CanvasRichTextLayout {
 }
 
 impl CanvasRichText {
+    fn uses_spaced_layout(&self) -> bool {
+        f32::from(self.letter_spacing).abs() > 0.01
+            || self
+                .segments
+                .iter()
+                .any(|s| s.font_size.is_some() || s.letter_spacing.is_some())
+            || (self.max_lines != Some(1)
+                && self.segments.len() > 1
+                && self
+                    .segments
+                    .iter()
+                    .any(|s| s.strikethrough || s.bg.is_some()))
+    }
+
     fn build_full_text_and_runs(&self, flatten_newlines: bool) -> (SharedString, Vec<TextRun>) {
         let mut full = String::new();
         let mut runs = Vec::with_capacity(self.segments.len());
+        let blur_alpha = if self.blur_radius > 0.01 {
+            (0.42 - (self.blur_radius / 32.0).min(0.24)).max(0.16)
+        } else {
+            1.0
+        };
         for seg in &self.segments {
             let chunk = if flatten_newlines {
                 seg.text.replace("\r\n", " ").replace(['\r', '\n'], " ")
@@ -7252,19 +7582,24 @@ impl CanvasRichText {
             let mut f = font(seg.font_family.clone());
             f.weight = seg.weight;
             f = apply_font_style_and_features(f, seg.italic, seg.tabular_nums);
+            let col = if self.blur_radius > 0.01 {
+                seg.color.opacity(blur_alpha)
+            } else {
+                seg.color
+            };
             runs.push(TextRun {
                 len: chunk.len(),
                 font: f,
-                color: seg.color,
+                color: col,
                 background_color: seg.bg,
                 underline: seg.underline.then_some(UnderlineStyle {
                     thickness: px((f32::from(self.font_size) * 0.075).clamp(1.0, 2.5)),
-                    color: Some(seg.color),
+                    color: Some(col),
                     wavy: false,
                 }),
                 strikethrough: seg.strikethrough.then_some(StrikethroughStyle {
                     thickness: px((f32::from(self.font_size) * 0.075).clamp(1.0, 2.5)),
-                    color: Some(seg.color),
+                    color: Some(col),
                 }),
             });
             full.push_str(&chunk);
@@ -7273,8 +7608,12 @@ impl CanvasRichText {
     }
 
     fn layout_spaced_lines(&self, max_width: Option<Pixels>, window: &Window) -> Vec<SpacedLine> {
-        let ls = f32::from(self.letter_spacing);
         let limit = max_width.map(f32::from).unwrap_or(f32::INFINITY);
+        let blur_alpha = if self.blur_radius > 0.01 {
+            (0.42 - (self.blur_radius / 32.0).min(0.24)).max(0.16)
+        } else {
+            1.0
+        };
         let mut lines: Vec<SpacedLine> = vec![SpacedLine {
             glyphs: Vec::new(),
             width: px(0.0),
@@ -7284,6 +7623,13 @@ impl CanvasRichText {
             let mut f = font(seg.font_family.clone());
             f.weight = seg.weight;
             f = apply_font_style_and_features(f, seg.italic, seg.tabular_nums);
+            let seg_fs = seg.font_size.unwrap_or(self.font_size);
+            let ls = f32::from(seg.letter_spacing.unwrap_or(self.letter_spacing));
+            let col = if self.blur_radius > 0.01 {
+                seg.color.opacity(blur_alpha)
+            } else {
+                seg.color
+            };
             for ch in seg.text.chars() {
                 if ch == '\r' {
                     continue;
@@ -7302,14 +7648,12 @@ impl CanvasRichText {
                 let run = TextRun {
                     len: s.len(),
                     font: f.clone(),
-                    color: seg.color,
+                    color: col,
                     background_color: None,
                     underline: None,
                     strikethrough: None,
                 };
-                let shaped = window
-                    .text_system()
-                    .shape_line(s, self.font_size, &[run], None);
+                let shaped = window.text_system().shape_line(s, seg_fs, &[run], None);
                 let gw = f32::from(shaped.width);
                 if self.allow_wrap && cur_x > 0.0 && cur_x + gw > limit {
                     lines.push(SpacedLine {
@@ -7323,7 +7667,8 @@ impl CanvasRichText {
                     shaped,
                     x: px(cur_x),
                     width: px(gw),
-                    color: seg.color,
+                    font_size: seg_fs,
+                    color: col,
                     bg: seg.bg,
                     underline: seg.underline,
                     strikethrough: seg.strikethrough,
@@ -7369,6 +7714,7 @@ impl CanvasRichText {
                     shaped,
                     x: px(ex),
                     width: px(ew),
+                    font_size: self.font_size,
                     color: first_seg.color,
                     bg: None,
                     underline: false,
@@ -7408,7 +7754,7 @@ impl Element for CanvasRichText {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let use_spaced = f32::from(self.letter_spacing).abs() > 0.01;
+        let use_spaced = self.uses_spaced_layout();
         let single_line_ellipsis = self.max_lines == Some(1);
         let (natural_width, natural_lines) = if use_spaced {
             let lines = self.layout_spaced_lines(None, window);
@@ -7416,7 +7762,7 @@ impl Element for CanvasRichText {
                 .iter()
                 .map(|l| f32::from(l.width))
                 .fold(0.0_f32, f32::max);
-            (px(max_w), lines.len().max(1))
+            (px(if max_w > 0.0 { max_w.ceil() + 1.0 } else { 0.0 }), lines.len().max(1))
         } else {
             let (full_text, runs) = self.build_full_text_and_runs(single_line_ellipsis);
             if full_text.is_empty() {
@@ -7443,7 +7789,7 @@ impl Element for CanvasRichText {
                             .max(1)
                     })
                     .unwrap_or(1);
-                (px(max_w), count)
+                (px(if max_w > 0.0 { max_w.ceil() + 1.0 } else { 0.0 }), count)
             }
         };
 
@@ -7468,36 +7814,11 @@ impl Element for CanvasRichText {
 
         // Use a dynamic measure callback when wrapping so multi-line height adapts to actual width!
         let layout_id = if self.allow_wrap && !single_line_ellipsis {
-            let segments_clone: Vec<(
-                String,
-                SharedString,
-                FontWeight,
-                bool,
-                bool,
-                Hsla,
-                Option<Hsla>,
-                bool,
-                bool,
-            )> = self
-                .segments
-                .iter()
-                .map(|s| {
-                    (
-                        s.text.clone(),
-                        s.font_family.clone(),
-                        s.weight,
-                        s.italic,
-                        s.tabular_nums,
-                        s.color,
-                        s.bg,
-                        s.underline,
-                        s.strikethrough,
-                    )
-                })
-                .collect();
+            let segments_clone = self.segments.clone();
             let font_size = self.font_size;
             let line_height = self.line_height;
             let letter_spacing = self.letter_spacing;
+            let blur_radius = self.blur_radius;
             let max_lines = self.max_lines;
             let allow_wrap = self.allow_wrap;
             let align = self.align;
@@ -7511,36 +7832,25 @@ impl Element for CanvasRichText {
                     },
                 };
                 let probe = CanvasRichText {
-                    segments: segments_clone
-                        .iter()
-                        .map(|(t, ff, wt, it, tn, col, bg, ul, st)| RichTextSegment {
-                            text: t.clone(),
-                            font_family: ff.clone(),
-                            weight: *wt,
-                            italic: *it,
-                            tabular_nums: *tn,
-                            color: *col,
-                            bg: *bg,
-                            underline: *ul,
-                            strikethrough: *st,
-                        })
-                        .collect(),
+                    segments: segments_clone.clone(),
                     font_size,
                     line_height,
                     letter_spacing,
+                    blur_radius,
                     align,
                     allow_wrap,
                     max_lines,
                     hidden: false,
                 };
-                if f32::from(letter_spacing).abs() > 0.01 {
+                if probe.uses_spaced_layout() {
                     let lines = probe.layout_spaced_lines(wrap_w, window);
                     let w = lines
                         .iter()
                         .map(|l| f32::from(l.width))
                         .fold(0.0_f32, f32::max);
                     let count = lines.len().max(1);
-                    size(px(w).min(wrap_w.unwrap_or(px(w))), px(f32::from(line_height) * count as f32))
+                    let w_px = px(if w > 0.0 { w.ceil() + 1.0 } else { 0.0 });
+                    size(w_px.min(wrap_w.unwrap_or(w_px)), px(f32::from(line_height) * count as f32))
                 } else {
                     let (full_text, runs) = probe.build_full_text_and_runs(false);
                     if full_text.is_empty() {
@@ -7564,8 +7874,9 @@ impl Element for CanvasRichText {
                         })
                         .unwrap_or((0.0, 1));
                     let clamped_lines = max_lines.map(|m| count.min(m)).unwrap_or(count);
+                    let w_px = px(if w > 0.0 { w.ceil() + 1.0 } else { 0.0 });
                     size(
-                        px(w).min(wrap_w.unwrap_or(px(w))),
+                        w_px.min(wrap_w.unwrap_or(w_px)),
                         px(f32::from(line_height) * clamped_lines as f32),
                     )
                 }
@@ -7586,7 +7897,7 @@ impl Element for CanvasRichText {
         _cx: &mut App,
     ) {
         let max_width = (bounds.size.width).max(px(1.0));
-        let use_spaced = f32::from(self.letter_spacing).abs() > 0.01;
+        let use_spaced = self.uses_spaced_layout();
         if use_spaced {
             let wrap_w = if self.allow_wrap { Some(max_width) } else { None };
             let lines = self.layout_spaced_lines(wrap_w, window);
@@ -7648,6 +7959,18 @@ impl Element for CanvasRichText {
         let Some(layout) = state.as_ref() else {
             return;
         };
+        let blur_offsets: Vec<(f32, f32)> = if self.blur_radius > 0.01 {
+            let r = (self.blur_radius * 0.55).clamp(0.6, 10.0);
+            let mut offs = Vec::with_capacity(9);
+            offs.push((0.0, 0.0));
+            for i in 0..8 {
+                let a = (i as f32) * (std::f32::consts::TAU / 8.0);
+                offs.push((r * a.cos(), r * a.sin()));
+            }
+            offs
+        } else {
+            vec![(0.0, 0.0)]
+        };
         match &layout.mode {
             RichTextLayoutMode::Wrapped(lines) => {
                 let mut y = bounds.origin.y;
@@ -7663,14 +7986,20 @@ impl Element for CanvasRichText {
                         point(bounds.origin.x, y),
                         size(bounds.size.width, clip_h),
                     );
-                    let _ = line.paint(
-                        point(bounds.origin.x, y),
-                        self.line_height,
-                        self.align,
-                        Some(clip_bounds),
-                        window,
-                        cx,
-                    );
+                    for &(dx, dy) in &blur_offsets {
+                        let _ = line.paint(
+                            point(bounds.origin.x + px(dx), y + px(dy)),
+                            self.line_height,
+                            self.align,
+                            if self.blur_radius > 0.01 {
+                                None
+                            } else {
+                                Some(clip_bounds)
+                            },
+                            window,
+                            cx,
+                        );
+                    }
                     y += clip_h;
                     remaining = remaining.saturating_sub(draw_lines);
                 }
@@ -7678,8 +8007,6 @@ impl Element for CanvasRichText {
             RichTextLayoutMode::Spaced(lines) => {
                 let mut y = bounds.origin.y;
                 let lh = f32::from(self.line_height);
-                let fs = f32::from(self.font_size);
-                let deco_h = (fs * 0.075).clamp(1.0, 2.5);
                 for line in lines {
                     let x_offset = match self.align {
                         TextAlign::Center => {
@@ -7690,15 +8017,21 @@ impl Element for CanvasRichText {
                     };
                     for g in &line.glyphs {
                         let gx = bounds.origin.x + x_offset + g.x;
+                        let gfs = f32::from(g.font_size);
+                        let deco_h = (gfs * 0.075).clamp(1.0, 2.5);
                         if let Some(bg) = g.bg {
                             window.paint_quad(fill(
                                 Bounds::new(point(gx, y), size(g.width + self.letter_spacing.max(px(0.0)), self.line_height)),
                                 bg,
                             ));
                         }
-                        let _ = g.shaped.paint(point(gx, y), self.line_height, window, cx);
+                        for &(dx, dy) in &blur_offsets {
+                            let _ = g
+                                .shaped
+                                .paint(point(gx + px(dx), y + px(dy)), self.line_height, window, cx);
+                        }
                         if g.underline {
-                            let uy = y + px((lh + fs) * 0.5 - deco_h);
+                            let uy = y + px((lh + gfs) * 0.5 - deco_h);
                             window.paint_quad(fill(
                                 Bounds::new(point(gx, uy), size(g.width, px(deco_h))),
                                 g.color,
@@ -7864,6 +8197,30 @@ pub fn inline_editable_text_prop(node: &RenderNode) -> Option<&'static str> {
     matches!(value_prop.provenance, PropProvenance::Literal { .. }).then_some(prop)
 }
 
+/// Returns true when a `text` node consists solely of literal `(span ...)` children and has no icon,
+/// so it can be edited directly on the canvas with rich inline formatting.
+pub fn inline_editable_rich_text(node: &RenderNode) -> bool {
+    if node.kind != "text" || node.children.is_empty() {
+        return false;
+    }
+    if let Some(icon) = node.props.iter().find(|p| p.name == "icon") {
+        let has_icon = match &icon.provenance {
+            PropProvenance::Literal { .. } => icon_name_val(Some(&icon.value)).is_some(),
+            _ => true,
+        };
+        if has_icon {
+            return false;
+        }
+    }
+    node.children.iter().all(|c| {
+        c.kind == "span"
+            && c.props
+                .iter()
+                .find(|p| p.name == "value")
+                .is_some_and(|p| matches!(p.provenance, PropProvenance::Literal { .. }))
+    })
+}
+
 /// Builds an inline editor style that matches the node's rendered text appearance.
 pub fn inline_text_edit_style(
     node: &RenderNode,
@@ -7871,7 +8228,9 @@ pub fn inline_text_edit_style(
     theme: &ResolvedTheme,
     fonts: &FontCatalog,
 ) -> Option<TextInputStyle> {
-    inline_editable_text_prop(node)?;
+    if inline_editable_text_prop(node).is_none() && !inline_editable_rich_text(node) {
+        return None;
+    }
     let is_button = node.kind == "button";
     let props = client.effective_props(node);
     let size_pt = number_val(props.get("size"))
@@ -7892,9 +8251,9 @@ pub fn inline_text_edit_style(
     let (default_px, default_py) = if is_button { (16.0, 10.0) } else { (0.0, 0.0) };
     let pad = resolved_padding_edges(&props, default_px, default_py);
     let line_height = if is_button {
-        (size_pt * 1.24).max(18.0)
+        resolved_line_height(&props, size_pt).max(18.0)
     } else {
-        (size_pt * 1.24).max(16.0)
+        resolved_line_height(&props, size_pt)
     };
     let align = if is_button {
         TextHorizontalAlign::Center

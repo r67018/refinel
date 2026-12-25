@@ -225,6 +225,11 @@ pub enum RewriteOp {
         prop: String,
         icon_ref: String,
     },
+    SetStylePropValue {
+        style_name: String,
+        prop: String,
+        value: PropValueSpec,
+    },
     RemoveStyleProp {
         style_name: String,
         prop: String,
@@ -674,6 +679,27 @@ pub fn apply_rewrite_with_app_in_screen(
                 ))
             }
         }
+        RewriteOp::SetStylePropValue {
+            style_name,
+            prop,
+            value,
+        } => {
+            let prop_name = normalize_prop_name(prop)?;
+            let clean_style = normalize_style_name(style_name);
+            let formatted = render_prop_value(prop_name, value).map_err(RewriteError::InvalidOp)?;
+            let style = app
+                .find_style(clean_style)
+                .ok_or_else(|| RewriteError::TokenNotFound(format!(":style/{clean_style}")))?;
+            if let Some(entry) = style.prop(prop_name) {
+                Ok(replace_span(source, entry.value_span, &formatted))
+            } else {
+                Ok(insert_at(
+                    source,
+                    style.props_insert_offset,
+                    &format!(" :{prop_name} {formatted}"),
+                ))
+            }
+        }
         RewriteOp::RemoveStyleProp { style_name, prop } => {
             let prop_name = normalize_prop_name(prop)?;
             let clean_style = normalize_style_name(style_name);
@@ -925,18 +951,51 @@ pub fn apply_rewrite_with_app_in_screen(
             if let Some(existing) = node.find_state(clean_name) {
                 Ok(replace_span(source, existing.span, &rendered))
             } else {
-                let insert_offset = node
-                    .states
-                    .last()
-                    .map(|s| s.span.end)
-                    .unwrap_or(node.props_insert_offset);
                 let parent_indent = line_indent_at(source, node.span.start);
                 let state_indent = format!("{parent_indent}  ");
-                Ok(insert_at(
-                    source,
-                    insert_offset,
-                    &format!("\n{state_indent}{rendered}"),
-                ))
+                // Keep interaction states in canonical specificity order: hovered < focused < pressed.
+                let new_rank = match &state.when {
+                    ExprSpec::InteractionQuery { kind, target: None } => match kind {
+                        crate::ast::InteractionQueryKind::Hovered => Some(0u8),
+                        crate::ast::InteractionQueryKind::Focused => Some(1u8),
+                        crate::ast::InteractionQueryKind::Pressed => Some(2u8),
+                    },
+                    _ => None,
+                };
+                if let Some(rank) = new_rank
+                    && let Some(before) = node.states.iter().find(|s| {
+                        let existing_rank = match &s.condition {
+                            Expr::InteractionQuery {
+                                kind,
+                                target_id: None,
+                                ..
+                            } => match kind {
+                                crate::ast::InteractionQueryKind::Hovered => Some(0u8),
+                                crate::ast::InteractionQueryKind::Focused => Some(1u8),
+                                crate::ast::InteractionQueryKind::Pressed => Some(2u8),
+                            },
+                            _ => None,
+                        };
+                        existing_rank.is_some_and(|r| r > rank)
+                    })
+                {
+                    Ok(insert_at(
+                        source,
+                        before.span.start,
+                        &format!("{rendered}\n{state_indent}"),
+                    ))
+                } else {
+                    let insert_offset = node
+                        .states
+                        .last()
+                        .map(|s| s.span.end)
+                        .unwrap_or(node.props_insert_offset);
+                    Ok(insert_at(
+                        source,
+                        insert_offset,
+                        &format!("\n{state_indent}{rendered}"),
+                    ))
+                }
             }
         }
         RewriteOp::RemoveNodeState {

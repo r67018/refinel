@@ -4533,6 +4533,7 @@ pub(crate) fn validate_node_scoped_tool_call(
                     RewriteOp::SetStylePropLiteral { .. }
                     | RewriteOp::SetStylePropToken { .. }
                     | RewriteOp::SetStylePropIcon { .. }
+                    | RewriteOp::SetStylePropValue { .. }
                     | RewriteOp::RemoveStyleProp { .. } => {
                         return Err(format!(
                             "個別調整モードのため共有スタイルは変更できません。対象コンポーネント {target_node_id} へ直接プロパティを設定してください"

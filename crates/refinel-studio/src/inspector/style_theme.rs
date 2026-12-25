@@ -377,24 +377,31 @@ pub(super) fn resolve_style_prop(
                 .iter()
                 .zip(positions)
                 .map(|(stop, position)| {
-                    let (light, dark) = match &stop.color {
-                        refinel_core::ast::GradientColor::Hex(hex) => (hex.clone(), hex.clone()),
-                        refinel_core::ast::GradientColor::Token { name, .. } => client
-                            .effective_color_token(name)
-                            .map(|pair| (pair.light, pair.dark))
-                            .or_else(|| {
-                                tokens
-                                    .colors
-                                    .iter()
-                                    .find(|c| c.name == *name)
-                                    .map(|c| (c.light.clone(), c.dark.clone()))
-                            })
-                            .unwrap_or_else(|| ("#2563EB".to_string(), "#60A5FA".to_string())),
+                    let (light, dark, token) = match &stop.color {
+                        refinel_core::ast::GradientColor::Hex(hex) => {
+                            (hex.clone(), hex.clone(), None)
+                        }
+                        refinel_core::ast::GradientColor::Token { name, .. } => {
+                            let (l, d) = client
+                                .effective_color_token(name)
+                                .map(|pair| (pair.light, pair.dark))
+                                .or_else(|| {
+                                    tokens
+                                        .colors
+                                        .iter()
+                                        .find(|c| c.name == *name)
+                                        .map(|c| (c.light.clone(), c.dark.clone()))
+                                })
+                                .unwrap_or_else(|| ("#2563EB".to_string(), "#60A5FA".to_string()));
+                            (l, d, Some(name.clone()))
+                        }
                     };
                     refinel_core::ResolvedGradientStop {
                         light,
                         dark,
                         position,
+                        token,
+                        explicit_position: stop.position.is_some(),
                     }
                 })
                 .collect();
@@ -410,24 +417,31 @@ pub(super) fn resolve_style_prop(
                 .iter()
                 .zip(positions)
                 .map(|(stop, position)| {
-                    let (light, dark) = match &stop.color {
-                        refinel_core::ast::GradientColor::Hex(hex) => (hex.clone(), hex.clone()),
-                        refinel_core::ast::GradientColor::Token { name, .. } => client
-                            .effective_color_token(name)
-                            .map(|pair| (pair.light, pair.dark))
-                            .or_else(|| {
-                                tokens
-                                    .colors
-                                    .iter()
-                                    .find(|c| c.name == *name)
-                                    .map(|c| (c.light.clone(), c.dark.clone()))
-                            })
-                            .unwrap_or_else(|| ("#2563EB".to_string(), "#60A5FA".to_string())),
+                    let (light, dark, token) = match &stop.color {
+                        refinel_core::ast::GradientColor::Hex(hex) => {
+                            (hex.clone(), hex.clone(), None)
+                        }
+                        refinel_core::ast::GradientColor::Token { name, .. } => {
+                            let (l, d) = client
+                                .effective_color_token(name)
+                                .map(|pair| (pair.light, pair.dark))
+                                .or_else(|| {
+                                    tokens
+                                        .colors
+                                        .iter()
+                                        .find(|c| c.name == *name)
+                                        .map(|c| (c.light.clone(), c.dark.clone()))
+                                })
+                                .unwrap_or_else(|| ("#2563EB".to_string(), "#60A5FA".to_string()));
+                            (l, d, Some(name.clone()))
+                        }
                     };
                     refinel_core::ResolvedGradientStop {
                         light,
                         dark,
                         position,
+                        token,
+                        explicit_position: stop.position.is_some(),
                     }
                 })
                 .collect();
@@ -816,26 +830,23 @@ pub(super) fn render_style_property_card(
             card_inner_w,
             callbacks,
         ),
-        "bg" if matches!(
+        "bg" => render_background_editor(
+            style_node,
+            prop_name,
             effective,
-            ResolvedPropValue::LinearGradient { .. } | ResolvedPropValue::RadialGradient { .. }
-        ) =>
-        {
-            render_gradient_editor(
-                style_node,
-                None,
-                effective,
-                tokens,
-                ui_state,
-                theme,
-                preview_is_dark,
-                fonts,
-                motion,
-                card_inner_w,
-                callbacks,
-            )
-        }
-        "bg" | "color" | "border-color" | "accent" | "shadow-color" => render_literal_color_editor(
+            true,
+            tokens,
+            active_token,
+            ui_state,
+            theme,
+            preview_is_dark,
+            fonts,
+            motion,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
+        "color" | "border-color" | "accent" | "shadow-color" => render_literal_color_editor(
             style_node,
             prop_name,
             effective,
