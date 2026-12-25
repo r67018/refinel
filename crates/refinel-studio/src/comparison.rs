@@ -83,6 +83,7 @@ pub fn render_comparison_workspace(
             open_date_picker: None,
             revealed_passwords: None,
             if_transitions: None,
+            state_transitions: None,
             prepared: None,
             is_component_preview: false,
             is_ui_test_active: false,

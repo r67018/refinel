@@ -720,6 +720,7 @@ fn motion_test_opts<'a>(
         open_date_picker: None,
         revealed_passwords: None,
         if_transitions: None,
+        state_transitions: None,
         prepared: None,
         is_component_preview: false,
         is_ui_test_active: false,
@@ -949,6 +950,7 @@ fn inline_text_edit_only_allows_literal_text_and_button_copy() {
                 "icon",
                 ResolvedPropValue::Icon {
                     name: "plus".to_string(),
+                    shapes: Vec::new(),
                 },
                 literal.clone(),
             ),
@@ -2132,4 +2134,227 @@ fn prepared_canvas_tree_matches_client_effective_props_triggers_and_fill_width()
         prepared.props_for(row2).and_then(|p| p.get("size")),
         Some(&ResolvedPropValue::Number { value: 22.0 })
     );
+}
+
+#[test]
+fn shadow_spread_populates_box_shadow_including_negative_zero_and_positive() {
+    let theme = ResolvedTheme::for_dark(false);
+    let mut props = HashMap::new();
+    props.insert(
+        "shadow-spread".to_string(),
+        ResolvedPropValue::Number { value: 6.0 },
+    );
+    let pos = resolve_element_shadows(&props, &theme);
+    assert_eq!(pos.len(), 1);
+    assert_eq!(f32::from(pos[0].spread_radius), 6.0);
+
+    props.insert(
+        "shadow-spread".to_string(),
+        ResolvedPropValue::Number { value: -4.0 },
+    );
+    let neg = resolve_element_shadows(&props, &theme);
+    assert_eq!(neg.len(), 1);
+    assert_eq!(f32::from(neg[0].spread_radius), -4.0);
+
+    props.insert(
+        "shadow-spread".to_string(),
+        ResolvedPropValue::Number { value: 0.0 },
+    );
+    let zero = resolve_element_shadows(&props, &theme);
+    assert_eq!(zero.len(), 1);
+    assert_eq!(f32::from(zero[0].spread_radius), 0.0);
+}
+
+#[test]
+fn state_transition_cache_interpolates_visual_props_and_snaps_on_live_override() {
+    use refinel_server::ServerMessage;
+
+    let src = r##"(app StateTrTest
+  (screen Home
+    (state active :bool false)
+    (action toggle [] (set! active (not active)))
+    (view
+      (vstack :id "root"
+        (box :id "card" :width 100 :height 60
+             :opacity 1.0 :bg "#FFFFFF" :color "#111111" :border 1 :border-color "#CCCCCC"
+             :scale 1.0 :rotate 0 :offset-x 0 :offset-y 0 :radius 4
+             :shadow-x 0 :shadow-y 2 :shadow-blur 4 :shadow-spread 0
+             :transition-duration 200 :transition-easing :ease-out
+          (when :active active
+            :opacity 0.5 :bg "#000000" :color "#EEEEEE" :border-color "#333333"
+            :scale 1.2 :rotate 45 :offset-x 20 :offset-y -10 :radius 20
+            :shadow-x 4 :shadow-y 8 :shadow-blur 16 :shadow-spread 6))))))"##;
+
+    let app = refinel_core::parse_app(src).expect("parse app");
+    let mut rt = refinel_core::Runtime::new(app).expect("runtime");
+    let snap0 = rt.snapshot();
+    let mut client = StudioClientState::new(String::new(), true);
+    client.apply_server_message(ServerMessage::Snapshot {
+        snapshot: snap0,
+        source: src.to_string(),
+        can_undo: false,
+        can_redo: false,
+    });
+
+    let mut cache = StateTransitionCache::default();
+    let active0 = cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 0.0, &client, true);
+    assert!(!active0, "initial frame should not animate");
+
+    // Trigger state change: active = true
+    rt.set_state("active", refinel_core::RuntimeValue::Bool(true))
+        .expect("set active");
+    client.apply_server_message(ServerMessage::Snapshot {
+        snapshot: rt.snapshot(),
+        source: src.to_string(),
+        can_undo: false,
+        can_redo: false,
+    });
+    let active1 = cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 100.0, &client, true);
+    assert!(active1, "state change should start transition");
+
+    let card = client
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .tree
+        .find_by_id("card")
+        .expect("card");
+    let mid = cache.evaluate_node(card, Some(200.0)).expect("mid frame");
+    assert!(mid.opacity < 1.0 && mid.opacity > 0.5, "opacity={}", mid.opacity);
+    assert!(mid.scale > 1.0 && mid.scale < 1.2, "scale={}", mid.scale);
+    assert!(mid.rotate > 0.0 && mid.rotate < 45.0, "rotate={}", mid.rotate);
+    assert!(mid.offset_x > 0.0 && mid.offset_x < 20.0, "offset_x={}", mid.offset_x);
+    assert!(mid.offset_y < 0.0 && mid.offset_y > -10.0, "offset_y={}", mid.offset_y);
+    assert!(mid.corner_radii.0 > 4.0 && mid.corner_radii.0 < 20.0);
+    let mid_sh = mid.shadow.expect("mid shadow");
+    assert!(mid_sh.spread_radius > 0.0 && mid_sh.spread_radius < 6.0);
+
+    // Completed transition settles and stops requesting frames.
+    assert!(!cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 350.0, &client, true));
+    assert!(cache.evaluate_node(card, Some(350.0)).is_none());
+
+    // Live slider drag override on the inactive base state snaps with zero delay.
+    rt.set_state("active", refinel_core::RuntimeValue::Bool(false))
+        .expect("reset active");
+    client.apply_server_message(ServerMessage::Snapshot {
+        snapshot: rt.snapshot(),
+        source: src.to_string(),
+        can_undo: false,
+        can_redo: false,
+    });
+    assert!(cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 380.0, &client, true));
+    client.set_live_node_override(
+        "card",
+        "opacity",
+        ResolvedPropValue::Number { value: 0.2 },
+    );
+    assert!(!cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 400.0, &client, true));
+    let entry = cache.entries.get("card").expect("card entry");
+    assert!((entry.target.opacity - 0.2).abs() < 0.001);
+    assert!((entry.from.opacity - 0.2).abs() < 0.001);
+}
+
+#[test]
+fn two_branch_if_transition_swaps_entering_and_exiting_branches_then_cleans_up() {
+    use refinel_server::ServerMessage;
+
+    let src = r#"(app IfSwapTest
+  (screen Home
+    (state flag :bool true)
+    (action toggle [] (set! flag (not flag)))
+    (view
+      (vstack :id "root"
+        (if :id "cond" :transition :slide-left :duration 200 flag
+          (text :id "branch_a" :value "A")
+          (text :id "branch_b" :value "B"))))))"#;
+
+    let app = refinel_core::parse_app(src).expect("parse app");
+    let mut rt = refinel_core::Runtime::new(app).expect("runtime");
+    let mut client = StudioClientState::new(String::new(), true);
+    client.apply_server_message(ServerMessage::Snapshot {
+        snapshot: rt.snapshot(),
+        source: src.to_string(),
+        can_undo: false,
+        can_redo: false,
+    });
+
+    let mut cache = IfTransitionCache::default();
+    assert!(!cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 0.0, &client, true));
+
+    // Flip true -> false: branch_a exits, branch_b enters.
+    rt.set_state("flag", refinel_core::RuntimeValue::Bool(false))
+        .expect("set flag");
+    client.apply_server_message(ServerMessage::Snapshot {
+        snapshot: rt.snapshot(),
+        source: src.to_string(),
+        can_undo: false,
+        can_redo: false,
+    });
+    assert!(cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 100.0, &client, true));
+    let if_node = client
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .tree
+        .find_by_id("cond")
+        .expect("cond");
+    match cache.resolve_if_transition_view(if_node, Some(150.0), false) {
+        IfTransitionView::Swap {
+            entering,
+            enter_frame,
+            exiting,
+            exit_frame,
+        } => {
+            assert_eq!(entering.id, "branch_b");
+            assert_eq!(exiting.id, "branch_a");
+            assert!(enter_frame.opacity > 0.0 && enter_frame.opacity < 1.0);
+            assert!(exit_frame.opacity > 0.0 && exit_frame.opacity < 1.0);
+            assert!(enter_frame.translate_x > 0.0);
+            assert!(exit_frame.translate_x > 0.0);
+        }
+        other => panic!("expected Swap view, got {other:?}"),
+    }
+
+    // After duration completes, exiting_child is cleared.
+    assert!(!cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 350.0, &client, true));
+    match cache.resolve_if_transition_view(if_node, Some(350.0), false) {
+        IfTransitionView::Single(active, None) => assert_eq!(active.id, "branch_b"),
+        other => panic!("expected settled Single(branch_b), got {other:?}"),
+    }
+    assert!(cache.entries.get("cond").unwrap().exiting_child.is_none());
+}
+
+#[test]
+fn text_transform_and_icon_gestures_work_as_expected() {
+    let mut props = HashMap::new();
+    assert_eq!(apply_node_text_transform("hello world", &props), "hello world");
+    props.insert(
+        "text-transform".to_string(),
+        ResolvedPropValue::Keyword {
+            value: "uppercase".to_string(),
+        },
+    );
+    assert_eq!(apply_node_text_transform("hello world", &props), "HELLO WORLD");
+    props.insert(
+        "text-transform".to_string(),
+        ResolvedPropValue::Keyword {
+            value: "lowercase".to_string(),
+        },
+    );
+    assert_eq!(apply_node_text_transform("HeLLo WoRLd", &props), "hello world");
+    props.insert(
+        "text-transform".to_string(),
+        ResolvedPropValue::Keyword {
+            value: "capitalize".to_string(),
+        },
+    );
+    assert_eq!(apply_node_text_transform("hello refinel world", &props), "Hello Refinel World");
+
+    assert!(supports_run_mode_gestures("icon"));
+    assert!(supports_run_mode_gestures("text"));
+    assert!(supports_run_mode_gestures("image"));
+    assert!(should_dispatch_double_tap("icon", false, 2, true));
+    assert!(!should_dispatch_double_tap("icon", true, 2, true));
+    assert!(should_start_long_press("icon", false, 1, true));
+    assert!(!should_start_long_press("icon", true, 1, true));
 }

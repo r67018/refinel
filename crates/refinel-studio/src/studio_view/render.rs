@@ -122,7 +122,10 @@ impl StudioView {
         let if_active = self
             .if_transitions
             .sync_tree(&snapshot.tree, now_ms, &self.client, true);
-        !self.animation_paused && (animated_active || if_active)
+        let state_active = self
+            .state_transitions
+            .sync_tree(&snapshot.tree, now_ms, &self.client, true);
+        !self.animation_paused && (animated_active || if_active || state_active)
     }
 
     pub(super) fn reset_node_animation(&mut self, node_id: &str) {
@@ -697,6 +700,7 @@ impl Render for StudioView {
                 },
                 revealed_passwords: Some(&self.revealed_passwords),
                 if_transitions: Some(&self.if_transitions),
+                state_transitions: Some(&self.state_transitions),
                 prepared: None,
                 is_component_preview,
                 is_ui_test_active: self.is_ui_test_active(),
@@ -1358,6 +1362,7 @@ impl Render for StudioView {
                             &prop,
                             ResolvedPropValue::Icon {
                                 name: icon_name.clone(),
+                                shapes: refinel_core::resolve_icon_shapes(&icon_name),
                             },
                         );
                         if let Some(patch) = this.client.take_throttled_preview_patch() {

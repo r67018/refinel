@@ -2990,6 +2990,7 @@ fn is_numeric_prop(prop: &str) -> bool {
             | "shadow-x"
             | "shadow-y"
             | "shadow-blur"
+            | "shadow-spread"
             | "opacity"
             | "scale"
             | "rotate"
@@ -3007,6 +3008,7 @@ fn is_numeric_prop(prop: &str) -> bool {
             | "offset-y"
             | "duration"
             | "delay"
+            | "transition-duration"
     )
 }
 

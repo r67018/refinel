@@ -1852,6 +1852,7 @@ pub enum ViewKind {
     TextArea,
     PasswordField,
     Image,
+    Icon,
     Toggle,
     Checkbox,
     Slider,
@@ -2138,7 +2139,7 @@ impl ScrollAxis {
 }
 
 impl ViewKind {
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 36] = [
         Self::VStack,
         Self::HStack,
         Self::ZStack,
@@ -2151,6 +2152,7 @@ impl ViewKind {
         Self::TextArea,
         Self::PasswordField,
         Self::Image,
+        Self::Icon,
         Self::Toggle,
         Self::Checkbox,
         Self::Slider,
@@ -2190,6 +2192,7 @@ impl ViewKind {
             ViewKind::TextArea => "text-area",
             ViewKind::PasswordField => "password-field",
             ViewKind::Image => "image",
+            ViewKind::Icon => "icon",
             ViewKind::Toggle => "toggle",
             ViewKind::Checkbox => "checkbox",
             ViewKind::Slider => "slider",
@@ -2230,6 +2233,7 @@ impl ViewKind {
             "text-area" => Some(ViewKind::TextArea),
             "password-field" => Some(ViewKind::PasswordField),
             "image" => Some(ViewKind::Image),
+            "icon" => Some(ViewKind::Icon),
             "toggle" => Some(ViewKind::Toggle),
             "checkbox" => Some(ViewKind::Checkbox),
             "slider" => Some(ViewKind::Slider),

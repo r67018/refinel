@@ -1445,6 +1445,69 @@ impl<'a> Verifier<'a> {
                     prop.value_span,
                 ),
             },
+            "shadow-spread" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(_)) => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => {}
+                PropValue::TokenRef {
+                    category,
+                    name,
+                    raw,
+                } => {
+                    if *category != TokenCategory::Space {
+                        self.error(
+                            "token_category_mismatch",
+                            format!(
+                                "property ':shadow-spread' expects a :space/* token, got '{raw}'"
+                            ),
+                            prop.value_span,
+                        );
+                    } else if self.app.tokens.find_space(name).is_none() {
+                        self.error(
+                            "unknown_token_ref",
+                            format!(
+                                "undefined space token '{raw}' in style ':style/{}'",
+                                style.name
+                            ),
+                            prop.value_span,
+                        );
+                    }
+                }
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':shadow-spread' in style ':style/{}' must be a finite number or :space/* token",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "transition-duration" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i >= 0 => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f >= 0.0 => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':transition-duration' in style ':style/{}' must be a non-negative finite number",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "transition-easing" => {
+                self.verify_easing_prop(prop, Some(style.name.as_str()));
+            }
+            "text-transform" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::TEXT_TRANSFORM_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':text-transform' in style ':style/{}' must be :none, :uppercase, :lowercase, or :capitalize",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
             "columns" => match &prop.value {
                 PropValue::Literal(LiteralValue::Int(i)) if *i >= 1 => {}
                 _ => self.error(
@@ -3102,6 +3165,7 @@ impl<'a> Verifier<'a> {
         self.verify_option_placement(&screen.view, None);
         self.verify_disclosure_header_placement(&screen.view, None);
         self.verify_if_transition_placement(&screen.view, None);
+        self.verify_ignores_safe_area_placement(&screen.view, true);
         self.verify_flex_and_scroll_rules(&screen.view, None, false, false);
     }
 
@@ -3482,10 +3546,10 @@ impl<'a> Verifier<'a> {
             });
             let has_active_transition = transition_kw.is_some_and(|kw| kw != "none");
             if has_active_transition {
-                if node.children.len() != 1 {
+                if node.children.len() != 1 && node.children.len() != 2 {
                     self.error(
                         "invalid_if_transition",
-                        "property ':transition' on 'if' is only supported on single-branch 'if' nodes without an else branch",
+                        "property ':transition' on 'if' is only supported on 'if' nodes with 1 or 2 branches",
                         node.prop("transition").map_or(node.span, |p| p.key_span),
                     );
                 }
@@ -3523,6 +3587,30 @@ impl<'a> Verifier<'a> {
         }
         for child in &node.children {
             self.verify_if_transition_placement(child, Some(node.kind));
+        }
+    }
+
+    fn verify_ignores_safe_area_placement(&mut self, node: &'a ViewNode, is_root: bool) {
+        if !is_root {
+            if let Some(prop) = node.prop("ignores-safe-area") {
+                self.error(
+                    "invalid_ignores_safe_area_placement",
+                    "property ':ignores-safe-area' can only be specified on the screen root node",
+                    prop.key_span,
+                );
+            }
+            for state_override in &node.states {
+                if let Some(prop) = state_override.props.iter().find(|p| p.name == "ignores-safe-area") {
+                    self.error(
+                        "invalid_ignores_safe_area_placement",
+                        "property ':ignores-safe-area' can only be specified on the screen root node",
+                        prop.key_span,
+                    );
+                }
+            }
+        }
+        for child in &node.children {
+            self.verify_ignores_safe_area_placement(child, false);
         }
     }
 
@@ -3746,7 +3834,7 @@ impl<'a> Verifier<'a> {
                             self.error(
                                 "invalid_prop_value",
                                 format!(
-                                    "unknown animation trigger event '{event}' in ':animate-on' (use :tap/<button-id>, :submit/<text-field-id>, or :change/<control-id>)"
+                                    "unknown animation trigger event '{event}' in ':animate-on' (use :tap/<node-id>, :submit/<text-field-id>, or :change/<control-id>)"
                                 ),
                                 prop.value_span,
                             );
@@ -3761,6 +3849,9 @@ impl<'a> Verifier<'a> {
                                         | ViewKind::ZStack
                                         | ViewKind::Box
                                         | ViewKind::Grid
+                                        | ViewKind::Text
+                                        | ViewKind::Image
+                                        | ViewKind::Icon
                                 )
                                     | ("submit", ViewKind::TextField | ViewKind::PasswordField)
                                     | (
@@ -3776,7 +3867,7 @@ impl<'a> Verifier<'a> {
                             );
                             if !valid_source {
                                 let expected = match event {
-                                    "tap" => "a button node",
+                                    "tap" => "a button, container, text, image, or icon node",
                                     "submit" => "a text-field or password-field node",
                                     _ => "a toggle, checkbox, slider, select, segmented, stepper, or date-picker node",
                                 };
@@ -6733,6 +6824,13 @@ impl<'a> Verifier<'a> {
                     node.span,
                 );
             }
+            ViewKind::Icon if node.prop("icon").is_none() => {
+                self.error(
+                    "missing_required_prop",
+                    "icon node requires ':icon' property",
+                    node.span,
+                );
+            }
             ViewKind::TextField
             | ViewKind::TextArea
             | ViewKind::PasswordField
@@ -6972,6 +7070,7 @@ impl<'a> Verifier<'a> {
             | ViewKind::TextArea
             | ViewKind::PasswordField
             | ViewKind::Image
+            | ViewKind::Icon
             | ViewKind::Slider
             | ViewKind::DatePicker
             | ViewKind::Spinner
@@ -7164,7 +7263,7 @@ impl<'a> Verifier<'a> {
             let allowed = crate::schema::allowed_props_for_view(kind);
             let hint = match prop.name.as_str() {
                 "on-tap" => {
-                    " (only button and container nodes vstack/hstack/zstack/box/grid support :on-tap)"
+                    " (only button, container nodes vstack/hstack/zstack/box/grid, text, image, and icon support :on-tap)"
                         .to_string()
                 }
                 "on-long-press" | "on-double-tap" => {
@@ -7674,39 +7773,9 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "easing" => match &prop.value {
-                PropValue::Literal(LiteralValue::Keyword(kw)) => {
-                    if AnimationEasing::from_keyword(kw).is_none() {
-                        self.error(
-                            "invalid_prop_value",
-                            format!(
-                                "invalid ':easing' value '{kw}' (valid keywords: {}; or a custom curve like \"0.33 1 0.68 1\")",
-                                animation_easing_choices()
-                            ),
-                            prop.value_span,
-                        );
-                    }
-                }
-                PropValue::Literal(LiteralValue::Str(raw)) => {
-                    if let Err(err) = CubicBezier::parse(raw) {
-                        self.error(
-                            "invalid_prop_value",
-                            format!("invalid ':easing' custom curve: {err}"),
-                            prop.value_span,
-                        );
-                    }
-                }
-                _ => {
-                    self.error(
-                        "invalid_prop_value",
-                        format!(
-                            "property ':easing' must be a keyword ({}) or four curve numbers like \"0.33 1 0.68 1\"",
-                            animation_easing_choices()
-                        ),
-                        prop.value_span,
-                    );
-                }
-            },
+            "easing" | "transition-easing" => {
+                self.verify_easing_prop(prop, None);
+            }
             "keyframes" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(raw)) => {
                     if let Err(err) = parse_keyframes(raw) {
@@ -7725,7 +7794,7 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "duration" | "delay" => {
+            "duration" | "delay" | "transition-duration" => {
                 self.verify_animation_number_prop(prop, env, pure_ctx);
             }
             "color" | "bg" | "border-color" | "accent" | "shadow-color" => match &prop.value {
@@ -8084,9 +8153,32 @@ impl<'a> Verifier<'a> {
                     pure_ctx,
                 );
             }
-            "offset-x" | "offset-y" | "rotate" | "letter-spacing" => {
+            "offset-x" | "offset-y" | "rotate" | "letter-spacing" | "shadow-spread" => {
                 self.verify_offset_prop(prop, env, pure_ctx);
             }
+            "text-transform" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::TEXT_TRANSFORM_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':text-transform' must be :none, :uppercase, :lowercase, or :capitalize",
+                        prop.value_span,
+                    );
+                }
+            },
+            "ignores-safe-area" => match &prop.value {
+                PropValue::Literal(LiteralValue::Bool(_)) => {}
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::IGNORES_SAFE_AREA_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':ignores-safe-area' must be a bool or one of :all, :none, :top, :bottom, :horizontal, :vertical",
+                        prop.value_span,
+                    );
+                }
+            },
             "z-index" => match &prop.value {
                 PropValue::Literal(LiteralValue::Int(_)) => {}
                 PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => {}
@@ -8328,6 +8420,51 @@ impl<'a> Verifier<'a> {
                 }
             },
             _ => {}
+        }
+    }
+
+    fn verify_easing_prop(&mut self, prop: &PropEntry, style_name: Option<&str>) {
+        let code = if style_name.is_some() {
+            "invalid_style_value"
+        } else {
+            "invalid_prop_value"
+        };
+        let label = match style_name {
+            Some(name) => format!("':{}' in style ':style/{name}'", prop.name),
+            None => format!("':{}'", prop.name),
+        };
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Keyword(kw)) => {
+                if AnimationEasing::from_keyword(kw).is_none() {
+                    self.error(
+                        code,
+                        format!(
+                            "invalid {label} value '{kw}' (valid keywords: {}; or a custom curve like \"0.33 1 0.68 1\")",
+                            animation_easing_choices()
+                        ),
+                        prop.value_span,
+                    );
+                }
+            }
+            PropValue::Literal(LiteralValue::Str(raw)) => {
+                if let Err(err) = CubicBezier::parse(raw) {
+                    self.error(
+                        code,
+                        format!("invalid {label} custom curve: {err}"),
+                        prop.value_span,
+                    );
+                }
+            }
+            _ => {
+                self.error(
+                    code,
+                    format!(
+                        "property {label} must be a keyword ({}) or four curve numbers like \"0.33 1 0.68 1\"",
+                        animation_easing_choices()
+                    ),
+                    prop.value_span,
+                );
+            }
         }
     }
 
@@ -9382,6 +9519,7 @@ fn align_choices(kind: ViewKind) -> &'static str {
         ViewKind::Span
         | ViewKind::Button
         | ViewKind::Image
+        | ViewKind::Icon
         | ViewKind::Toggle
         | ViewKind::Checkbox
         | ViewKind::Slider

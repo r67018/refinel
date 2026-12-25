@@ -357,7 +357,7 @@ impl InspectorCategory {
         match kind {
             "text" | "button" | "text-field" | "text-area" | "password-field" | "toggle"
             | "checkbox" | "select" | "date-picker" | "stepper" | "link" | "tabs"
-            | "radio-group" | "disclosure" => &Self::ALL,
+            | "radio-group" | "disclosure" | "icon" => &Self::ALL,
             "span" => &[Self::Text, Self::Appearance],
             "sheet" | "dialog" => &[Self::Appearance, Self::Layout],
             "tab" | "option" => &[Self::Text, Self::Appearance],
@@ -384,7 +384,7 @@ impl InspectorCategory {
             "color" | "bg" | "border-color" | "border-style" | "accent" | "radius"
             | "radius-top" | "radius-bottom" | "radius-top-left" | "radius-top-right"
             | "radius-bottom-right" | "radius-bottom-left" | "shadow" | "shadow-color"
-            | "shadow-x" | "shadow-y" | "shadow-blur" | "border" | "border-top"
+            | "shadow-x" | "shadow-y" | "shadow-blur" | "shadow-spread" | "border" | "border-top"
             | "border-right" | "border-bottom" | "border-left" | "opacity" | "backdrop-blur"
             | "blur" | "src" | "alt" | "fit" | "orientation" | "thickness" | "min" | "max"
             | "step" | "disabled" => Self::Appearance,
@@ -394,9 +394,13 @@ impl InspectorCategory {
             | "padding-right" | "padding-bottom" | "padding-left" | "margin" | "margin-x"
             | "margin-y" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
             | "z-index" | "gap" | "justify" | "scroll" | "offset-x" | "offset-y" | "scale"
-            | "rotate" | "clip" | "rows" | "visible" | "direction" => Self::Layout,
+            | "rotate" | "clip" | "ignores-safe-area" | "rows" | "visible" | "direction" => {
+                Self::Layout
+            }
             "animate" | "animate-on" | "duration" | "delay" | "loop" | "easing"
-            | "keyframes" | "transition" => Self::Motion,
+            | "keyframes" | "transition" | "transition-duration" | "transition-easing" => {
+                Self::Motion
+            }
             "align" => {
                 if matches!(
                     kind,
@@ -410,7 +414,8 @@ impl InspectorCategory {
             "icon" => Self::Text,
             "value" | "label" | "placeholder" | "font" | "weight" | "size" | "italic"
             | "tabular-nums" | "bind" | "on-tap" | "on-submit" | "line-height"
-            | "letter-spacing" | "max-lines" | "underline" | "strikethrough" => Self::Text,
+            | "letter-spacing" | "text-transform" | "max-lines" | "underline"
+            | "strikethrough" => Self::Text,
             _ => Self::for_kind(kind).first().copied().unwrap_or(Self::Text),
         }
     }
@@ -1623,6 +1628,7 @@ pub fn render_inspector(
                             | "strikethrough"
                             | "italic"
                             | "tabular-nums"
+                            | "text-transform"
                     )
                 {
                     continue;

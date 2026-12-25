@@ -1589,10 +1589,13 @@ fn abstract_icons_verify_render_and_reject_unknown() {
         .iter()
         .find(|p| p.name == "icon")
         .unwrap();
+    let expected_shapes = refinel_core::resolve_icon_shapes("copy");
+    assert!(!expected_shapes.is_empty());
     assert_eq!(
         icon_prop.value,
         ResolvedPropValue::Icon {
             name: "copy".to_string(),
+            shapes: expected_shapes.clone(),
         }
     );
     assert_eq!(
@@ -1605,7 +1608,17 @@ fn abstract_icons_verify_render_and_reject_unknown() {
     // JSON wire contract for ResolvedPropValue::Icon and ColorPair
     assert_eq!(
         serde_json::to_value(&icon_prop.value).unwrap(),
-        json!({"type": "icon", "name": "copy"})
+        json!({"type": "icon", "name": "copy", "shapes": expected_shapes})
+    );
+    // Backward-compatible deserialization when "shapes" is omitted
+    let legacy: ResolvedPropValue =
+        serde_json::from_value(json!({"type": "icon", "name": "copy"})).unwrap();
+    assert_eq!(
+        legacy,
+        ResolvedPropValue::Icon {
+            name: "copy".to_string(),
+            shapes: Vec::new(),
+        }
     );
     let pair = ColorPair {
         light: "#FFFFFF".to_string(),
@@ -4239,14 +4252,14 @@ fn parse_and_prop_errors_point_at_the_source_line() {
 
     let on_tap_source = r#"(app OnTap
   (screen Home
-    (view (text :id "txt" :value "Hi" :on-tap (call noop)))))
+    (view (divider :id "div" :on-tap (call noop)))))
 "#;
     let report = verify_source(on_tap_source);
     assert!(
         report
             .diagnostics
             .iter()
-            .any(|d| d.code == "invalid_prop" && d.message.contains("only button and container nodes")),
+            .any(|d| d.code == "invalid_prop"),
         "got: {:?}",
         report.diagnostics
     );
@@ -10355,9 +10368,9 @@ fn phase2_styling_input_transitions_and_rtl() {
     assert!(rendered.contains(":transition :slide-down"));
     assert!(verify_source(&rendered).valid);
 
-    // Reject 2-branch if/else with :transition
-    let bad_if = r#"
-(app Bad
+    // Allow 2-branch if/else with :transition
+    let two_branch_if = r#"
+(app TwoBranch
   (screen Home
     (state show :bool true)
     (view
@@ -10366,9 +10379,8 @@ fn phase2_styling_input_transitions_and_rtl() {
           (text :id "a" :value "A")
           (text :id "b" :value "B"))))))
 "#;
-    let r = verify_source(bad_if);
-    assert!(!r.valid);
-    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_if_transition"));
+    let r = verify_source(two_branch_if);
+    assert!(r.valid, "diagnostics: {:?}", r.diagnostics);
 }
 
 #[tokio::test]

@@ -530,7 +530,7 @@ fn compile_compose_maps_fill_to_scope_weight_and_parent_axis_fill() {
     let bundle = compile_compose(&app).expect("compile_compose succeeds");
     let screen = &bundle.files["HomeScreen.kt"];
 
-    assert!(screen.contains("Modifier.fillMaxSize().padding(0.dp).testTag(\"root\")"));
+    assert!(screen.contains("Modifier.fillMaxSize().safeDrawingPadding().padding(0.dp).testTag(\"root\")"));
     assert!(screen.contains("Modifier.fillMaxWidth().padding(0.dp).testTag(\"v_fill\")"));
     assert!(screen.contains("Modifier.weight(1f).padding(0.dp).testTag(\"v_grow\")"));
     assert!(screen.contains("Modifier.weight(1f).padding(0.dp).testTag(\"h_grow\")"));
@@ -2471,4 +2471,435 @@ fn compile_compose_bare_counter_emits_zero_material_imports() {
             "bare counter file {filename} must emit ZERO @OptIn"
         );
     }
+}
+
+#[test]
+fn compile_compose_phase2c_clip_and_offset_modifiers() {
+    let src = r##"
+(app ClipOffsetApp
+  (screen Home
+    (state clipped :bool false)
+    (state dx :int 12)
+    (state active :bool false)
+    (view
+      (vstack :id "root"
+        (box :id "static_clip" :width 120 :height 80 :clip true :shadow-blur 8 :offset-x -6 :offset-y 14
+          (text :id "t1" :value "Clipped"))
+        (box :id "dyn_clip" :width 100 :height 60 :clip clipped :offset-x dx
+          (when :on active :offset-y 20)
+          (text :id "t2" :value "Dynamic"))
+        (text :id "offset_leaf" :value "Moved" :offset-x 4 :offset-y -8)))))
+"##;
+    let app = parse_app(src).expect("parse clip/offset app");
+    let bundle = compile_compose(&app).expect("compile clip/offset app");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("import androidx.compose.foundation.layout.offset\n"));
+    // Shadow must be emitted BEFORE clip so drop shadow is never clipped off
+    let shadow_pos = screen.find(".refinelDropShadow(").expect("drop shadow");
+    let clip_pos = screen.find(".clip(RoundedCornerShape(0.dp))").expect("zero-radius clip");
+    assert!(shadow_pos < clip_pos, "shadow must come before clip");
+    assert!(screen.contains(".offset(x = -6.dp, y = 14.dp)"));
+    assert!(screen.contains(".offset(x = (dx).dp, y = 20.dp)"));
+    assert!(screen.contains(".offset(x = (dx).dp, y = 0.dp)"));
+    assert!(screen.contains(".then(if (clipped) Modifier.clip(RoundedCornerShape(0.dp)) else Modifier)"));
+    assert!(screen.contains(".offset(x = 4.dp, y = -8.dp)"));
+}
+
+#[test]
+fn compile_compose_phase2c_standalone_icon_node_and_filled_vector_icons() {
+    let src = r##"
+(app StandaloneIconApp
+  (screen Home
+    (state tapped :int 0)
+    (action bump [] (set! tapped (+ tapped 1)))
+    (action held [] (set! tapped (+ tapped 10)))
+    (action dbl [] (set! tapped (+ tapped 100)))
+    (view
+      (vstack :id "root" :gap 8
+        (icon :id "default_ic" :icon :icon/star)
+        (icon :id "styled_ic"
+              :icon :icon/rocket
+              :size 32
+              :color "#2563EB"
+              :bg "#EFF6FF"
+              :padding 8
+              :margin 4
+              :radius 10
+              :clip true
+              :border 1
+              :border-color "#BFDBFE"
+              :shadow-blur 6
+              :blur 1
+              :opacity 0.9
+              :scale 1.1
+              :rotate 15
+              :offset-x 2
+              :offset-y -3
+              :z-index 2
+              :a11y-label "Launch"
+              :on-tap (call bump)
+              :on-long-press (call held)
+              :on-double-tap (call dbl))
+        (icon :id "hidden_ic" :icon :icon/check :visible false)))))
+"##;
+    let app = parse_app(src).expect("parse standalone icon app");
+    let bundle = compile_compose(&app).expect("compile standalone icon app");
+    let icon_kt = &bundle.files["RefinelIcon.kt"];
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    // RefinelVectorIcon supports filled shapes and caches parsed Path with remember
+    assert!(icon_kt.contains("data class RefinelIconShape(val pathData: String, val filled: Boolean = false)"));
+    assert!(icon_kt.contains("remember(pathData) { refinelLucidePath(pathData) }"));
+    assert!(icon_kt.contains("remember(shapes) { shapes.map { refinelLucidePath(it.pathData) to it.filled } }"));
+    assert!(icon_kt.contains("drawPath(path, color, style = Fill)"));
+    assert!(icon_kt.contains("Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round)"));
+
+    // Defaults: 24.dp and primary text color
+    assert!(screen.contains("size = 24.dp, color = RefinelTokens.defaultForeground"));
+    // Styled standalone icon with full modifiers and combinedClickable
+    assert!(screen.contains("size = 32.dp, color = RefinelTokens.hexColor(\"#2563EB\")"));
+    assert!(screen.contains(".combinedClickable("));
+    assert!(screen.contains("onClick = { bump() }"));
+    assert!(screen.contains("onDoubleClick = { dbl() }"));
+    assert!(screen.contains("onLongClick = { held() }"));
+    assert!(screen.contains(".offset(x = 2.dp, y = -3.dp)"));
+    assert!(screen.contains(".zIndex(2f)"));
+    assert!(screen.contains("contentDescription = \"Launch\""));
+    assert!(!screen.contains("\"hidden_ic\""));
+}
+
+#[test]
+fn compile_compose_phase2c_shadow_spread_and_uneven_simple_shadow_radius() {
+    let src = r##"
+(app ShadowSpreadApp
+  (screen Home
+    (view
+      (vstack :id "root" :gap 12
+        (box :id "spread_pos" :width 100 :height 60 :shadow-spread 4 :radius 10)
+        (box :id "spread_neg" :width 100 :height 60 :shadow-spread -3 :radius-top-left 12)
+        (box :id "simple_uneven" :width 100 :height 60 :shadow 40 :radius-top-left 16 :radius-bottom-right 4)))))
+"##;
+    let app = parse_app(src).expect("parse shadow spread app");
+    let bundle = compile_compose(&app).expect("compile shadow spread app");
+    let layout = &bundle.files["RefinelLayout.kt"];
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(layout.contains("spread: Dp = 0.dp"));
+    assert!(layout.contains("RectF(dx - s, dy - s, size.width + dx + s, size.height + dy + s)"));
+    assert!(layout.contains("(topLeft.toPx().coerceAtLeast(0f) + s).coerceAtLeast(0f)"));
+    assert!(screen.contains("spread = 4.dp"));
+    assert!(screen.contains("spread = -3.dp"));
+    // Simple :shadow preserves individual corner radii instead of uniform radius
+    assert!(screen.contains("shape = RoundedCornerShape(topStart = 16.dp, topEnd = 0.dp, bottomEnd = 4.dp, bottomStart = 0.dp)"));
+}
+
+#[test]
+fn compile_compose_phase2c_when_property_transitions() {
+    let src = r##"
+(app TransitionPropsApp
+  (screen Home
+    (state active :bool false)
+    (view
+      (vstack :id "root"
+        (box :id "card"
+             :width 120
+             :height 80
+             :bg "#FFFFFF"
+             :border 1
+             :border-color "#CBD5E1"
+             :border-top 2
+             :radius 8
+             :radius-top-left 8
+             :opacity 0.6
+             :scale 1.0
+             :rotate 0
+             :offset-x 0
+             :shadow-x 0
+             :shadow-blur 4
+             :shadow-spread 0
+             :transition-duration 240
+             :transition-easing :spring
+             (when :on active
+               :bg "#2563EB"
+               :border-color "#1D4ED8"
+               :radius 20
+               :radius-top-left 20
+               :opacity 1.0
+               :scale 1.05
+               :rotate 4
+               :offset-x 10
+               :shadow-x 2
+               :shadow-blur 12
+               :shadow-spread 3)
+             (text :id "lbl"
+                   :value "Toggle"
+                   :color "#0F172A"
+                   :transition-duration 180
+                   :transition-easing "cubic-bezier(0.2, 0.8, 0.2, 1)"
+                   (when :on active :color "#FFFFFF")))))))
+"##;
+    let app = parse_app(src).expect("parse transition props app");
+    let bundle = compile_compose(&app).expect("compile transition props app");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("import androidx.compose.animation.animateColorAsState\n"));
+    assert!(screen.contains("import androidx.compose.animation.core.animateDpAsState\n"));
+    assert!(screen.contains("import androidx.compose.animation.core.animateFloatAsState\n"));
+    assert!(screen.contains("import androidx.compose.animation.core.CubicBezierEasing\n"));
+    assert!(screen.contains("import androidx.compose.animation.core.tween\n"));
+    assert!(screen.contains("animateColorAsState(targetValue ="));
+    assert!(screen.contains("animateDpAsState(targetValue ="));
+    assert!(screen.contains("animateFloatAsState(targetValue ="));
+    // :spring easing curve
+    assert!(screen.contains("CubicBezierEasing(0.34f, 1.56f, 0.64f, 1f)"));
+    // Custom cubic-bezier curve
+    assert!(screen.contains("CubicBezierEasing(0.2f, 0.8f, 0.2f, 1f)"));
+    // Per-side rounded border hoists corner radii outside drawWithContent
+    assert!(screen.contains("val __tl = "));
+    assert!(screen.contains("__tl.toPx() >= __rMax"));
+}
+
+#[test]
+fn compile_compose_phase2c_two_branch_if_uses_animated_content() {
+    let two_branch_src = r##"
+(app TwoBranchIfApp
+  (screen Home
+    (state on :bool true)
+    (view
+      (vstack :id "root"
+        (if :id "sw" :transition :fade :duration 300 on
+          (text :id "yes" :value "ON")
+          (text :id "no" :value "OFF"))))))
+"##;
+    let app = parse_app(two_branch_src).expect("parse two branch if app");
+    let bundle = compile_compose(&app).expect("compile two branch if app");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("import androidx.compose.animation.AnimatedContent\n"));
+    assert!(screen.contains("import androidx.compose.animation.togetherWith\n"));
+    assert!(screen.contains("AnimatedContent("));
+    assert!(screen.contains("togetherWith"));
+    assert!(!screen.contains("import androidx.compose.animation.AnimatedVisibility\n"));
+
+    let one_branch_src = r##"
+(app OneBranchIfApp
+  (screen Home
+    (state on :bool true)
+    (view
+      (vstack :id "root"
+        (if :id "sw" :transition :fade :duration 200 on
+          (text :id "yes" :value "ON"))))))
+"##;
+    let one_screen = &compile_compose(&parse_app(one_branch_src).unwrap())
+        .unwrap()
+        .files["HomeScreen.kt"];
+    assert!(one_screen.contains("import androidx.compose.animation.AnimatedVisibility\n"));
+    assert!(!one_screen.contains("AnimatedContent"));
+    assert!(!one_screen.contains("togetherWith"));
+}
+
+#[test]
+fn compile_compose_phase2c_text_transform_helper_and_nodes() {
+    let src = r##"
+(app TextTransformApp
+  (screen Home
+    (state tab :string "a")
+    (state opt :string "x")
+    (state open :bool false)
+    (view
+      (vstack :id "root" :gap 8
+        (text :id "t_up" :value "hello" :text-transform :uppercase)
+        (text :id "t_cap" :value "don't stop" :text-transform :capitalize)
+        (text :id "t_plain" :value "untouched" :text-transform :none)
+        (text :id "t_rich" :value "prefix " :text-transform :uppercase
+          (span :id "sp" :value "world" :text-transform :capitalize))
+        (button :id "btn" :label "submit" :text-transform :uppercase)
+        (link :id "lnk" :url "https://example.com" :label "learn more" :text-transform :capitalize)
+        (tabs :id "tabs" :bind tab
+          (tab :id "ta" :value "a" :label "alpha" :text-transform :uppercase
+            (text :id "ta_body" :value "A")))
+        (select :id "sel" :bind opt
+          (option :id "ox" :value "x" :label "item one" :text-transform :capitalize))
+        (disclosure :id "disc" :bind open :label "more info"
+          (disclosure-header :id "disc_hdr" :text-transform :lowercase
+            (text :id "disc_title" :value "More Info" :text-transform :lowercase))
+          (text :id "disc_body" :value "Details"))))))
+"##;
+    let app = parse_app(src).expect("parse text transform app");
+    let bundle = compile_compose(&app).expect("compile text transform app");
+    let layout = &bundle.files["RefinelLayout.kt"];
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(layout.contains("fun refinelApplyTextTransform(text: String, mode: String): String"));
+    assert!(layout.contains("!Character.isLetterOrDigit(cp) && cp != '\\''.code"));
+    assert!(screen.contains("refinelApplyTextTransform(\"hello\", \"uppercase\")"));
+    assert!(screen.contains("refinelApplyTextTransform(\"don't stop\", \"capitalize\")"));
+    assert!(!screen.contains("refinelApplyTextTransform(\"untouched\""));
+    assert!(screen.contains("refinelApplyTextTransform(\"world\", \"capitalize\")"));
+    assert!(screen.contains("refinelApplyTextTransform(\"submit\", \"uppercase\")"));
+    assert!(screen.contains("refinelApplyTextTransform(\"learn more\", \"capitalize\")"));
+    assert!(screen.contains("refinelApplyTextTransform(\"alpha\", \"uppercase\")"));
+    assert!(screen.contains("refinelApplyTextTransform(\"item one\", \"capitalize\")"));
+    assert!(screen.contains("refinelApplyTextTransform(\"More Info\", \"lowercase\")"));
+}
+
+#[test]
+fn compile_compose_phase2c_ignores_safe_area_and_node_parity() {
+    let cases = [
+        ("true", None, None),
+        (":all", None, None),
+        (":none", Some(".safeDrawingPadding()"), None),
+        (":top", None, Some("WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal")),
+        (":bottom", None, Some("WindowInsetsSides.Top + WindowInsetsSides.Horizontal")),
+        (":horizontal", None, Some("WindowInsetsSides.Vertical")),
+        (":vertical", None, Some("WindowInsetsSides.Horizontal")),
+    ];
+    for (val, expect_safe, expect_only) in cases {
+        let src = format!(
+            r##"(app SafeAreaApp
+  (screen Home
+    (view
+      (vstack :id "root" :ignores-safe-area {val}
+        (text :id "t" :value "hi")))))"##
+        );
+        let bundle = compile_compose(&parse_app(&src).unwrap()).unwrap();
+        let screen = &bundle.files["HomeScreen.kt"];
+        if let Some(expected) = expect_safe {
+            assert!(screen.contains(expected), "case {val}: missing {expected}\n{screen}");
+            assert!(!screen.contains("windowInsetsPadding("));
+        } else if let Some(sides) = expect_only {
+            assert!(
+                screen.contains(&format!(
+                    ".windowInsetsPadding(WindowInsets.safeDrawing.only({sides}))"
+                )),
+                "case {val}: missing sides {sides}\n{screen}"
+            );
+            assert!(screen.contains("import androidx.compose.foundation.layout.WindowInsetsSides\n"));
+            assert!(!screen.contains(".safeDrawingPadding()"));
+        } else {
+            assert!(!screen.contains(".safeDrawingPadding()"), "case {val}");
+            assert!(!screen.contains("windowInsetsPadding("), "case {val}");
+        }
+    }
+
+    // Node parity: grid visual props & gestures, text/image/icon on-tap & animate-on, sheet/dialog props
+    let parity_src = r##"
+(app ParityApp
+  (screen Home
+    (state show-sheet :bool false)
+    (state show-dialog :bool false)
+    (action ping [] (set! show-sheet false))
+    (view
+      (vstack :id "root" :gap 8
+        (grid :id "g" :columns 2 :backdrop-blur 6 :blur 1 :border-top 1 :radius-top-left 10
+              :shadow-spread 2 :opacity 0.9 :scale 1.0 :rotate 0
+              :on-tap (call ping) :on-long-press (call ping) :on-double-tap (call ping)
+          (text :id "t_tap" :value "Tap me" :on-tap (call ping))
+          (image :id "img_tap" :src "https://example.com/a.png" :on-tap (call ping)))
+        (icon :id "ic_trigger" :icon :icon/bell :animate :pulse :animate-on :tap/t_tap)
+        (sheet :id "sh" :bind show-sheet :max-height 400 :backdrop-blur 8 :border 1
+               :radius-top-left 20 :shadow-spread 2 :opacity 0.95 :clip true
+          (text :id "sh_t" :value "Sheet"))
+        (dialog :id "dlg" :bind show-dialog :max-height 360 :backdrop-blur 4 :border-top 1
+                :radius-bottom-right 18 :shadow-spread 3 :opacity 0.98 :clip false
+          (text :id "dlg_t" :value "Dialog"))))))
+"##;
+    let bundle = compile_compose(&parse_app(parity_src).unwrap()).unwrap();
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(screen.contains("import androidx.compose.foundation.clickable\n"));
+    assert!(screen.contains("import androidx.compose.foundation.ExperimentalFoundationApi\n"));
+    assert!(screen.contains("import androidx.compose.foundation.combinedClickable\n"));
+    assert!(screen.contains("__refinelAnimTicks[\"ic_trigger\"]"));
+    assert!(screen.contains(".heightIn(max = 400.dp)"));
+    assert!(screen.contains(".heightIn(max = 360.dp)"));
+    assert!(screen.contains("spread = 2.dp"));
+    assert!(screen.contains("spread = 3.dp"));
+    assert!(screen.contains("alpha = 0.95f"));
+    assert!(screen.contains("alpha = 0.98f"));
+}
+
+#[test]
+fn compose_transition_restore_clip_text_transform_and_dialog_blur_regressions() {
+    let src = r##"
+(app ComposeReviewFixes
+  (screen Home
+    (state active :bool false)
+    (state inner :bool false)
+    (state choice :string "a")
+    (state show-dlg :bool false)
+    (view
+      (vstack :id "root" :gap 8
+        (box :id "interp_only" :bg "#FFFFFF" :opacity 1.0 :transition-duration 200
+          (when :on active :bg "#2563EB" :opacity 0.5)
+          (text :id "inner_when_txt" :value "hi"
+            (when :on inner :value "bye")))
+        (box :id "non_interp" :padding 8 :transition-duration 200
+          (when :on active :padding 24)
+          (text :id "non_interp_txt" :value "pad"))
+        (box :id "radius_no_clip" :radius 12 :bg "#EEEEEE"
+          (text :id "rnc_t" :value "free"))
+        (box :id "radius_clip_false" :radius 12 :clip false :bg "#DDDDDD"
+          (text :id "rcf_t" :value "unclipped"))
+        (text :id "parent_tt" :value "head " :text-transform :uppercase
+          (span :id "child_span_inherit" :value "tail")
+          (span :id "child_span_override" :value "Low" :text-transform :lowercase))
+        (select :id "sel_tt" :bind choice
+          (option :id "opt_inherit" :value "a" :label "alpha" :text-transform :uppercase))
+        (dialog :id "blur_dlg" :bind show-dlg :backdrop-blur 12
+          (text :id "bd_t" :value "glass"))))))
+"##;
+    let bundle = compile_compose(&parse_app(src).unwrap()).unwrap();
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    // 1. Interpolated-only `when` restores transition animations and preserves child's own `when`.
+    assert!(screen.contains("animateColorAsState("), "expected animated bg:\n{screen}");
+    assert!(screen.contains("animateFloatAsState("), "expected animated opacity:\n{screen}");
+    assert!(screen.contains("if (inner)"), "expected inner child when preserved:\n{screen}");
+
+    // 2. Non-interpolated `when` keeps `__state_if_` expansion so padding override takes effect.
+    assert!(screen.contains("if (active)"), "expected active branch for padding:\n{screen}");
+    assert!(screen.contains(".padding(24.dp)"), "expected active padding 24.dp:\n{screen}");
+
+    // 3. Radius without explicit `:clip true` shapes background without clipping children.
+    let rnc_idx = screen.find("\"radius_no_clip\"").unwrap();
+    let rnc_slice = &screen[screen[..rnc_idx].rfind("Modifier").unwrap()..rnc_idx];
+    assert!(
+        !rnc_slice.contains(".clip("),
+        "container with radius and no clip must not clip children: {rnc_slice}"
+    );
+    assert!(
+        rnc_slice.contains(".background(") && rnc_slice.contains("RoundedCornerShape(12.dp)"),
+        "container background should still use rounded shape: {rnc_slice}"
+    );
+
+    let rcf_idx = screen.find("\"radius_clip_false\"").unwrap();
+    let rcf_slice = &screen[screen[..rcf_idx].rfind("Modifier").unwrap()..rcf_idx];
+    assert!(
+        !rcf_slice.contains(".clip("),
+        "container with explicit :clip false must not clip: {rcf_slice}"
+    );
+
+    // 4. Span and option inherit parent `:text-transform` when unset.
+    assert!(
+        screen.contains("refinelApplyTextTransform(\"tail\", \"uppercase\")"),
+        "span should inherit parent uppercase:\n{screen}"
+    );
+    assert!(
+        screen.contains("refinelApplyTextTransform(\"Low\", \"lowercase\")"),
+        "span explicit override must win:\n{screen}"
+    );
+    assert!(
+        screen.contains("refinelApplyTextTransform(\"alpha\", \"uppercase\")"),
+        "option should inherit parent uppercase:\n{screen}"
+    );
+
+    // 5. Dialog with `:backdrop-blur > 0` and no `:bg` must not add opaque defaultSurface.
+    let dlg_idx = screen.find("\"blur_dlg\"").unwrap();
+    let dlg_start = screen[..dlg_idx].rfind("var ").or_else(|| screen[..dlg_idx].rfind("val ")).unwrap_or(0);
+    let dlg_slice = &screen[dlg_start..dlg_idx];
+    assert!(
+        !dlg_slice.contains("RefinelTokens.defaultSurface"),
+        "blurred dialog without bg must not paint opaque defaultSurface: {dlg_slice}"
+    );
 }

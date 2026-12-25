@@ -163,7 +163,192 @@ pub(super) fn render_motion_editor(
         ));
     }
 
+    if node_shows_state_transition_editor(node, client) {
+        panel = panel.child(render_state_transition_card(
+            node,
+            &edit_id,
+            &ui_id,
+            &props,
+            theme,
+            fonts,
+            card_outer_w,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ));
+    }
+
     panel.into_any_element()
+}
+
+pub(super) fn node_shows_state_transition_editor(
+    node: &RenderNode,
+    client: &StudioClientState,
+) -> bool {
+    !node.states.is_empty()
+        || node.props.iter().any(|p| {
+            matches!(
+                p.name.as_str(),
+                "transition-duration" | "transition-easing"
+            )
+        })
+        || live_override_value(client, node, "transition-duration").is_some()
+        || live_override_value(client, node, "transition-easing").is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_state_transition_card(
+    node: &RenderNode,
+    edit_id: &str,
+    ui_id: &str,
+    props: &HashMap<String, ResolvedPropValue>,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let mono = fonts.mono();
+    let duration_ms = match props.get("transition-duration") {
+        Some(ResolvedPropValue::Number { value }) if value.is_finite() => {
+            (*value as f32).clamp(0.0, 5000.0)
+        }
+        _ => 0.0,
+    };
+    let current_easing = match props.get("transition-easing") {
+        Some(ResolvedPropValue::Keyword { value }) => AnimationEasing::from_keyword(value),
+        Some(ResolvedPropValue::String { .. }) => None,
+        _ => Some(AnimationEasing::EaseOut),
+    };
+    let duration_key = format!("num:{ui_id}:transition-duration");
+    let duration_entity = inputs.entities.get(&duration_key);
+    let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
+    let duration_drag: Rc<dyn Fn(&MouseDownEvent, Bounds<Pixels>, &mut Window, &mut gpui::App)> = {
+        let target = SliderTarget::NodeNumber {
+            node_id: edit_id.to_string(),
+            prop: "transition-duration".to_string(),
+            min: 0.0,
+            max: 5000.0,
+            percent: false,
+        };
+        Rc::new(move |ev, bounds, window, cx| {
+            on_drag(target.clone(), bounds, ev, window, cx);
+        })
+    };
+
+    let options: [(&str, &str, AnimationEasing); 5] = [
+        ("ease-out", "ゆっくり停止", AnimationEasing::EaseOut),
+        ("ease-in", "ゆっくり開始", AnimationEasing::EaseIn),
+        ("ease-in-out", "なめらか", AnimationEasing::EaseInOut),
+        ("linear", "一定", AnimationEasing::Linear),
+        ("spring", "バネ", AnimationEasing::Spring),
+    ];
+    let cols = 3usize;
+    let gap = 5.0_f32;
+    let mut easing_grid = div().flex().flex_row().flex_wrap().gap(px(gap)).w_full();
+    for (idx, (value, label, easing)) in options.iter().enumerate() {
+        let selected = current_easing == Some(*easing);
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let nid = edit_id.to_string();
+        let ref_val = value.to_string();
+        easing_grid = easing_grid.child(widgets::pill_button(
+            format!("state_tr_easing:{ui_id}:{value}"),
+            *label,
+            None,
+            selected,
+            true,
+            false,
+            Some(cell_inner_width(card_inner_w, cols, gap, idx)),
+            27.0,
+            11.0,
+            theme,
+            move |window, cx| {
+                on_commit(
+                    vec![RewriteOp::SetNodePropLiteral {
+                        node_id: nid.clone(),
+                        prop: "transition-easing".to_string(),
+                        value: LiteralValue::Keyword(ref_val.clone()),
+                    }],
+                    window,
+                    cx,
+                );
+            },
+        ));
+    }
+
+    let has_any_local = node.props.iter().any(|p| {
+        matches!(
+            p.name.as_str(),
+            "transition-duration" | "transition-easing"
+        ) && !prop_is_inherited_style(p)
+    });
+    inspector_card(theme, card_outer_w, false, |card| {
+        let mut header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .child(motion_card_title("状態変化の補間", theme));
+        if has_any_local {
+            let on_commit = Rc::clone(&callbacks.on_commit_ops);
+            let nid = edit_id.to_string();
+            header = header.child(widgets::icon_circle_button(
+                format!("del_state_tr:{ui_id}"),
+                Icon::RotateCcw,
+                20.0,
+                false,
+                true,
+                theme,
+                move |window, cx| {
+                    on_commit(
+                        vec![
+                            RewriteOp::RemoveNodeProp {
+                                node_id: nid.clone(),
+                                prop: "transition-duration".to_string(),
+                            },
+                            RewriteOp::RemoveNodeProp {
+                                node_id: nid.clone(),
+                                prop: "transition-easing".to_string(),
+                            },
+                        ],
+                        window,
+                        cx,
+                    );
+                },
+            ));
+        }
+        card.child(header)
+            .child(render_motion_channel_row(
+                format!("state_tr_duration:{ui_id}"),
+                "時間",
+                duration_ms.clamp(0.0, 5000.0) as f64,
+                0.0,
+                5000.0,
+                "ms",
+                duration_entity,
+                None,
+                mono,
+                card_inner_w,
+                theme,
+                duration_drag,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_secondary)
+                            .child("緩急"),
+                    )
+                    .child(easing_grid),
+            )
+    })
 }
 
 pub(super) fn resolved_keyword(props: &HashMap<String, ResolvedPropValue>, name: &str) -> Option<String> {
@@ -1387,6 +1572,27 @@ pub(super) fn collect_motion_input_specs(
         .and_then(|s| s.preset)
         .or_else(|| animate_raw.as_deref().and_then(AnimationPreset::from_keyword));
     let is_active = spec.is_some() || is_custom;
+    if node_shows_state_transition_editor(node, client) {
+        let is_set_or_live = props.contains_key("transition-duration");
+        let val = match props.get("transition-duration") {
+            Some(ResolvedPropValue::Number { value }) if value.is_finite() => *value,
+            _ => 0.0,
+        };
+        specs.push(InspectorInputSpec {
+            key: format!("num:{}:transition-duration", node.id),
+            initial_value: if is_set_or_live {
+                format_number(val)
+            } else {
+                String::new()
+            },
+            placeholder: "0".to_string(),
+            monospace: true,
+            align_right: true,
+            sync_from_external: true,
+            multiline: false,
+            max_lines: 1,
+        });
+    }
     if !is_active {
         return;
     }

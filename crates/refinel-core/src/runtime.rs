@@ -917,6 +917,49 @@ impl InteractionState {
     }
 }
 
+/// One resolved vector path shape in a Lucide icon's 24x24 viewBox,
+/// with `d` expanded into absolute `M`, `L`, `C`, and `Z` SVG path commands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedIconShape {
+    pub d: String,
+    pub filled: bool,
+}
+
+/// Formats an SVG path `d` string into an absolute `M`/`L`/`C`/`Z` path string
+/// using `refinel_icons::expand_icon_path`.
+pub fn format_expanded_icon_path(d: &str) -> String {
+    let mut out = String::new();
+    for cmd in crate::icons::expand_icon_path(d) {
+        if cmd.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let op = cmd[0] as u8 as char;
+        out.push(op);
+        for &coord in &cmd[1..] {
+            out.push(' ');
+            out.push_str(&crate::animation::format_decimal(coord, 4));
+        }
+    }
+    out
+}
+
+/// Resolves expanded vector shapes for a Lucide icon name or alias.
+pub fn resolve_icon_shapes(name: &str) -> Vec<ResolvedIconShape> {
+    let Some(icon) = crate::icons::lookup_lucide_icon(name) else {
+        return Vec::new();
+    };
+    icon.paths
+        .iter()
+        .map(|p| ResolvedIconShape {
+            d: format_expanded_icon_path(p.d),
+            filled: p.filled,
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResolvedPropValue {
@@ -934,7 +977,11 @@ pub enum ResolvedPropValue {
         stops: Vec<ResolvedGradientStop>,
     },
     Keyword { value: String },
-    Icon { name: String },
+    Icon {
+        name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        shapes: Vec<ResolvedIconShape>,
+    },
     Asset { name: String, path: String },
     Action {
         name: String,
@@ -4435,7 +4482,10 @@ fn resolve_prop(
             },
         ),
         PropValue::IconRef { name, raw } => (
-            ResolvedPropValue::Icon { name: name.clone() },
+            ResolvedPropValue::Icon {
+                name: name.clone(),
+                shapes: resolve_icon_shapes(name),
+            },
             PropProvenance::Literal {
                 source: raw.clone(),
             },

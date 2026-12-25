@@ -455,6 +455,9 @@ impl PreparedCanvasTree {
                 if let Some(ref cached) = entry.cached_child {
                     prepared.visit(cached, client, apply_live_overrides);
                 }
+                if let Some(ref exiting) = entry.exiting_child {
+                    prepared.visit(exiting, client, apply_live_overrides);
+                }
             }
         }
         prepared
@@ -561,6 +564,7 @@ pub struct CanvasRenderOptions<'a> {
     pub open_date_picker: Option<(&'a str, i32, u32)>,
     pub revealed_passwords: Option<&'a std::collections::HashSet<String>>,
     pub if_transitions: Option<&'a IfTransitionCache>,
+    pub state_transitions: Option<&'a StateTransitionCache>,
     pub prepared: Option<&'a PreparedCanvasTree>,
     pub is_component_preview: bool,
     pub is_ui_test_active: bool,
@@ -614,10 +618,23 @@ impl Default for IfTransitionFrame {
 pub struct IfTransitionEntry {
     pub last_visible: bool,
     pub cached_child: Option<RenderNode>,
+    pub exiting_child: Option<RenderNode>,
     pub transition: IfTransitionKind,
     pub duration_ms: f32,
     pub anim_start_ms: Option<f64>,
     pub anim_entering: bool,
+}
+
+#[derive(Debug)]
+pub enum IfTransitionView<'a> {
+    Empty,
+    Single(&'a RenderNode, Option<IfTransitionFrame>),
+    Swap {
+        entering: &'a RenderNode,
+        enter_frame: IfTransitionFrame,
+        exiting: &'a RenderNode,
+        exit_frame: IfTransitionFrame,
+    },
 }
 
 /// Tracks enter/exit animation state and caches the last non-empty child subtree for
@@ -735,41 +752,74 @@ impl IfTransitionCache {
                     entry.transition = transition;
                     entry.duration_ms = duration_ms;
                     if visible {
-                        if let Some(child) = node.children.first() {
-                            entry.cached_child = Some(child.clone());
-                        }
+                        let next_child = node.children.first();
                         if !entry.last_visible {
+                            // If a previous branch was cached (2-branch `if` false -> true),
+                            // animate it out while animating the new branch in.
+                            entry.exiting_child = if next_child.is_some() {
+                                entry.cached_child.take()
+                            } else {
+                                None
+                            };
+                            if let Some(child) = next_child {
+                                entry.cached_child = Some(child.clone());
+                            }
                             entry.last_visible = true;
                             entry.anim_entering = true;
                             entry.anim_start_ms = Some(now_ms);
-                        } else if entry.anim_entering
-                            && let Some(start) = entry.anim_start_ms
+                        } else {
+                            if let Some(child) = next_child {
+                                entry.cached_child = Some(child.clone());
+                            }
+                            if entry.anim_entering
+                                && let Some(start) = entry.anim_start_ms
+                                && (now_ms - start) >= f64::from(duration_ms)
+                            {
+                                entry.anim_start_ms = None;
+                                entry.exiting_child = None;
+                            }
+                        }
+                    } else if entry.last_visible {
+                        if let Some(else_child) = node.children.first() {
+                            // 2-branch `if` true -> false: move `then` to `exiting_child`
+                            // and animate `else` in.
+                            entry.exiting_child = entry.cached_child.take();
+                            entry.cached_child = Some(else_child.clone());
+                            entry.last_visible = false;
+                            entry.anim_entering = true;
+                            entry.anim_start_ms = Some(now_ms);
+                        } else {
+                            // 1-branch `if` hiding: keep `cached_child` for exit transition.
+                            entry.exiting_child = None;
+                            entry.last_visible = false;
+                            entry.anim_entering = false;
+                            entry.anim_start_ms = Some(now_ms);
+                        }
+                    } else if let Some(else_child) = node.children.first() {
+                        entry.cached_child = Some(else_child.clone());
+                        if let Some(start) = entry.anim_start_ms
                             && (now_ms - start) >= f64::from(duration_ms)
                         {
                             entry.anim_start_ms = None;
+                            entry.exiting_child = None;
                         }
-                    } else if entry.last_visible {
-                        entry.last_visible = false;
-                        entry.anim_entering = false;
-                        entry.anim_start_ms = Some(now_ms);
                     } else if let Some(start) = entry.anim_start_ms {
                         if (now_ms - start) >= f64::from(duration_ms) {
                             entry.anim_start_ms = None;
                             entry.cached_child = None;
+                            entry.exiting_child = None;
                         }
                     } else {
                         entry.cached_child = None;
+                        entry.exiting_child = None;
                     }
                 } else {
                     self.entries.insert(
                         node.id.clone(),
                         IfTransitionEntry {
                             last_visible: visible,
-                            cached_child: if visible {
-                                node.children.first().cloned()
-                            } else {
-                                None
-                            },
+                            cached_child: node.children.first().cloned(),
+                            exiting_child: None,
                             transition,
                             duration_ms,
                             anim_start_ms: None,
@@ -800,43 +850,659 @@ impl IfTransitionCache {
         now_ms: Option<f64>,
         is_rtl: bool,
     ) -> Option<(&'a RenderNode, Option<IfTransitionFrame>)> {
+        match self.resolve_if_transition_view(node, now_ms, is_rtl) {
+            IfTransitionView::Empty => None,
+            IfTransitionView::Single(child, frame) => Some((child, frame)),
+            IfTransitionView::Swap {
+                entering,
+                enter_frame,
+                ..
+            } => Some((entering, Some(enter_frame))),
+        }
+    }
+
+    /// Resolves single-branch enter/exit or simultaneous 2-branch swap transitions for an `if` node.
+    pub fn resolve_if_transition_view<'a>(
+        &'a self,
+        node: &'a RenderNode,
+        now_ms: Option<f64>,
+        is_rtl: bool,
+    ) -> IfTransitionView<'a> {
         let Some(entry) = self.entries.get(&node.id) else {
-            return node.children.first().map(|c| (c, None));
-        };
-        let visible = node.active_branch.unwrap_or(!node.children.is_empty());
-        let now = now_ms.unwrap_or(0.0);
-        if visible {
-            let child = node.children.first().or(entry.cached_child.as_ref())?;
-            let frame = if entry.anim_entering
-                && let Some(start) = entry.anim_start_ms
-            {
-                let elapsed = (now - start).max(0.0) as f32;
-                if elapsed < entry.duration_ms {
-                    let eased = cubic_bezier_fast_out_slow_in(elapsed / entry.duration_ms);
-                    Some(evaluate_if_transition_frame(entry.transition, eased, is_rtl))
-                } else {
-                    None
-                }
-            } else {
-                None
+            return match node.children.first() {
+                Some(c) => IfTransitionView::Single(c, None),
+                None => IfTransitionView::Empty,
             };
-            Some((child, frame))
-        } else if !entry.anim_entering
-            && let Some(start) = entry.anim_start_ms
-            && let Some(ref cached) = entry.cached_child
-        {
+        };
+        let now = now_ms.unwrap_or(0.0);
+        if let Some(start) = entry.anim_start_ms {
             let elapsed = (now - start).max(0.0) as f32;
             if elapsed < entry.duration_ms {
                 let eased = cubic_bezier_fast_out_slow_in(elapsed / entry.duration_ms);
-                let frame =
-                    evaluate_if_transition_frame(entry.transition, 1.0 - eased, is_rtl);
-                Some((cached, Some(frame)))
-            } else {
-                None
+                if entry.anim_entering {
+                    let enter_frame =
+                        evaluate_if_transition_frame(entry.transition, eased, is_rtl);
+                    if let Some(ref exiting) = entry.exiting_child
+                        && let Some(entering) =
+                            node.children.first().or(entry.cached_child.as_ref())
+                    {
+                        let exit_frame =
+                            evaluate_if_transition_frame(entry.transition, 1.0 - eased, is_rtl);
+                        return IfTransitionView::Swap {
+                            entering,
+                            enter_frame,
+                            exiting,
+                            exit_frame,
+                        };
+                    }
+                    if let Some(child) = node.children.first().or(entry.cached_child.as_ref()) {
+                        return IfTransitionView::Single(child, Some(enter_frame));
+                    }
+                    return IfTransitionView::Empty;
+                } else if let Some(ref cached) = entry.cached_child {
+                    let exit_frame =
+                        evaluate_if_transition_frame(entry.transition, 1.0 - eased, is_rtl);
+                    return IfTransitionView::Single(cached, Some(exit_frame));
+                }
+                return IfTransitionView::Empty;
             }
+        }
+        match node.children.first() {
+            Some(c) => IfTransitionView::Single(c, None),
+            None => IfTransitionView::Empty,
+        }
+    }
+}
+
+const STATE_TRANSITION_PROPS: &[&str] = &[
+    "opacity",
+    "bg",
+    "color",
+    "border-color",
+    "scale",
+    "rotate",
+    "offset-x",
+    "offset-y",
+    "radius",
+    "radius-top",
+    "radius-bottom",
+    "radius-top-left",
+    "radius-top-right",
+    "radius-bottom-right",
+    "radius-bottom-left",
+    "shadow",
+    "shadow-color",
+    "shadow-x",
+    "shadow-y",
+    "shadow-blur",
+    "shadow-spread",
+];
+
+fn parse_transition_easing(val: Option<&ResolvedPropValue>) -> refinel_core::CubicBezier {
+    match val {
+        Some(ResolvedPropValue::Keyword { value }) => {
+            refinel_core::AnimationEasing::from_keyword(value)
+                .map(refinel_core::AnimationEasing::to_bezier)
+                .unwrap_or_else(|| refinel_core::AnimationEasing::EaseOut.to_bezier())
+        }
+        Some(ResolvedPropValue::String { value }) => {
+            refinel_core::CubicBezier::parse(value)
+                .or_else(|_| {
+                    refinel_core::AnimationEasing::from_keyword(value)
+                        .map(refinel_core::AnimationEasing::to_bezier)
+                        .ok_or(())
+                })
+                .unwrap_or_else(|_| refinel_core::AnimationEasing::EaseOut.to_bezier())
+        }
+        _ => refinel_core::AnimationEasing::EaseOut.to_bezier(),
+    }
+}
+
+fn solid_hsla_pair(val: Option<&ResolvedPropValue>) -> Option<(Hsla, Hsla)> {
+    match val {
+        Some(ResolvedPropValue::Color { light, dark }) => Some((
+            theme::parse_hex_hsla(light)?,
+            theme::parse_hex_hsla(dark)?,
+        )),
+        Some(ResolvedPropValue::String { value }) => {
+            let c = theme::parse_hex_hsla(value)?;
+            Some((c, c))
+        }
+        _ => None,
+    }
+}
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn lerp_hsla_via_rgba(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let ra: gpui::Rgba = a.into();
+    let rb: gpui::Rgba = b.into();
+    gpui::Rgba {
+        r: lerp_f32(ra.r, rb.r, t),
+        g: lerp_f32(ra.g, rb.g, t),
+        b: lerp_f32(ra.b, rb.b, t),
+        a: lerp_f32(ra.a, rb.a, t),
+    }
+    .into()
+}
+
+fn lerp_color_pair(a: (Hsla, Hsla), b: (Hsla, Hsla), t: f32) -> (Hsla, Hsla) {
+    (
+        lerp_hsla_via_rgba(a.0, b.0, t),
+        lerp_hsla_via_rgba(a.1, b.1, t),
+    )
+}
+
+fn hsla_approx_eq(a: Hsla, b: Hsla) -> bool {
+    let ra: gpui::Rgba = a.into();
+    let rb: gpui::Rgba = b.into();
+    (ra.r - rb.r).abs() < 0.001
+        && (ra.g - rb.g).abs() < 0.001
+        && (ra.b - rb.b).abs() < 0.001
+        && (ra.a - rb.a).abs() < 0.001
+}
+
+fn color_pair_approx_eq(a: Option<(Hsla, Hsla)>, b: Option<(Hsla, Hsla)>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => hsla_approx_eq(x.0, y.0) && hsla_approx_eq(x.1, y.1),
+        _ => false,
+    }
+}
+
+fn color_pair_to_prop(pair: (Hsla, Hsla)) -> ResolvedPropValue {
+    ResolvedPropValue::Color {
+        light: theme::rgba_to_hex(pair.0.into()),
+        dark: theme::rgba_to_hex(pair.1.into()),
+    }
+}
+
+fn node_has_live_visual_override(client: &StudioClientState, node: &RenderNode) -> bool {
+    let check_map = |map: &std::collections::BTreeMap<String, ResolvedPropValue>| {
+        STATE_TRANSITION_PROPS
+            .iter()
+            .any(|prop| map.contains_key(*prop))
+    };
+    if client
+        .live_node_overrides
+        .get(&node.id)
+        .is_some_and(check_map)
+    {
+        return true;
+    }
+    if let Some(ref src_id) = node.source_id
+        && client
+            .live_node_overrides
+            .get(src_id)
+            .is_some_and(check_map)
+    {
+        return true;
+    }
+    !client.live_style_overrides.is_empty()
+        || !client.live_color_token_overrides.is_empty()
+        || !client.live_number_token_overrides.is_empty()
+        || client
+            .live_state_overrides
+            .keys()
+            .any(|(id, _)| id == &node.id || node.source_id.as_deref() == Some(id.as_str()))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct InterpolatedShadow {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur_radius: f32,
+    pub spread_radius: f32,
+    pub color: Option<(Hsla, Hsla)>,
+}
+
+impl InterpolatedShadow {
+    fn from_props(props: &HashMap<String, ResolvedPropValue>) -> Option<Self> {
+        let has_structured = props.contains_key("shadow-color")
+            || props.contains_key("shadow-x")
+            || props.contains_key("shadow-y")
+            || props.contains_key("shadow-blur")
+            || props.contains_key("shadow-spread");
+        if has_structured {
+            let fallback_alpha = number_val(props.get("shadow"))
+                .map(|s| refinel_core::shadow_alpha(f64::from(s)) as f32)
+                .filter(|a| *a > 0.0)
+                .unwrap_or(0.20);
+            let default_col = hsla(0.0, 0.0, 0.0, fallback_alpha);
+            let color = solid_hsla_pair(props.get("shadow-color"))
+                .or(Some((default_col, default_col)));
+            Some(Self {
+                offset_x: number_val(props.get("shadow-x"))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0),
+                offset_y: number_val(props.get("shadow-y"))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(refinel_core::SHADOW_OFFSET_Y as f32),
+                blur_radius: number_val(props.get("shadow-blur"))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(refinel_core::SHADOW_BLUR_RADIUS as f32)
+                    .max(0.0),
+                spread_radius: number_val(props.get("shadow-spread"))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0),
+                color,
+            })
+        } else if let Some(strength) = number_val(props.get("shadow")) {
+            let alpha = refinel_core::shadow_alpha(f64::from(strength)) as f32;
+            let c = hsla(0.0, 0.0, 0.0, alpha.max(0.0));
+            Some(Self {
+                offset_x: 0.0,
+                offset_y: refinel_core::SHADOW_OFFSET_Y as f32,
+                blur_radius: refinel_core::SHADOW_BLUR_RADIUS as f32,
+                spread_radius: 0.0,
+                color: Some((c, c)),
+            })
         } else {
             None
         }
+    }
+
+    fn zero_like(other: Self) -> Self {
+        let transparent = other
+            .color
+            .map(|(l, d)| (l.opacity(0.0), d.opacity(0.0)));
+        Self {
+            offset_x: other.offset_x,
+            offset_y: other.offset_y,
+            blur_radius: other.blur_radius,
+            spread_radius: other.spread_radius,
+            color: transparent,
+        }
+    }
+
+    fn approx_eq(a: Option<Self>, b: Option<Self>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(x), Some(y)) => {
+                (x.offset_x - y.offset_x).abs() < 0.05
+                    && (x.offset_y - y.offset_y).abs() < 0.05
+                    && (x.blur_radius - y.blur_radius).abs() < 0.05
+                    && (x.spread_radius - y.spread_radius).abs() < 0.05
+                    && color_pair_approx_eq(x.color, y.color)
+            }
+            _ => false,
+        }
+    }
+
+    fn lerp(a: Self, b: Self, t: f32) -> Self {
+        let color = match (a.color, b.color) {
+            (Some(ca), Some(cb)) => Some(lerp_color_pair(ca, cb, t)),
+            (Some(ca), None) => Some(lerp_color_pair(ca, (ca.0.opacity(0.0), ca.1.opacity(0.0)), t)),
+            (None, Some(cb)) => Some(lerp_color_pair((cb.0.opacity(0.0), cb.1.opacity(0.0)), cb, t)),
+            (None, None) => None,
+        };
+        Self {
+            offset_x: lerp_f32(a.offset_x, b.offset_x, t),
+            offset_y: lerp_f32(a.offset_y, b.offset_y, t),
+            blur_radius: lerp_f32(a.blur_radius, b.blur_radius, t).max(0.0),
+            spread_radius: lerp_f32(a.spread_radius, b.spread_radius, t),
+            color,
+        }
+    }
+}
+
+/// Snapshot of visual properties interpolated when `(when ...)` state changes occur on a node
+/// carrying `:transition-duration` (> 0 ms).
+#[derive(Debug, Clone, Copy)]
+pub struct InterpolatedVisualProps {
+    pub opacity: f32,
+    pub bg: Option<(Hsla, Hsla)>,
+    pub color: Option<(Hsla, Hsla)>,
+    pub border_color: Option<(Hsla, Hsla)>,
+    pub scale: f32,
+    pub rotate: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub corner_radii: (f32, f32, f32, f32),
+    pub shadow: Option<InterpolatedShadow>,
+}
+
+impl InterpolatedVisualProps {
+    pub fn from_props(props: &HashMap<String, ResolvedPropValue>) -> Self {
+        Self {
+            opacity: opacity_val(props.get("opacity")).unwrap_or(1.0),
+            bg: solid_hsla_pair(props.get("bg")),
+            color: solid_hsla_pair(props.get("color")),
+            border_color: solid_hsla_pair(props.get("border-color")),
+            scale: scale_val(props.get("scale")),
+            rotate: rotate_val(props.get("rotate")),
+            offset_x: number_val(props.get("offset-x")).unwrap_or(0.0),
+            offset_y: number_val(props.get("offset-y")).unwrap_or(0.0),
+            corner_radii: resolved_corner_radii(props, 0.0),
+            shadow: InterpolatedShadow::from_props(props),
+        }
+    }
+
+    fn approx_eq(&self, other: &Self) -> bool {
+        (self.opacity - other.opacity).abs() < 0.002
+            && color_pair_approx_eq(self.bg, other.bg)
+            && color_pair_approx_eq(self.color, other.color)
+            && color_pair_approx_eq(self.border_color, other.border_color)
+            && (self.scale - other.scale).abs() < 0.002
+            && (self.rotate - other.rotate).abs() < 0.05
+            && (self.offset_x - other.offset_x).abs() < 0.05
+            && (self.offset_y - other.offset_y).abs() < 0.05
+            && (self.corner_radii.0 - other.corner_radii.0).abs() < 0.05
+            && (self.corner_radii.1 - other.corner_radii.1).abs() < 0.05
+            && (self.corner_radii.2 - other.corner_radii.2).abs() < 0.05
+            && (self.corner_radii.3 - other.corner_radii.3).abs() < 0.05
+            && InterpolatedShadow::approx_eq(self.shadow, other.shadow)
+    }
+
+    pub fn lerp(&self, to: &Self, t: f32) -> Self {
+        let bg = match (self.bg, to.bg) {
+            (Some(a), Some(b)) => Some(lerp_color_pair(a, b, t)),
+            _ => to.bg,
+        };
+        let color = match (self.color, to.color) {
+            (Some(a), Some(b)) => Some(lerp_color_pair(a, b, t)),
+            _ => to.color,
+        };
+        let border_color = match (self.border_color, to.border_color) {
+            (Some(a), Some(b)) => Some(lerp_color_pair(a, b, t)),
+            _ => to.border_color,
+        };
+        let shadow = match (self.shadow, to.shadow) {
+            (Some(a), Some(b)) => Some(InterpolatedShadow::lerp(a, b, t)),
+            (Some(a), None) => Some(InterpolatedShadow::lerp(a, InterpolatedShadow::zero_like(a), t)),
+            (None, Some(b)) => Some(InterpolatedShadow::lerp(InterpolatedShadow::zero_like(b), b, t)),
+            (None, None) => None,
+        };
+        Self {
+            opacity: lerp_f32(self.opacity, to.opacity, t).clamp(0.0, 1.0),
+            bg,
+            color,
+            border_color,
+            scale: lerp_f32(self.scale, to.scale, t).max(0.0),
+            rotate: lerp_f32(self.rotate, to.rotate, t),
+            offset_x: lerp_f32(self.offset_x, to.offset_x, t),
+            offset_y: lerp_f32(self.offset_y, to.offset_y, t),
+            corner_radii: (
+                lerp_f32(self.corner_radii.0, to.corner_radii.0, t).max(0.0),
+                lerp_f32(self.corner_radii.1, to.corner_radii.1, t).max(0.0),
+                lerp_f32(self.corner_radii.2, to.corner_radii.2, t).max(0.0),
+                lerp_f32(self.corner_radii.3, to.corner_radii.3, t).max(0.0),
+            ),
+            shadow,
+        }
+    }
+
+    pub fn apply_to_props(&self, props: &mut HashMap<String, ResolvedPropValue>) {
+        props.insert(
+            "opacity".to_string(),
+            ResolvedPropValue::Number {
+                value: f64::from(self.opacity),
+            },
+        );
+        if let Some(bg) = self.bg {
+            props.insert("bg".to_string(), color_pair_to_prop(bg));
+        }
+        if let Some(col) = self.color {
+            props.insert("color".to_string(), color_pair_to_prop(col));
+        }
+        if let Some(bc) = self.border_color {
+            props.insert("border-color".to_string(), color_pair_to_prop(bc));
+        }
+        if (self.scale - 1.0).abs() > 0.001 || props.contains_key("scale") {
+            props.insert(
+                "scale".to_string(),
+                ResolvedPropValue::Number {
+                    value: f64::from(self.scale),
+                },
+            );
+        }
+        if self.rotate.abs() > 0.01 || props.contains_key("rotate") {
+            props.insert(
+                "rotate".to_string(),
+                ResolvedPropValue::Number {
+                    value: f64::from(self.rotate),
+                },
+            );
+        }
+        if self.offset_x.abs() > 0.01 || props.contains_key("offset-x") {
+            props.insert(
+                "offset-x".to_string(),
+                ResolvedPropValue::Number {
+                    value: f64::from(self.offset_x),
+                },
+            );
+        }
+        if self.offset_y.abs() > 0.01 || props.contains_key("offset-y") {
+            props.insert(
+                "offset-y".to_string(),
+                ResolvedPropValue::Number {
+                    value: f64::from(self.offset_y),
+                },
+            );
+        }
+        let (tl, tr, br, bl) = self.corner_radii;
+        let has_radius = props.contains_key("radius")
+            || props.contains_key("radius-top")
+            || props.contains_key("radius-bottom")
+            || props.contains_key("radius-top-left")
+            || props.contains_key("radius-top-right")
+            || props.contains_key("radius-bottom-right")
+            || props.contains_key("radius-bottom-left")
+            || tl > 0.01
+            || tr > 0.01
+            || br > 0.01
+            || bl > 0.01;
+        if has_radius {
+            props.insert(
+                "radius-top-left".to_string(),
+                ResolvedPropValue::Number {
+                    value: f64::from(tl),
+                },
+            );
+            props.insert(
+                "radius-top-right".to_string(),
+                ResolvedPropValue::Number {
+                    value: f64::from(tr),
+                },
+            );
+            props.insert(
+                "radius-bottom-right".to_string(),
+                ResolvedPropValue::Number {
+                    value: f64::from(br),
+                },
+            );
+            props.insert(
+                "radius-bottom-left".to_string(),
+                ResolvedPropValue::Number {
+                    value: f64::from(bl),
+                },
+            );
+        }
+        if let Some(sh) = self.shadow {
+            props.insert(
+                "shadow-x".to_string(),
+                ResolvedPropValue::Number {
+                    value: f64::from(sh.offset_x),
+                },
+            );
+            props.insert(
+                "shadow-y".to_string(),
+                ResolvedPropValue::Number {
+                    value: f64::from(sh.offset_y),
+                },
+            );
+            props.insert(
+                "shadow-blur".to_string(),
+                ResolvedPropValue::Number {
+                    value: f64::from(sh.blur_radius),
+                },
+            );
+            props.insert(
+                "shadow-spread".to_string(),
+                ResolvedPropValue::Number {
+                    value: f64::from(sh.spread_radius),
+                },
+            );
+            if let Some(col) = sh.color {
+                props.insert("shadow-color".to_string(), color_pair_to_prop(col));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StateTransitionEntry {
+    pub from: InterpolatedVisualProps,
+    pub target: InterpolatedVisualProps,
+    pub duration_ms: f32,
+    pub easing: refinel_core::CubicBezier,
+    pub start_ms: Option<f64>,
+}
+
+impl StateTransitionEntry {
+    pub fn evaluate(&self, now_ms: f64) -> InterpolatedVisualProps {
+        let Some(start) = self.start_ms else {
+            return self.target;
+        };
+        let elapsed = (now_ms - start).max(0.0) as f32;
+        if elapsed >= self.duration_ms || self.duration_ms <= 0.0 {
+            return self.target;
+        }
+        let raw_t = (elapsed / self.duration_ms).clamp(0.0, 1.0);
+        let eased = self.easing.evaluate(raw_t);
+        self.from.lerp(&self.target, eased)
+    }
+
+    pub fn is_active(&self, now_ms: f64) -> bool {
+        self.start_ms
+            .is_some_and(|start| (now_ms - start).max(0.0) < f64::from(self.duration_ms))
+    }
+}
+
+/// Tracks smooth property interpolation for nodes carrying `:transition-duration` (> 0 ms)
+/// when `(when ...)` state overrides change their resolved visual properties.
+#[derive(Debug, Default, Clone)]
+pub struct StateTransitionCache {
+    pub entries: HashMap<String, StateTransitionEntry>,
+}
+
+impl StateTransitionCache {
+    pub fn sync_tree(
+        &mut self,
+        root: &RenderNode,
+        now_ms: f64,
+        client: &StudioClientState,
+        apply_live_overrides: bool,
+    ) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        self.sync_node(root, now_ms, client, apply_live_overrides, &mut seen);
+        self.entries.retain(|id, _| seen.contains(id));
+        self.has_active(now_ms)
+    }
+
+    fn sync_node(
+        &mut self,
+        node: &RenderNode,
+        now_ms: f64,
+        client: &StudioClientState,
+        apply_live_overrides: bool,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        if !node.id.is_empty() {
+            let props = node_props(node, client, apply_live_overrides);
+            let duration_ms = number_val(props.get("transition-duration"))
+                .filter(|v| v.is_finite() && *v > 0.0);
+            if let Some(duration_ms) = duration_ms {
+                seen.insert(node.id.clone());
+                let easing = parse_transition_easing(props.get("transition-easing"));
+                let target = InterpolatedVisualProps::from_props(&props);
+                let live_drag =
+                    apply_live_overrides && node_has_live_visual_override(client, node);
+                if let Some(entry) = self.entries.get_mut(&node.id) {
+                    if live_drag {
+                        entry.from = target;
+                        entry.target = target;
+                        entry.duration_ms = duration_ms;
+                        entry.easing = easing;
+                        entry.start_ms = None;
+                    } else if !entry.target.approx_eq(&target) {
+                        let current = entry.evaluate(now_ms);
+                        entry.from = current;
+                        entry.target = target;
+                        entry.duration_ms = duration_ms;
+                        entry.easing = easing;
+                        entry.start_ms = Some(now_ms);
+                    } else {
+                        entry.duration_ms = duration_ms;
+                        entry.easing = easing;
+                        if entry.start_ms.is_some() && !entry.is_active(now_ms) {
+                            entry.from = entry.target;
+                            entry.start_ms = None;
+                        }
+                    }
+                } else {
+                    self.entries.insert(
+                        node.id.clone(),
+                        StateTransitionEntry {
+                            from: target,
+                            target,
+                            duration_ms,
+                            easing,
+                            start_ms: None,
+                        },
+                    );
+                }
+            }
+        }
+        for child in &node.children {
+            self.sync_node(child, now_ms, client, apply_live_overrides, seen);
+        }
+    }
+
+    pub fn has_active(&self, now_ms: f64) -> bool {
+        self.entries.values().any(|entry| entry.is_active(now_ms))
+    }
+
+    /// Returns interpolated visual properties for `node` only while a transition is active.
+    pub fn evaluate_node(
+        &self,
+        node: &RenderNode,
+        now_ms: Option<f64>,
+    ) -> Option<InterpolatedVisualProps> {
+        let now = now_ms?;
+        let entry = self.entries.get(&node.id)?;
+        if !entry.is_active(now) {
+            return None;
+        }
+        Some(entry.evaluate(now))
+    }
+
+    pub fn apply_overlay<'p>(
+        &self,
+        node: &RenderNode,
+        props: Cow<'p, HashMap<String, ResolvedPropValue>>,
+        now_ms: Option<f64>,
+    ) -> Cow<'p, HashMap<String, ResolvedPropValue>> {
+        let Some(interp) = self.evaluate_node(node, now_ms) else {
+            return props;
+        };
+        let mut owned = props.into_owned();
+        interp.apply_to_props(&mut owned);
+        Cow::Owned(owned)
+    }
+}
+
+/// Applies `:text-transform` (`:none`, `:uppercase`, `:lowercase`, `:capitalize`) using
+/// the shared core implementation.
+pub(crate) fn apply_node_text_transform(
+    text: &str,
+    props: &HashMap<String, ResolvedPropValue>,
+) -> String {
+    match keyword_val(props.get("text-transform")) {
+        Some(mode) => refinel_core::apply_text_transform(text, mode),
+        None => text.to_string(),
     }
 }
 
@@ -2487,13 +3153,19 @@ fn collect_visible_children_with_transitions<'a>(
                     let props = opts.node_props(child, client);
                     let trans = IfTransitionKind::from_keyword(keyword_val(props.get("transition")));
                     if trans != IfTransitionKind::None {
-                        if let Some((resolved, frame)) =
-                            cache.resolve_if_child(child, opts.animation_now_ms, is_rtl)
-                            && !matches!(resolved.kind.as_str(), "alert" | "sheet" | "dialog")
+                        match cache.resolve_if_transition_view(child, opts.animation_now_ms, is_rtl)
                         {
-                            let rp = opts.node_props(resolved, client);
-                            if bool_val(rp.get("visible")) != Some(false) {
-                                out.push((resolved, frame));
+                            IfTransitionView::Empty => {}
+                            IfTransitionView::Single(resolved, frame) => {
+                                if !matches!(resolved.kind.as_str(), "alert" | "sheet" | "dialog") {
+                                    let rp = opts.node_props(resolved, client);
+                                    if bool_val(rp.get("visible")) != Some(false) {
+                                        out.push((resolved, frame));
+                                    }
+                                }
+                            }
+                            IfTransitionView::Swap { .. } => {
+                                out.push((child, None));
                             }
                         }
                         continue;
@@ -2967,6 +3639,10 @@ fn render_open_sheet_overlay(
     is_edit_mode: bool,
 ) -> AnyElement {
     let props = opts.node_props(node, client);
+    let props = match opts.state_transitions {
+        Some(cache) => cache.apply_overlay(node, props, opts.animation_now_ms),
+        None => props,
+    };
     let (_, state_name) = is_alert_open(&props, client);
     let on_dismiss = action_val(props.get("on-dismiss"))
         .map(|(n, a)| (n.to_string(), a.to_vec()));
@@ -3056,6 +3732,7 @@ fn render_open_sheet_overlay(
                 | ResolvedPropValue::String { .. }
         )
     );
+    let custom_shadows = resolve_element_shadows(&props, theme);
     let mut card = div()
         .id(SharedString::from(format!(
             "sheet_card:{}:{}",
@@ -3063,12 +3740,32 @@ fn render_open_sheet_overlay(
         )))
         .relative()
         .w_full()
-        .max_h(relative(0.85))
-        .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(gap))
-        .shadow(theme.popover_shadows());
+        .gap(px(gap));
+    if let Some(pct) = percent_val(props.get("max-height")) {
+        card = card.max_h(relative(pct / 100.0));
+    } else if let Some(mh) = number_val(props.get("max-height")) {
+        card = card.max_h(px(mh));
+    } else {
+        card = card.max_h(relative(0.85));
+    }
+    let is_clip = bool_val(props.get("clip")).unwrap_or(false);
+    if is_clip {
+        card = card.overflow_hidden();
+    } else {
+        card = card.overflow_y_scroll();
+    }
+    if custom_shadows.is_empty() {
+        card = card.shadow(theme.popover_shadows());
+    } else {
+        card = card.shadow(custom_shadows);
+    }
+    if let Some(op) = opacity_val(props.get("opacity"))
+        && op < 0.999
+    {
+        card = card.opacity(op);
+    }
     card = apply_padding_edges(card, pad);
     card = apply_corner_radii(card, corner_radii);
     card = match horiz {
@@ -3104,23 +3801,62 @@ fn render_open_sheet_overlay(
     }
 
     card = card.child(bounds_tracker);
-    for (child, frame) in &visible_children {
-        card = card.child(render_node(
-            child,
-            Some(&node.id),
-            false,
-            false,
-            eff_is_rtl,
-            *frame,
-            client,
-            theme,
-            fonts,
-            text_inputs,
-            bounds_reg,
-            opts,
-            callbacks,
-            is_edit_mode,
-        ));
+    if is_clip {
+        let mut body = div()
+            .id(SharedString::from(format!(
+                "sheet_body:{}:{}",
+                opts.scope_id, node.id
+            )))
+            .w_full()
+            .flex_shrink()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(gap));
+        body = match horiz {
+            AxisAlign::Start => body.items_start(),
+            AxisAlign::End => body.items_end(),
+            AxisAlign::Center => body.items_center(),
+        };
+        for (child, frame) in &visible_children {
+            body = body.child(render_node(
+                child,
+                Some(&node.id),
+                false,
+                false,
+                eff_is_rtl,
+                *frame,
+                client,
+                theme,
+                fonts,
+                text_inputs,
+                bounds_reg,
+                opts,
+                callbacks,
+                is_edit_mode,
+            ));
+        }
+        card = card.child(body);
+    } else {
+        for (child, frame) in &visible_children {
+            card = card.child(render_node(
+                child,
+                Some(&node.id),
+                false,
+                false,
+                eff_is_rtl,
+                *frame,
+                client,
+                theme,
+                fonts,
+                text_inputs,
+                bounds_reg,
+                opts,
+                callbacks,
+                is_edit_mode,
+            ));
+        }
     }
 
     let backdrop_bg = hsla(0.0, 0.0, 0.0, if theme.is_dark { 0.50 } else { 0.36 });
@@ -3167,6 +3903,10 @@ fn render_open_dialog_overlay(
     is_edit_mode: bool,
 ) -> AnyElement {
     let props = opts.node_props(node, client);
+    let props = match opts.state_transitions {
+        Some(cache) => cache.apply_overlay(node, props, opts.animation_now_ms),
+        None => props,
+    };
     let (_, state_name) = is_alert_open(&props, client);
     let dismissible = bool_val(props.get("dismissible")).unwrap_or(true);
     let on_dismiss = action_val(props.get("on-dismiss"))
@@ -3263,9 +4003,25 @@ fn render_open_dialog_overlay(
         .relative()
         .flex()
         .flex_col()
-        .gap(px(gap))
-        .max_h(relative(0.86))
-        .overflow_y_scroll();
+        .gap(px(gap));
+    if let Some(pct) = percent_val(props.get("max-height")) {
+        card = card.max_h(relative(pct / 100.0));
+    } else if let Some(mh) = number_val(props.get("max-height")) {
+        card = card.max_h(px(mh));
+    } else {
+        card = card.max_h(relative(0.86));
+    }
+    let is_clip = bool_val(props.get("clip")).unwrap_or(false);
+    if is_clip {
+        card = card.overflow_hidden();
+    } else {
+        card = card.overflow_y_scroll();
+    }
+    if let Some(op) = opacity_val(props.get("opacity"))
+        && op < 0.999
+    {
+        card = card.opacity(op);
+    }
     // Exact B5 width & outer margin contract (backdrop applies `px(24.0)` outer horizontal margin).
     if let Some(w) = explicit_w {
         card = card.w(px(w.min(max_w))).max_w_full();
@@ -3312,23 +4068,62 @@ fn render_open_dialog_overlay(
     }
 
     card = card.child(bounds_tracker);
-    for (child, frame) in &visible_children {
-        card = card.child(render_node(
-            child,
-            Some(&node.id),
-            false,
-            false,
-            eff_is_rtl,
-            *frame,
-            client,
-            theme,
-            fonts,
-            text_inputs,
-            bounds_reg,
-            opts,
-            callbacks,
-            is_edit_mode,
-        ));
+    if is_clip {
+        let mut body = div()
+            .id(SharedString::from(format!(
+                "dialog_body:{}:{}",
+                opts.scope_id, node.id
+            )))
+            .w_full()
+            .flex_shrink()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(gap));
+        body = match horiz {
+            AxisAlign::Start => body.items_start(),
+            AxisAlign::End => body.items_end(),
+            AxisAlign::Center => body.items_center(),
+        };
+        for (child, frame) in &visible_children {
+            body = body.child(render_node(
+                child,
+                Some(&node.id),
+                false,
+                false,
+                eff_is_rtl,
+                *frame,
+                client,
+                theme,
+                fonts,
+                text_inputs,
+                bounds_reg,
+                opts,
+                callbacks,
+                is_edit_mode,
+            ));
+        }
+        card = card.child(body);
+    } else {
+        for (child, frame) in &visible_children {
+            card = card.child(render_node(
+                child,
+                Some(&node.id),
+                false,
+                false,
+                eff_is_rtl,
+                *frame,
+                client,
+                theme,
+                fonts,
+                text_inputs,
+                bounds_reg,
+                opts,
+                callbacks,
+                is_edit_mode,
+            ));
+        }
     }
 
     let backdrop_bg = hsla(0.0, 0.0, 0.0, if theme.is_dark { 0.54 } else { 0.40 });
@@ -3493,12 +4288,12 @@ fn render_open_alerts_overlay(
         .into_any_element()
 }
 
-/// Only `vstack`, `hstack`, `zstack`, `box`, `text`, and `image` support `:on-long-press`
-/// and `:on-double-tap` (explicitly NOT `button`).
+/// Only `vstack`, `hstack`, `zstack`, `box`, `grid`, `text`, `image`, and `icon` support
+/// `:on-long-press` and `:on-double-tap` (explicitly NOT `button`).
 pub(crate) fn supports_run_mode_gestures(kind: &str) -> bool {
     matches!(
         kind,
-        "vstack" | "hstack" | "zstack" | "box" | "text" | "image"
+        "vstack" | "hstack" | "zstack" | "box" | "grid" | "text" | "image" | "icon"
     )
 }
 
@@ -3556,13 +4351,13 @@ pub(crate) fn apply_run_mode_gestures(
     if is_edit_mode {
         return el;
     }
-    let is_container_tappable = matches!(
+    let is_tappable = matches!(
         node.kind.as_str(),
-        "vstack" | "hstack" | "zstack" | "box" | "grid"
+        "vstack" | "hstack" | "zstack" | "box" | "grid" | "text" | "image" | "icon"
     );
     let can_gesture = supports_run_mode_gestures(&node.kind);
 
-    let on_tap = if is_container_tappable {
+    let on_tap = if is_tappable {
         action_val(props.get("on-tap")).map(|(name, args)| (name.to_string(), args.to_vec()))
     } else {
         None
@@ -3583,8 +4378,7 @@ pub(crate) fn apply_run_mode_gestures(
         .source_id
         .clone()
         .unwrap_or_else(|| node.id.clone());
-    let has_tap_trigger =
-        is_container_tappable && opts.has_animation_trigger(client, "tap", &source_id);
+    let has_tap_trigger = is_tappable && opts.has_animation_trigger(client, "tap", &source_id);
 
     if on_tap.is_none()
         && on_double_tap.is_none()
@@ -3752,27 +4546,76 @@ pub(crate) fn render_node(
             let props = opts.node_props(node, client);
             let trans = IfTransitionKind::from_keyword(keyword_val(props.get("transition")));
             if trans != IfTransitionKind::None {
-                if let Some((resolved, frame)) =
-                    cache.resolve_if_child(node, opts.animation_now_ms, inherited_rtl)
-                {
-                    return render_node(
-                        resolved,
-                        parent_id,
-                        is_root,
-                        parent_is_hstack,
-                        inherited_rtl,
-                        frame.or(transition_frame),
-                        client,
-                        theme,
-                        fonts,
-                        text_inputs,
-                        bounds_reg,
-                        opts,
-                        callbacks,
-                        is_edit_mode,
-                    );
+                match cache.resolve_if_transition_view(node, opts.animation_now_ms, inherited_rtl) {
+                    IfTransitionView::Empty => {
+                        return div().w(px(0.0)).h(px(0.0)).into_any_element();
+                    }
+                    IfTransitionView::Single(resolved, frame) => {
+                        return render_node(
+                            resolved,
+                            parent_id,
+                            is_root,
+                            parent_is_hstack,
+                            inherited_rtl,
+                            frame.or(transition_frame),
+                            client,
+                            theme,
+                            fonts,
+                            text_inputs,
+                            bounds_reg,
+                            opts,
+                            callbacks,
+                            is_edit_mode,
+                        );
+                    }
+                    IfTransitionView::Swap {
+                        entering,
+                        enter_frame,
+                        exiting,
+                        exit_frame,
+                    } => {
+                        let enter_el = render_node(
+                            entering,
+                            parent_id,
+                            false,
+                            parent_is_hstack,
+                            inherited_rtl,
+                            Some(enter_frame),
+                            client,
+                            theme,
+                            fonts,
+                            text_inputs,
+                            bounds_reg,
+                            opts,
+                            callbacks,
+                            is_edit_mode,
+                        );
+                        let exit_el = render_node(
+                            exiting,
+                            parent_id,
+                            false,
+                            parent_is_hstack,
+                            inherited_rtl,
+                            Some(exit_frame),
+                            client,
+                            theme,
+                            fonts,
+                            text_inputs,
+                            bounds_reg,
+                            opts,
+                            callbacks,
+                            is_edit_mode,
+                        );
+                        return div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .when(is_root, |el| el.w_full().min_h_full().flex_shrink_0())
+                            .child(div().absolute().inset_0().child(exit_el))
+                            .child(enter_el)
+                            .into_any_element();
+                    }
                 }
-                return div().w(px(0.0)).h(px(0.0)).into_any_element();
             }
         }
         if let Some(active) = node.children.first() {
@@ -3844,6 +4687,10 @@ pub(crate) fn render_node(
     }
 
     let props = opts.node_props(node, client);
+    let props = match opts.state_transitions {
+        Some(cache) => cache.apply_overlay(node, props, opts.animation_now_ms),
+        None => props,
+    };
     if bool_val(props.get("visible")) == Some(false) {
         return div().into_any_element();
     }
@@ -4570,7 +5417,10 @@ pub(crate) fn render_node(
             for (idx, tab_node) in tab_nodes.iter().enumerate() {
                 let tp = opts.node_props(tab_node, client);
                 let tab_value = string_val(tp.get("value")).unwrap_or_default();
-                let tab_label = string_val(tp.get("label")).unwrap_or_default();
+                let tab_label = apply_node_text_transform(
+                    &string_val(tp.get("label")).unwrap_or_default(),
+                    &tp,
+                );
                 let tab_icon = icon_name_val(tp.get("icon"));
                 let tab_disabled = bool_val(tp.get("disabled")).unwrap_or(false);
                 let is_active = active_idx == Some(idx);
@@ -4754,7 +5604,10 @@ pub(crate) fn render_node(
                     }
                 })
                 .unwrap_or(false);
-            let label = string_val(props.get("label")).unwrap_or_default();
+            let label = apply_node_text_transform(
+                &string_val(props.get("label")).unwrap_or_default(),
+                &props,
+            );
             let disabled = bool_val(props.get("disabled")).unwrap_or(false);
             let icon_name = icon_name_val(props.get("icon"));
             let gap = number_val(props.get("gap")).unwrap_or(8.0);
@@ -5061,7 +5914,16 @@ pub(crate) fn render_node(
             d.into_any_element()
         }
         "text" => {
-            let text = string_val(props.get("value")).unwrap_or_default();
+            let raw_text = string_val(props.get("value")).unwrap_or_default();
+            let inline_edit = opts
+                .inline_text_edit
+                .as_ref()
+                .filter(|edit| edit.node_id == node.id);
+            let text = if inline_edit.is_some() {
+                raw_text.clone()
+            } else {
+                apply_node_text_transform(&raw_text, &props)
+            };
             let scale = eff_scale;
             let rotate_deg = eff_rotate_deg;
             let base_size_pt = number_val(props.get("size"))
@@ -5088,10 +5950,6 @@ pub(crate) fn render_node(
             let text_align = keyword_val(props.get("align"))
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_else(|| "leading".to_string());
-            let inline_edit = opts
-                .inline_text_edit
-                .as_ref()
-                .filter(|edit| edit.node_id == node.id);
 
             let has_spans = !visible_children.is_empty();
             let has_text = !text.is_empty() || has_spans;
@@ -5214,10 +6072,15 @@ pub(crate) fn render_node(
                             continue;
                         }
                         let sp = opts.node_props(span_node, client);
-                        let stxt = string_val(sp.get("value")).unwrap_or_default();
-                        if stxt.is_empty() {
+                        let raw_stxt = string_val(sp.get("value")).unwrap_or_default();
+                        if raw_stxt.is_empty() {
                             continue;
                         }
+                        let stxt = if sp.contains_key("text-transform") {
+                            apply_node_text_transform(&raw_stxt, &sp)
+                        } else {
+                            apply_node_text_transform(&raw_stxt, &props)
+                        };
                         let s_family = if sp.contains_key("font") {
                             fonts.resolve(sp.get("font"))
                         } else {
@@ -5305,9 +6168,84 @@ pub(crate) fn render_node(
             d = apply_motion_and_transition(d, node, &props, opts, transition_frame);
             d.into_any_element()
         }
+        "icon" => {
+            let raw_name = icon_name_val(props.get("icon")).or_else(|| match props.get("icon") {
+                Some(ResolvedPropValue::Icon { name, .. }) if !name.trim().is_empty() => {
+                    Some(name.clone())
+                }
+                Some(ResolvedPropValue::Keyword { value }) if !value.trim().is_empty() => {
+                    Some(value.clone())
+                }
+                _ => None,
+            });
+            let base_size_pt = number_val(props.get("size"))
+                .unwrap_or(24.0)
+                .clamp(4.0, 240.0);
+            let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
+            let pad = resolved_padding_edges(&props, 0.0, 0.0).scaled(eff_scale);
+            let clip = bool_val(props.get("clip")).unwrap_or(false);
+
+            let mut d = div()
+                .id(elem_id)
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(clip, |el| el.overflow_hidden());
+            d = apply_padding_edges(d, pad);
+            d = apply_corner_radii(d, corner_radii);
+            d = apply_size_and_bg(
+                d,
+                &node.kind,
+                &props,
+                is_root,
+                parent_is_hstack,
+                eff_scale,
+                eff_rotate_deg,
+                theme,
+            );
+            d = wrap_interactive(d);
+            d = wrap_container_tap(d);
+            d = apply_backdrop_and_border_with_rotation(
+                d,
+                &props,
+                corner_radii,
+                eff_rotate_deg,
+                theme,
+            );
+            d = d.child(bounds_tracker);
+            if let Some(ref icon_name) = raw_name {
+                d = d.child(catalog_icon_transformed(
+                    icon_name,
+                    base_size_pt,
+                    fg,
+                    eff_scale,
+                    eff_rotate_deg,
+                ));
+            } else {
+                d = d.child(catalog_icon_transformed(
+                    "info",
+                    base_size_pt,
+                    fg.opacity(0.45),
+                    eff_scale,
+                    eff_rotate_deg,
+                ));
+            }
+            d = apply_motion_and_transition(d, node, &props, opts, transition_frame);
+            d.into_any_element()
+        }
         "span" => div().w(px(0.0)).h(px(0.0)).into_any_element(),
         "button" => {
-            let label = string_val(props.get("label")).unwrap_or_default();
+            let raw_label = string_val(props.get("label")).unwrap_or_default();
+            let inline_edit = opts
+                .inline_text_edit
+                .as_ref()
+                .filter(|edit| edit.node_id == node.id);
+            let label = if inline_edit.is_some() {
+                raw_label
+            } else {
+                apply_node_text_transform(&raw_label, &props)
+            };
             let disabled = bool_val(props.get("disabled")).unwrap_or(false);
             let scale = eff_scale;
             let rotate_deg = eff_rotate_deg;
@@ -5337,10 +6275,6 @@ pub(crate) fn render_node(
             let icon_name = icon_name_val(props.get("icon"));
             let action_call = action_val(props.get("on-tap"))
                 .map(|(name, args)| (name.to_string(), args.to_vec()));
-            let inline_edit = opts
-                .inline_text_edit
-                .as_ref()
-                .filter(|edit| edit.node_id == node.id);
 
             let has_label = !label.is_empty();
             let is_icon_only = icon_name.is_some() && !has_label;
@@ -7296,7 +8230,8 @@ pub(crate) fn resolve_element_shadows(
     let has_structured = props.contains_key("shadow-color")
         || props.contains_key("shadow-x")
         || props.contains_key("shadow-y")
-        || props.contains_key("shadow-blur");
+        || props.contains_key("shadow-blur")
+        || props.contains_key("shadow-spread");
     if has_structured {
         let color = color_val(props.get("shadow-color"), theme).unwrap_or_else(|| {
             let alpha = number_val(props.get("shadow"))
@@ -7315,11 +8250,14 @@ pub(crate) fn resolve_element_shadows(
             .filter(|v| v.is_finite())
             .unwrap_or(refinel_core::SHADOW_BLUR_RADIUS as f32)
             .max(0.0);
+        let spread_radius = number_val(props.get("shadow-spread"))
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
         shadows.push(BoxShadow {
             color,
             offset: point(px(offset_x), px(offset_y)),
             blur_radius: px(blur_radius),
-            spread_radius: px(0.0),
+            spread_radius: px(spread_radius),
         });
     } else if let Some(strength) = number_val(props.get("shadow")) {
         let alpha = refinel_core::shadow_alpha(f64::from(strength)) as f32;
@@ -8335,7 +9273,7 @@ pub fn string_val(val: Option<&ResolvedPropValue>) -> Option<String> {
         }
         ResolvedPropValue::Keyword { value } => Some(value.clone()),
         ResolvedPropValue::StateBind { value, .. } => Some(value.clone()),
-        ResolvedPropValue::Icon { name } => Some(format!(":icon/{name}")),
+        ResolvedPropValue::Icon { name, .. } => Some(format!(":icon/{name}")),
         ResolvedPropValue::Asset { name, .. } => Some(format!(":asset/{name}")),
         ResolvedPropValue::StringList { values } => Some(values.join(", ")),
         ResolvedPropValue::Color { .. }
@@ -8385,7 +9323,7 @@ pub fn is_fill_val(val: Option<&ResolvedPropValue>) -> bool {
 
 pub fn icon_val(val: Option<&ResolvedPropValue>) -> Option<Icon> {
     match val? {
-        ResolvedPropValue::Icon { name } => Icon::from_abstract_name(name),
+        ResolvedPropValue::Icon { name, .. } => Icon::from_abstract_name(name),
         ResolvedPropValue::Keyword { value } => Icon::from_abstract_name(value),
         _ => None,
     }
@@ -8394,7 +9332,7 @@ pub fn icon_val(val: Option<&ResolvedPropValue>) -> Option<Icon> {
 /// Returns the canonical catalog name for a node `:icon` property value.
 pub fn icon_name_val(val: Option<&ResolvedPropValue>) -> Option<String> {
     match val? {
-        ResolvedPropValue::Icon { name } => {
+        ResolvedPropValue::Icon { name, .. } => {
             refinel_core::canonical_icon_name(name).map(str::to_string)
         }
         ResolvedPropValue::Keyword { value } => {

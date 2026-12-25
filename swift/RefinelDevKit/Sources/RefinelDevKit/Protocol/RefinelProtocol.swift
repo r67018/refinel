@@ -306,6 +306,27 @@ public struct ResolvedGradientStop: Codable, Sendable, Equatable {
     }
 }
 
+public struct ResolvedIconShape: Codable, Sendable, Equatable {
+    public let d: String
+    public let filled: Bool
+
+    public init(d: String, filled: Bool = false) {
+        self.d = d
+        self.filled = filled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case d
+        case filled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.d = try container.decode(String.self, forKey: .d)
+        self.filled = try container.decodeIfPresent(Bool.self, forKey: .filled) ?? false
+    }
+}
+
 public enum ResolvedPropValue: Codable, Sendable, Equatable {
     case string(value: String)
     case stringList(values: [String])
@@ -318,7 +339,7 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
     case keyword(value: String)
     case action(name: String, args: [RuntimeValue] = [])
     case stateBind(stateName: String, value: String)
-    case icon(name: String)
+    case icon(name: String, shapes: [ResolvedIconShape] = [])
     case asset(name: String, path: String)
 
     private enum CodingKeys: String, CodingKey {
@@ -330,6 +351,7 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
         case angle
         case stops
         case name
+        case shapes
         case path
         case args
         case stateName = "state_name"
@@ -376,7 +398,10 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
                 value: try container.decode(String.self, forKey: .value)
             )
         case "icon":
-            self = .icon(name: try container.decode(String.self, forKey: .name))
+            self = .icon(
+                name: try container.decode(String.self, forKey: .name),
+                shapes: try container.decodeIfPresent([ResolvedIconShape].self, forKey: .shapes) ?? []
+            )
         case "asset":
             self = .asset(
                 name: try container.decode(String.self, forKey: .name),
@@ -433,9 +458,12 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
             try container.encode("state_bind", forKey: .type)
             try container.encode(stateName, forKey: .stateName)
             try container.encode(value, forKey: .value)
-        case .icon(let name):
+        case .icon(let name, let shapes):
             try container.encode("icon", forKey: .type)
             try container.encode(name, forKey: .name)
+            if !shapes.isEmpty {
+                try container.encode(shapes, forKey: .shapes)
+            }
         case .asset(let name, let path):
             try container.encode("asset", forKey: .type)
             try container.encode(name, forKey: .name)

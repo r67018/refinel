@@ -17,7 +17,12 @@ import dev.refinel.devkit.protocol.RenderNode
 import dev.refinel.devkit.protocol.ResolvedProp
 import dev.refinel.devkit.protocol.ResolvedPropValue
 import dev.refinel.devkit.protocol.RuntimeValue
+import dev.refinel.devkit.renderer.RefinelSafeAreaMode
+import dev.refinel.devkit.renderer.applyTextTransform
 import dev.refinel.devkit.renderer.buildLazyListEntries
+import dev.refinel.devkit.renderer.refinelApplyTextTransform
+import dev.refinel.devkit.renderer.resolveSafeAreaMode
+import dev.refinel.devkit.renderer.resolveTransitionSpec
 import dev.refinel.devkit.renderer.clampTabIndex
 import dev.refinel.devkit.renderer.collectAlertNodes
 import dev.refinel.devkit.renderer.collectDialogNodes
@@ -627,5 +632,66 @@ class RefinelNodeRendererHelpersTest {
         )
         assertTrue(hasRichLabelChildren(richLink))
         assertEquals(listOf("lnk_row"), richLabelChildren(richLink).map { it.id })
+    }
+
+    @Test
+    fun textTransformMatchesCoreWordBoundaryRules() {
+        assertEquals("hello", refinelApplyTextTransform("hello", ":none"))
+        assertEquals("HELLO", refinelApplyTextTransform("hello", ":uppercase"))
+        assertEquals("hello", refinelApplyTextTransform("HeLLo", ":lowercase"))
+        // Apostrophe is NOT a word boundary
+        assertEquals("Don't Stop", refinelApplyTextTransform("don't stop", ":capitalize"))
+        assertEquals("It's A Test", refinelApplyTextTransform("it's a test", "capitalize"))
+        assertEquals("Hello-World", refinelApplyTextTransform("hello-world", ":capitalize"))
+        assertEquals("IPhone App", refinelApplyTextTransform("iPhone app", ":capitalize"))
+        assertEquals("", refinelApplyTextTransform("", ":capitalize"))
+
+        assertEquals(
+            "DON'T STOP",
+            applyTextTransform("don't stop", mapOf("text-transform" to ResolvedPropValue.Keyword(":uppercase"))),
+        )
+        assertEquals("raw", applyTextTransform("raw", emptyMap()))
+    }
+
+    @Test
+    fun transitionSpecAndSafeAreaModeHelpersWork() {
+        assertNull(resolveTransitionSpec(emptyMap()))
+        assertNull(resolveTransitionSpec(mapOf("transition-duration" to ResolvedPropValue.Number(0.0))))
+        assertNull(resolveTransitionSpec(mapOf("transition-duration" to ResolvedPropValue.Number(-50.0))))
+
+        val defaultEase = resolveTransitionSpec(mapOf("transition-duration" to ResolvedPropValue.Number(250.0)))
+        assertNotNull(defaultEase)
+        assertEquals(250, defaultEase!!.durationMs)
+        assertEquals(0.33, defaultEase.bezier.x1, 1e-4)
+        assertEquals(1.0, defaultEase.bezier.y1, 1e-4)
+
+        val spring = resolveTransitionSpec(
+            mapOf(
+                "transition-duration" to ResolvedPropValue.Number(300.0),
+                "transition-easing" to ResolvedPropValue.Keyword(":spring"),
+            ),
+        )
+        assertNotNull(spring)
+        assertEquals(1.56, spring!!.bezier.y1, 1e-4)
+
+        val custom = resolveTransitionSpec(
+            mapOf(
+                "transition-duration" to ResolvedPropValue.Number(180.0),
+                "transition-easing" to ResolvedPropValue.Str("cubic-bezier(0.2, 0.8, 0.2, 1)"),
+            ),
+        )
+        assertNotNull(custom)
+        assertEquals(0.2, custom!!.bezier.x1, 1e-4)
+        assertEquals(0.8, custom.bezier.y1, 1e-4)
+
+        assertEquals(RefinelSafeAreaMode.ALL_INSETS, resolveSafeAreaMode(null))
+        assertEquals(RefinelSafeAreaMode.ALL_INSETS, resolveSafeAreaMode(ResolvedPropValue.Bool(false)))
+        assertEquals(RefinelSafeAreaMode.ALL_INSETS, resolveSafeAreaMode(ResolvedPropValue.Keyword(":none")))
+        assertEquals(RefinelSafeAreaMode.IGNORE_ALL, resolveSafeAreaMode(ResolvedPropValue.Bool(true)))
+        assertEquals(RefinelSafeAreaMode.IGNORE_ALL, resolveSafeAreaMode(ResolvedPropValue.Keyword(":all")))
+        assertEquals(RefinelSafeAreaMode.IGNORE_TOP, resolveSafeAreaMode(ResolvedPropValue.Keyword(":top")))
+        assertEquals(RefinelSafeAreaMode.IGNORE_BOTTOM, resolveSafeAreaMode(ResolvedPropValue.Keyword(":bottom")))
+        assertEquals(RefinelSafeAreaMode.IGNORE_HORIZONTAL, resolveSafeAreaMode(ResolvedPropValue.Keyword(":horizontal")))
+        assertEquals(RefinelSafeAreaMode.IGNORE_VERTICAL, resolveSafeAreaMode(ResolvedPropValue.Keyword(":vertical")))
     }
 }

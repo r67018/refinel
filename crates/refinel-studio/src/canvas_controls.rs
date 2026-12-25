@@ -1,15 +1,16 @@
 use crate::backend::StudioClientState;
 use crate::canvas_view::{
     CanvasCallbacks, CanvasRenderOptions, CanvasSliderDragStart, IfTransitionFrame,
-    IntrinsicWidthSpacer, NodeBoundsRegistry, action_val, apply_border_with_rotation,
-    apply_div_typography_flags, apply_element_shadow, apply_flex_prop, apply_margin_edges,
-    apply_motion_and_transition, apply_padding_edges, apply_plain_div_typography_flags,
+    IntrinsicWidthSpacer, NodeBoundsRegistry, action_val, apply_backdrop_and_border_with_rotation,
+    apply_border_with_rotation, apply_corner_radii, apply_div_typography_flags,
+    apply_element_shadow, apply_flex_prop, apply_margin_edges, apply_motion_and_transition,
+    apply_node_text_transform, apply_padding_edges, apply_plain_div_typography_flags,
     apply_run_mode_gestures, apply_size_constraints, aspect_ratio_val, bool_val, color_val,
     default_text_field_content_width, effective_node_rotate_deg, effective_node_scale, flex_val,
     icon_name_val, is_fill_val, keyword_val, layout_visible_children_with_transitions,
-    make_child_bounds_tracker, number_val, percent_val, render_node, resolved_margin_edges,
-    resolved_padding_edges, should_open_link_url, should_prevent_flex_shrink, state_bind_val,
-    string_val, wrap_child_interactive,
+    make_child_bounds_tracker, number_val, percent_val, render_node, resolved_corner_radii,
+    resolved_margin_edges, resolved_padding_edges, should_open_link_url,
+    should_prevent_flex_shrink, state_bind_val, string_val, wrap_child_interactive,
 };
 use crate::fonts::{FontCatalog, RefinelWeight};
 use crate::icons::{catalog_icon, catalog_icon_transformed};
@@ -274,14 +275,20 @@ pub(crate) fn render_extended_node(
                 || percent_val(props.get("height")).is_some()
                 || is_fill_val(props.get("height"));
 
+            let corner_radii = resolved_corner_radii(props, 0.0);
+            let max_radius = corner_radii
+                .0
+                .max(corner_radii.1)
+                .max(corner_radii.2)
+                .max(corner_radii.3);
             let mut d = div()
                 .id(elem_id)
                 .relative()
                 .flex()
                 .items_center()
                 .justify_center()
-                .overflow_hidden()
-                .rounded(px(radius));
+                .overflow_hidden();
+            d = apply_corner_radii(d, corner_radii);
             d = apply_margin_edges(d, margin);
             d = apply_padding_edges(d, pad);
 
@@ -298,10 +305,16 @@ pub(crate) fn render_extended_node(
             } else {
                 d = d.bg(theme.recessed_fill);
             }
-            d = apply_border_with_rotation(d, props, eff_rotate_deg, theme);
             d = apply_element_shadow(d, props, theme);
             d = wrap_interactive(d);
             d = apply_run_mode_gestures(d, node, props, client, opts, callbacks, is_edit_mode);
+            d = apply_backdrop_and_border_with_rotation(
+                d,
+                props,
+                corner_radii,
+                eff_rotate_deg,
+                theme,
+            );
             d = d.child(bounds_tracker);
 
             let placeholder_bg = theme.recessed_fill;
@@ -329,7 +342,7 @@ pub(crate) fn render_extended_node(
                 ph.into_any_element()
             };
 
-            let inner_radius = (radius - pad.min_side()).max(0.0);
+            let inner_radius = (max_radius - pad.min_side()).max(0.0);
             if raw_src.starts_with("http://") || raw_src.starts_with("https://") {
                 d = d.child(
                     img(SharedUri::from(raw_src))
@@ -357,7 +370,10 @@ pub(crate) fn render_extended_node(
         }
 
         "toggle" => {
-            let label = string_val(props.get("label")).unwrap_or_default();
+            let label = apply_node_text_transform(
+                &string_val(props.get("label")).unwrap_or_default(),
+                props,
+            );
             let bound = state_bind_val(props.get("bind"));
             let checked = bound
                 .as_ref()
@@ -498,7 +514,10 @@ pub(crate) fn render_extended_node(
         }
 
         "checkbox" => {
-            let label = string_val(props.get("label")).unwrap_or_default();
+            let label = apply_node_text_transform(
+                &string_val(props.get("label")).unwrap_or_default(),
+                props,
+            );
             let bound = state_bind_val(props.get("bind"));
             let checked = bound
                 .as_ref()
@@ -810,7 +829,8 @@ pub(crate) fn render_extended_node(
                         let op = opts.node_props(opt_node, client);
                         let val = string_val(op.get("value")).unwrap_or_default();
                         if val == current_val {
-                            string_val(op.get("label")).or(Some(val))
+                            let raw = string_val(op.get("label")).unwrap_or(val);
+                            Some(apply_node_text_transform(&raw, &op))
                         } else {
                             None
                         }
@@ -995,11 +1015,12 @@ pub(crate) fn render_extended_node(
                                     icon_name, 14.0, item_color, 1.0, 0.0,
                                 ));
                             }
-                            let label_to_show = if opt_label.is_empty() {
+                            let raw_label_to_show = if opt_label.is_empty() {
                                 opt_value.clone()
                             } else {
                                 opt_label
                             };
+                            let label_to_show = apply_node_text_transform(&raw_label_to_show, &op);
                             if !label_to_show.is_empty() || opt_icon.is_none() {
                                 content = content.child(
                                     div()
@@ -1906,11 +1927,14 @@ pub(crate) fn render_extended_node(
                                     .font_weight(opt_weight.to_gpui())
                                     .text_size(px(opt_size_pt))
                                     .text_color(item_color)
-                                    .child(if opt_label.is_empty() {
-                                        opt_value.clone()
-                                    } else {
-                                        opt_label
-                                    }),
+                                    .child(apply_node_text_transform(
+                                        if opt_label.is_empty() {
+                                            opt_value.as_str()
+                                        } else {
+                                            opt_label.as_str()
+                                        },
+                                        &op,
+                                    )),
                             );
                         }
                     }
@@ -2001,7 +2025,10 @@ pub(crate) fn render_extended_node(
         }
 
         "stepper" => {
-            let label = string_val(props.get("label")).unwrap_or_default();
+            let label = apply_node_text_transform(
+                &string_val(props.get("label")).unwrap_or_default(),
+                props,
+            );
             let bound = state_bind_val(props.get("bind"));
             let min = number_val(props.get("min")).unwrap_or(0.0) as f64;
             let max = number_val(props.get("max")).unwrap_or(100.0) as f64;
@@ -2200,7 +2227,10 @@ pub(crate) fn render_extended_node(
 
         "link" => {
             let url = string_val(props.get("url")).unwrap_or_default();
-            let label = string_val(props.get("label")).unwrap_or_default();
+            let label = apply_node_text_transform(
+                &string_val(props.get("label")).unwrap_or_default(),
+                props,
+            );
             let icon_name = icon_name_val(props.get("icon"));
             let base_size_pt = number_val(props.get("size"))
                 .unwrap_or(15.0)
@@ -2468,11 +2498,14 @@ pub(crate) fn render_extended_node(
                                     .font_weight(opt_weight.to_gpui())
                                     .text_size(px(opt_size_pt))
                                     .text_color(opt_fg)
-                                    .child(if opt_label.is_empty() {
-                                        opt_value.clone()
-                                    } else {
-                                        opt_label
-                                    }),
+                                    .child(apply_node_text_transform(
+                                        if opt_label.is_empty() {
+                                            opt_value.as_str()
+                                        } else {
+                                            opt_label.as_str()
+                                        },
+                                        &op,
+                                    )),
                             );
                         }
                     }

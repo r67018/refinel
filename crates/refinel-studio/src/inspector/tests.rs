@@ -435,6 +435,7 @@ fn icon_or_expression_text_keeps_inspector_text_field() {
                 name: "icon".to_string(),
                 value: ResolvedPropValue::Icon {
                     name: "plus".to_string(),
+                    shapes: Vec::new(),
                 },
                 provenance: literal.clone(),
             },
@@ -810,7 +811,14 @@ fn root_node_hides_width_and_height_even_when_present_while_children_keep_them()
             .collect();
     assert_eq!(
         root_slot_names,
-        vec!["gap", "padding", "margin", "align", "layout-direction"]
+        vec![
+            "gap",
+            "padding",
+            "margin",
+            "align",
+            "layout-direction",
+            "ignores-safe-area"
+        ]
     );
 
     let root_specs = collect_inspector_input_specs(&client, &ui, false);
@@ -3513,7 +3521,7 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert_eq!(tab_text, vec!["font", "weight", "size", "icon"]);
+    assert_eq!(tab_text, vec!["font", "weight", "size", "icon", "text-transform"]);
     let tab_app: Vec<String> = category_prop_slots(&tab, InspectorCategory::Appearance)
         .into_iter()
         .map(|s| s.name)
@@ -3592,7 +3600,7 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert_eq!(opt_text, vec!["font", "weight", "size", "icon"]);
+    assert_eq!(opt_text, vec!["font", "weight", "size", "icon", "text-transform"]);
     let opt_app: Vec<String> = category_prop_slots(&opt, InspectorCategory::Appearance)
         .into_iter()
         .map(|s| s.name)
@@ -3659,7 +3667,7 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert_eq!(dh_text, vec!["font", "weight", "size"]);
+    assert_eq!(dh_text, vec!["font", "weight", "size", "text-transform"]);
     let dh_app: Vec<String> = category_prop_slots(&dh, InspectorCategory::Appearance)
         .into_iter()
         .map(|s| s.name)
@@ -3878,4 +3886,141 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
     assert_eq!(keyword_display_label("slide-down"), "上から");
     assert_eq!(keyword_display_label("slide-left"), "右から");
     assert_eq!(keyword_display_label("slide-right"), "左から");
+}
+
+#[test]
+fn standalone_icon_inspector_tabs_and_slots() {
+    assert_eq!(InspectorCategory::for_kind("icon"), &InspectorCategory::ALL);
+    assert_eq!(node_kind_display_name("icon"), "アイコン");
+    assert_eq!(
+        default_prop_value("icon", "size", false),
+        ResolvedPropValue::Number { value: 24.0 }
+    );
+    assert_eq!(prop_display_title("icon", "size"), "サイズ");
+    assert_eq!(prop_display_title("icon", "color"), "色");
+    let icon = sample_node("icon", Vec::new());
+    let text_slots: Vec<String> = category_prop_slots(&icon, InspectorCategory::Text)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(text_slots, vec!["icon", "size"]);
+    let app_slots: Vec<String> = category_prop_slots(&icon, InspectorCategory::Appearance)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(app_slots.contains(&"color".to_string()));
+    assert!(app_slots.contains(&"bg".to_string()));
+    assert!(app_slots.contains(&"shadow".to_string()));
+    assert!(node_supports_backdrop_blur("icon"));
+    assert!(node_supports_individual_border("icon"));
+    assert!(node_supports_individual_radius("icon"));
+    assert!(node_supports_gradient_bg("icon"));
+}
+
+#[test]
+fn phase_2a_inspector_metadata_shadow_spread_state_transition_text_transform_and_safe_area() {
+    // Shadow spread
+    assert!(STRUCTURED_SHADOW_PROPS.contains(&"shadow-spread"));
+    assert_eq!(prop_display_title("box", "shadow-spread"), "影の広がり");
+    assert_eq!(clamp_prop_numeric_value("shadow-spread", -15.4), -15.0);
+    assert_eq!(clamp_prop_numeric_value("shadow-spread", 250.0), 200.0);
+    assert_eq!(slider_range("shadow-spread"), (-40.0, 40.0));
+    assert_eq!(
+        InspectorCategory::for_prop("box", "shadow-spread"),
+        InspectorCategory::Appearance
+    );
+
+    // State transition props
+    assert_eq!(
+        InspectorCategory::for_prop("box", "transition-duration"),
+        InspectorCategory::Motion
+    );
+    assert_eq!(
+        InspectorCategory::for_prop("box", "transition-easing"),
+        InspectorCategory::Motion
+    );
+    assert_eq!(prop_display_title("box", "transition-duration"), "状態切替時間");
+    assert_eq!(prop_display_title("box", "transition-easing"), "状態切替の緩急");
+    assert_eq!(clamp_prop_numeric_value("transition-duration", -10.0), 0.0);
+    assert_eq!(clamp_prop_numeric_value("transition-duration", 320.4), 320.0);
+    let plain = sample_node("box", Vec::new());
+    let client = StudioClientState::new(String::new(), true);
+    assert!(!motion_editor::node_shows_state_transition_editor(&plain, &client));
+    let mut with_state = plain.clone();
+    with_state.states.push(refinel_core::RenderNodeState {
+        name: "active".to_string(),
+        active: false,
+        condition_source: "active".to_string(),
+        props: Vec::new(),
+    });
+    assert!(motion_editor::node_shows_state_transition_editor(&with_state, &client));
+
+    // Text transform
+    assert_eq!(
+        InspectorCategory::for_prop("text", "text-transform"),
+        InspectorCategory::Text
+    );
+    assert_eq!(prop_display_title("text", "text-transform"), "大文字・小文字");
+    assert_eq!(keyword_display_label("uppercase"), "大文字");
+    assert_eq!(keyword_display_label("lowercase"), "小文字");
+    assert_eq!(keyword_display_label("capitalize"), "先頭大文字");
+
+    // Ignores safe area (root container only)
+    assert_eq!(
+        InspectorCategory::for_prop("vstack", "ignores-safe-area"),
+        InspectorCategory::Layout
+    );
+    assert_eq!(
+        prop_display_title("vstack", "ignores-safe-area"),
+        "セーフエリアを無視"
+    );
+    assert_eq!(keyword_display_label("all"), "すべて");
+    let root_slots: Vec<String> =
+        category_prop_slots_for_node(&plain, InspectorCategory::Layout, true)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+    let child_slots: Vec<String> =
+        category_prop_slots_for_node(&plain, InspectorCategory::Layout, false)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+    assert!(root_slots.contains(&"ignores-safe-area".to_string()));
+    assert!(!child_slots.contains(&"ignores-safe-area".to_string()));
+
+    // Grid / Sheet / Dialog parity flags
+    for kind in ["grid", "sheet", "dialog"] {
+        assert!(node_supports_gradient_bg(kind), "{kind} gradient");
+        assert!(node_supports_backdrop_blur(kind), "{kind} backdrop blur");
+        assert!(node_supports_individual_border(kind), "{kind} border");
+        assert!(node_supports_individual_radius(kind), "{kind} radius");
+    }
+
+    // Contextual keyword labels for ignores-safe-area and text-transform
+    assert_eq!(prop_keyword_display_label("ignores-safe-area", "none"), "なし");
+    assert_eq!(prop_keyword_display_label("ignores-safe-area", "all"), "すべて");
+    assert_eq!(prop_keyword_display_label("ignores-safe-area", "top"), "上");
+    assert_eq!(prop_keyword_display_label("ignores-safe-area", "bottom"), "下");
+    assert_eq!(prop_keyword_display_label("ignores-safe-area", "horizontal"), "左右");
+    assert_eq!(prop_keyword_display_label("ignores-safe-area", "vertical"), "上下");
+    assert_eq!(prop_keyword_display_label("text-transform", "none"), "そのまま");
+    assert_eq!(prop_keyword_display_label("align", "top"), "上揃え");
+
+    // Controls without schema `text-transform` must not expose it in the inspector
+    for kind in ["toggle", "checkbox", "stepper", "disclosure"] {
+        let ctrl = RenderNode {
+            kind: kind.to_string(),
+            ..plain.clone()
+        };
+        let slots: Vec<String> =
+            category_prop_slots_for_node(&ctrl, InspectorCategory::Text, false)
+                .into_iter()
+                .map(|s| s.name)
+                .collect();
+        assert!(
+            !slots.contains(&"text-transform".to_string()),
+            "{kind} must not expose text-transform"
+        );
+    }
+    assert!(crate::canvas_view::supports_run_mode_gestures("grid"));
 }

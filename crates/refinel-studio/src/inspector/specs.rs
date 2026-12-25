@@ -305,6 +305,7 @@ pub fn collect_inspector_input_specs(
                 ("shadow-x", "0"),
                 ("shadow-y", "4"),
                 ("shadow-blur", "12"),
+                ("shadow-spread", "0"),
             ] {
                 let existing = base_edit_node
                     .props
@@ -509,7 +510,7 @@ pub fn collect_inspector_input_specs(
                 | "max-width" | "min-height" | "max-height" | "radius" | "radius-top"
                 | "radius-bottom" | "radius-top-left" | "radius-top-right"
                 | "radius-bottom-right" | "radius-bottom-left" | "shadow" | "shadow-x"
-                | "shadow-y" | "shadow-blur" | "flex" | "border"
+                | "shadow-y" | "shadow-blur" | "shadow-spread" | "flex" | "border"
                 | "border-top" | "border-right" | "border-bottom" | "border-left"
                 | "thickness" | "rows" | "step" | "opacity" | "scale" | "rotate"
                 | "backdrop-blur" | "blur" | "line-height" | "letter-spacing" | "max-lines" => {
@@ -534,7 +535,8 @@ pub fn collect_inspector_input_specs(
                         (String::new(), "100".to_string())
                     } else if matches!(
                         slot.name.as_str(),
-                        "shadow" | "shadow-x" | "rotate" | "backdrop-blur" | "blur" | "letter-spacing"
+                        "shadow" | "shadow-x" | "shadow-spread" | "rotate" | "backdrop-blur"
+                            | "blur" | "letter-spacing"
                     ) {
                         (String::new(), "0".to_string())
                     } else if slot.name == "shadow-y" {
@@ -892,7 +894,7 @@ pub(super) fn collect_style_input_specs(
             | "padding-bottom" | "padding-left" | "margin" | "margin-x" | "margin-y"
             | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "z-index"
             | "gap" | "column-gap" | "row-gap" | "columns" | "radius" | "shadow" | "shadow-x"
-            | "shadow-y" | "shadow-blur" | "flex" | "border"
+            | "shadow-y" | "shadow-blur" | "shadow-spread" | "flex" | "border"
             | "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height" => {
                 let initial_value = match &effective {
                     ResolvedPropValue::Number { value }
@@ -1079,7 +1081,9 @@ pub(super) fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) ->
                 "regular".to_string()
             },
         },
-        "size" => ResolvedPropValue::Number { value: 16.0 },
+        "size" => ResolvedPropValue::Number {
+            value: if kind == "icon" { 24.0 } else { 16.0 },
+        },
         "padding" => ResolvedPropValue::Number {
             value: if matches!(kind, "button" | "text-field") {
                 12.0
@@ -1093,6 +1097,17 @@ pub(super) fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) ->
         "shadow-x" => ResolvedPropValue::Number { value: 0.0 },
         "shadow-y" => ResolvedPropValue::Number { value: 4.0 },
         "shadow-blur" => ResolvedPropValue::Number { value: 12.0 },
+        "shadow-spread" => ResolvedPropValue::Number { value: 0.0 },
+        "text-transform" => ResolvedPropValue::Keyword {
+            value: "none".to_string(),
+        },
+        "ignores-safe-area" => ResolvedPropValue::Keyword {
+            value: "none".to_string(),
+        },
+        "transition-duration" => ResolvedPropValue::Number { value: 0.0 },
+        "transition-easing" => ResolvedPropValue::Keyword {
+            value: "ease-out".to_string(),
+        },
         "shadow-color" => ResolvedPropValue::Color {
             light: "#000000".to_string(),
             dark: "#000000".to_string(),
@@ -1165,6 +1180,7 @@ pub(super) fn default_prop_value(kind: &str, prop_name: &str, _is_dark: bool) ->
         },
         "icon" => ResolvedPropValue::Icon {
             name: String::new(),
+            shapes: Vec::new(),
         },
         "animate" => ResolvedPropValue::Keyword {
             value: "none".to_string(),
@@ -1321,9 +1337,15 @@ pub(super) fn standard_category_props(kind: &str, category: InspectorCategory) -
             "wrap",
             "icon",
         ],
-        ("span", InspectorCategory::Text) => {
-            &["value", "font", "weight", "size", "italic", "tabular-nums"]
-        }
+        ("span", InspectorCategory::Text) => &[
+            "value",
+            "font",
+            "weight",
+            "size",
+            "italic",
+            "tabular-nums",
+            "text-transform",
+        ],
         ("button" | "link", InspectorCategory::Text) => &[
             "label",
             "font",
@@ -1333,6 +1355,7 @@ pub(super) fn standard_category_props(kind: &str, category: InspectorCategory) -
             "tabular-nums",
             "icon",
         ],
+        ("icon", InspectorCategory::Text) => &["icon", "size"],
         ("text-field" | "text-area" | "password-field", InspectorCategory::Text) => &[
             "placeholder",
             "font",
@@ -1348,9 +1371,13 @@ pub(super) fn standard_category_props(kind: &str, category: InspectorCategory) -
         ("select", InspectorCategory::Text) => &["placeholder", "font", "weight", "size", "align"],
         ("date-picker", InspectorCategory::Text) => &["placeholder", "font", "weight", "size"],
         ("tabs" | "radio-group", InspectorCategory::Text) => &["font", "weight", "size"],
-        ("tab" | "option", InspectorCategory::Text) => &["font", "weight", "size", "icon"],
+        ("tab" | "option", InspectorCategory::Text) => {
+            &["font", "weight", "size", "icon", "text-transform"]
+        }
         ("disclosure", InspectorCategory::Text) => &["font", "weight", "size", "icon"],
-        ("disclosure-header", InspectorCategory::Text) => &["font", "weight", "size"],
+        ("disclosure-header", InspectorCategory::Text) => {
+            &["font", "weight", "size", "text-transform"]
+        }
         ("vstack" | "hstack", InspectorCategory::Layout) => &[
             "gap",
             "padding",
@@ -1433,7 +1460,7 @@ pub(super) fn standard_category_props(kind: &str, category: InspectorCategory) -
         (
             "text" | "button" | "text-field" | "password-field" | "toggle"
             | "checkbox" | "slider" | "select" | "date-picker" | "spinner"
-            | "progress" | "segmented" | "stepper" | "link",
+            | "progress" | "segmented" | "stepper" | "link" | "icon",
             InspectorCategory::Layout,
         ) => &["padding", "margin", "z-index", "width", "height"],
         ("image", InspectorCategory::Appearance) => {
@@ -1475,9 +1502,12 @@ pub(super) fn standard_category_props(kind: &str, category: InspectorCategory) -
         ("vstack" | "hstack" | "zstack" | "box" | "grid", InspectorCategory::Appearance) => {
             &["bg", "border-color", "radius", "shadow", "border"]
         }
+        ("icon", InspectorCategory::Appearance) => {
+            &["color", "bg", "border-color", "radius", "shadow", "border"]
+        }
         (
             "vstack" | "hstack" | "zstack" | "box" | "grid" | "text" | "button" | "text-field"
-            | "text-area" | "password-field" | "image" | "toggle" | "checkbox" | "slider"
+            | "text-area" | "password-field" | "image" | "icon" | "toggle" | "checkbox" | "slider"
             | "select" | "date-picker" | "spinner" | "divider" | "progress" | "segmented"
             | "stepper" | "link" | "tabs" | "radio-group" | "disclosure",
             InspectorCategory::Motion,
@@ -1604,8 +1634,27 @@ pub fn category_prop_slots_with_context(
         included.insert("flex");
     }
 
+    if category == InspectorCategory::Layout
+        && is_root
+        && matches!(
+            node.kind.as_str(),
+            "vstack" | "hstack" | "zstack" | "box" | "grid"
+        )
+        && !included.contains("ignores-safe-area")
+    {
+        let existing = node.props.iter().find(|p| p.name == "ignores-safe-area").cloned();
+        out.push(PropertySlot {
+            name: "ignores-safe-area".to_string(),
+            prop: existing,
+        });
+        included.insert("ignores-safe-area");
+    }
+
     for p in &node.props {
         if is_excluded_from_fallback_slots(&node.kind, &p.name) {
+            continue;
+        }
+        if !is_root && p.name == "ignores-safe-area" {
             continue;
         }
         if inline_text_prop == Some(p.name.as_str()) {
@@ -1637,7 +1686,7 @@ pub fn category_prop_slots_with_context(
             && included.contains("shadow")
             && matches!(
                 p.name.as_str(),
-                "shadow-color" | "shadow-x" | "shadow-y" | "shadow-blur"
+                "shadow-color" | "shadow-x" | "shadow-y" | "shadow-blur" | "shadow-spread"
             )
         {
             continue;
@@ -1705,6 +1754,7 @@ pub fn node_kind_display_name(kind: &str) -> &'static str {
         "text-area" => "複数行入力",
         "password-field" => "パスワード入力",
         "image" => "画像",
+        "icon" => "アイコン",
         "toggle" => "トグル",
         "checkbox" => "チェックボックス",
         "slider" => "スライダー",
@@ -1759,7 +1809,8 @@ pub(super) fn scale_as_ui_percent(val: &ResolvedPropValue) -> f64 {
 pub(super) fn node_supports_gradient_bg(kind: &str) -> bool {
     matches!(
         kind,
-        "vstack" | "hstack" | "zstack" | "box" | "text" | "button" | "image"
+        "vstack" | "hstack" | "zstack" | "box" | "grid" | "text" | "button" | "image" | "icon"
+            | "sheet" | "dialog"
     )
 }
 
@@ -1770,8 +1821,8 @@ pub(super) fn node_supports_effects(kind: &str) -> bool {
 pub(super) fn node_supports_backdrop_blur(kind: &str) -> bool {
     matches!(
         kind,
-        "vstack" | "hstack" | "zstack" | "box" | "text" | "button" | "image"
-            | "text-field" | "text-area" | "password-field"
+        "vstack" | "hstack" | "zstack" | "box" | "grid" | "text" | "button" | "image" | "icon"
+            | "text-field" | "text-area" | "password-field" | "sheet" | "dialog"
     )
 }
 
@@ -1782,17 +1833,17 @@ pub(super) fn node_supports_transform(kind: &str) -> bool {
 pub(super) fn node_supports_individual_border(kind: &str) -> bool {
     matches!(
         kind,
-        "vstack" | "hstack" | "zstack" | "box" | "text" | "button" | "image"
-            | "text-field" | "text-area" | "password-field" | "select"
+        "vstack" | "hstack" | "zstack" | "box" | "grid" | "text" | "button" | "image" | "icon"
+            | "text-field" | "text-area" | "password-field" | "select" | "sheet" | "dialog"
     )
 }
 
 pub(super) fn node_supports_individual_radius(kind: &str) -> bool {
     matches!(
         kind,
-        "vstack" | "hstack" | "zstack" | "box" | "text" | "button" | "image"
+        "vstack" | "hstack" | "zstack" | "box" | "grid" | "text" | "button" | "image" | "icon"
             | "text-field" | "text-area" | "password-field" | "select"
-            | "toggle" | "checkbox" | "slider" | "date-picker" | "spinner"
+            | "toggle" | "checkbox" | "slider" | "date-picker" | "spinner" | "sheet" | "dialog"
     )
 }
 
@@ -1869,11 +1920,17 @@ pub(super) fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "font" => "フォント",
         "style" => "スタイル",
         "weight" => "ウェイト",
-        "size" => "文字サイズ",
+        "size" => {
+            if kind == "icon" {
+                "サイズ"
+            } else {
+                "文字サイズ"
+            }
+        }
         "italic" => "斜体",
         "tabular-nums" => "等幅数字",
         "color" => {
-            if matches!(kind, "progress" | "divider" | "spinner") {
+            if matches!(kind, "progress" | "divider" | "spinner" | "icon") {
                 "色"
             } else {
                 "文字色"
@@ -1892,6 +1949,11 @@ pub(super) fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
         "shadow-x" => "影 X",
         "shadow-y" => "影 Y",
         "shadow-blur" => "影のぼかし",
+        "shadow-spread" => "影の広がり",
+        "text-transform" => "大文字・小文字",
+        "ignores-safe-area" => "セーフエリアを無視",
+        "transition-duration" => "状態切替時間",
+        "transition-easing" => "状態切替の緩急",
         "flex" => "伸縮比率",
         "layout-direction" => "書字方向",
         "transition" => "切り替わり",
@@ -1985,6 +2047,26 @@ pub(super) fn prop_display_title<'a>(kind: &str, name: &'a str) -> &'a str {
     }
 }
 
+pub(super) fn prop_keyword_display_label<'a>(prop_name: &str, keyword: &'a str) -> &'a str {
+    let lowered = keyword.to_ascii_lowercase();
+    match prop_name {
+        "ignores-safe-area" => match lowered.as_str() {
+            "none" => "なし",
+            "all" => "すべて",
+            "top" => "上",
+            "bottom" => "下",
+            "horizontal" => "左右",
+            "vertical" => "上下",
+            _ => keyword_display_label(keyword),
+        },
+        "text-transform" => match lowered.as_str() {
+            "none" => "そのまま",
+            _ => keyword_display_label(keyword),
+        },
+        _ => keyword_display_label(keyword),
+    }
+}
+
 pub(super) fn keyword_display_label(keyword: &str) -> &str {
     match keyword.to_ascii_lowercase().as_str() {
         "leading" => "左揃え",
@@ -2038,6 +2120,10 @@ pub(super) fn keyword_display_label(keyword: &str) -> &str {
         "none" => "なし",
         "fade" => "フェード",
         "scale" => "拡大縮小",
+        "uppercase" => "大文字",
+        "lowercase" => "小文字",
+        "capitalize" => "先頭大文字",
+        "all" => "すべて",
         _ => keyword,
     }
 }
@@ -2067,13 +2153,14 @@ pub(super) fn slider_range(prop_name: &str) -> (f64, f64) {
         "rows" => (1.0, 12.0),
         "step" => (0.1, 50.0),
         "shadow" => (0.0, 100.0),
-        "shadow-x" | "shadow-y" => (-40.0, 40.0),
+        "shadow-x" | "shadow-y" | "shadow-spread" => (-40.0, 40.0),
         "shadow-blur" => (0.0, 64.0),
         "flex" => (1.0, 6.0),
         "width" | "height" | "min-width" | "min-height" => (0.0, 400.0),
         "max-width" | "max-height" => (0.0, 1200.0),
         "aspect-ratio" => (0.5, 3.0),
         "duration" => (50.0, 5000.0),
+        "transition-duration" => (0.0, 5000.0),
         "delay" => (0.0, 3000.0),
         _ => (0.0, 100.0),
     }
@@ -2088,7 +2175,7 @@ pub(super) fn suggested_token_category(prop_name: &str, tokens: &TokensSnapshot)
         | "padding-bottom" | "padding-left" | "margin" | "margin-x" | "margin-y" | "margin-top"
         | "margin-right" | "margin-bottom" | "margin-left" | "gap" | "column-gap" | "row-gap"
         | "border" | "border-top" | "border-right" | "border-bottom" | "border-left"
-        | "thickness" | "line-height"
+        | "thickness" | "line-height" | "shadow-spread"
             if !tokens.spaces.is_empty() =>
         {
             Some(TokenCategory::Space)

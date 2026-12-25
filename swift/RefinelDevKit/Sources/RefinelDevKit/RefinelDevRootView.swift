@@ -49,7 +49,8 @@ public struct RefinelDevRootView: View {
                     RefinelNodeRenderer(
                         node: snapshot.tree,
                         client: client,
-                        isRoot: true
+                        isRoot: true,
+                        applyRootSafeArea: false
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -80,6 +81,15 @@ public struct RefinelDevRootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: client.connectionState.isConnected)
+        .modifier(
+            RefinelIgnoresSafeAreaModifier(
+                edges: client.snapshot.flatMap { snapshot in
+                    RefinelRendererHelpers.resolveIgnoresSafeAreaEdges(
+                        client.effectiveProps(for: snapshot.tree)["ignores-safe-area"]
+                    )
+                }
+            )
+        )
     }
 
     private func reportViewportIfChanged(_ size: CGSize) {

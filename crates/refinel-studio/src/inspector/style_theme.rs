@@ -479,7 +479,10 @@ pub(super) fn resolve_style_prop(
                 ResolvedPropValue::Number { value }
             }
         },
-        PropValue::IconRef { name, .. } => ResolvedPropValue::Icon { name: name.clone() },
+        PropValue::IconRef { name, .. } => ResolvedPropValue::Icon {
+            name: name.clone(),
+            shapes: refinel_core::resolve_icon_shapes(name),
+        },
         _ => ResolvedPropValue::String {
             value: String::new(),
         },
@@ -948,7 +951,7 @@ pub(super) fn render_style_property_card(
         | "padding-bottom" | "padding-left" | "margin" | "margin-x" | "margin-y"
         | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "z-index"
         | "gap" | "column-gap" | "row-gap" | "columns" | "radius" | "shadow" | "shadow-x"
-        | "shadow-y" | "shadow-blur" | "flex" | "border" => {
+        | "shadow-y" | "shadow-blur" | "shadow-spread" | "flex" | "border" => {
             render_numeric_editor(
                 style_node,
                 prop_name,

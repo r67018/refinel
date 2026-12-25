@@ -2747,3 +2747,212 @@ fn compile_swiftui_decomposed_all_ten_widgets_and_spinner_arc_macos_and_ios() {
     swiftc_typecheck_bundle(&bundle.files, "decomposed_all_ten");
     swiftc_typecheck_bundle_ios(&bundle.files, "decomposed_all_ten");
 }
+
+#[test]
+fn compiles_phase_2b_expressiveness_features_and_typechecks() {
+    let source = r##"
+(app Phase2B
+  (tokens
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :surface :light "#FFFFFF" :dark "#1C1C1E")
+    (color :ink :light "#111827" :dark "#F9FAFB")
+    (space :s8 8)
+    (radius :r12 12))
+  (screen Home
+    (state active :bool false)
+    (state clipped :bool true)
+    (state show-a :bool true)
+    (state open-sheet :bool false)
+    (state open-dialog :bool false)
+    (state tab :string "one")
+    (state choice :string "x")
+    (action toggle-active []
+      (set! active (not active)))
+    (action flip-branch []
+      (set! show-a (not show-a)))
+    (view
+      (vstack :id "root" :gap 12 :padding 16 :ignores-safe-area :top
+        (box :id "card" :bg :color/surface :clip true :shadow-spread 4 :shadow-blur 8 :shadow-x 0 :shadow-y 2 :border 1 :border-color :color/ink :margin 8 :rotate 5 :offset-x 10 :offset-y -6 :transition-duration 250 :transition-easing :ease-in-out
+          (when :on active :opacity 0.7 :offset-x 20 :shadow-spread -2)
+          (text :id "t1" :value "hello's world" :text-transform :capitalize :on-tap (call toggle-active)))
+        (box :id "dyn_clip" :clip clipped
+          (text :id "t_dyn" :value "Clipped" :text-transform :uppercase
+            (span :id "sp1" :value " sub" :text-transform :lowercase)))
+        (icon :id "ic_star" :icon :icon/star :size 28 :color :color/accent :padding 4 :bg :color/surface :radius :radius/r12 :clip true :shadow-spread 2 :border 1 :border-color :color/accent :margin 4 :blur 1 :opacity 0.9 :scale 1.1 :rotate 15 :offset-x 2 :offset-y 3 :z-index 2 :on-tap (call toggle-active) :a11y-label "Favorite")
+        (button :id "btn_icon" :label "tap me" :icon :icon/star :color :color/accent :text-transform :uppercase :on-tap (call flip-branch))
+        (link :id "lnk_icon" :url "https://example.com" :label "read more" :icon :icon/star :color :color/accent :text-transform :capitalize)
+        (if :id "if_branch" :transition :fade :duration 200 show-a
+          (text :id "branch_a" :value "Branch A")
+          (text :id "branch_b" :value "Branch B"))
+        (grid :id "g1" :columns 2 :gap 8 :bg :color/surface :clip true :shadow-spread 3 :border 1 :border-color :color/ink :on-tap (call toggle-active)
+          (text :id "g_item" :value "Grid cell"))
+        (tabs :id "tabs1" :bind tab
+          (tab :id "tab1" :value "one" :label "first tab" :text-transform :uppercase
+            (text :id "tab1_body" :value "One"))
+          (tab :id "tab2" :value "two" :label "second tab"
+            (text :id "tab2_body" :value "Two")))
+        (radio-group :id "rg1" :bind choice
+          (option :id "rg_opt1" :value "x" :label "option x" :text-transform :capitalize))
+        (sheet :id "sh1" :bind open-sheet :max-height 420 :backdrop-blur 12 :opacity 0.95 :border 1 :border-color :color/ink :shadow-spread 4 :clip true
+          (text :id "sh_txt" :value "Sheet"))
+        (dialog :id "dlg1" :bind open-dialog :max-height 320 :backdrop-blur 8 :opacity 0.98 :shadow-spread 6 :border 1 :border-color :color/ink :clip true
+          (text :id "dlg_txt" :value "Dialog"))))))
+"##;
+
+    let app = parse_app(source).expect("parse phase2b app");
+    let bundle = compile_swiftui(&app).expect("compile phase2b app");
+    let home = &bundle.files["HomeView.swift"];
+    let icons = &bundle.files["RefinelIcons.swift"];
+    let layout = &bundle.files["RefinelLayout.swift"];
+
+    // 1. clip (even at radius 0, before shadow) & offset after rotationEffect
+    assert!(layout.contains("struct RefinelConditionalClipModifier"));
+    let rot_pos = home.find(".rotationEffect(.degrees(5))").expect("rotate emitted");
+    let off_pos = home[rot_pos..].find(".offset(x: 20, y: -6)").map(|i| rot_pos + i).expect("active branch offset emitted");
+    assert!(off_pos > rot_pos, "offset must come after rotationEffect");
+    assert!(home.contains(".offset(x: 10, y: -6)"), "base branch offset emitted");
+    assert!(home.contains("RefinelConditionalClipModifier(enabled: clipped"));
+
+    // 2. Standalone icon node & RefinelVectorIcon filled/color support
+    assert!(icons.contains("struct RefinelVectorIconShape"));
+    assert!(icons.contains("var color: Color = .primary"));
+    assert!(icons.contains("context.fill(scaled, with: .color(color))"));
+    assert!(icons.contains("lineCap: .round"));
+    assert!(icons.contains("lineJoin: .round"));
+    assert!(home.contains("RefinelVectorIcon(name: \"star\", size: 28, color: RefinelTokens.colorAccent"));
+
+    // 3. shadow-spread (negative/positive/dynamic)
+    assert!(home.contains(".padding(-CGFloat(-2))"), "active branch negative spread");
+    assert!(home.contains(".padding(-CGFloat(4))"), "base branch positive spread");
+    assert!(home.contains(".blur(radius: CGFloat(8))"));
+
+    // 4. when state transition interpolation
+    assert!(home.contains(".animation(Animation.timingCurve(0.65, 0, 0.35, 1, duration: 0.25), value: active)"));
+
+    // 5. 2-branch if transition
+    let if_pos = home.find("if showA {").expect("if branch emitted");
+    let else_pos = home[if_pos..].find("} else {").expect("else branch emitted");
+    assert!(home[if_pos..if_pos + else_pos].contains(".transition(.opacity)"));
+    assert!(home[if_pos + else_pos..].contains(".transition(.opacity)"));
+
+    // 6. text-transform helper & applications
+    assert!(layout.contains("public func refinelApplyTextTransform("));
+    assert!(layout.contains("scalar != \"'\""));
+    assert!(home.contains("refinelApplyTextTransform(\"hello's world\", \"capitalize\")"));
+    assert!(home.contains("refinelApplyTextTransform(\"Clipped\", \"uppercase\")"));
+    assert!(home.contains("refinelApplyTextTransform(\" sub\", \"lowercase\")"));
+    assert!(home.contains("refinelApplyTextTransform(\"tap me\", \"uppercase\")"));
+    assert!(home.contains("refinelApplyTextTransform(\"read more\", \"capitalize\")"));
+    assert!(home.contains("refinelApplyTextTransform(\"first tab\", \"uppercase\")"));
+    assert!(home.contains("refinelApplyTextTransform(\"option x\", \"capitalize\")"));
+
+    // 7. ignores-safe-area & dialog modifier order (clip -> shadow -> border) & text on-tap
+    assert!(home.contains(".ignoresSafeArea(.all, edges: .top)"));
+    let dlg_pos = home.find("\"dlg1\"").expect("dialog emitted");
+    let dlg_clip = home[..dlg_pos].rfind(".clipShape(").expect("dialog clip");
+    let dlg_shadow = home[dlg_clip..dlg_pos].find(".padding(-CGFloat(6))").expect("dialog shadow spread");
+    let dlg_border = home[dlg_clip..dlg_pos].find(".strokeBorder(").expect("dialog border");
+    assert!(dlg_shadow < dlg_border, "dialog shadow must come before border");
+    assert!(home.contains(".onTapGesture {"));
+
+    swiftc_typecheck_bundle(&bundle.files, "phase_2b_expressiveness");
+    swiftc_typecheck_bundle_ios(&bundle.files, "phase_2b_expressiveness");
+}
+
+#[test]
+fn compiles_ignores_safe_area_variants_and_icon_only_defaults() {
+    for (kw, expected) in [
+        ("true", ".ignoresSafeArea(.all, edges: .all)"),
+        (":all", ".ignoresSafeArea(.all, edges: .all)"),
+        (":bottom", ".ignoresSafeArea(.all, edges: .bottom)"),
+        (":horizontal", ".ignoresSafeArea(.all, edges: .horizontal)"),
+        (":vertical", ".ignoresSafeArea(.all, edges: .vertical)"),
+    ] {
+        let source = format!(
+            r##"
+(app SafeAreaTest
+  (screen Home
+    (view
+      (vstack :id "root" :ignores-safe-area {kw}
+        (icon :id "ic" :icon :icon/heart)))))
+"##
+        );
+        let app = parse_app(&source).expect("parse safe area app");
+        let bundle = compile_swiftui(&app).expect("compile safe area app");
+        let home = &bundle.files["HomeView.swift"];
+        assert!(home.contains(expected), "expected `{expected}` for `{kw}` in:\n{home}");
+        // Default icon size is 24 and default color is .primary.
+        assert!(home.contains("RefinelVectorIcon(name: \"heart\", size: 24, color: .primary"));
+    }
+
+    let source_false = r##"
+(app SafeAreaFalse
+  (screen Home
+    (view
+      (vstack :id "root" :ignores-safe-area false
+        (text :id "t" :value "hi")))))
+"##;
+    let app = parse_app(source_false).expect("parse");
+    let bundle = compile_swiftui(&app).expect("compile");
+    assert!(!bundle.files["HomeView.swift"].contains(".ignoresSafeArea("));
+}
+
+#[test]
+fn swiftui_clip_dialog_blur_and_nested_when_animation_regressions() {
+    let src = r##"
+(app SwiftReviewFixes
+  (screen Home
+    (state a :bool false)
+    (state b :bool false)
+    (state show-dlg :bool false)
+    (view
+      (vstack :id "root" :gap 8
+        (box :id "radius_only" :radius 12 :bg "#EEEEEE"
+          (text :id "ro_t" :value "free"))
+        (box :id "radius_clip_false" :radius 12 :clip false :bg "#DDDDDD"
+          (text :id "rcf_t" :value "unclipped"))
+        (box :id "nested_when" :padding 8 :transition-duration 250 :transition-easing :ease-out
+          (when :on a :padding 16)
+          (when :compact b :opacity 0.5)
+          (text :id "nw_t" :value "nested"))
+        (dialog :id "blur_dlg" :bind show-dlg :backdrop-blur 12
+          (text :id "bd_t" :value "glass"))))))
+"##;
+    let bundle = compile_swiftui(&parse_app(src).unwrap()).unwrap();
+    let home = &bundle.files["HomeView.swift"];
+
+    // 1. Container with radius only or explicit `:clip false` uses rounded background without `.clipShape`.
+    assert!(
+        home.contains("in: RoundedRectangle(cornerRadius: 12, style: .continuous)"),
+        "expected rounded background shape without clipping children:\n{home}"
+    );
+    assert!(
+        !home.contains(".clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))"),
+        "containers with radius only or :clip false must not emit clipShape:\n{home}"
+    );
+
+    // 2. Dialog with `:backdrop-blur > 0` and no `:bg` must not cover material with opaque white/dark background.
+    let dlg_pos = home.find("\"blur_dlg\"").expect("blur_dlg emitted");
+    let dlg_start = home[..dlg_pos].rfind("if showDlg").unwrap_or(0);
+    let dlg_slice = &home[dlg_start..dlg_pos];
+    assert!(dlg_slice.contains(".thinMaterial"), "expected blur material in dialog:\n{dlg_slice}");
+    assert!(
+        !dlg_slice.contains("dynamicColor(light: \"#FFFFFF\", dark: \"#1C1C1E\")"),
+        "opaque default bg must not overwrite dialog blur material:\n{dlg_slice}"
+    );
+
+    // 3. Nested `when` emits `.animation(...)` for BOTH outer and inner conditions.
+    assert!(
+        home.contains("value: a)"),
+        "expected animation for outer when condition `a`:\n{home}"
+    );
+    assert!(
+        home.matches("Animation.timingCurve(0.33, 1, 0.68, 1, duration: 0.25)")
+            .count()
+            >= 3,
+        "expected animations for outer and inner nested when branches:\n{home}"
+    );
+
+    swiftc_typecheck_bundle(&bundle.files, "swiftui_review_fixes");
+}
+

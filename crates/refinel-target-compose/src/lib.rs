@@ -37,7 +37,12 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
     if !report.valid {
         return Err(CompileError::VerificationFailed(report));
     }
-    let resolved = app.prepare_for_compile();
+    let styled = app.with_resolved_styles();
+    let mut resolved = app.prepare_for_compile();
+    for (styled_screen, resolved_screen) in styled.screens.iter().zip(resolved.screens.iter_mut()) {
+        resolved_screen.view =
+            restore_transitioned_state_nodes(&styled_screen.view, &resolved_screen.view);
+    }
     let app = &resolved;
 
     for cap in &app.capabilities {
@@ -302,6 +307,7 @@ fun Modifier.refinelDropShadow(
     offsetX: Dp = 0.dp,
     offsetY: Dp = 4.dp,
     blurRadius: Dp = 12.dp,
+    spread: Dp = 0.dp,
     topLeft: Dp = 0.dp,
     topRight: Dp = 0.dp,
     bottomRight: Dp = 0.dp,
@@ -310,10 +316,14 @@ fun Modifier.refinelDropShadow(
     val dx = offsetX.toPx()
     val dy = offsetY.toPx()
     val blurPx = blurRadius.toPx().coerceAtLeast(0f)
-    val tl = topLeft.toPx().coerceAtLeast(0f)
-    val tr = topRight.toPx().coerceAtLeast(0f)
-    val br = bottomRight.toPx().coerceAtLeast(0f)
-    val bl = bottomLeft.toPx().coerceAtLeast(0f)
+    val s = spread.toPx()
+    val shadowW = size.width + s * 2f
+    val shadowH = size.height + s * 2f
+    if (shadowW <= 0f || shadowH <= 0f) return@drawBehind
+    val tl = (topLeft.toPx().coerceAtLeast(0f) + s).coerceAtLeast(0f)
+    val tr = (topRight.toPx().coerceAtLeast(0f) + s).coerceAtLeast(0f)
+    val br = (bottomRight.toPx().coerceAtLeast(0f) + s).coerceAtLeast(0f)
+    val bl = (bottomLeft.toPx().coerceAtLeast(0f) + s).coerceAtLeast(0f)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         drawIntoCanvas { canvas ->
             val paint = Paint()
@@ -327,7 +337,7 @@ fun Modifier.refinelDropShadow(
             val path = android.graphics.Path()
             val radii = floatArrayOf(tl, tl, tr, tr, br, br, bl, bl)
             path.addRoundRect(
-                RectF(dx, dy, size.width + dx, size.height + dy),
+                RectF(dx - s, dy - s, size.width + dx + s, size.height + dy + s),
                 radii,
                 android.graphics.Path.Direction.CW,
             )
@@ -336,16 +346,45 @@ fun Modifier.refinelDropShadow(
     } else {
         val layers = 4
         for (i in layers downTo 1) {
-            val spread = blurPx * (i.toFloat() / layers.toFloat())
+            val layerSpread = blurPx * (i.toFloat() / layers.toFloat())
+            val totalW = shadowW + layerSpread
+            val totalH = shadowH + layerSpread
+            if (totalW <= 0f || totalH <= 0f) continue
             val layerAlpha = (color.alpha / (layers * 1.4f)) * ((layers - i + 1).toFloat() / layers.toFloat())
-            val corner = maxOf(tl, tr, br, bl) + spread * 0.5f
+            val corner = (maxOf(tl, tr, br, bl) + layerSpread * 0.5f).coerceAtLeast(0f)
             drawRoundRect(
                 color = color.copy(alpha = layerAlpha.coerceIn(0f, 1f)),
-                topLeft = Offset(dx - spread * 0.5f, dy - spread * 0.5f),
-                size = Size(size.width + spread, size.height + spread),
+                topLeft = Offset(dx - s - layerSpread * 0.5f, dy - s - layerSpread * 0.5f),
+                size = Size(totalW, totalH),
                 cornerRadius = CornerRadius(corner, corner),
             )
         }
+    }
+}
+
+fun refinelApplyTextTransform(text: String, mode: String): String {
+    return when (mode.trim().trimStart(':').lowercase(java.util.Locale.ROOT)) {
+        "uppercase" -> text.uppercase()
+        "lowercase" -> text.lowercase()
+        "capitalize" -> {
+            val out = StringBuilder(text.length)
+            var capitalizeNext = true
+            var i = 0
+            while (i < text.length) {
+                val cp = text.codePointAt(i)
+                val step = Character.charCount(cp)
+                if (capitalizeNext && Character.isLetter(cp)) {
+                    out.append(String(Character.toChars(cp)).uppercase())
+                    capitalizeNext = false
+                } else {
+                    out.appendCodePoint(cp)
+                    capitalizeNext = !Character.isLetterOrDigit(cp) && cp != '\''.code
+                }
+                i += step
+            }
+            out.toString()
+        }
+        else -> text
     }
 }
 
@@ -836,6 +875,7 @@ fn emit_icons_file() -> String {
     let mut out = String::new();
     out.push_str("import androidx.compose.foundation.Canvas\n");
     out.push_str("import androidx.compose.runtime.Composable\n");
+    out.push_str("import androidx.compose.runtime.remember\n");
     out.push_str("import androidx.compose.ui.Modifier\n");
     out.push_str("import androidx.compose.foundation.layout.size\n");
     out.push_str("import androidx.compose.ui.geometry.Offset\n");
@@ -843,8 +883,10 @@ fn emit_icons_file() -> String {
     out.push_str("import androidx.compose.ui.graphics.Path\n");
     out.push_str("import androidx.compose.ui.graphics.StrokeCap\n");
     out.push_str("import androidx.compose.ui.graphics.StrokeJoin\n");
+    out.push_str("import androidx.compose.ui.graphics.drawscope.Fill\n");
     out.push_str("import androidx.compose.ui.graphics.drawscope.Stroke\n");
     out.push_str("import androidx.compose.ui.graphics.drawscope.scale\n\n");
+    out.push_str("data class RefinelIconShape(val pathData: String, val filled: Boolean = false)\n\n");
     out.push_str("private class RefinelPathCursor(val data: String) {\n");
     out.push_str("    var pos = 0\n");
     out.push_str("    fun skipWs() { while (pos < data.length && (data[pos] == ' ' || data[pos] == ',' || data[pos] == '\\n' || data[pos] == '\\t')) pos++ }\n");
@@ -881,12 +923,32 @@ fn emit_icons_file() -> String {
     out.push_str("    return path\n");
     out.push_str("}\n\n");
     out.push_str("@Composable\n");
-    out.push_str("fun RefinelVectorIcon(pathData: String, size: androidx.compose.ui.unit.Dp, color: Color, modifier: Modifier = Modifier) {\n");
-    out.push_str("    val path = refinelLucidePath(pathData)\n");
+    out.push_str("fun RefinelVectorIcon(pathData: String, size: androidx.compose.ui.unit.Dp, color: Color, modifier: Modifier = Modifier, filled: Boolean = false) {\n");
+    out.push_str("    val path = remember(pathData) { refinelLucidePath(pathData) }\n");
     out.push_str("    Canvas(modifier.then(Modifier.size(size))) {\n");
     out.push_str("        val factor = this.size.minDimension / 24f\n");
     out.push_str("        scale(factor, pivot = Offset.Zero) {\n");
-    out.push_str("            drawPath(path, color, style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))\n");
+    out.push_str("            if (filled) {\n");
+    out.push_str("                drawPath(path, color, style = Fill)\n");
+    out.push_str("            } else {\n");
+    out.push_str("                drawPath(path, color, style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))\n");
+    out.push_str("            }\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("}\n\n");
+    out.push_str("@Composable\n");
+    out.push_str("fun RefinelVectorIcon(shapes: List<RefinelIconShape>, size: androidx.compose.ui.unit.Dp, color: Color, modifier: Modifier = Modifier) {\n");
+    out.push_str("    val parsed = remember(shapes) { shapes.map { refinelLucidePath(it.pathData) to it.filled } }\n");
+    out.push_str("    Canvas(modifier.then(Modifier.size(size))) {\n");
+    out.push_str("        val factor = this.size.minDimension / 24f\n");
+    out.push_str("        scale(factor, pivot = Offset.Zero) {\n");
+    out.push_str("            for ((path, filled) in parsed) {\n");
+    out.push_str("                if (filled) {\n");
+    out.push_str("                    drawPath(path, color, style = Fill)\n");
+    out.push_str("                } else {\n");
+    out.push_str("                    drawPath(path, color, style = Stroke(width = 2f, cap = StrokeCap.Round, join = StrokeJoin.Round))\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
     out.push_str("        }\n");
     out.push_str("    }\n");
     out.push_str("}\n");
@@ -1758,10 +1820,19 @@ struct ScreenUsage {
     has_circular_edge_border: bool,
     has_pull_refresh: bool,
     has_transition: bool,
+    has_animated_visibility: bool,
+    has_animated_content: bool,
+    has_transition_color: bool,
+    has_transition_float: bool,
+    has_transition_dp: bool,
+    has_transition_easing: bool,
     has_transition_fade: bool,
     has_transition_scale: bool,
     has_transition_slide_v: bool,
     has_transition_slide_h: bool,
+    has_offset: bool,
+    has_safe_drawing_padding: bool,
+    has_window_insets_only: bool,
     has_layout_direction: bool,
     has_radial_gradient: bool,
     has_styled_border: bool,
@@ -1812,10 +1883,69 @@ struct ScreenUsage {
     has_async_disappear: bool,
     used_icons: BTreeSet<&'static str>,
     used_vector_icons: BTreeSet<String>,
+    tap_trigger_targets: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SafeAreaMode {
+    AllInsets,
+    IgnoreAll,
+    IgnoreTop,
+    IgnoreBottom,
+    IgnoreHorizontal,
+    IgnoreVertical,
+}
+
+impl SafeAreaMode {
+    fn from_node(node: &ViewNode) -> Self {
+        match node.prop("ignores-safe-area").map(|p| &p.value) {
+            Some(PropValue::Literal(LiteralValue::Bool(true))) => Self::IgnoreAll,
+            Some(PropValue::Literal(LiteralValue::Bool(false))) => Self::AllInsets,
+            Some(PropValue::Literal(LiteralValue::Keyword(kw))) => {
+                match kw.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
+                    "all" => Self::IgnoreAll,
+                    "top" => Self::IgnoreTop,
+                    "bottom" => Self::IgnoreBottom,
+                    "horizontal" => Self::IgnoreHorizontal,
+                    "vertical" => Self::IgnoreVertical,
+                    _ => Self::AllInsets,
+                }
+            }
+            _ => Self::AllInsets,
+        }
+    }
+}
+
+fn collect_root_safe_area_usage(node: &ViewNode, usage: &mut ScreenUsage) {
+    if node.kind == ViewKind::If {
+        for branch in &node.children {
+            collect_root_safe_area_usage(branch, usage);
+        }
+        return;
+    }
+    match SafeAreaMode::from_node(node) {
+        SafeAreaMode::AllInsets => usage.has_safe_drawing_padding = true,
+        SafeAreaMode::IgnoreAll => {}
+        SafeAreaMode::IgnoreTop
+        | SafeAreaMode::IgnoreBottom
+        | SafeAreaMode::IgnoreHorizontal
+        | SafeAreaMode::IgnoreVertical => usage.has_window_insets_only = true,
+    }
+}
+
+fn collect_tap_trigger_targets(node: &ViewNode, out: &mut HashSet<String>) {
+    if let Some((event, target)) = node.animate_on()
+        && event == "tap"
+    {
+        out.insert(target.to_string());
+    }
+    for child in &node.children {
+        collect_tap_trigger_targets(child, out);
+    }
 }
 
 fn if_transition_kind(node: &ViewNode) -> Option<&str> {
-    if node.kind != ViewKind::If || node.children.len() != 1 {
+    if node.kind != ViewKind::If || node.children.is_empty() {
         return None;
     }
     match prop_keyword(node, "transition") {
@@ -1846,9 +1976,221 @@ fn prop_layout_direction(node: &ViewNode) -> Option<&'static str> {
 }
 
 fn node_has_structured_shadow(node: &ViewNode) -> bool {
-    ["shadow-color", "shadow-x", "shadow-y", "shadow-blur"]
-        .iter()
-        .any(|p| node_has_prop_or_state(node, p))
+    [
+        "shadow-color",
+        "shadow-x",
+        "shadow-y",
+        "shadow-blur",
+        "shadow-spread",
+    ]
+    .iter()
+    .any(|p| node_has_prop_or_state(node, p))
+}
+
+fn node_has_state_override_or_expr(node: &ViewNode, prop_name: &str) -> bool {
+    node.states.iter().any(|s| s.prop(prop_name).is_some())
+        || matches!(node.prop(prop_name).map(|p| &p.value), Some(PropValue::Expr { .. }))
+}
+
+fn resolve_transition_easing_compose(node: &ViewNode) -> String {
+    let default_curve = refinel_core::AnimationEasing::EaseOut.to_bezier();
+    let curve = match node.prop("transition-easing").map(|p| &p.value) {
+        Some(PropValue::Literal(LiteralValue::Keyword(kw))) => {
+            refinel_core::AnimationEasing::from_keyword(kw)
+                .map(|e| e.to_bezier())
+                .unwrap_or(default_curve)
+        }
+        Some(PropValue::Literal(LiteralValue::Str(s))) => {
+            refinel_core::AnimationEasing::from_keyword(s)
+                .map(|e| e.to_bezier())
+                .or_else(|| refinel_core::CubicBezier::parse(s).ok())
+                .unwrap_or(default_curve)
+        }
+        _ => default_curve,
+    };
+    format!(
+        "CubicBezierEasing({}f, {}f, {}f, {}f)",
+        format_decimal(curve.x1, 4),
+        format_decimal(curve.y1, 4),
+        format_decimal(curve.x2, 4),
+        format_decimal(curve.y2, 4),
+    )
+}
+
+fn node_transition_duration_expr(
+    node: &ViewNode,
+    ctx: &EmitCtx<'_>,
+    env: &HashMap<&str, ValueType>,
+) -> Option<String> {
+    let prop = node.prop("transition-duration")?;
+    match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => Some(i.to_string()),
+        PropValue::Literal(LiteralValue::Float(f)) if *f > 0.0 => {
+            Some((f.round() as i64).max(1).to_string())
+        }
+        PropValue::Expr { expr, .. } => {
+            emit_expr(expr, env, None, true, ctx)
+                .ok()
+                .map(|code| format!("({code}).toInt().coerceAtLeast(0)"))
+        }
+        _ => None,
+    }
+}
+
+fn is_lowered_state_if_for(resolved: &ViewNode, styled: &ViewNode) -> bool {
+    if resolved.kind != ViewKind::If {
+        return false;
+    }
+    let Some(res_id) = resolved.id.as_deref() else {
+        return false;
+    };
+    let Some((lhs, _)) = res_id.split_once("__state_if_") else {
+        return false;
+    };
+    let styled_base = styled.id.as_deref().unwrap_or_else(|| styled.kind.as_str());
+    refinel_core::strip_state_branch_suffix(lhs) == styled_base
+}
+
+fn find_first_state_leaf<'a>(node: &'a ViewNode, styled_base: &str) -> Option<&'a ViewNode> {
+    if node.kind != ViewKind::If {
+        let id = node.id.as_deref().unwrap_or_else(|| node.kind.as_str());
+        if refinel_core::strip_state_branch_suffix(id) == styled_base {
+            return Some(node);
+        }
+        return None;
+    }
+    for child in &node.children {
+        if let Some(found) = find_first_state_leaf(child, styled_base) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn is_compose_transition_interpolated_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "bg" | "color"
+            | "opacity"
+            | "scale"
+            | "rotate"
+            | "offset-x"
+            | "offset-y"
+            | "border-color"
+            | "shadow-color"
+            | "shadow-x"
+            | "shadow-y"
+            | "shadow-blur"
+            | "shadow-spread"
+            | "radius"
+            | "radius-top"
+            | "radius-bottom"
+            | "radius-top-left"
+            | "radius-top-right"
+            | "radius-bottom-right"
+            | "radius-bottom-left"
+    )
+}
+
+fn state_props_are_all_interpolated(states: &[refinel_core::ViewStateOverride]) -> bool {
+    states.iter().all(|s| {
+        s.props.iter().all(|p| {
+            is_compose_transition_interpolated_prop(&p.name)
+                && !(p.name == "bg"
+                    && matches!(
+                        p.value,
+                        PropValue::LinearGradient(_) | PropValue::RadialGradient(_)
+                    ))
+        })
+    })
+}
+
+fn restore_transitioned_state_nodes(styled: &ViewNode, resolved: &ViewNode) -> ViewNode {
+    let styled_base = styled.id.as_deref().unwrap_or_else(|| styled.kind.as_str());
+    if !styled.states.is_empty()
+        && node_has_active_transition(styled)
+        && state_props_are_all_interpolated(&styled.states)
+    {
+        let lowered = is_lowered_state_if_for(resolved, styled);
+        let direct_match = resolved
+            .id
+            .as_deref()
+            .is_some_and(|id| refinel_core::strip_state_branch_suffix(id) == styled_base)
+            && resolved.kind == styled.kind;
+        let sample_leaf = if lowered {
+            find_first_state_leaf(resolved, styled_base)
+        } else if direct_match {
+            Some(resolved)
+        } else {
+            None
+        };
+        if let Some(leaf) = sample_leaf {
+            let mut out = styled.clone();
+            if leaf.id.is_some() && !lowered {
+                out.id = leaf.id.clone();
+            }
+            out.children = if leaf.children.len() == styled.children.len() {
+                styled
+                    .children
+                    .iter()
+                    .zip(&leaf.children)
+                    .map(|(sc, rc)| restore_transitioned_state_nodes(sc, rc))
+                    .collect()
+            } else {
+                leaf.children.clone()
+            };
+            return out;
+        }
+    }
+    if !styled.states.is_empty() && is_lowered_state_if_for(resolved, styled) {
+        let mut out = resolved.clone();
+        out.children = resolved
+            .children
+            .iter()
+            .map(|branch| restore_transitioned_state_nodes(styled, branch))
+            .collect();
+        return out;
+    }
+    let mut out = resolved.clone();
+    if styled.children.len() == resolved.children.len() {
+        out.children = styled
+            .children
+            .iter()
+            .zip(&resolved.children)
+            .map(|(sc, rc)| restore_transitioned_state_nodes(sc, rc))
+            .collect();
+    }
+    out
+}
+
+fn node_has_active_transition(node: &ViewNode) -> bool {
+    match node.prop("transition-duration").map(|p| &p.value) {
+        Some(PropValue::Literal(LiteralValue::Int(i))) => *i > 0,
+        Some(PropValue::Literal(LiteralValue::Float(f))) => *f > 0.0,
+        Some(PropValue::Expr { .. }) => true,
+        _ => false,
+    }
+}
+
+fn wrap_animated_prop(
+    fn_name: &str,
+    target_expr: String,
+    node: &ViewNode,
+    ctx: &EmitCtx<'_>,
+    env: &HashMap<&str, ValueType>,
+    prop_name: &str,
+) -> String {
+    if !node_has_state_override_or_expr(node, prop_name) {
+        return target_expr;
+    }
+    let Some(dur) = node_transition_duration_expr(node, ctx, env) else {
+        return target_expr;
+    };
+    let easing = resolve_transition_easing_compose(node);
+    let label = kotlin_string_literal(prop_name);
+    format!(
+        "{fn_name}(targetValue = {target_expr}, animationSpec = tween(durationMillis = {dur}, easing = {easing}), label = {label}).value"
+    )
 }
 
 fn node_has_styled_border(node: &ViewNode) -> bool {
@@ -1974,6 +2316,59 @@ fn collect_usage(
     ancestor_scroll_v: bool,
     ancestor_scroll_h: bool,
 ) {
+    if node_has_prop_or_state(node, "offset-x") || node_has_prop_or_state(node, "offset-y") {
+        usage.has_offset = true;
+    }
+    if node_has_active_transition(node) {
+        let is_bg_gradient = matches!(
+            node.prop("bg").map(|p| &p.value),
+            Some(PropValue::LinearGradient(_) | PropValue::RadialGradient(_))
+        ) || node.states.iter().any(|s| {
+            matches!(
+                s.prop("bg").map(|p| &p.value),
+                Some(PropValue::LinearGradient(_) | PropValue::RadialGradient(_))
+            )
+        });
+        let color_props: &[&str] = if is_bg_gradient {
+            &["color", "border-color", "shadow-color"]
+        } else {
+            &["bg", "color", "border-color", "shadow-color"]
+        };
+        if node.kind != ViewKind::Span && color_props.iter().any(|p| node_has_state_override_or_expr(node, p)) {
+            usage.has_transition_color = true;
+            usage.has_transition_easing = true;
+        }
+        if node.kind != ViewKind::Span
+            && ["opacity", "scale", "rotate"]
+                .iter()
+                .any(|p| node_has_state_override_or_expr(node, p))
+        {
+            usage.has_transition_float = true;
+            usage.has_transition_easing = true;
+        }
+        if node.kind != ViewKind::Span
+            && [
+                "offset-x",
+                "offset-y",
+                "radius",
+                "radius-top",
+                "radius-bottom",
+                "radius-top-left",
+                "radius-top-right",
+                "radius-bottom-right",
+                "radius-bottom-left",
+                "shadow-x",
+                "shadow-y",
+                "shadow-blur",
+                "shadow-spread",
+            ]
+            .iter()
+            .any(|p| node_has_state_override_or_expr(node, p))
+        {
+            usage.has_transition_dp = true;
+            usage.has_transition_easing = true;
+        }
+    }
     if node_has_prop_or_state(node, "opacity")
         || node_has_prop_or_state(node, "scale")
         || node_has_prop_or_state(node, "rotate")
@@ -2075,6 +2470,11 @@ fn collect_usage(
     }
 
     let has_gestures = node.prop("on-long-press").is_some() || node.prop("on-double-tap").is_some();
+    let is_tap_target = node
+        .id
+        .as_deref()
+        .is_some_and(|id| usage.tap_trigger_targets.contains(id));
+    let has_tap = node.prop("on-tap").is_some() || is_tap_target;
     let lazy_kind = should_use_lazy_list(node, ancestor_scroll_v, ancestor_scroll_h);
 
     match effective_stack_kind(node) {
@@ -2086,7 +2486,7 @@ fn collect_usage(
             }
             if has_gestures {
                 usage.has_combined_clickable = true;
-            } else if node.prop("on-tap").is_some() {
+            } else if has_tap {
                 usage.has_clickable = true;
             }
         }
@@ -2100,7 +2500,7 @@ fn collect_usage(
             }
             if has_gestures {
                 usage.has_combined_clickable = true;
-            } else if node.prop("on-tap").is_some() {
+            } else if has_tap {
                 usage.has_clickable = true;
             }
         }
@@ -2108,12 +2508,14 @@ fn collect_usage(
             usage.has_box = true;
             if has_gestures {
                 usage.has_combined_clickable = true;
-            } else if node.prop("on-tap").is_some() {
+            } else if has_tap {
                 usage.has_clickable = true;
             }
         }
         ViewKind::Grid => {
-            if node.prop("on-tap").is_some() {
+            if has_gestures {
+                usage.has_combined_clickable = true;
+            } else if has_tap {
                 usage.has_clickable = true;
             }
         }
@@ -2127,6 +2529,8 @@ fn collect_usage(
             }
             if has_gestures {
                 usage.has_combined_clickable = true;
+            } else if has_tap {
+                usage.has_clickable = true;
             }
             if prop_icon(node).is_some() {
                 record_icon_usage(node, usage);
@@ -2181,6 +2585,8 @@ fn collect_usage(
             usage.has_image = true;
             if has_gestures {
                 usage.has_combined_clickable = true;
+            } else if has_tap {
+                usage.has_clickable = true;
             }
         }
         ViewKind::Toggle => {
@@ -2364,6 +2770,11 @@ fn collect_usage(
             usage.has_if = true;
             if let Some(tr) = if_transition_kind(node) {
                 usage.has_transition = true;
+                if node.children.len() >= 2 {
+                    usage.has_animated_content = true;
+                } else {
+                    usage.has_animated_visibility = true;
+                }
                 match tr {
                     "fade" => usage.has_transition_fade = true,
                     "scale" => {
@@ -2383,6 +2794,25 @@ fn collect_usage(
             }
         }
         ViewKind::For => usage.has_for = true,
+        ViewKind::Icon => {
+            usage.has_box = true;
+            usage.has_color_const = true;
+            if has_gestures {
+                usage.has_combined_clickable = true;
+            } else if has_tap {
+                usage.has_clickable = true;
+            }
+            if let Some(icon_name) = prop_icon(node) {
+                let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+                usage.used_vector_icons.insert(canonical.to_string());
+            }
+            for st in &node.states {
+                if let Some(PropValue::IconRef { name, .. }) = st.prop("icon").map(|p| &p.value) {
+                    let canonical = refinel_core::canonical_icon_name(name).unwrap_or(name);
+                    usage.used_vector_icons.insert(canonical.to_string());
+                }
+            }
+        }
     }
 
     let scroll_axis = ScrollAxis::from_node(node);
@@ -2506,6 +2936,8 @@ fn emit_screen_file(
         has_async_disappear,
         ..ScreenUsage::default()
     };
+    collect_tap_trigger_targets(&screen.view, &mut usage.tap_trigger_targets);
+    collect_root_safe_area_usage(&screen.view, &mut usage);
     collect_usage(&screen.view, &mut usage, false, false);
     let interaction_targets = refinel_core::collect_view_interaction_targets(&screen.view);
     usage.has_hover_query = !interaction_targets.hovered.is_empty();
@@ -2757,32 +3189,51 @@ fn emit_screen_imports(
     if usage.has_custom_font {
         out.push_str("import android.graphics.Typeface\n");
     }
-    if usage.has_transition || usage.has_disclosure {
+    if usage.has_animated_content {
+        out.push_str("import androidx.compose.animation.AnimatedContent\n");
+    }
+    if usage.has_animated_visibility || usage.has_disclosure {
         out.push_str("import androidx.compose.animation.AnimatedVisibility\n");
+    }
+    if usage.has_transition_color {
+        out.push_str("import androidx.compose.animation.animateColorAsState\n");
+    }
+    if usage.has_transition || usage.has_disclosure || usage.has_transition_easing {
         out.push_str("import androidx.compose.animation.core.CubicBezierEasing\n");
+    }
+    if usage.has_transition_dp {
+        out.push_str("import androidx.compose.animation.core.animateDpAsState\n");
+    }
+    if usage.has_transition_float {
+        out.push_str("import androidx.compose.animation.core.animateFloatAsState\n");
+    }
+    if usage.has_transition || usage.has_disclosure || usage.has_transition_easing {
         out.push_str("import androidx.compose.animation.core.tween\n");
-        if usage.has_disclosure {
-            out.push_str("import androidx.compose.animation.expandVertically\n");
-        }
-        if usage.has_transition_fade || usage.has_disclosure {
-            out.push_str("import androidx.compose.animation.fadeIn\n");
-            out.push_str("import androidx.compose.animation.fadeOut\n");
-        }
-        if usage.has_transition_scale {
-            out.push_str("import androidx.compose.animation.scaleIn\n");
-            out.push_str("import androidx.compose.animation.scaleOut\n");
-        }
-        if usage.has_disclosure {
-            out.push_str("import androidx.compose.animation.shrinkVertically\n");
-        }
-        if usage.has_transition_slide_h {
-            out.push_str("import androidx.compose.animation.slideInHorizontally\n");
-            out.push_str("import androidx.compose.animation.slideOutHorizontally\n");
-        }
-        if usage.has_transition_slide_v {
-            out.push_str("import androidx.compose.animation.slideInVertically\n");
-            out.push_str("import androidx.compose.animation.slideOutVertically\n");
-        }
+    }
+    if usage.has_disclosure {
+        out.push_str("import androidx.compose.animation.expandVertically\n");
+    }
+    if usage.has_transition_fade || usage.has_disclosure {
+        out.push_str("import androidx.compose.animation.fadeIn\n");
+        out.push_str("import androidx.compose.animation.fadeOut\n");
+    }
+    if usage.has_transition_scale {
+        out.push_str("import androidx.compose.animation.scaleIn\n");
+        out.push_str("import androidx.compose.animation.scaleOut\n");
+    }
+    if usage.has_disclosure {
+        out.push_str("import androidx.compose.animation.shrinkVertically\n");
+    }
+    if usage.has_transition_slide_h {
+        out.push_str("import androidx.compose.animation.slideInHorizontally\n");
+        out.push_str("import androidx.compose.animation.slideOutHorizontally\n");
+    }
+    if usage.has_transition_slide_v {
+        out.push_str("import androidx.compose.animation.slideInVertically\n");
+        out.push_str("import androidx.compose.animation.slideOutVertically\n");
+    }
+    if usage.has_animated_content {
+        out.push_str("import androidx.compose.animation.togetherWith\n");
     }
     if usage.has_combined_clickable {
         out.push_str("import androidx.compose.foundation.ExperimentalFoundationApi\n");
@@ -2831,15 +3282,34 @@ fn emit_screen_imports(
     if usage.has_spacer {
         out.push_str("import androidx.compose.foundation.layout.Spacer\n");
     }
+    if usage.has_window_insets_only {
+        out.push_str("import androidx.compose.foundation.layout.WindowInsets\n");
+        out.push_str("import androidx.compose.foundation.layout.WindowInsetsSides\n");
+    }
     out.push_str("import androidx.compose.foundation.layout.fillMaxHeight\n");
     out.push_str("import androidx.compose.foundation.layout.fillMaxSize\n");
     out.push_str("import androidx.compose.foundation.layout.fillMaxWidth\n");
     out.push_str("import androidx.compose.foundation.layout.height\n");
+    if usage.has_offset {
+        out.push_str("import androidx.compose.foundation.layout.offset\n");
+    }
+    if usage.has_window_insets_only {
+        out.push_str("import androidx.compose.foundation.layout.only\n");
+    }
     out.push_str("import androidx.compose.foundation.layout.padding\n");
+    if usage.has_window_insets_only {
+        out.push_str("import androidx.compose.foundation.layout.safeDrawing\n");
+    }
+    if usage.has_safe_drawing_padding {
+        out.push_str("import androidx.compose.foundation.layout.safeDrawingPadding\n");
+    }
     if usage.has_size_modifier || !usage.used_icons.is_empty() {
         out.push_str("import androidx.compose.foundation.layout.size\n");
     }
     out.push_str("import androidx.compose.foundation.layout.width\n");
+    if usage.has_window_insets_only {
+        out.push_str("import androidx.compose.foundation.layout.windowInsetsPadding\n");
+    }
     if usage.has_width_in {
         out.push_str("import androidx.compose.foundation.layout.widthIn\n");
     }
@@ -3044,6 +3514,9 @@ fn emit_screen_imports(
     }
     if usage.has_gradient || usage.has_radial_gradient {
         out.push_str("import androidx.compose.ui.graphics.Brush\n");
+        if !usage.has_styled_border {
+            out.push_str("import androidx.compose.ui.graphics.drawOutline\n");
+        }
     }
     if usage.has_color_const || usage.has_shadow || usage.has_custom_shadow || usage.has_backdrop_blur {
         out.push_str("import androidx.compose.ui.graphics.Color\n");
@@ -3853,10 +4326,6 @@ fn emit_sheet_node(
         Some(call) => format!("{state_ident} = false; {call}"),
         None => format!("{state_ident} = false"),
     };
-    let radius = match node.prop("radius") {
-        Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
-        None => "16.dp".to_string(),
-    };
     let gap = match node.prop("gap") {
         Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
         None => "0.dp".to_string(),
@@ -3873,17 +4342,64 @@ fn emit_sheet_node(
             Some(PropValue::LinearGradient(_) | PropValue::RadialGradient(_))
         )
     });
-    let container_color = if bg_is_gradient || !node_has_prop_or_state(node, "bg") {
+    let has_backdrop_blur = node_has_prop_or_state(node, "backdrop-blur");
+    let container_color = if bg_is_gradient || has_backdrop_blur || !node_has_prop_or_state(node, "bg") {
         "RefinelTokens.defaultSurface".to_string()
     } else {
-        emit_stateful_color_prop(&ctx.emit, node, "bg", env, "RefinelTokens.defaultSurface")?
+        let base_bg =
+            emit_stateful_color_prop(&ctx.emit, node, "bg", env, "RefinelTokens.defaultSurface")?;
+        wrap_animated_prop("animateColorAsState", base_bg, node, &ctx.emit, env, "bg")
     };
 
+    let (tl, tr, br, bl) = if node_has_uneven_radius(node) {
+        emit_corner_radii_dp(&ctx.emit, node, env, "0.dp")?
+    } else {
+        let top_default = "16.dp".to_string();
+        let top = if node_has_prop_or_state(node, "radius") {
+            let r = emit_stateful_dp_prop(&ctx.emit, node, "radius", env, &top_default)?;
+            wrap_animated_prop("animateDpAsState", r, node, &ctx.emit, env, "radius")
+        } else {
+            top_default
+        };
+        let bot = if node_has_prop_or_state(node, "radius") {
+            top.clone()
+        } else {
+            "0.dp".to_string()
+        };
+        (top.clone(), top, bot.clone(), bot)
+    };
+    let shape_expr = format!(
+        "RoundedCornerShape(topStart = {tl}, topEnd = {tr}, bottomEnd = {br}, bottomStart = {bl})"
+    );
+
+    let mut sheet_mod = format!("Modifier.testTag({test_tag})");
+    append_shadow_modifier_with_default_radius(&mut sheet_mod, &ctx.emit, node, env, "16.dp")?;
+
     let mut col_mod = String::from("Modifier.fillMaxWidth()");
-    if bg_is_gradient {
-        append_background_modifiers(&mut col_mod, &ctx.emit, node, env)?;
+    if let Some(mh_prop) = node.prop("max-height") {
+        let mh = emit_dp_prop(&ctx.emit, &mh_prop.value, env)?;
+        let _ = write!(col_mod, ".heightIn(max = {mh})");
     }
+    append_clip_modifier(&mut col_mod, &ctx.emit, node, env, &shape_expr, false)?;
+    if bg_is_gradient || has_backdrop_blur {
+        append_background_modifiers_with_default(
+            &mut col_mod,
+            &ctx.emit,
+            node,
+            env,
+            "RefinelTokens.defaultSurface",
+        )?;
+    }
+    append_border_modifier_with_default_radius(
+        &mut col_mod,
+        &ctx.emit,
+        node,
+        env,
+        &shape_expr,
+        "16.dp",
+    )?;
     append_compose_padding(&mut col_mod, &ctx.emit, node, env, Some("20.dp"))?;
+    append_visual_effects_modifiers(&mut col_mod, &ctx.emit, node, env)?;
 
     let state_var = format!("__sheetState_{}", ctx.emit.next_local_id());
     let layout_dir = prop_layout_direction(node);
@@ -3898,11 +4414,8 @@ fn emit_sheet_node(
     let _ = writeln!(out, "{pad}        sheetState = {state_var},");
     let _ = writeln!(out, "{pad}        containerColor = {container_color},");
     let _ = writeln!(out, "{pad}        dragHandle = null,");
-    let _ = writeln!(
-        out,
-        "{pad}        shape = RoundedCornerShape(topStart = {radius}, topEnd = {radius}),"
-    );
-    let _ = writeln!(out, "{pad}        modifier = Modifier.testTag({test_tag}),");
+    let _ = writeln!(out, "{pad}        shape = {shape_expr},");
+    let _ = writeln!(out, "{pad}        modifier = {sheet_mod},");
     let _ = writeln!(out, "{pad}    ) {{");
     let inner_indent = if let Some(ld) = layout_dir {
         let _ = writeln!(
@@ -4015,17 +4528,29 @@ fn emit_dialog_node(
     } else {
         let _ = write!(card_mod, ".fillMaxWidth().widthIn(max = {max_w})");
     }
+    if let Some(mh_prop) = node.prop("max-height") {
+        let mh = emit_dp_prop(&ctx.emit, &mh_prop.value, env)?;
+        let _ = write!(card_mod, ".heightIn(max = {mh})");
+    }
     append_shadow_modifier_with_default_radius(&mut card_mod, &ctx.emit, node, env, "16.dp")?;
     let shape_expr = emit_corner_shape_compose(&ctx.emit, node, env, "16.dp")?;
-    let _ = write!(card_mod, ".clip({shape_expr})");
-    if node_has_prop_or_state(node, "bg") {
-        append_background_modifiers_with_default(
+    append_clip_modifier(&mut card_mod, &ctx.emit, node, env, &shape_expr, true)?;
+    let dialog_bg_shape = if node_will_statically_clip(node, true) {
+        None
+    } else {
+        Some(shape_expr.as_str())
+    };
+    if node_has_prop_or_state(node, "bg") || node_has_prop_or_state(node, "backdrop-blur") {
+        append_background_modifiers_with_default_and_shape(
             &mut card_mod,
             &ctx.emit,
             node,
             env,
             "RefinelTokens.defaultSurface",
+            dialog_bg_shape,
         )?;
+    } else if let Some(shape) = dialog_bg_shape {
+        let _ = write!(card_mod, ".background(RefinelTokens.defaultSurface, {shape})");
     } else {
         card_mod.push_str(".background(RefinelTokens.defaultSurface)");
     }
@@ -4038,6 +4563,7 @@ fn emit_dialog_node(
         "16.dp",
     )?;
     append_compose_padding(&mut card_mod, &ctx.emit, node, env, Some("20.dp"))?;
+    append_visual_effects_modifiers(&mut card_mod, &ctx.emit, node, env)?;
     let _ = write!(card_mod, ".testTag({test_tag})");
 
     let layout_dir = prop_layout_direction(node);
@@ -4346,11 +4872,10 @@ fn build_pull_refresh_modifiers(
     } else if has_bounded_w {
         inner.push_str(".fillMaxWidth()");
     }
+    append_offset_modifier(&mut inner, &ctx.emit, node, env)?;
     append_shadow_modifier(&mut inner, &ctx.emit, node, env)?;
     let shape_expr = emit_corner_shape_compose(&ctx.emit, node, env, "0.dp")?;
-    if node_has_any_radius(node) {
-        let _ = write!(inner, ".clip({shape_expr})");
-    }
+    append_clip_modifier(&mut inner, &ctx.emit, node, env, &shape_expr, false)?;
     append_background_modifiers(&mut inner, &ctx.emit, node, env)?;
     append_border_modifier(&mut inner, &ctx.emit, node, env, &shape_expr)?;
     append_compose_gesture_modifier(&mut inner, ctx, node, env, node_id)?;
@@ -4366,6 +4891,7 @@ fn build_pull_refresh_modifiers(
             ScrollAxis::None => {}
         }
     }
+    append_ignores_safe_area_modifier(&mut inner, node, is_root);
     append_compose_padding(&mut inner, &ctx.emit, node, env, Some("0.dp"))?;
     append_visual_effects_modifiers(&mut inner, &ctx.emit, node, env)?;
     append_interaction_track_modifiers(&mut inner, &ctx.emit, node, test_tag);
@@ -4792,13 +5318,14 @@ fn emit_view_node_body(
             let size = emit_stateful_sp_prop(&ctx.emit, node, "size", env, "16.sp")?;
             let weight = kotlin_font_weight(prop_keyword(node, "weight").unwrap_or("regular"));
             let family = emit_font_family(node);
-            let fg = emit_stateful_color_prop(
+            let fg_raw = emit_stateful_color_prop(
                 &ctx.emit,
                 node,
                 "color",
                 env,
                 "RefinelTokens.defaultForeground",
             )?;
+            let fg = wrap_animated_prop("animateColorAsState", fg_raw, node, &ctx.emit, env, "color");
             let modifier = build_leaf_modifier(
                 ctx,
                 node,
@@ -4873,7 +5400,8 @@ fn emit_view_node_body(
                 }
             } else {
                 let val_prop = val_prop.unwrap();
-                let text_expr = emit_stateful_string_prop(&ctx.emit, node, "value", env, "\"\"")?;
+                let raw_text_expr = emit_stateful_string_prop(&ctx.emit, node, "value", env, "\"\"")?;
+                let text_expr = emit_compose_text_transform_expr(&ctx.emit, node, env, raw_text_expr)?;
                 if let Some(icon_name) = prop_icon(node) {
                     let icon_dp = match node.prop("size") {
                         Some(p) => emit_dp_prop(&ctx.emit, &p.value, env)?,
@@ -4972,7 +5500,10 @@ fn emit_view_node_body(
             let has_children = !node.children.is_empty();
             let label_prop = node.prop("label");
             let label_expr = match label_prop {
-                Some(lp) => emit_string_prop(&ctx.emit, &lp.value, env)?,
+                Some(lp) => {
+                    let raw = emit_string_prop(&ctx.emit, &lp.value, env)?;
+                    emit_compose_text_transform_expr(&ctx.emit, node, env, raw)?
+                }
                 None if has_children => "\"\"".to_string(),
                 None => {
                     return Err(CompileError::Internal(
@@ -4986,13 +5517,14 @@ fn emit_view_node_body(
             };
             let weight = kotlin_font_weight(prop_keyword(node, "weight").unwrap_or("medium"));
             let family = emit_font_family(node);
-            let fg = emit_stateful_color_prop(
+            let fg_raw = emit_stateful_color_prop(
                 &ctx.emit,
                 node,
                 "color",
                 env,
                 "RefinelTokens.defaultForeground",
             )?;
+            let fg = wrap_animated_prop("animateColorAsState", fg_raw, node, &ctx.emit, env, "color");
 
             let click_body = build_compose_tap_body(ctx, node, env, node_id)?;
             let has_disabled = node_has_prop_or_state(node, "disabled");
@@ -5016,9 +5548,10 @@ fn emit_view_node_body(
                 is_root,
                 parent_stack,
             )?;
+            append_offset_modifier(&mut modifier, &ctx.emit, node, env)?;
             append_shadow_modifier(&mut modifier, &ctx.emit, node, env)?;
             let shape_expr = emit_corner_shape_compose(&ctx.emit, node, env, "0.dp")?;
-            let _ = write!(modifier, ".clip({shape_expr})");
+            append_clip_modifier(&mut modifier, &ctx.emit, node, env, &shape_expr, true)?;
             append_background_modifiers(&mut modifier, &ctx.emit, node, env)?;
             append_border_modifier(&mut modifier, &ctx.emit, node, env, &shape_expr)?;
             if let Some(dis) = &disabled_expr {
@@ -5035,6 +5568,7 @@ fn emit_view_node_body(
             } else {
                 let _ = write!(modifier, ".clickable {{ {click_body} }}");
             }
+            append_ignores_safe_area_modifier(&mut modifier, node, is_root);
             let is_icon_only = !has_children
                 && prop_icon(node).is_some()
                 && matches!(label_prop.map(|p| &p.value), Some(PropValue::Literal(LiteralValue::Str(s))) if s.is_empty());
@@ -6043,13 +6577,14 @@ fn emit_view_node_body(
                         "{pad}            modifier = Modifier.testTag({opt_tag}),"
                     );
                     if let Some(icon_name) = prop_icon(opt) {
-                        let canonical =
-                            refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
-                        let path_data = compose_vector_icon_path(canonical);
+                        let icon_call = compose_vector_icon_call(
+                            icon_name,
+                            "18.dp",
+                            &format!("if ({state_ident} == {opt_val}) {opt_accent} else {opt_fg}"),
+                        );
                         let _ = writeln!(
                             out,
-                            "{pad}            leadingIcon = {{ RefinelVectorIcon(pathData = {}, size = 18.dp, color = if ({state_ident} == {opt_val}) {opt_accent} else {opt_fg}) }},",
-                            kotlin_string_literal(&path_data)
+                            "{pad}            leadingIcon = {{ {icon_call} }},",
                         );
                     }
                     let _ = writeln!(out, "{pad}            text = {{");
@@ -6090,8 +6625,11 @@ fn emit_view_node_body(
                         }
                     } else {
                         let opt_label = match opt.prop("label") {
-                            Some(p) => emit_string_prop(&ctx.emit, &p.value, env)?,
-                            None => opt_val.clone(),
+                            Some(p) => {
+                                let raw = emit_string_prop(&ctx.emit, &p.value, env)?;
+                                emit_compose_text_transform_expr_with_parent(&ctx.emit, opt, Some(node), env, raw)?
+                            }
+                            None => emit_compose_text_transform_expr_with_parent(&ctx.emit, opt, Some(node), env, opt_val.clone())?,
                         };
                         let _ = writeln!(
                             out,
@@ -6628,23 +7166,20 @@ fn emit_view_node_body(
                         }
                     } else {
                         let opt_label = match opt.prop("label") {
-                            Some(p) => Some(emit_string_prop(&ctx.emit, &p.value, env)?),
+                            Some(p) => {
+                                let raw = emit_string_prop(&ctx.emit, &p.value, env)?;
+                                Some(emit_compose_text_transform_expr_with_parent(&ctx.emit, opt, Some(node), env, raw)?)
+                            }
                             None => None,
                         };
                         match (prop_icon(opt), opt_label) {
                             (Some(icon_name), Some(lbl)) => {
-                                let canonical = refinel_core::canonical_icon_name(icon_name)
-                                    .unwrap_or(icon_name);
-                                let path_data = compose_vector_icon_path(canonical);
+                                let icon_call = compose_vector_icon_call(icon_name, "16.dp", &opt_fg);
                                 let _ = writeln!(
                                     out,
                                     "{pad}        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {{"
                                 );
-                                let _ = writeln!(
-                                    out,
-                                    "{pad}            RefinelVectorIcon(pathData = {}, size = 16.dp, color = {opt_fg})",
-                                    kotlin_string_literal(&path_data)
-                                );
+                                let _ = writeln!(out, "{pad}            {icon_call}");
                                 let _ = writeln!(
                                     out,
                                     "{pad}            BasicText(text = {lbl}, style = TextStyle(fontSize = {opt_size}, fontWeight = {opt_weight}, fontFamily = {opt_family}, color = {opt_fg}))"
@@ -6652,14 +7187,8 @@ fn emit_view_node_body(
                                 let _ = writeln!(out, "{pad}        }}");
                             }
                             (Some(icon_name), None) => {
-                                let canonical = refinel_core::canonical_icon_name(icon_name)
-                                    .unwrap_or(icon_name);
-                                let path_data = compose_vector_icon_path(canonical);
-                                let _ = writeln!(
-                                    out,
-                                    "{pad}        RefinelVectorIcon(pathData = {}, size = 16.dp, color = {opt_fg})",
-                                    kotlin_string_literal(&path_data)
-                                );
+                                let icon_call = compose_vector_icon_call(icon_name, "16.dp", &opt_fg);
+                                let _ = writeln!(out, "{pad}        {icon_call}");
                             }
                             (None, Some(lbl)) => {
                                 let _ = writeln!(
@@ -6668,9 +7197,10 @@ fn emit_view_node_body(
                                 );
                             }
                             (None, None) => {
+                                let transformed_val = emit_compose_text_transform_expr_with_parent(&ctx.emit, opt, Some(node), env, opt_val.clone())?;
                                 let _ = writeln!(
                                     out,
-                                    "{pad}        BasicText(text = {opt_val}, style = TextStyle(fontSize = {opt_size}, fontWeight = {opt_weight}, fontFamily = {opt_family}, color = {opt_fg}))"
+                                    "{pad}        BasicText(text = {transformed_val}, style = TextStyle(fontSize = {opt_size}, fontWeight = {opt_weight}, fontFamily = {opt_family}, color = {opt_fg}))"
                                 );
                             }
                         }
@@ -7132,19 +7662,17 @@ fn emit_view_node_body(
                         "{pad}                modifier = Modifier.testTag({tab_tag}),"
                     );
                     if let Some(label) = label_expr {
+                        let transformed = emit_compose_text_transform_expr(&ctx.emit, tab, env, label)?;
                         let _ = writeln!(
                             out,
-                            "{pad}                text = {{ BasicText(text = {label}, style = TextStyle(fontSize = {tab_size}, fontWeight = {tab_weight}, fontFamily = {tab_family}, color = {tint_expr})) }},"
+                            "{pad}                text = {{ BasicText(text = {transformed}, style = TextStyle(fontSize = {tab_size}, fontWeight = {tab_weight}, fontFamily = {tab_family}, color = {tint_expr})) }},"
                         );
                     }
                     if let Some(icon_name) = prop_icon(tab) {
-                        let canonical =
-                            refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
-                        let path_data = compose_vector_icon_path(canonical);
+                        let icon_call = compose_vector_icon_call(icon_name, "18.dp", &tint_expr);
                         let _ = writeln!(
                             out,
-                            "{pad}                icon = {{ RefinelVectorIcon(pathData = {}, size = 18.dp, color = {tint_expr}) }},",
-                            kotlin_string_literal(&path_data)
+                            "{pad}                icon = {{ {icon_call} }},",
                         );
                     }
                     let _ = writeln!(out, "{pad}            )");
@@ -7212,21 +7740,19 @@ fn emit_view_node_body(
                     let _ = writeln!(out, "{pad}                onClick = {{ {click_body} }},");
                     let _ = writeln!(out, "{pad}                enabled = !({dis_var}[{i}]),");
                     if let Some(icon_name) = prop_icon(tab) {
-                        let canonical =
-                            refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
-                        let path_data = compose_vector_icon_path(canonical);
+                        let icon_call = compose_vector_icon_call(icon_name, "20.dp", &tint_expr);
                         let _ = writeln!(
                             out,
-                            "{pad}                icon = {{ RefinelVectorIcon(pathData = {}, size = 20.dp, color = {tint_expr}) }},",
-                            kotlin_string_literal(&path_data)
+                            "{pad}                icon = {{ {icon_call} }},",
                         );
                     } else {
                         let _ = writeln!(out, "{pad}                icon = {{}},");
                     }
                     if let Some(label) = label_expr {
+                        let transformed = emit_compose_text_transform_expr(&ctx.emit, tab, env, label)?;
                         let _ = writeln!(
                             out,
-                            "{pad}                label = {{ BasicText(text = {label}, style = TextStyle(fontSize = {tab_size}, fontWeight = {tab_weight}, fontFamily = {tab_family}, color = {tint_expr})) }},"
+                            "{pad}                label = {{ BasicText(text = {transformed}, style = TextStyle(fontSize = {tab_size}, fontWeight = {tab_weight}, fontFamily = {tab_family}, color = {tint_expr})) }},"
                         );
                     }
                     if any_tab_has_accent {
@@ -7429,17 +7955,12 @@ fn emit_view_node_body(
                         }
                     } else {
                         if let Some(icon_name) = prop_icon(opt) {
-                            let canonical =
-                                refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
-                            let path_data = compose_vector_icon_path(canonical);
-                            let _ = writeln!(
-                                out,
-                                "{pad}        RefinelVectorIcon(pathData = {}, size = 16.dp, color = {opt_fg})",
-                                kotlin_string_literal(&path_data)
-                            );
+                            let icon_call = compose_vector_icon_call(icon_name, "16.dp", &opt_fg);
+                            let _ = writeln!(out, "{pad}        {icon_call}");
                         }
                         if let Some(lbl_p) = opt.prop("label") {
-                            let opt_label = emit_string_prop(&ctx.emit, &lbl_p.value, env)?;
+                            let raw_lbl = emit_string_prop(&ctx.emit, &lbl_p.value, env)?;
+                            let opt_label = emit_compose_text_transform_expr_with_parent(&ctx.emit, opt, Some(node), env, raw_lbl)?;
                             let _ = writeln!(
                                 out,
                                 "{pad}        BasicText(text = {opt_label}, style = TextStyle(fontSize = {opt_size}, fontWeight = {opt_weight}, fontFamily = {opt_family}, color = {opt_fg}))"
@@ -7628,18 +8149,13 @@ fn emit_view_node_body(
                 }
             } else {
                 if let Some(icon_name) = prop_icon(node) {
-                    let canonical =
-                        refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
-                    let path_data = compose_vector_icon_path(canonical);
-                    let _ = writeln!(
-                        out,
-                        "{pad}        RefinelVectorIcon(pathData = {}, size = 16.dp, color = {chevron_tint})",
-                        kotlin_string_literal(&path_data)
-                    );
+                    let icon_call = compose_vector_icon_call(icon_name, "16.dp", &chevron_tint);
+                    let _ = writeln!(out, "{pad}        {icon_call}");
                 }
+                let transformed_label = emit_compose_text_transform_expr(&ctx.emit, node, env, label_expr)?;
                 let _ = writeln!(
                     out,
-                    "{pad}        BasicText(text = {label_expr}, style = TextStyle(fontSize = {size}, fontWeight = {weight}, fontFamily = {family}, color = {fg}), modifier = Modifier.weight(1f))"
+                    "{pad}        BasicText(text = {transformed_label}, style = TextStyle(fontSize = {size}, fontWeight = {weight}, fontFamily = {family}, color = {fg}), modifier = Modifier.weight(1f))"
                 );
             }
             let _ = writeln!(
@@ -7696,7 +8212,10 @@ fn emit_view_node_body(
             let url_expr = emit_string_prop(&ctx.emit, &url_prop.value, env)?;
             let label_prop = node.prop("label");
             let label_expr = match label_prop {
-                Some(p) => Some(emit_string_prop(&ctx.emit, &p.value, env)?),
+                Some(p) => {
+                    let raw = emit_string_prop(&ctx.emit, &p.value, env)?;
+                    Some(emit_compose_text_transform_expr(&ctx.emit, node, env, raw)?)
+                }
                 None => None,
             };
             let disabled_expr = if node_has_prop_or_state(node, "disabled") {
@@ -7707,13 +8226,14 @@ fn emit_view_node_body(
             let size = emit_stateful_sp_prop(&ctx.emit, node, "size", env, "16.sp")?;
             let weight = kotlin_font_weight(prop_keyword(node, "weight").unwrap_or("medium"));
             let family = emit_font_family(node);
-            let fg = emit_stateful_color_prop(
+            let fg_raw = emit_stateful_color_prop(
                 &ctx.emit,
                 node,
                 "color",
                 env,
                 "RefinelTokens.defaultForeground",
             )?;
+            let fg = wrap_animated_prop("animateColorAsState", fg_raw, node, &ctx.emit, env, "color");
             let extra_style_fields = emit_compose_extra_text_style(&ctx.emit, node, env, &size)?;
             let open_body = format!(
                 "val __url = ({url_expr}).trim(); if (refinelIsAllowedExternalUrl(__url)) {{ runCatching {{ __uriHandler.openUri(__url) }} }}"
@@ -7826,11 +8346,6 @@ fn emit_view_node_body(
             if let Some(tr) = if_transition_kind(node) {
                 let dur = if_transition_duration_ms(node);
                 let easing = "CubicBezierEasing(0.4f, 0f, 0.2f, 1f)";
-                let av_fn = if matches!(parent_stack, Some(ViewKind::VStack | ViewKind::HStack)) {
-                    "AnimatedVisibility"
-                } else {
-                    "androidx.compose.animation.AnimatedVisibility"
-                };
                 let _ = writeln!(out, "{pad}key({test_tag}) {{");
                 if matches!(tr, "slide-left" | "slide-right") {
                     let _ = writeln!(
@@ -7888,25 +8403,70 @@ fn emit_view_node_body(
                         format!("fadeOut(tween({dur}, easing = {easing}))"),
                     ),
                 };
-                let _ = writeln!(out, "{pad}    {av_fn}(");
-                let _ = writeln!(out, "{pad}        visible = {cond_code},");
-                let _ = writeln!(out, "{pad}        enter = {enter_expr},");
-                let _ = writeln!(out, "{pad}        exit = {exit_expr},");
-                let _ = writeln!(out, "{pad}    ) {{");
-                emit_view_node(
-                    out,
-                    ctx,
-                    &node.children[0],
-                    env,
-                    key_suffix,
-                    indent + 2,
-                    false,
-                    None,
-                    child_scroll_v,
-                    child_scroll_h,
-                )?;
-                let _ = writeln!(out, "{pad}    }}");
-                let _ = writeln!(out, "{pad}}}");
+                if let Some(else_node) = node.children.get(1) {
+                    let _ = writeln!(out, "{pad}    AnimatedContent(");
+                    let _ = writeln!(out, "{pad}        targetState = {cond_code},");
+                    let _ = writeln!(
+                        out,
+                        "{pad}        transitionSpec = {{ ({enter_expr}) togetherWith ({exit_expr}) }},"
+                    );
+                    let _ = writeln!(out, "{pad}        label = {test_tag},");
+                    let _ = writeln!(out, "{pad}    ) {{ __branch ->");
+                    let _ = writeln!(out, "{pad}        if (__branch) {{");
+                    emit_view_node(
+                        out,
+                        ctx,
+                        &node.children[0],
+                        env,
+                        key_suffix,
+                        indent + 3,
+                        is_root,
+                        None,
+                        child_scroll_v,
+                        child_scroll_h,
+                    )?;
+                    let _ = writeln!(out, "{pad}        }} else {{");
+                    emit_view_node(
+                        out,
+                        ctx,
+                        else_node,
+                        env,
+                        key_suffix,
+                        indent + 3,
+                        is_root,
+                        None,
+                        child_scroll_v,
+                        child_scroll_h,
+                    )?;
+                    let _ = writeln!(out, "{pad}        }}");
+                    let _ = writeln!(out, "{pad}    }}");
+                    let _ = writeln!(out, "{pad}}}");
+                } else {
+                    let av_fn = if matches!(parent_stack, Some(ViewKind::VStack | ViewKind::HStack)) {
+                        "AnimatedVisibility"
+                    } else {
+                        "androidx.compose.animation.AnimatedVisibility"
+                    };
+                    let _ = writeln!(out, "{pad}    {av_fn}(");
+                    let _ = writeln!(out, "{pad}        visible = {cond_code},");
+                    let _ = writeln!(out, "{pad}        enter = {enter_expr},");
+                    let _ = writeln!(out, "{pad}        exit = {exit_expr},");
+                    let _ = writeln!(out, "{pad}    ) {{");
+                    emit_view_node(
+                        out,
+                        ctx,
+                        &node.children[0],
+                        env,
+                        key_suffix,
+                        indent + 2,
+                        false,
+                        None,
+                        child_scroll_v,
+                        child_scroll_h,
+                    )?;
+                    let _ = writeln!(out, "{pad}    }}");
+                    let _ = writeln!(out, "{pad}}}");
+                }
             } else {
                 let _ = writeln!(out, "{pad}key({test_tag}) {{");
                 let _ = writeln!(out, "{pad}    if ({cond_code}) {{");
@@ -8015,6 +8575,52 @@ fn emit_view_node_body(
             };
             ctx.emit.pop_shadow_to(shadow_len);
             res?;
+        }
+        ViewKind::Icon => {
+            let base_icon = prop_icon(node).ok_or_else(|| {
+                CompileError::Internal("icon node missing :icon property".to_string())
+            })?;
+            let size_dp = emit_stateful_dp_prop(&ctx.emit, node, "size", env, "24.dp")?;
+            let fg_raw = emit_stateful_color_prop(
+                &ctx.emit,
+                node,
+                "color",
+                env,
+                "RefinelTokens.defaultForeground",
+            )?;
+            let fg = wrap_animated_prop("animateColorAsState", fg_raw, node, &ctx.emit, env, "color");
+            let modifier = build_leaf_modifier(
+                ctx,
+                node,
+                env,
+                is_root,
+                test_tag,
+                node_id,
+                None,
+                false,
+                parent_stack,
+                None,
+            )?;
+            let has_state_icon = node.states.iter().any(|s| s.prop("icon").is_some());
+            let _ = writeln!(out, "{pad}Box(");
+            let _ = writeln!(out, "{pad}    modifier = {modifier},");
+            let _ = writeln!(out, "{pad}    contentAlignment = Alignment.Center,");
+            let _ = writeln!(out, "{pad}) {{");
+            if has_state_icon {
+                let mut acc = compose_vector_icon_call(base_icon, &size_dp, &fg);
+                for st in &node.states {
+                    if let Some(PropValue::IconRef { name, .. }) = st.prop("icon").map(|p| &p.value) {
+                        let cond = emit_expr(&st.condition, env, Some(&ValueType::Bool), true, &ctx.emit)?;
+                        let call = compose_vector_icon_call(name, &size_dp, &fg);
+                        acc = format!("if ({cond}) {{ {call} }} else {{ {acc} }}");
+                    }
+                }
+                let _ = writeln!(out, "{pad}    {acc}");
+            } else {
+                let icon_call = compose_vector_icon_call(base_icon, &size_dp, &fg);
+                let _ = writeln!(out, "{pad}    {icon_call}");
+            }
+            let _ = writeln!(out, "{pad}}}");
         }
     }
 
@@ -8410,6 +9016,108 @@ fn emit_flex_weight_modifier(
     Ok(Some(format!(".weight({w_expr}, fill = true)")))
 }
 
+fn append_ignores_safe_area_modifier(
+    modifier: &mut String,
+    node: &ViewNode,
+    is_root: bool,
+) {
+    if !is_root {
+        return;
+    }
+    match SafeAreaMode::from_node(node) {
+        SafeAreaMode::AllInsets => modifier.push_str(".safeDrawingPadding()"),
+        SafeAreaMode::IgnoreAll => {}
+        SafeAreaMode::IgnoreTop => modifier.push_str(
+            ".windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))",
+        ),
+        SafeAreaMode::IgnoreBottom => modifier.push_str(
+            ".windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))",
+        ),
+        SafeAreaMode::IgnoreHorizontal => modifier.push_str(
+            ".windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical))",
+        ),
+        SafeAreaMode::IgnoreVertical => modifier.push_str(
+            ".windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))",
+        ),
+    }
+}
+
+fn append_offset_modifier(
+    modifier: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+) -> Result<(), CompileError> {
+    let has_x = node_has_prop_or_state(node, "offset-x");
+    let has_y = node_has_prop_or_state(node, "offset-y");
+    if !has_x && !has_y {
+        return Ok(());
+    }
+    let ox = if has_x {
+        let base = emit_stateful_dp_prop(ctx, node, "offset-x", env, "0.dp")?;
+        wrap_animated_prop("animateDpAsState", base, node, ctx, env, "offset-x")
+    } else {
+        "0.dp".to_string()
+    };
+    let oy = if has_y {
+        let base = emit_stateful_dp_prop(ctx, node, "offset-y", env, "0.dp")?;
+        wrap_animated_prop("animateDpAsState", base, node, ctx, env, "offset-y")
+    } else {
+        "0.dp".to_string()
+    };
+    let _ = write!(modifier, ".offset(x = {ox}, y = {oy})");
+    Ok(())
+}
+
+fn node_will_statically_clip(node: &ViewNode, always_clip: bool) -> bool {
+    if node_has_prop_or_state(node, "clip") {
+        if node.states.iter().any(|s| s.prop("clip").is_some()) {
+            return false;
+        }
+        return matches!(
+            node.prop("clip").map(|p| &p.value),
+            Some(PropValue::Literal(LiteralValue::Bool(true)))
+        );
+    }
+    always_clip
+}
+
+fn append_clip_modifier(
+    modifier: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    shape_expr: &str,
+    always_clip: bool,
+) -> Result<(), CompileError> {
+    let has_explicit = node_has_prop_or_state(node, "clip");
+    if has_explicit {
+        let has_state_clip = node.states.iter().any(|s| s.prop("clip").is_some());
+        if !has_state_clip {
+            match node.prop("clip").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Bool(true))) => {
+                    let _ = write!(modifier, ".clip({shape_expr})");
+                    return Ok(());
+                }
+                Some(PropValue::Literal(LiteralValue::Bool(false))) => {
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        let clip_expr = emit_stateful_bool_prop(ctx, node, "clip", env, always_clip)?;
+        let _ = write!(
+            modifier,
+            ".then(if ({clip_expr}) Modifier.clip({shape_expr}) else Modifier)"
+        );
+        return Ok(());
+    }
+    if always_clip {
+        let _ = write!(modifier, ".clip({shape_expr})");
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_container_modifier(
     ctx: &ScreenCtx<'_>,
@@ -8427,12 +9135,16 @@ fn build_container_modifier(
     }
     append_compose_margin(&mut modifier, &ctx.emit, node, env)?;
     append_size_modifiers(&mut modifier, &ctx.emit, node, env, is_root, parent_stack)?;
+    append_offset_modifier(&mut modifier, &ctx.emit, node, env)?;
     append_shadow_modifier(&mut modifier, &ctx.emit, node, env)?;
     let shape_expr = emit_corner_shape_compose(&ctx.emit, node, env, "0.dp")?;
-    if node_has_any_radius(node) {
-        let _ = write!(modifier, ".clip({shape_expr})");
-    }
-    append_background_modifiers(&mut modifier, &ctx.emit, node, env)?;
+    append_clip_modifier(&mut modifier, &ctx.emit, node, env, &shape_expr, false)?;
+    let bg_shape = if node_has_any_radius(node) && !node_will_statically_clip(node, false) {
+        Some(shape_expr.as_str())
+    } else {
+        None
+    };
+    append_background_modifiers_with_default_and_shape(&mut modifier, &ctx.emit, node, env, "Color.Transparent", bg_shape)?;
     append_border_modifier(&mut modifier, &ctx.emit, node, env, &shape_expr)?;
     append_compose_gesture_modifier(&mut modifier, ctx, node, env, node_id)?;
     if !skip_scroll {
@@ -8449,6 +9161,7 @@ fn build_container_modifier(
             ScrollAxis::None => {}
         }
     }
+    append_ignores_safe_area_modifier(&mut modifier, node, is_root);
     append_compose_padding(&mut modifier, &ctx.emit, node, env, Some("0.dp"))?;
     append_z_index_modifier(&mut modifier, &ctx.emit, node, env)?;
     append_visual_effects_modifiers(&mut modifier, &ctx.emit, node, env)?;
@@ -8480,20 +9193,23 @@ fn build_leaf_modifier(
     }
     append_compose_margin(&mut modifier, &ctx.emit, node, env)?;
     append_size_modifiers(&mut modifier, &ctx.emit, node, env, is_root, parent_stack)?;
+    append_offset_modifier(&mut modifier, &ctx.emit, node, env)?;
     append_shadow_modifier(&mut modifier, &ctx.emit, node, env)?;
     let shape_expr = emit_corner_shape_compose(&ctx.emit, node, env, "0.dp")?;
-    if node_has_any_radius(node) {
-        let _ = write!(modifier, ".clip({shape_expr})");
-    } else if always_clip {
-        modifier.push_str(".clip(RoundedCornerShape(0.dp))");
-    }
-    append_background_modifiers(&mut modifier, &ctx.emit, node, env)?;
+    append_clip_modifier(&mut modifier, &ctx.emit, node, env, &shape_expr, always_clip)?;
+    let bg_shape = if node_has_any_radius(node) && !node_will_statically_clip(node, always_clip) {
+        Some(shape_expr.as_str())
+    } else {
+        None
+    };
+    append_background_modifiers_with_default_and_shape(&mut modifier, &ctx.emit, node, env, "Color.Transparent", bg_shape)?;
     append_border_modifier(&mut modifier, &ctx.emit, node, env, &shape_expr)?;
     if let Some(click) = click_override {
         modifier.push_str(click);
     } else {
         append_compose_gesture_modifier(&mut modifier, ctx, node, env, node_id)?;
     }
+    append_ignores_safe_area_modifier(&mut modifier, node, is_root);
     append_compose_padding(&mut modifier, &ctx.emit, node, env, default_padding)?;
     append_z_index_modifier(&mut modifier, &ctx.emit, node, env)?;
     append_visual_effects_modifiers(&mut modifier, &ctx.emit, node, env)?;
@@ -8536,13 +9252,14 @@ fn append_border_modifier_with_default_radius(
     if !has_uniform && !has_per_side {
         return Ok(());
     }
-    let color = emit_stateful_color_prop(
+    let raw_color = emit_stateful_color_prop(
         ctx,
         node,
         "border-color",
         env,
         "RefinelTokens.defaultForeground",
     )?;
+    let color = wrap_animated_prop("animateColorAsState", raw_color, node, ctx, env, "border-color");
     let border_style = prop_keyword(node, "border-style").unwrap_or("solid");
     let is_dashed = border_style == "dashed";
     let is_dotted = border_style == "dotted";
@@ -8567,7 +9284,7 @@ fn append_border_modifier_with_default_radius(
         };
         let _ = write!(
             modifier,
-            ".let {{ __m -> val __bc = {color}; __m.drawWithContent {{ drawContent(); val __w = ({width}).toPx(); val __half = __w / 2f; if (__w > 0f && size.width > __w && size.height > __w) {{ val __shape = RoundedCornerShape(topStart = (({tl}).toPx() - __half).coerceAtLeast(0f), topEnd = (({tr}).toPx() - __half).coerceAtLeast(0f), bottomEnd = (({br}).toPx() - __half).coerceAtLeast(0f), bottomStart = (({bl}).toPx() - __half).coerceAtLeast(0f)); val __outline = __shape.createOutline(Size(size.width - __w, size.height - __w), layoutDirection, this); translate(__half, __half) {{ drawOutline(outline = __outline, color = __bc, style = Stroke(width = __w, cap = {cap}, pathEffect = {pe})) }} }} }} }}"
+            ".let {{ __m -> val __bc = {color}; val __tl = {tl}; val __tr = {tr}; val __br = {br}; val __bl = {bl}; __m.drawWithContent {{ drawContent(); val __w = ({width}).toPx(); val __half = __w / 2f; if (__w > 0f && size.width > __w && size.height > __w) {{ val __shape = RoundedCornerShape(topStart = (__tl.toPx() - __half).coerceAtLeast(0f), topEnd = (__tr.toPx() - __half).coerceAtLeast(0f), bottomEnd = (__br.toPx() - __half).coerceAtLeast(0f), bottomStart = (__bl.toPx() - __half).coerceAtLeast(0f)); val __outline = __shape.createOutline(Size(size.width - __w, size.height - __w), layoutDirection, this); translate(__half, __half) {{ drawOutline(outline = __outline, color = __bc, style = Stroke(width = __w, cap = {cap}, pathEffect = {pe})) }} }} }} }}"
         );
         return Ok(());
     }
@@ -8601,7 +9318,7 @@ fn append_border_modifier_with_default_radius(
             let (tl, tr, br, bl) = emit_corner_radii_dp(ctx, node, env, default_radius_dp)?;
             let _ = write!(
                 modifier,
-                ".let {{ __m -> val __bc = {color}; __m.drawWithContent {{ drawContent(); val __t = ({top}).toPx(); val __r = ({right}).toPx(); val __b = ({bottom}).toPx(); val __l = ({left}).toPx(); val __rMax = minOf(size.width, size.height) / 2f; val __isCircle = __rMax > 0f && ({tl}).toPx() >= __rMax && ({tr}).toPx() >= __rMax && ({br}).toPx() >= __rMax && ({bl}).toPx() >= __rMax; if (__isCircle) {{ val __sw = maxOf(__t, __r, __b, __l); if (__sw > 0f && size.width > __sw && size.height > __sw) {{ val __arcTl = Offset(__sw / 2f, __sw / 2f); val __arcSz = Size(size.width - __sw, size.height - __sw); val __stroke = Stroke(width = __sw, cap = StrokeCap.Round); if (__t > 0f) drawArc(color = __bc, startAngle = -135f, sweepAngle = 90f, useCenter = false, topLeft = __arcTl, size = __arcSz, style = __stroke); if (__r > 0f) drawArc(color = __bc, startAngle = -45f, sweepAngle = 90f, useCenter = false, topLeft = __arcTl, size = __arcSz, style = __stroke); if (__b > 0f) drawArc(color = __bc, startAngle = 45f, sweepAngle = 90f, useCenter = false, topLeft = __arcTl, size = __arcSz, style = __stroke); if (__l > 0f) drawArc(color = __bc, startAngle = 135f, sweepAngle = 90f, useCenter = false, topLeft = __arcTl, size = __arcSz, style = __stroke) }} }} else {{ if (__t > 0f) drawLine(__bc, Offset(0f, __t / 2f), Offset(size.width, __t / 2f), strokeWidth = __t); if (__b > 0f) drawLine(__bc, Offset(0f, size.height - __b / 2f), Offset(size.width, size.height - __b / 2f), strokeWidth = __b); if (__l > 0f) drawLine(__bc, Offset(__l / 2f, 0f), Offset(__l / 2f, size.height), strokeWidth = __l); if (__r > 0f) drawLine(__bc, Offset(size.width - __r / 2f, 0f), Offset(size.width - __r / 2f, size.height), strokeWidth = __r) }} }} }}"
+                ".let {{ __m -> val __bc = {color}; val __tl = {tl}; val __tr = {tr}; val __br = {br}; val __bl = {bl}; __m.drawWithContent {{ drawContent(); val __t = ({top}).toPx(); val __r = ({right}).toPx(); val __b = ({bottom}).toPx(); val __l = ({left}).toPx(); val __rMax = minOf(size.width, size.height) / 2f; val __isCircle = __rMax > 0f && __tl.toPx() >= __rMax && __tr.toPx() >= __rMax && __br.toPx() >= __rMax && __bl.toPx() >= __rMax; if (__isCircle) {{ val __sw = maxOf(__t, __r, __b, __l); if (__sw > 0f && size.width > __sw && size.height > __sw) {{ val __arcTl = Offset(__sw / 2f, __sw / 2f); val __arcSz = Size(size.width - __sw, size.height - __sw); val __stroke = Stroke(width = __sw, cap = StrokeCap.Round); if (__t > 0f) drawArc(color = __bc, startAngle = -135f, sweepAngle = 90f, useCenter = false, topLeft = __arcTl, size = __arcSz, style = __stroke); if (__r > 0f) drawArc(color = __bc, startAngle = -45f, sweepAngle = 90f, useCenter = false, topLeft = __arcTl, size = __arcSz, style = __stroke); if (__b > 0f) drawArc(color = __bc, startAngle = 45f, sweepAngle = 90f, useCenter = false, topLeft = __arcTl, size = __arcSz, style = __stroke); if (__l > 0f) drawArc(color = __bc, startAngle = 135f, sweepAngle = 90f, useCenter = false, topLeft = __arcTl, size = __arcSz, style = __stroke) }} }} else {{ if (__t > 0f) drawLine(__bc, Offset(0f, __t / 2f), Offset(size.width, __t / 2f), strokeWidth = __t); if (__b > 0f) drawLine(__bc, Offset(0f, size.height - __b / 2f), Offset(size.width, size.height - __b / 2f), strokeWidth = __b); if (__l > 0f) drawLine(__bc, Offset(__l / 2f, 0f), Offset(__l / 2f, size.height), strokeWidth = __l); if (__r > 0f) drawLine(__bc, Offset(size.width - __r / 2f, 0f), Offset(size.width - __r / 2f, size.height), strokeWidth = __r) }} }} }}"
             );
         } else {
             let _ = write!(
@@ -8647,7 +9364,14 @@ fn append_shadow_modifier_with_default_radius(
 ) -> Result<(), CompileError> {
     if node_has_structured_shadow(node) {
         let color_expr = if node_has_prop_or_state(node, "shadow-color") {
-            emit_stateful_color_prop(ctx, node, "shadow-color", env, "Color.Black.copy(alpha = 0.2f)")?
+            let raw = emit_stateful_color_prop(
+                ctx,
+                node,
+                "shadow-color",
+                env,
+                "Color.Black.copy(alpha = 0.2f)",
+            )?;
+            wrap_animated_prop("animateColorAsState", raw, node, ctx, env, "shadow-color")
         } else if let Some(prop) = node.prop("shadow") {
             match &prop.value {
                 PropValue::Literal(LiteralValue::Int(i)) => {
@@ -8668,24 +9392,33 @@ fn append_shadow_modifier_with_default_radius(
             "Color.Black.copy(alpha = 0.2f)".to_string()
         };
         let ox = if node_has_prop_or_state(node, "shadow-x") {
-            emit_stateful_dp_prop(ctx, node, "shadow-x", env, "0.dp")?
+            let raw = emit_stateful_dp_prop(ctx, node, "shadow-x", env, "0.dp")?;
+            wrap_animated_prop("animateDpAsState", raw, node, ctx, env, "shadow-x")
         } else {
             "0.dp".to_string()
         };
         let oy = if node_has_prop_or_state(node, "shadow-y") {
-            emit_stateful_dp_prop(ctx, node, "shadow-y", env, "4.dp")?
+            let raw = emit_stateful_dp_prop(ctx, node, "shadow-y", env, "4.dp")?;
+            wrap_animated_prop("animateDpAsState", raw, node, ctx, env, "shadow-y")
         } else {
             "4.dp".to_string()
         };
         let blur = if node_has_prop_or_state(node, "shadow-blur") {
-            emit_stateful_dp_prop(ctx, node, "shadow-blur", env, "12.dp")?
+            let raw = emit_stateful_dp_prop(ctx, node, "shadow-blur", env, "12.dp")?;
+            wrap_animated_prop("animateDpAsState", raw, node, ctx, env, "shadow-blur")
         } else {
             "12.dp".to_string()
+        };
+        let spread = if node_has_prop_or_state(node, "shadow-spread") {
+            let raw = emit_stateful_dp_prop(ctx, node, "shadow-spread", env, "0.dp")?;
+            wrap_animated_prop("animateDpAsState", raw, node, ctx, env, "shadow-spread")
+        } else {
+            "0.dp".to_string()
         };
         let (tl, tr, br, bl) = emit_corner_radii_dp(ctx, node, env, default_radius_dp)?;
         let _ = write!(
             modifier,
-            ".refinelDropShadow(color = {color_expr}, offsetX = {ox}, offsetY = {oy}, blurRadius = {blur}, topLeft = {tl}, topRight = {tr}, bottomRight = {br}, bottomLeft = {bl})"
+            ".refinelDropShadow(color = {color_expr}, offsetX = {ox}, offsetY = {oy}, blurRadius = {blur}, spread = {spread}, topLeft = {tl}, topRight = {tr}, bottomRight = {br}, bottomLeft = {bl})"
         );
         return Ok(());
     }
@@ -8727,13 +9460,10 @@ fn append_shadow_modifier_with_default_radius(
             ));
         }
     };
-    let radius = match node.prop("radius") {
-        Some(r) => emit_dp_prop(ctx, &r.value, env)?,
-        None => default_radius_dp.to_string(),
-    };
+    let shape_expr = emit_corner_shape_compose(ctx, node, env, default_radius_dp)?;
     let _ = write!(
         modifier,
-        ".shadow(elevation = {elevation_code}, shape = RoundedCornerShape({radius}), clip = false, ambientColor = Color.Black.copy(alpha = {alpha_code}), spotColor = Color.Black.copy(alpha = {alpha_code}))"
+        ".shadow(elevation = {elevation_code}, shape = {shape_expr}, clip = false, ambientColor = Color.Black.copy(alpha = {alpha_code}), spotColor = Color.Black.copy(alpha = {alpha_code}))"
     );
     Ok(())
 }
@@ -10214,26 +10944,6 @@ fn compose_material_icon(icon_name: &str) -> Option<&'static str> {
     }
 }
 
-fn compose_vector_icon_path(icon_name: &str) -> String {
-    let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
-    let Some(entry) = refinel_core::lookup_icon(canonical) else {
-        return String::new();
-    };
-    let mut out = String::new();
-    for shape in &entry.paths {
-        for cmd in refinel_core::expand_icon_path(&shape.d) {
-            let op = cmd[0] as u8 as char;
-            out.push(op);
-            for v in &cmd[1..] {
-                out.push(' ');
-                out.push_str(&format_number(*v as f64));
-            }
-            out.push(' ');
-        }
-    }
-    out.trim().to_string()
-}
-
 fn kotlin_type(ty: &ValueType) -> String {
     match ty {
         ValueType::Int => "Int".to_string(),
@@ -10669,37 +11379,44 @@ fn emit_corner_radii_dp(
     env: &HashMap<&str, ValueType>,
     default_dp: &str,
 ) -> Result<(String, String, String, String), CompileError> {
-    let base_r = emit_stateful_dp_prop(ctx, node, "radius", env, default_dp)?;
+    let base_raw = emit_stateful_dp_prop(ctx, node, "radius", env, default_dp)?;
+    let base_r = wrap_animated_prop("animateDpAsState", base_raw, node, ctx, env, "radius");
     if !node_has_uneven_radius(node) {
         return Ok((base_r.clone(), base_r.clone(), base_r.clone(), base_r));
     }
     let top_r = if node_has_prop_or_state(node, "radius-top") {
-        emit_stateful_dp_prop(ctx, node, "radius-top", env, &base_r)?
+        let raw = emit_stateful_dp_prop(ctx, node, "radius-top", env, &base_r)?;
+        wrap_animated_prop("animateDpAsState", raw, node, ctx, env, "radius-top")
     } else {
         base_r.clone()
     };
     let bottom_r = if node_has_prop_or_state(node, "radius-bottom") {
-        emit_stateful_dp_prop(ctx, node, "radius-bottom", env, &base_r)?
+        let raw = emit_stateful_dp_prop(ctx, node, "radius-bottom", env, &base_r)?;
+        wrap_animated_prop("animateDpAsState", raw, node, ctx, env, "radius-bottom")
     } else {
         base_r
     };
     let tl = if node_has_prop_or_state(node, "radius-top-left") {
-        emit_stateful_dp_prop(ctx, node, "radius-top-left", env, &top_r)?
+        let raw = emit_stateful_dp_prop(ctx, node, "radius-top-left", env, &top_r)?;
+        wrap_animated_prop("animateDpAsState", raw, node, ctx, env, "radius-top-left")
     } else {
         top_r.clone()
     };
     let tr = if node_has_prop_or_state(node, "radius-top-right") {
-        emit_stateful_dp_prop(ctx, node, "radius-top-right", env, &top_r)?
+        let raw = emit_stateful_dp_prop(ctx, node, "radius-top-right", env, &top_r)?;
+        wrap_animated_prop("animateDpAsState", raw, node, ctx, env, "radius-top-right")
     } else {
         top_r
     };
     let br = if node_has_prop_or_state(node, "radius-bottom-right") {
-        emit_stateful_dp_prop(ctx, node, "radius-bottom-right", env, &bottom_r)?
+        let raw = emit_stateful_dp_prop(ctx, node, "radius-bottom-right", env, &bottom_r)?;
+        wrap_animated_prop("animateDpAsState", raw, node, ctx, env, "radius-bottom-right")
     } else {
         bottom_r.clone()
     };
     let bl = if node_has_prop_or_state(node, "radius-bottom-left") {
-        emit_stateful_dp_prop(ctx, node, "radius-bottom-left", env, &bottom_r)?
+        let raw = emit_stateful_dp_prop(ctx, node, "radius-bottom-left", env, &bottom_r)?;
+        wrap_animated_prop("animateDpAsState", raw, node, ctx, env, "radius-bottom-left")
     } else {
         bottom_r
     };
@@ -10713,7 +11430,8 @@ fn emit_corner_shape_compose(
     default_dp: &str,
 ) -> Result<String, CompileError> {
     if !node_has_uneven_radius(node) {
-        let rad = emit_stateful_dp_prop(ctx, node, "radius", env, default_dp)?;
+        let rad_raw = emit_stateful_dp_prop(ctx, node, "radius", env, default_dp)?;
+        let rad = wrap_animated_prop("animateDpAsState", rad_raw, node, ctx, env, "radius");
         return Ok(format!("RoundedCornerShape({rad})"));
     }
     let (tl, tr, br, bl) = emit_corner_radii_dp(ctx, node, env, default_dp)?;
@@ -10801,7 +11519,14 @@ fn append_background_modifiers(
     node: &ViewNode,
     env: &HashMap<&str, ValueType>,
 ) -> Result<(), CompileError> {
-    append_background_modifiers_with_default(modifier, ctx, node, env, "Color.Transparent")
+    append_background_modifiers_with_default_and_shape(
+        modifier,
+        ctx,
+        node,
+        env,
+        "Color.Transparent",
+        None,
+    )
 }
 
 fn append_background_modifiers_with_default(
@@ -10811,12 +11536,30 @@ fn append_background_modifiers_with_default(
     env: &HashMap<&str, ValueType>,
     default_bg: &str,
 ) -> Result<(), CompileError> {
+    append_background_modifiers_with_default_and_shape(modifier, ctx, node, env, default_bg, None)
+}
+
+fn append_background_modifiers_with_default_and_shape(
+    modifier: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    default_bg: &str,
+    bg_shape: Option<&str>,
+) -> Result<(), CompileError> {
     if node_has_prop_or_state(node, "backdrop-blur") {
         let blur_dp = emit_stateful_dp_prop(ctx, node, "backdrop-blur", env, "0.dp")?;
-        let _ = write!(
-            modifier,
-            ".background(if (({blur_dp}).value > 0f) Color.White.copy(alpha = 0.22f) else Color.Transparent)"
-        );
+        if let Some(shape) = bg_shape {
+            let _ = write!(
+                modifier,
+                ".background(if (({blur_dp}).value > 0f) Color.White.copy(alpha = 0.22f) else Color.Transparent, {shape})"
+            );
+        } else {
+            let _ = write!(
+                modifier,
+                ".background(if (({blur_dp}).value > 0f) Color.White.copy(alpha = 0.22f) else Color.Transparent)"
+            );
+        }
     }
     if !node_has_prop_or_state(node, "bg") {
         return Ok(());
@@ -10831,8 +11574,13 @@ fn append_background_modifiers_with_default(
         )
     });
     if !has_gradient {
-        let bg_val = emit_stateful_color_prop(ctx, node, "bg", env, default_bg)?;
-        let _ = write!(modifier, ".background({bg_val})");
+        let bg_raw = emit_stateful_color_prop(ctx, node, "bg", env, default_bg)?;
+        let bg_val = wrap_animated_prop("animateColorAsState", bg_raw, node, ctx, env, "bg");
+        if let Some(shape) = bg_shape {
+            let _ = write!(modifier, ".background({bg_val}, {shape})");
+        } else {
+            let _ = write!(modifier, ".background({bg_val})");
+        }
         return Ok(());
     }
     let mut hoisted_colors = Vec::new();
@@ -10840,17 +11588,35 @@ fn append_background_modifiers_with_default(
         match v {
             PropValue::LinearGradient(grad) => {
                 let brush = emit_linear_gradient_draw_kt(ctx.app, grad, &mut hoisted_colors)?;
-                Ok(format!("drawRect(brush = {brush})"))
+                if let Some(shape) = bg_shape {
+                    Ok(format!(
+                        "drawOutline(outline = ({shape}).createOutline(size, layoutDirection, this), brush = {brush})"
+                    ))
+                } else {
+                    Ok(format!("drawRect(brush = {brush})"))
+                }
             }
             PropValue::RadialGradient(grad) => {
                 let brush = emit_radial_gradient_draw_kt(ctx.app, grad, &mut hoisted_colors)?;
-                Ok(format!("drawRect(brush = {brush})"))
+                if let Some(shape) = bg_shape {
+                    Ok(format!(
+                        "drawOutline(outline = ({shape}).createOutline(size, layoutDirection, this), brush = {brush})"
+                    ))
+                } else {
+                    Ok(format!("drawRect(brush = {brush})"))
+                }
             }
             _ => {
                 let c = emit_color_prop(ctx.app, v)?;
                 let var = format!("__gc{}", hoisted_colors.len());
                 hoisted_colors.push(format!("val {var} = {c}"));
-                Ok(format!("drawRect(color = {var})"))
+                if let Some(shape) = bg_shape {
+                    Ok(format!(
+                        "drawOutline(outline = ({shape}).createOutline(size, layoutDirection, this), color = {var})"
+                    ))
+                } else {
+                    Ok(format!("drawRect(color = {var})"))
+                }
             }
         }
     };
@@ -10903,9 +11669,10 @@ fn append_visual_effects_modifiers(
                 Some(p) => emit_opacity_float_kt(ctx, &p.value, env)?,
                 None => "1f".to_string(),
             };
-            let op = emit_stateful_expr_kt(ctx, node, "opacity", env, base, |v| {
+            let op_raw = emit_stateful_expr_kt(ctx, node, "opacity", env, base, |v| {
                 emit_opacity_float_kt(ctx, v, env)
             })?;
+            let op = wrap_animated_prop("animateFloatAsState", op_raw, node, ctx, env, "opacity");
             args.push(format!("alpha = {op}"));
         }
         if has_sc {
@@ -10913,9 +11680,10 @@ fn append_visual_effects_modifiers(
                 Some(p) => emit_scale_float_kt(ctx, &p.value, env)?,
                 None => "1f".to_string(),
             };
-            let sc = emit_stateful_expr_kt(ctx, node, "scale", env, base, |v| {
+            let sc_raw = emit_stateful_expr_kt(ctx, node, "scale", env, base, |v| {
                 emit_scale_float_kt(ctx, v, env)
             })?;
+            let sc = wrap_animated_prop("animateFloatAsState", sc_raw, node, ctx, env, "scale");
             args.push(format!("scaleX = {sc}"));
             args.push(format!("scaleY = {sc}"));
         }
@@ -10924,9 +11692,10 @@ fn append_visual_effects_modifiers(
                 Some(p) => emit_float_kt(ctx, &p.value, env)?,
                 None => "0f".to_string(),
             };
-            let rot = emit_stateful_expr_kt(ctx, node, "rotate", env, base, |v| {
+            let rot_raw = emit_stateful_expr_kt(ctx, node, "rotate", env, base, |v| {
                 emit_float_kt(ctx, v, env)
             })?;
+            let rot = wrap_animated_prop("animateFloatAsState", rot_raw, node, ctx, env, "rotate");
             args.push(format!("rotationZ = {rot}"));
         }
         let _ = write!(modifier, ".graphicsLayer({})", args.join(", "));
@@ -10975,20 +11744,101 @@ fn append_interaction_track_modifiers(
     }
 }
 
+fn compose_vector_icon_call(icon_name: &str, icon_dp: &str, fg: &str) -> String {
+    let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
+    let shapes = refinel_core::resolve_icon_shapes(canonical);
+    if shapes.len() == 1 && !shapes[0].filled {
+        format!(
+            "RefinelVectorIcon(pathData = {}, size = {icon_dp}, color = {fg})",
+            kotlin_string_literal(&shapes[0].d)
+        )
+    } else if !shapes.is_empty() {
+        let items: Vec<String> = shapes
+            .iter()
+            .map(|s| {
+                format!(
+                    "RefinelIconShape({}, {})",
+                    kotlin_string_literal(&s.d),
+                    if s.filled { "true" } else { "false" }
+                )
+            })
+            .collect();
+        format!(
+            "RefinelVectorIcon(shapes = listOf({}), size = {icon_dp}, color = {fg})",
+            items.join(", ")
+        )
+    } else {
+        format!("RefinelVectorIcon(pathData = \"\", size = {icon_dp}, color = {fg})")
+    }
+}
+
 fn compose_icon_expr(icon_name: &str, icon_dp: &str, fg: &str) -> String {
     match compose_material_icon(icon_name) {
         Some(mat_icon) => format!(
             "Icon(Icons.Rounded.{mat_icon}, contentDescription = null, tint = {fg}, modifier = Modifier.size({icon_dp}))"
         ),
-        None => {
-            let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
-            let path_data = compose_vector_icon_path(canonical);
-            format!(
-                "RefinelVectorIcon(pathData = {}, size = {icon_dp}, color = {fg})",
-                kotlin_string_literal(&path_data)
-            )
+        None => compose_vector_icon_call(icon_name, icon_dp, fg),
+    }
+}
+
+fn emit_compose_text_transform_expr(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    text_expr: String,
+) -> Result<String, CompileError> {
+    emit_compose_text_transform_expr_with_parent(ctx, node, None, env, text_expr)
+}
+
+fn emit_compose_text_transform_expr_with_parent(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    parent: Option<&ViewNode>,
+    env: &HashMap<&str, ValueType>,
+    text_expr: String,
+) -> Result<String, CompileError> {
+    let source = if node_has_prop_or_state(node, "text-transform") {
+        node
+    } else if let Some(p) = parent
+        && node_has_prop_or_state(p, "text-transform")
+    {
+        p
+    } else {
+        return Ok(text_expr);
+    };
+    let has_state = source.states.iter().any(|s| s.prop("text-transform").is_some());
+    if !has_state {
+        match prop_keyword(source, "text-transform") {
+            Some(mode) if !mode.eq_ignore_ascii_case("none") => {
+                return Ok(format!(
+                    "refinelApplyTextTransform({text_expr}, {})",
+                    kotlin_string_literal(mode)
+                ));
+            }
+            Some(_) => return Ok(text_expr),
+            None => {}
         }
     }
+    let emit_mode = |v: &PropValue| -> Result<String, CompileError> {
+        match v {
+            PropValue::Literal(LiteralValue::Keyword(kw)) => {
+                Ok(kotlin_string_literal(kw.trim().trim_start_matches(':')))
+            }
+            PropValue::Literal(LiteralValue::Str(s)) => {
+                Ok(kotlin_string_literal(s.trim().trim_start_matches(':')))
+            }
+            PropValue::Expr { expr, .. } => {
+                emit_expr(expr, env, Some(&ValueType::String), true, ctx)
+            }
+            _ => Ok("\"none\"".to_string()),
+        }
+    };
+    let base = match source.prop("text-transform") {
+        Some(p) => emit_mode(&p.value)?,
+        None => "\"none\"".to_string(),
+    };
+    let mode_expr = emit_stateful_expr_kt(ctx, source, "text-transform", env, base, emit_mode)?;
+    Ok(format!("refinelApplyTextTransform({text_expr}, {mode_expr})"))
 }
 
 fn emit_compose_extra_text_style(
@@ -11100,7 +11950,7 @@ fn emit_compose_text_wrap_or_max_lines(
 fn emit_compose_span_append(
     buf: &mut String,
     ctx: &EmitCtx<'_>,
-    _parent: &ViewNode,
+    parent: &ViewNode,
     child: &ViewNode,
     env: &HashMap<&str, ValueType>,
     parent_size: &str,
@@ -11108,7 +11958,9 @@ fn emit_compose_span_append(
 ) -> Result<(), CompileError> {
     match child.kind {
         ViewKind::Span => {
-            let text_expr = emit_stateful_string_prop(ctx, child, "value", env, "\"\"")?;
+            let raw_text_expr = emit_stateful_string_prop(ctx, child, "value", env, "\"\"")?;
+            let text_expr =
+                emit_compose_text_transform_expr_with_parent(ctx, child, Some(parent), env, raw_text_expr)?;
             let mut style_args = Vec::new();
             if node_has_prop_or_state(child, "color") || node_has_prop_or_state(child, "opacity") {
                 let mut col = if node_has_prop_or_state(child, "color") {
@@ -11207,12 +12059,12 @@ fn emit_compose_span_append(
                 let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), true, ctx)?;
                 let _ = write!(buf, "if ({cond_code}) {{ ");
                 if let Some(then_child) = child.children.first() {
-                    emit_compose_span_append(buf, ctx, _parent, then_child, env, parent_size, parent_fg)?;
+                    emit_compose_span_append(buf, ctx, parent, then_child, env, parent_size, parent_fg)?;
                 }
                 buf.push_str("} ");
                 if let Some(else_child) = child.children.get(1) {
                     buf.push_str("else { ");
-                    emit_compose_span_append(buf, ctx, _parent, else_child, env, parent_size, parent_fg)?;
+                    emit_compose_span_append(buf, ctx, parent, else_child, env, parent_size, parent_fg)?;
                     buf.push_str("}; ");
                 }
             }
@@ -11234,7 +12086,7 @@ fn emit_compose_span_append(
                 ctx.push_shadow(&fl.item_name);
                 let _ = write!(buf, "for ({item_ident} in {items_code}) {{ ");
                 let res =
-                    emit_compose_span_append(buf, ctx, _parent, body, &loop_env, parent_size, parent_fg);
+                    emit_compose_span_append(buf, ctx, parent, body, &loop_env, parent_size, parent_fg);
                 ctx.pop_shadow_to(shadow_len);
                 res?;
                 buf.push_str("}; ");
@@ -11254,7 +12106,8 @@ fn emit_compose_rich_text_expr(
 ) -> Result<String, CompileError> {
     let mut buf = String::from("buildAnnotatedString { ");
     if let Some(val_prop) = node.prop("value") {
-        let val_code = emit_string_prop(ctx, &val_prop.value, env)?;
+        let raw_val = emit_string_prop(ctx, &val_prop.value, env)?;
+        let val_code = emit_compose_text_transform_expr(ctx, node, env, raw_val)?;
         let _ = write!(buf, "append({val_code}); ");
     }
     for child in &node.children {

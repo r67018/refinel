@@ -2086,10 +2086,17 @@ pub(super) fn render_typography_details_card(
     let (st_eff, st_set) = read_prop("strikethrough");
     let (it_eff, it_set) = read_prop("italic");
     let (tn_eff, tn_set) = read_prop("tabular-nums");
+    let (tt_eff, tt_set) = read_prop("text-transform");
     let ul_on = matches!(ul_eff, ResolvedPropValue::Bool { value: true });
     let st_on = matches!(st_eff, ResolvedPropValue::Bool { value: true });
     let it_on = matches!(it_eff, ResolvedPropValue::Bool { value: true });
     let tn_on = matches!(tn_eff, ResolvedPropValue::Bool { value: true });
+    let tt_mode = match &tt_eff {
+        ResolvedPropValue::Keyword { value } => {
+            fonts::normalize_keyword(value).to_ascii_lowercase()
+        }
+        _ => "none".to_string(),
+    };
     let it_inherited = node
         .props
         .iter()
@@ -2105,7 +2112,8 @@ pub(super) fn render_typography_details_card(
         || (ul_set && ul_on)
         || (st_set && st_on)
         || (it_set && it_on)
-        || (tn_set && tn_on);
+        || (tn_set && tn_on)
+        || (tt_set && tt_mode != "none");
 
     let lh_pct_active = match &lh_eff {
         ResolvedPropValue::Percent { value } if lh_set => Some(value.round() as i64),
@@ -2488,6 +2496,62 @@ pub(super) fn render_typography_details_card(
                     .child("等幅数字"),
             );
 
+        let mut tt_row = div().flex().flex_row().gap(px(4.0)).w_full();
+        for (kw, label) in [
+            ("none", "そのまま"),
+            ("uppercase", "大文字"),
+            ("lowercase", "小文字"),
+            ("capitalize", "先頭大文字"),
+        ] {
+            let active = tt_mode == kw;
+            let on_tt = Rc::clone(&callbacks.on_commit_ops);
+            let nid = edit_id.clone();
+            tt_row = tt_row.child(
+                div()
+                    .id(SharedString::from(format!("tt_btn:{}:{kw}", node.id)))
+                    .flex_1()
+                    .h(px(25.0))
+                    .rounded(px(6.0))
+                    .bg(if active {
+                        theme.accent
+                    } else {
+                        theme.recessed_fill
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        theme.on_accent
+                    } else {
+                        theme.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        let op = if kw == "none" {
+                            RewriteOp::RemoveNodeProp {
+                                node_id: nid.clone(),
+                                prop: "text-transform".to_string(),
+                            }
+                        } else {
+                            RewriteOp::SetNodePropLiteral {
+                                node_id: nid.clone(),
+                                prop: "text-transform".to_string(),
+                                value: LiteralValue::Keyword(kw.to_string()),
+                            }
+                        };
+                        on_tt(vec![op], window, cx);
+                    })
+                    .child(label),
+            );
+        }
+
         card.child(
             div()
                 .flex()
@@ -2505,6 +2569,20 @@ pub(super) fn render_typography_details_card(
                 .w_full()
                 .child(it_btn)
                 .child(tn_btn),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .w_full()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme.text_secondary)
+                        .child("大文字・小文字"),
+                )
+                .child(tt_row),
         )
     })
 }

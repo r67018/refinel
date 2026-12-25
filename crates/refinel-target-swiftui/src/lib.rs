@@ -586,6 +586,49 @@ struct RefinelBorderSideMask: Shape {
         return path
     }
 }
+
+struct RefinelConditionalClipModifier<S: Shape>: ViewModifier {
+    let enabled: Bool
+    let shape: S
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.clipShape(shape)
+        } else {
+            content
+        }
+    }
+}
+
+public func refinelApplyTextTransform(_ text: String, _ mode: String) -> String {
+    let trimmed = mode.trimmingCharacters(in: .whitespacesAndNewlines)
+    let normalized = (trimmed.hasPrefix(":") ? String(trimmed.dropFirst()) : trimmed).lowercased()
+    switch normalized {
+    case "uppercase":
+        return text.uppercased()
+    case "lowercase":
+        return text.lowercased()
+    case "capitalize":
+        var out = ""
+        out.reserveCapacity(text.count)
+        var capitalizeNext = true
+        let letters = CharacterSet.letters
+        let alphanumerics = CharacterSet.alphanumerics
+        for scalar in text.unicodeScalars {
+            if capitalizeNext && letters.contains(scalar) {
+                out.append(String(scalar).uppercased())
+                capitalizeNext = false
+            } else {
+                out.unicodeScalars.append(scalar)
+                capitalizeNext = !alphanumerics.contains(scalar) && scalar != "'"
+            }
+        }
+        return out
+    default:
+        return text
+    }
+}
 "#
     .to_string()
 }
@@ -593,18 +636,46 @@ struct RefinelBorderSideMask: Shape {
 fn emit_icons_file() -> String {
     let mut out = String::new();
     out.push_str("import SwiftUI\nimport Foundation\n\n");
+    out.push_str("struct RefinelVectorIconShape {\n");
+    out.push_str("    let filled: Bool\n");
+    out.push_str("    let draw: (inout Path) -> Void\n");
+    out.push_str("}\n\n");
     out.push_str("struct RefinelVectorIcon: View {\n");
     out.push_str("    let name: String\n");
     out.push_str("    let size: CGFloat\n");
-    out.push_str("    let draw: (inout Path) -> Void\n");
+    out.push_str("    var color: Color = .primary\n");
+    out.push_str("    let shapes: [RefinelVectorIconShape]\n\n");
+    out.push_str("    init(name: String, size: CGFloat, color: Color = .primary, shapes: [RefinelVectorIconShape]) {\n");
+    out.push_str("        self.name = name\n");
+    out.push_str("        self.size = size\n");
+    out.push_str("        self.color = color\n");
+    out.push_str("        self.shapes = shapes\n");
+    out.push_str("    }\n\n");
+    out.push_str("    init(name: String, size: CGFloat, color: Color = .primary, draw: @escaping (inout Path) -> Void) {\n");
+    out.push_str("        self.name = name\n");
+    out.push_str("        self.size = size\n");
+    out.push_str("        self.color = color\n");
+    out.push_str("        self.shapes = [RefinelVectorIconShape(filled: false, draw: draw)]\n");
+    out.push_str("    }\n\n");
     out.push_str("    var body: some View {\n");
     out.push_str("        Canvas { context, canvasSize in\n");
     out.push_str("            let scale = min(canvasSize.width, canvasSize.height) / 24.0\n");
-    out.push_str("            var path = Path()\n");
-    out.push_str("            draw(&path)\n");
     out.push_str("            let transform = CGAffineTransform(scaleX: scale, y: scale)\n");
-    out.push_str("            let scaled = path.applying(transform)\n");
-    out.push_str("            context.stroke(scaled, with: .color(.primary), lineWidth: max(1.0, 2.0 * scale))\n");
+    out.push_str("            let strokeStyle = StrokeStyle(\n");
+    out.push_str("                lineWidth: max(1.0, 2.0 * scale),\n");
+    out.push_str("                lineCap: .round,\n");
+    out.push_str("                lineJoin: .round\n");
+    out.push_str("            )\n");
+    out.push_str("            for shape in shapes {\n");
+    out.push_str("                var path = Path()\n");
+    out.push_str("                shape.draw(&path)\n");
+    out.push_str("                let scaled = path.applying(transform)\n");
+    out.push_str("                if shape.filled {\n");
+    out.push_str("                    context.fill(scaled, with: .color(color))\n");
+    out.push_str("                } else {\n");
+    out.push_str("                    context.stroke(scaled, with: .color(color), style: strokeStyle)\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
     out.push_str("        }\n");
     out.push_str("        .frame(width: size, height: size)\n");
     out.push_str("    }\n");
@@ -2281,6 +2352,7 @@ fn emit_screen_file(
         )?;
     }
     if !uses_viewport {
+        emit_ignores_safe_area_modifier(&mut out, &screen.view, "        ");
         for sheet_node in &hoisted_sheets {
             emit_swift_sheet_modifier(
                 &mut out,
@@ -2306,6 +2378,8 @@ fn emit_screen_file(
                 &mut loop_counter,
             )?;
         }
+    } else {
+        emit_ignores_safe_area_modifier(&mut out, &screen.view, "        ");
     }
     out.push_str("    }\n");
 
@@ -2893,6 +2967,7 @@ fn emit_view_node_inner(
     let anim_suffix = swift_animation_modifier(node, replay_animations);
     let emit_anim = |out: &mut String, pad: &str| -> Result<(), CompileError> {
         emit_visual_effects_modifiers(out, ctx, node, env, pad)?;
+        emit_swift_state_transition_animations(out, ctx, node, env, pad)?;
         if tracks_focus {
             if matches!(
                 node.kind,
@@ -3285,7 +3360,7 @@ fn emit_view_node_inner(
             if has_spans {
                 let attr_expr = emit_swift_rich_text_expr(ctx, node, env, &size, &fg)?;
                 if let Some(icon_name) = prop_icon(node) {
-                    let icon_expr = swift_icon_expr(icon_name, &size);
+                    let icon_expr = swift_icon_expr_with_color(icon_name, &size, &fg);
                     let _ = writeln!(out, "{pad}HStack(spacing: 6) {{");
                     let _ = writeln!(out, "{pad}    {icon_expr}");
                     let _ = writeln!(out, "{pad}    Text({attr_expr})");
@@ -3295,9 +3370,10 @@ fn emit_view_node_inner(
                 }
             } else {
                 let val_prop = val_prop.unwrap();
-                let text_expr = emit_stateful_string_prop(ctx, node, "value", env, "\"\"")?;
+                let raw_text_expr = emit_stateful_string_prop(ctx, node, "value", env, "\"\"")?;
+                let text_expr = apply_swift_text_transform(ctx, node, env, raw_text_expr)?;
                 if let Some(icon_name) = prop_icon(node) {
-                    let icon_expr = swift_icon_expr(icon_name, &size);
+                    let icon_expr = swift_icon_expr_with_color(icon_name, &size, &fg);
                     match &val_prop.value {
                         PropValue::Literal(LiteralValue::Str(s))
                             if s.is_empty() && node.states.is_empty() =>
@@ -3361,7 +3437,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
             emit_background_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
             emit_clip_shape_modifier(out, ctx, node, env, &format!("{pad}    "), false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
+            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "), "0")?;
             emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), "0")?;
             emit_swift_gesture_modifiers(
                 out,
@@ -3372,7 +3448,7 @@ fn emit_view_node_inner(
                 node_id,
                 &format!("{pad}    "),
                 indent + 1,
-                false,
+                true,
             )?;
             emit_swift_margin_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
@@ -3385,7 +3461,12 @@ fn emit_view_node_inner(
             let has_children = !node.children.is_empty();
             let label_prop = node.prop("label");
             let label_expr = match label_prop {
-                Some(lp) => emit_string_prop(ctx, &lp.value, env)?,
+                Some(lp) => apply_swift_text_transform(
+                    ctx,
+                    node,
+                    env,
+                    emit_string_prop(ctx, &lp.value, env)?,
+                )?,
                 None if has_children => "\"\"".to_string(),
                 None => {
                     return Err(CompileError::Internal(
@@ -3473,7 +3554,7 @@ fn emit_view_node_inner(
                 }
                 let _ = writeln!(out, "{inner_pad}}}");
             } else if let Some(icon_name) = prop_icon(node) {
-                let icon_expr = swift_icon_expr(icon_name, &size);
+                let icon_expr = swift_icon_expr_with_color(icon_name, &size, &fg);
                 match label_prop.map(|p| &p.value) {
                     Some(PropValue::Literal(LiteralValue::Str(s))) if s.is_empty() => {
                         let _ = writeln!(out, "{inner_pad}{icon_expr}");
@@ -3518,7 +3599,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, true, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             let _ = writeln!(out, "{pad}}}");
@@ -3576,7 +3657,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, true, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_swift_submit_modifier(out, ctx, node, node_id, actions, env, &mod_pad, indent + 1)?;
@@ -3638,7 +3719,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, true, "8")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "8")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "8")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_swift_on_change_modifier(
@@ -3702,7 +3783,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, true, "8")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "8")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "8")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_swift_submit_modifier(out, ctx, node, node_id, actions, env, &mod_pad, indent + 1)?;
@@ -3825,7 +3906,7 @@ fn emit_view_node_inner(
             let _ = writeln!(out, "{mod_pad}.clipped()");
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, true, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
             emit_swift_gesture_modifiers(
                 out,
@@ -3836,7 +3917,7 @@ fn emit_view_node_inner(
                 node_id,
                 &mod_pad,
                 indent + 1,
-                false,
+                true,
             )?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             if node_has_prop_or_state(node, "alt") && !node_has_prop_or_state(node, "a11y-label") {
@@ -3904,7 +3985,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_swift_on_change_modifier(
@@ -4058,7 +4139,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
@@ -4108,7 +4189,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_swift_on_change_modifier(
@@ -4314,7 +4395,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             if !emitted_via_menu {
@@ -4387,7 +4468,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_swift_on_change_modifier(
@@ -4431,7 +4512,7 @@ fn emit_view_node_inner(
             }
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
@@ -4526,6 +4607,47 @@ fn emit_view_node_inner(
                     )?;
                 }
                 let _ = writeln!(out, "{pad}    .transition({tr_expr})");
+                if let Some(else_child) = node.children.get(1) {
+                    let else_needs_group = matches!(else_child.kind, ViewKind::If | ViewKind::For)
+                        || matches!(
+                            else_child.prop("visible").map(|p| &p.value),
+                            Some(PropValue::Expr { .. })
+                        );
+                    let _ = writeln!(out, "{pad}}} else {{");
+                    if else_needs_group {
+                        let group_ctor = if swift_shadows_type(app, "Group") {
+                            "SwiftUI.Group"
+                        } else {
+                            "Group"
+                        };
+                        let _ = writeln!(out, "{pad}    {group_ctor} {{");
+                        emit_view_node(
+                            out,
+                            ctx,
+                            else_child,
+                            env,
+                            actions,
+                            indent + 2,
+                            is_root,
+                            loop_counter,
+                            loop_entries,
+                        )?;
+                        let _ = writeln!(out, "{pad}    }}");
+                    } else {
+                        emit_view_node(
+                            out,
+                            ctx,
+                            else_child,
+                            env,
+                            actions,
+                            indent + 1,
+                            is_root,
+                            loop_counter,
+                            loop_entries,
+                        )?;
+                    }
+                    let _ = writeln!(out, "{pad}    .transition({tr_expr})");
+                }
                 let _ = writeln!(out, "{pad}}}");
             } else {
                 let group_ctor = if swift_shadows_type(app, "Group") {
@@ -4563,6 +4685,7 @@ fn emit_view_node_inner(
                 let _ = writeln!(out, "{pad}    }}");
                 let _ = writeln!(out, "{pad}}}");
                 let _ = writeln!(out, "{pad}.id({view_id_expr})");
+                emit_swift_state_if_transition_animation(out, ctx, node, env, &pad)?;
                 emit_anim(out, &pad)?;
             }
         }
@@ -4653,7 +4776,7 @@ fn emit_view_node_inner(
             emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, None)?;
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
@@ -4841,7 +4964,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             if !emitted_hybrid {
@@ -4991,7 +5114,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_swift_on_change_modifier(
@@ -5344,7 +5467,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &pad, false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &pad, "0")?;
             emit_swift_layout_direction_modifier(out, ctx, node, env, &pad)?;
             emit_swift_margin_modifiers(out, ctx, node, env, &pad)?;
@@ -5680,7 +5803,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &pad, false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &pad, "0")?;
             emit_swift_margin_modifiers(out, ctx, node, env, &pad)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
@@ -5827,12 +5950,14 @@ fn emit_view_node_inner(
             } else {
                 let _ = writeln!(out, "{pad}    HStack(spacing: 8) {{");
                 if let Some(icon_name) = prop_icon(node) {
-                    let icon_expr = swift_icon_expr(icon_name, "16");
+                    let icon_expr = swift_icon_expr_with_color(icon_name, "16", &fg);
                     let _ = writeln!(out, "{pad}        {icon_expr}.foregroundStyle({fg})");
                 }
+                let disc_label_expr =
+                    apply_swift_text_transform(ctx, node, env, label_expr.clone())?;
                 let _ = writeln!(
                     out,
-                    "{pad}        Text({label_expr}).font({font_expr}).foregroundStyle({fg})"
+                    "{pad}        Text({disc_label_expr}).font({font_expr}).foregroundStyle({fg})"
                 );
                 let _ = writeln!(out, "{pad}    }}");
             }
@@ -5851,7 +5976,7 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &pad, false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &pad, "0")?;
             emit_swift_layout_direction_modifier(out, ctx, node, env, &pad)?;
             emit_swift_margin_modifiers(out, ctx, node, env, &pad)?;
@@ -5866,7 +5991,12 @@ fn emit_view_node_inner(
             let url_expr = emit_string_prop(ctx, &url_prop.value, env)?;
             let label_prop = node.prop("label");
             let label_expr = match label_prop {
-                Some(lp) => Some(emit_string_prop(ctx, &lp.value, env)?),
+                Some(lp) => Some(apply_swift_text_transform(
+                    ctx,
+                    node,
+                    env,
+                    emit_string_prop(ctx, &lp.value, env)?,
+                )?),
                 None => None,
             };
             let size = match node.prop("size") {
@@ -5902,7 +6032,7 @@ fn emit_view_node_inner(
                     }
                     let inner_mod_pad = format!("{inner_pad}    ");
                     if let Some(icon_name) = prop_icon(node) {
-                        let icon_expr = swift_icon_expr(icon_name, &size);
+                        let icon_expr = swift_icon_expr_with_color(icon_name, &size, &fg);
                         match (&label_prop.map(|p| &p.value), &label_expr) {
                             (None, _)
                             | (Some(PropValue::Literal(LiteralValue::Str(_))), Some(_))
@@ -5973,8 +6103,41 @@ fn emit_view_node_inner(
             emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
             emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
             emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
             emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
+        }
+        ViewKind::Icon => {
+            let icon_name = prop_icon(node).ok_or_else(|| {
+                CompileError::Internal("icon node missing :icon".to_string())
+            })?;
+            let size = emit_stateful_dimension_prop(ctx, node, "size", env, "24")?;
+            let fg = emit_stateful_color_prop(ctx, node, "color", env, ".primary")?;
+            let icon_expr = swift_vector_icon_expr(icon_name, &size, &fg);
+            let _ = writeln!(out, "{pad}{icon_expr}");
+            let mod_pad = format!("{pad}    ");
+            if node_has_prop_or_state(node, "color") {
+                let _ = writeln!(out, "{mod_pad}.foregroundStyle({fg})");
+            }
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, None)?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad, "0")?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_gesture_modifiers(
+                out,
+                ctx,
+                node,
+                env,
+                actions,
+                node_id,
+                &mod_pad,
+                indent + 1,
+                true,
+            )?;
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
             emit_anim(out, &mod_pad)?;
@@ -6022,10 +6185,11 @@ fn emit_option_summary_label(
     ctx: &EmitCtx<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<String, CompileError> {
-    match opt.prop("label") {
-        Some(p) => emit_string_prop(ctx, &p.value, env),
-        None => Ok(val_lit.to_string()),
-    }
+    let raw = match opt.prop("label") {
+        Some(p) => emit_string_prop(ctx, &p.value, env)?,
+        None => val_lit.to_string(),
+    };
+    apply_swift_text_transform(ctx, opt, env, raw)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6220,11 +6384,16 @@ fn emit_swift_option_content(
         || opt.prop("size").is_some()
         || node_has_prop_or_state(opt, "color");
     if let Some(icon_name) = prop_icon(opt) {
-        let icon_expr = swift_icon_expr(icon_name, &opt_size);
+        let icon_expr = swift_icon_expr_with_color(icon_name, &opt_size, &opt_fg);
         let _ = writeln!(out, "{pad}{icon_expr}");
     }
     if let Some(lp) = opt.prop("label") {
-        let label_expr = emit_string_prop(ctx, &lp.value, env)?;
+        let raw_label = emit_string_prop(ctx, &lp.value, env)?;
+        let label_expr = if node_has_prop_or_state(opt, "text-transform") {
+            apply_swift_text_transform(ctx, opt, env, raw_label)?
+        } else {
+            apply_swift_text_transform(ctx, parent, env, raw_label)?
+        };
         if has_opt_style {
             let _ = writeln!(
                 out,
@@ -6465,7 +6634,7 @@ fn emit_flex_layout_value(
 }
 
 fn if_transition_spec(node: &ViewNode) -> Option<(&str, f64)> {
-    if node.kind != ViewKind::If || node.children.len() != 1 {
+    if node.kind != ViewKind::If || (node.children.len() != 1 && node.children.len() != 2) {
         return None;
     }
     let tr = prop_keyword(node, "transition")?;
@@ -6490,6 +6659,228 @@ fn swift_transition_expr(tr_kw: &str) -> &'static str {
         "slide-right" => ".move(edge: .leading).combined(with: .opacity)",
         _ => ".identity",
     }
+}
+
+fn emit_ignores_safe_area_modifier(out: &mut String, root: &ViewNode, pad: &str) {
+    let Some(prop) = root.prop("ignores-safe-area") else {
+        return;
+    };
+    let edges = match &prop.value {
+        PropValue::Literal(LiteralValue::Bool(true)) => Some(".all"),
+        PropValue::Literal(LiteralValue::Bool(false)) => None,
+        PropValue::Literal(LiteralValue::Keyword(kw)) => match kw.to_ascii_lowercase().as_str() {
+            "all" => Some(".all"),
+            "top" => Some(".top"),
+            "bottom" => Some(".bottom"),
+            "horizontal" => Some(".horizontal"),
+            "vertical" => Some(".vertical"),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(edges) = edges {
+        let _ = writeln!(out, "{pad}.ignoresSafeArea(.all, edges: {edges})");
+    }
+}
+
+fn apply_swift_text_transform(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    expr: String,
+) -> Result<String, CompileError> {
+    if !node_has_prop_or_state(node, "text-transform") {
+        return Ok(expr);
+    }
+    let has_state = node.states.iter().any(|s| s.prop("text-transform").is_some());
+    if !has_state
+        && let Some(PropValue::Literal(LiteralValue::Keyword(kw))) =
+            node.prop("text-transform").map(|p| &p.value)
+    {
+        let normalized = kw.trim_start_matches(':').to_ascii_lowercase();
+        if normalized == "none" {
+            return Ok(expr);
+        }
+        return Ok(format!(
+            "refinelApplyTextTransform({expr}, {})",
+            swift_string_literal(&normalized)
+        ));
+    }
+    let mode_expr = emit_stateful_expr(
+        ctx,
+        node,
+        "text-transform",
+        env,
+        "\"none\"".to_string(),
+        |v| match v {
+            PropValue::Literal(LiteralValue::Keyword(kw)) => {
+                Ok(swift_string_literal(kw.trim_start_matches(':')))
+            }
+            PropValue::Literal(LiteralValue::Str(s)) => Ok(swift_string_literal(s)),
+            PropValue::Expr { .. } => emit_string_prop(ctx, v, env),
+            _ => Ok("\"none\"".to_string()),
+        },
+    )?;
+    Ok(format!("refinelApplyTextTransform({expr}, {mode_expr})"))
+}
+
+fn swift_transition_animation_expr(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+) -> Result<Option<String>, CompileError> {
+    if !node_has_prop_or_state(node, "transition-duration") {
+        return Ok(None);
+    }
+    let has_state_dur = node
+        .states
+        .iter()
+        .any(|s| s.prop("transition-duration").is_some());
+    let static_dur_ms = if has_state_dur {
+        None
+    } else {
+        match node.prop("transition-duration").map(|p| &p.value) {
+            Some(PropValue::Literal(LiteralValue::Int(i))) => Some(*i as f64),
+            Some(PropValue::Literal(LiteralValue::Float(f))) => Some(*f),
+            _ => None,
+        }
+    };
+    if let Some(ms) = static_dur_ms
+        && ms <= 0.0
+    {
+        return Ok(None);
+    }
+
+    let dur_sec_expr = match static_dur_ms {
+        Some(ms) => format_decimal((ms / 1000.0) as f32, 4),
+        None => {
+            let dur_ms_expr =
+                emit_stateful_dimension_prop(ctx, node, "transition-duration", env, "0")?;
+            format!("(Double({dur_ms_expr}) / 1000.0)")
+        }
+    };
+
+    let curve_expr = match node.prop("transition-easing").map(|p| &p.value) {
+        Some(PropValue::Literal(LiteralValue::Keyword(kw))) => {
+            match refinel_core::AnimationEasing::from_keyword(kw) {
+                Some(refinel_core::AnimationEasing::Linear) => {
+                    format!("Animation.linear(duration: {dur_sec_expr})")
+                }
+                Some(easing) => {
+                    let b = easing.to_bezier();
+                    format!(
+                        "Animation.timingCurve({}, {}, {}, {}, duration: {dur_sec_expr})",
+                        format_decimal(b.x1, 4),
+                        format_decimal(b.y1, 4),
+                        format_decimal(b.x2, 4),
+                        format_decimal(b.y2, 4)
+                    )
+                }
+                None => {
+                    let b = refinel_core::AnimationEasing::EaseOut.to_bezier();
+                    format!(
+                        "Animation.timingCurve({}, {}, {}, {}, duration: {dur_sec_expr})",
+                        format_decimal(b.x1, 4),
+                        format_decimal(b.y1, 4),
+                        format_decimal(b.x2, 4),
+                        format_decimal(b.y2, 4)
+                    )
+                }
+            }
+        }
+        Some(PropValue::Literal(LiteralValue::Str(raw))) => {
+            let b = refinel_core::CubicBezier::parse(raw)
+                .unwrap_or_else(|_| refinel_core::AnimationEasing::EaseOut.to_bezier());
+            format!(
+                "Animation.timingCurve({}, {}, {}, {}, duration: {dur_sec_expr})",
+                format_decimal(b.x1, 4),
+                format_decimal(b.y1, 4),
+                format_decimal(b.x2, 4),
+                format_decimal(b.y2, 4)
+            )
+        }
+        _ => {
+            let b = refinel_core::AnimationEasing::EaseOut.to_bezier();
+            format!(
+                "Animation.timingCurve({}, {}, {}, {}, duration: {dur_sec_expr})",
+                format_decimal(b.x1, 4),
+                format_decimal(b.y1, 4),
+                format_decimal(b.x2, 4),
+                format_decimal(b.y2, 4)
+            )
+        }
+    };
+
+    let anim_expr = if static_dur_ms.is_some() {
+        curve_expr
+    } else {
+        format!("({dur_sec_expr} > 0 ? Optional({curve_expr}) : nil)")
+    };
+    Ok(Some(anim_expr))
+}
+
+fn emit_swift_state_transition_animations(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    if node.states.is_empty() {
+        return Ok(());
+    }
+    let Some(anim_expr) = swift_transition_animation_expr(ctx, node, env)? else {
+        return Ok(());
+    };
+    for st in &node.states {
+        let cond_code = emit_expr(&st.condition, env, Some(&ValueType::Bool), false, ctx)?;
+        let _ = writeln!(out, "{pad}.animation({anim_expr}, value: {cond_code})");
+    }
+    Ok(())
+}
+
+fn find_state_if_transition_source(node: &ViewNode) -> Option<&ViewNode> {
+    for child in &node.children {
+        if node_has_prop_or_state(child, "transition-duration") {
+            return Some(child);
+        }
+        if child.kind == ViewKind::If
+            && child
+                .id
+                .as_deref()
+                .is_some_and(|id| id.contains("__state_if_"))
+            && let Some(found) = find_state_if_transition_source(child)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn emit_swift_state_if_transition_animation(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    if node.kind != ViewKind::If
+        || !node.id.as_deref().is_some_and(|id| id.contains("__state_if_"))
+    {
+        return Ok(());
+    }
+    let Some(cond) = &node.condition else {
+        return Ok(());
+    };
+    let Some(source_node) = find_state_if_transition_source(node) else {
+        return Ok(());
+    };
+    let Some(anim_expr) = swift_transition_animation_expr(ctx, source_node, env)? else {
+        return Ok(());
+    };
+    let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), false, ctx)?;
+    let _ = writeln!(out, "{pad}.animation({anim_expr}, value: {cond_code})");
+    Ok(())
 }
 
 fn emit_swift_child_transition_animations(
@@ -6698,7 +7089,37 @@ fn emit_swift_sheet_modifier(
     let _ = writeln!(out, "{inner_pad}}}");
     emit_swift_child_transition_animations(out, &child_ctx, &body_children, env, &inner_pad)?;
     emit_swift_padding_modifiers(out, ctx, node, env, &inner_pad, Some("20"))?;
+    if node_has_prop_or_state(node, "max-height") {
+        let max_h = emit_stateful_dimension_prop(ctx, node, "max-height", env, "0")?;
+        let _ = writeln!(out, "{inner_pad}.frame(maxHeight: CGFloat({max_h}))");
+    }
     emit_swift_layout_direction_modifier(out, ctx, node, env, &inner_pad)?;
+    if node_has_prop_or_state(node, "backdrop-blur") {
+        emit_backdrop_blur_only_modifier(out, ctx, node, env, &inner_pad)?;
+    }
+    if node_has_prop_or_state(node, "clip") {
+        emit_clip_shape_modifier(out, ctx, node, env, &inner_pad, false, "16")?;
+    }
+    if node_has_prop_or_state(node, "shadow")
+        || node_has_prop_or_state(node, "shadow-color")
+        || node_has_prop_or_state(node, "shadow-x")
+        || node_has_prop_or_state(node, "shadow-y")
+        || node_has_prop_or_state(node, "shadow-blur")
+        || node_has_prop_or_state(node, "shadow-spread")
+    {
+        emit_shadow_modifier(out, ctx, node, env, &inner_pad, "16")?;
+    }
+    emit_border_overlay(out, ctx, node, env, &inner_pad, "16")?;
+    if node_has_prop_or_state(node, "opacity") {
+        let base = match node.prop("opacity") {
+            Some(p) => emit_opacity_value_swift(ctx, &p.value, env)?,
+            None => "1.0".to_string(),
+        };
+        let op = emit_stateful_expr(ctx, node, "opacity", env, base, |v| {
+            emit_opacity_value_swift(ctx, v, env)
+        })?;
+        let _ = writeln!(out, "{inner_pad}.opacity({op})");
+    }
     let _ = writeln!(out, "{inner_pad}#if os(macOS)");
     let _ = writeln!(out, "{inner_pad}.background {{");
     let _ = writeln!(out, "{inner_pad}    Button(\"\") {{");
@@ -6894,12 +7315,48 @@ fn emit_swift_dialog_overlay(
         } else {
             let _ = writeln!(out, "{card_pad}.frame(maxWidth: CGFloat({max_w}))");
         }
+        if node_has_prop_or_state(node, "max-height") {
+            let max_h = emit_stateful_dimension_prop(ctx, node, "max-height", env, "0")?;
+            let _ = writeln!(out, "{card_pad}.frame(maxHeight: CGFloat({max_h}))");
+        }
         if node_has_prop_or_state(node, "bg") {
-            emit_background_modifiers(out, ctx, node, env, &card_pad)?;
-        } else {
+            let dialog_shape = if swift_node_will_statically_clip(node, true) {
+                None
+            } else {
+                Some(emit_corner_shape_swift(ctx, node, env, "16")?)
+            };
+            emit_background_modifiers_with_shape(
+                out,
+                ctx,
+                node,
+                env,
+                &card_pad,
+                dialog_shape.as_deref(),
+            )?;
+        } else if node_has_prop_or_state(node, "backdrop-blur") {
+            let dialog_shape = if swift_node_will_statically_clip(node, true) {
+                None
+            } else {
+                Some(emit_corner_shape_swift(ctx, node, env, "16")?)
+            };
+            emit_backdrop_blur_only_modifier_with_shape(
+                out,
+                ctx,
+                node,
+                env,
+                &card_pad,
+                dialog_shape.as_deref(),
+            )?;
+        } else if swift_node_will_statically_clip(node, true) {
             let _ = writeln!(
                 out,
                 "{card_pad}.background(RefinelTokens.dynamicColor(light: \"#FFFFFF\", dark: \"#1C1C1E\"))"
+            );
+        } else {
+            let shape = emit_corner_shape_swift(ctx, node, env, "16")?;
+            let _ = writeln!(
+                out,
+                "{card_pad}.background(RefinelTokens.dynamicColor(light: \"#FFFFFF\", dark: \"#1C1C1E\"), in: {shape})"
             );
         }
         if static_dismissible != Some(false) {
@@ -6944,8 +7401,18 @@ fn emit_swift_dialog_overlay(
             let _ = writeln!(out, "{card_pad}#endif");
         }
         emit_clip_shape_modifier(out, ctx, node, env, &card_pad, true, "16")?;
+        emit_shadow_modifier(out, ctx, node, env, &card_pad, "16")?;
         emit_border_overlay(out, ctx, node, env, &card_pad, "16")?;
-        emit_shadow_modifier(out, ctx, node, env, &card_pad)?;
+        if node_has_prop_or_state(node, "opacity") {
+            let base = match node.prop("opacity") {
+                Some(p) => emit_opacity_value_swift(ctx, &p.value, env)?,
+                None => "1.0".to_string(),
+            };
+            let op = emit_stateful_expr(ctx, node, "opacity", env, base, |v| {
+                emit_opacity_value_swift(ctx, v, env)
+            })?;
+            let _ = writeln!(out, "{card_pad}.opacity({op})");
+        }
         emit_swift_layout_direction_modifier(out, ctx, node, env, &card_pad)?;
         let _ = writeln!(out, "{card_pad}.padding(.horizontal, 24)");
         let _ = writeln!(out, "{card_pad}.accessibilityAddTraits(.isModal)");
@@ -7393,7 +7860,7 @@ fn emit_container_modifiers(
     emit_frame_modifier(out, ctx, node, env, pad, is_root)?;
     emit_background_modifiers(out, ctx, node, env, pad)?;
     emit_clip_shape_modifier(out, ctx, node, env, pad, false, "0")?;
-    emit_shadow_modifier(out, ctx, node, env, pad)?;
+    emit_shadow_modifier(out, ctx, node, env, pad, "0")?;
     emit_border_overlay(out, ctx, node, env, pad, "0")?;
     emit_swift_layout_direction_modifier(out, ctx, node, env, pad)?;
     emit_swift_gesture_modifiers(out, ctx, node, env, actions, node_id, pad, indent, true)?;
@@ -7712,6 +8179,18 @@ fn emit_background_view_builder_modifier(
     pad: &str,
     modifier_name: &str,
 ) -> Result<(), CompileError> {
+    emit_background_view_builder_modifier_with_shape(out, ctx, node, env, pad, modifier_name, None)
+}
+
+fn emit_background_view_builder_modifier_with_shape(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+    modifier_name: &str,
+    bg_shape: Option<&str>,
+) -> Result<(), CompileError> {
     let state_bgs: Vec<(&Expr, &PropValue)> = node
         .states
         .iter()
@@ -7722,24 +8201,43 @@ fn emit_background_view_builder_modifier(
             Some(bg) => emit_bg_view_swift(ctx.app, &bg.value)?,
             None => "Color.clear".to_string(),
         };
-        let _ = writeln!(out, "{pad}.{modifier_name} {{ {view_expr} }}");
+        if let Some(shape) = bg_shape {
+            let _ = writeln!(
+                out,
+                "{pad}.{modifier_name} {{ ({view_expr}).clipShape({shape}) }}"
+            );
+        } else {
+            let _ = writeln!(out, "{pad}.{modifier_name} {{ {view_expr} }}");
+        }
         return Ok(());
     }
     let _ = writeln!(out, "{pad}.{modifier_name} {{");
+    let inner_pad = if bg_shape.is_some() {
+        format!("{pad}        ")
+    } else {
+        format!("{pad}    ")
+    };
+    if bg_shape.is_some() {
+        let _ = writeln!(out, "{pad}    Group {{");
+    }
     for (idx, (cond, val)) in state_bgs.iter().rev().enumerate() {
         let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), false, ctx)?;
         let view_expr = emit_bg_view_swift(ctx.app, val)?;
         let kw = if idx == 0 { "if" } else { "} else if" };
-        let _ = writeln!(out, "{pad}    {kw} {cond_code} {{");
-        let _ = writeln!(out, "{pad}        {view_expr}");
+        let _ = writeln!(out, "{inner_pad}{kw} {cond_code} {{");
+        let _ = writeln!(out, "{inner_pad}    {view_expr}");
     }
     let base_expr = match node.prop("bg") {
         Some(bg) => emit_bg_view_swift(ctx.app, &bg.value)?,
         None => "Color.clear".to_string(),
     };
-    let _ = writeln!(out, "{pad}    }} else {{");
-    let _ = writeln!(out, "{pad}        {base_expr}");
-    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{inner_pad}}} else {{");
+    let _ = writeln!(out, "{inner_pad}    {base_expr}");
+    let _ = writeln!(out, "{inner_pad}}}");
+    if let Some(shape) = bg_shape {
+        let _ = writeln!(out, "{pad}    }}");
+        let _ = writeln!(out, "{pad}    .clipShape({shape})");
+    }
     let _ = writeln!(out, "{pad}}}");
     Ok(())
 }
@@ -7756,6 +8254,77 @@ fn emit_bg_fill_swift(app: &App, val: &PropValue, wrap_any: bool) -> Result<Stri
     }
 }
 
+fn emit_backdrop_blur_only_modifier(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    emit_backdrop_blur_only_modifier_with_shape(out, ctx, node, env, pad, None)
+}
+
+fn emit_backdrop_blur_only_modifier_with_shape(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+    bg_shape: Option<&str>,
+) -> Result<(), CompileError> {
+    if !node_has_prop_or_state(node, "backdrop-blur") {
+        return Ok(());
+    }
+    let blur_val = emit_stateful_dimension_prop(ctx, node, "backdrop-blur", env, "0")?;
+    let static_r = node.prop("backdrop-blur").and_then(|p| match &p.value {
+        PropValue::Literal(LiteralValue::Int(i)) if node.states.is_empty() => Some(*i as f64),
+        PropValue::Literal(LiteralValue::Float(f)) if node.states.is_empty() => Some(*f),
+        _ => None,
+    });
+    if let Some(r) = static_r {
+        if r > 0.0 {
+            let mat = if r <= 8.0 {
+                ".ultraThinMaterial"
+            } else if r <= 16.0 {
+                ".thinMaterial"
+            } else if r <= 28.0 {
+                ".regularMaterial"
+            } else {
+                ".thickMaterial"
+            };
+            if let Some(shape) = bg_shape {
+                let _ = writeln!(out, "{pad}.background({mat}, in: {shape})");
+            } else {
+                let _ = writeln!(out, "{pad}.background({mat})");
+            }
+        }
+    } else if let Some(shape) = bg_shape {
+        let _ = writeln!(
+            out,
+            "{pad}.background({blur_val} > 0 ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.clear), in: {shape})"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{pad}.background({blur_val} > 0 ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.clear))"
+        );
+    }
+    Ok(())
+}
+
+fn swift_node_will_statically_clip(node: &ViewNode, always_clip: bool) -> bool {
+    if node_has_prop_or_state(node, "clip") {
+        if node.states.iter().any(|s| s.prop("clip").is_some()) {
+            return false;
+        }
+        return matches!(
+            node.prop("clip").map(|p| &p.value),
+            Some(PropValue::Literal(LiteralValue::Bool(true)))
+        );
+    }
+    always_clip
+}
+
 fn emit_background_modifiers(
     out: &mut String,
     ctx: &EmitCtx<'_>,
@@ -7763,42 +8332,45 @@ fn emit_background_modifiers(
     env: &HashMap<&str, ValueType>,
     pad: &str,
 ) -> Result<(), CompileError> {
-    if node_has_prop_or_state(node, "backdrop-blur") {
-        let blur_val = emit_stateful_dimension_prop(ctx, node, "backdrop-blur", env, "0")?;
-        let static_r = node.prop("backdrop-blur").and_then(|p| match &p.value {
-            PropValue::Literal(LiteralValue::Int(i)) if node.states.is_empty() => Some(*i as f64),
-            PropValue::Literal(LiteralValue::Float(f)) if node.states.is_empty() => Some(*f),
-            _ => None,
-        });
-        if let Some(r) = static_r {
-            if r > 0.0 {
-                let mat = if r <= 8.0 {
-                    ".ultraThinMaterial"
-                } else if r <= 16.0 {
-                    ".thinMaterial"
-                } else if r <= 28.0 {
-                    ".regularMaterial"
-                } else {
-                    ".thickMaterial"
-                };
-                let _ = writeln!(out, "{pad}.background({mat})");
-            }
-        } else {
-            let _ = writeln!(
-                out,
-                "{pad}.background({blur_val} > 0 ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color.clear))"
-            );
-        }
-    }
+    let has_any_radius = node_has_prop_or_state(node, "radius") || node_has_uneven_radius(node);
+    let shape = if has_any_radius && !swift_node_will_statically_clip(node, false) {
+        Some(emit_corner_shape_swift(ctx, node, env, "0")?)
+    } else {
+        None
+    };
+    emit_background_modifiers_with_shape(out, ctx, node, env, pad, shape.as_deref())
+}
+
+fn emit_background_modifiers_with_shape(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+    bg_shape: Option<&str>,
+) -> Result<(), CompileError> {
+    emit_backdrop_blur_only_modifier_with_shape(out, ctx, node, env, pad, bg_shape)?;
 
     if !node_has_prop_or_state(node, "bg") {
         return Ok(());
     }
     if bg_has_radial_gradient(node) {
-        return emit_background_view_builder_modifier(out, ctx, node, env, pad, "background");
+        return emit_background_view_builder_modifier_with_shape(
+            out,
+            ctx,
+            node,
+            env,
+            pad,
+            "background",
+            bg_shape,
+        );
     }
     let bg_expr = emit_bg_shape_style_expr(ctx, node, env)?;
-    let _ = writeln!(out, "{pad}.background({bg_expr})");
+    if let Some(shape) = bg_shape {
+        let _ = writeln!(out, "{pad}.background({bg_expr}, in: {shape})");
+    } else {
+        let _ = writeln!(out, "{pad}.background({bg_expr})");
+    }
     Ok(())
 }
 
@@ -7872,12 +8444,38 @@ fn emit_clip_shape_modifier(
     always_clip: bool,
     default_radius: &str,
 ) -> Result<(), CompileError> {
-    let has_any_radius = node_has_prop_or_state(node, "radius") || node_has_uneven_radius(node);
-    if !has_any_radius && !always_clip {
+    let has_clip_prop = node_has_prop_or_state(node, "clip");
+    if !always_clip && !has_clip_prop {
         return Ok(());
     }
     let shape = emit_corner_shape_swift(ctx, node, env, default_radius)?;
-    let _ = writeln!(out, "{pad}.clipShape({shape})");
+    if has_clip_prop {
+        let static_clip = if node.states.iter().any(|s| s.prop("clip").is_some()) {
+            None
+        } else {
+            match node.prop("clip").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Bool(b))) => Some(*b),
+                _ => None,
+            }
+        };
+        match static_clip {
+            Some(true) => {
+                let _ = writeln!(out, "{pad}.clipShape({shape})");
+            }
+            Some(false) => {}
+            None => {
+                let clip_expr = emit_stateful_bool_prop(ctx, node, "clip", env, always_clip)?;
+                let _ = writeln!(
+                    out,
+                    "{pad}.modifier(RefinelConditionalClipModifier(enabled: {clip_expr}, shape: {shape}))"
+                );
+            }
+        }
+        return Ok(());
+    }
+    if always_clip {
+        let _ = writeln!(out, "{pad}.clipShape({shape})");
+    }
     Ok(())
 }
 
@@ -8082,6 +8680,21 @@ fn emit_visual_effects_modifiers(
         })?;
         let _ = writeln!(out, "{pad}.rotationEffect(.degrees({rot}))");
     }
+    let has_offset_x = node_has_prop_or_state(node, "offset-x");
+    let has_offset_y = node_has_prop_or_state(node, "offset-y");
+    if has_offset_x || has_offset_y {
+        let ox = if has_offset_x {
+            emit_stateful_dimension_prop(ctx, node, "offset-x", env, "0")?
+        } else {
+            "0".to_string()
+        };
+        let oy = if has_offset_y {
+            emit_stateful_dimension_prop(ctx, node, "offset-y", env, "0")?
+        } else {
+            "0".to_string()
+        };
+        let _ = writeln!(out, "{pad}.offset(x: {ox}, y: {oy})");
+    }
     if node_has_prop_or_state(node, "z-index") {
         let base = match node.prop("z-index") {
             Some(p) => emit_double_value_swift(ctx, &p.value, env)?,
@@ -8208,7 +8821,12 @@ fn emit_swift_span_append(
 ) -> Result<(), CompileError> {
     match child.kind {
         ViewKind::Span => {
-            let text_expr = emit_stateful_string_prop(ctx, child, "value", env, "\"\"")?;
+            let raw_text_expr = emit_stateful_string_prop(ctx, child, "value", env, "\"\"")?;
+            let text_expr = if node_has_prop_or_state(child, "text-transform") {
+                apply_swift_text_transform(ctx, child, env, raw_text_expr)?
+            } else {
+                apply_swift_text_transform(ctx, parent, env, raw_text_expr)?
+            };
             buf.push_str("do { ");
             let span_has_italic = node_has_prop_or_state(child, "italic");
             let span_has_tabular = node_has_prop_or_state(child, "tabular-nums");
@@ -8353,7 +8971,8 @@ fn emit_swift_rich_text_expr(
 ) -> Result<String, CompileError> {
     let mut buf = String::from("{ () -> AttributedString in var __out = AttributedString(); ");
     if let Some(val_prop) = node.prop("value") {
-        let val_code = emit_string_prop(ctx, &val_prop.value, env)?;
+        let raw_val = emit_string_prop(ctx, &val_prop.value, env)?;
+        let val_code = apply_swift_text_transform(ctx, node, env, raw_val)?;
         let _ = write!(buf, "__out.append(AttributedString({val_code})); ");
     }
     for child in &node.children {
@@ -8369,11 +8988,14 @@ fn emit_shadow_modifier(
     node: &ViewNode,
     env: &HashMap<&str, ValueType>,
     pad: &str,
+    default_radius: &str,
 ) -> Result<(), CompileError> {
+    let has_spread = node_has_prop_or_state(node, "shadow-spread");
     let has_structured = node_has_prop_or_state(node, "shadow-color")
         || node_has_prop_or_state(node, "shadow-x")
         || node_has_prop_or_state(node, "shadow-y")
-        || node_has_prop_or_state(node, "shadow-blur");
+        || node_has_prop_or_state(node, "shadow-blur")
+        || has_spread;
     if has_structured {
         let color_expr = if node_has_prop_or_state(node, "shadow-color") {
             emit_stateful_color_prop(ctx, node, "shadow-color", env, "Color.black.opacity(0.2)")?
@@ -8409,10 +9031,34 @@ fn emit_shadow_modifier(
         } else {
             blur_raw
         };
-        let _ = writeln!(
-            out,
-            "{pad}.shadow(color: {color_expr}, radius: {blur_expr}, x: {x_expr}, y: {y_expr})"
-        );
+        let static_spread_is_zero = if !has_spread {
+            true
+        } else if node.states.iter().any(|s| s.prop("shadow-spread").is_some()) {
+            false
+        } else {
+            match node.prop("shadow-spread").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Int(0))) => true,
+                Some(PropValue::Literal(LiteralValue::Float(f))) => f.abs() < 1e-6,
+                _ => false,
+            }
+        };
+        if static_spread_is_zero {
+            let _ = writeln!(
+                out,
+                "{pad}.shadow(color: {color_expr}, radius: {blur_expr}, x: {x_expr}, y: {y_expr})"
+            );
+        } else {
+            let spread_expr = emit_stateful_dimension_prop(ctx, node, "shadow-spread", env, "0")?;
+            let shape = emit_corner_shape_swift(ctx, node, env, default_radius)?;
+            let _ = writeln!(out, "{pad}.background {{");
+            let _ = writeln!(out, "{pad}    {shape}");
+            let _ = writeln!(out, "{pad}        .fill({color_expr})");
+            let _ = writeln!(out, "{pad}        .padding(-CGFloat({spread_expr}))");
+            let _ = writeln!(out, "{pad}        .blur(radius: CGFloat({blur_expr}))");
+            let _ = writeln!(out, "{pad}        .offset(x: CGFloat({x_expr}), y: CGFloat({y_expr}))");
+            let _ = writeln!(out, "{pad}        .allowsHitTesting(false)");
+            let _ = writeln!(out, "{pad}}}");
+        }
         return Ok(());
     }
 
@@ -10167,16 +10813,25 @@ fn swift_known_sf_symbol(icon_name: &str) -> Option<&'static str> {
 }
 
 fn swift_icon_expr(icon_name: &str, size_expr: &str) -> String {
+    swift_icon_expr_with_color(icon_name, size_expr, ".primary")
+}
+
+fn swift_icon_expr_with_color(icon_name: &str, size_expr: &str, color_expr: &str) -> String {
     if let Some(sf) = swift_known_sf_symbol(icon_name) {
         return format!(
             "Image(systemName: {}).font(.system(size: {size_expr}))",
             swift_string_literal(sf)
         );
     }
+    swift_vector_icon_expr(icon_name, size_expr, color_expr)
+}
+
+fn swift_vector_icon_expr(icon_name: &str, size_expr: &str, color_expr: &str) -> String {
     let canonical = refinel_core::canonical_icon_name(icon_name).unwrap_or(icon_name);
     if let Some(entry) = refinel_core::lookup_icon(canonical) {
-        let mut path_cmds = String::new();
+        let mut shapes_code = String::new();
         for shape in &entry.paths {
+            let mut path_cmds = String::new();
             let cmds = refinel_core::expand_icon_path(&shape.d);
             for cmd in cmds {
                 match cmd[0] as u8 as char {
@@ -10202,10 +10857,20 @@ fn swift_icon_expr(icon_name: &str, size_expr: &str) -> String {
                     _ => {}
                 }
             }
+            let filled = if shape.filled { "true" } else { "false" };
+            shapes_code.push_str(&format!(
+                "RefinelVectorIconShape(filled: {filled}, draw: {{ p in\n{path_cmds}}}), "
+            ));
         }
         return format!(
-            "RefinelVectorIcon(name: {}, size: {size_expr}, draw: {{ p in\n{path_cmds}}})",
+            "RefinelVectorIcon(name: {}, size: {size_expr}, color: {color_expr}, shapes: [{shapes_code}])",
             swift_string_literal(canonical)
+        );
+    }
+    if let Some(sf) = swift_known_sf_symbol(icon_name) {
+        return format!(
+            "Image(systemName: {}).font(.system(size: {size_expr}))",
+            swift_string_literal(sf)
         );
     }
     "Image(systemName: \"questionmark.circle\").font(.system(size: 16))".to_string()

@@ -1032,4 +1032,30 @@ class RefinelProtocolTest {
         assertTrue(legacySnap.derived.isEmpty())
     }
 
+    @Test
+    fun resolvedIconDeserializesShapesAndLegacyFormatBackwardCompatibly() {
+        val withShapesJson = """
+            {"type":"icon","name":"star","shapes":[{"d":"M 12 2 L 15 9 Z","filled":true},{"d":"M 0 0 L 24 24","filled":false}]}
+        """.trimIndent()
+        val withShapes = RefinelJson.decodeFromString<ResolvedPropValue>(withShapesJson)
+        assertTrue(withShapes is ResolvedPropValue.Icon)
+        val iconWithShapes = withShapes as ResolvedPropValue.Icon
+        assertEquals("star", iconWithShapes.name)
+        assertEquals(2, iconWithShapes.shapes.size)
+        assertEquals("M 12 2 L 15 9 Z", iconWithShapes.shapes[0].d)
+        assertTrue(iconWithShapes.shapes[0].filled)
+        assertEquals("M 0 0 L 24 24", iconWithShapes.shapes[1].d)
+        assertFalse(iconWithShapes.shapes[1].filled)
+
+        // Legacy payload omitting `shapes` must decode with emptyList()
+        val legacyJson = """{"type":"icon","name":"heart"}"""
+        val legacy = RefinelJson.decodeFromString<ResolvedPropValue>(legacyJson) as ResolvedPropValue.Icon
+        assertEquals("heart", legacy.name)
+        assertTrue(legacy.shapes.isEmpty())
+
+        // Encoding legacy icon omits empty shapes
+        val encodedLegacy = RefinelJson.encodeToString<ResolvedPropValue>(legacy)
+        assertFalse(encodedLegacy.contains("shapes"))
+    }
+
 }

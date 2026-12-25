@@ -97,6 +97,35 @@ pub(super) fn render_literal_editor(
             theme,
             callbacks,
         ),
+        "text-transform" => render_keyword_pills(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            &["none", "uppercase", "lowercase", "capitalize"],
+            theme,
+            callbacks,
+        ),
+        "ignores-safe-area" => {
+            let normalized = match effective {
+                ResolvedPropValue::Bool { value: true } => ResolvedPropValue::Keyword {
+                    value: "all".to_string(),
+                },
+                ResolvedPropValue::Bool { value: false } => ResolvedPropValue::Keyword {
+                    value: "none".to_string(),
+                },
+                other => other.clone(),
+            };
+            render_keyword_pills(
+                node,
+                prop_name,
+                &normalized,
+                is_set_or_live,
+                &["none", "all", "top", "bottom", "horizontal", "vertical"],
+                theme,
+                callbacks,
+            )
+        }
         "orientation" => render_keyword_pills(
             node,
             prop_name,
@@ -274,7 +303,8 @@ pub(super) fn render_literal_editor(
         | "margin-right" | "margin-bottom" | "margin-left" | "z-index" | "gap" | "column-gap"
         | "row-gap" | "columns" | "radius" | "radius-top" | "radius-bottom"
         | "radius-top-left" | "radius-top-right" | "radius-bottom-right" | "radius-bottom-left"
-        | "shadow" | "shadow-x" | "shadow-y" | "shadow-blur" | "flex" | "border"
+        | "shadow" | "shadow-x" | "shadow-y" | "shadow-blur" | "shadow-spread" | "flex"
+        | "border"
         | "border-top" | "border-right" | "border-bottom" | "border-left"
         | "thickness" | "rows" | "step" | "opacity" | "scale" | "rotate" | "backdrop-blur"
         | "blur" | "line-height" | "letter-spacing" | "max-lines" => {
@@ -1033,7 +1063,7 @@ pub(super) fn render_numeric_editor(
         }
     } else if is_auto {
         let placeholder_text = match prop_name {
-            "shadow" | "shadow-x" => "0",
+            "shadow" | "shadow-x" | "shadow-spread" => "0",
             "shadow-y" => "4",
             "shadow-blur" => "12",
             _ => "自動",
@@ -1056,7 +1086,8 @@ pub(super) fn render_numeric_editor(
     if !is_auto
         || matches!(
             prop_name,
-            "shadow" | "shadow-x" | "shadow-y" | "shadow-blur" | "opacity" | "scale"
+            "shadow" | "shadow-x" | "shadow-y" | "shadow-blur" | "shadow-spread" | "opacity"
+                | "scale"
         )
     {
         let unit = if matches!(prop_name, "duration" | "delay") {
@@ -2450,7 +2481,7 @@ pub(super) fn render_icon_editor(
     let edit_id = editable_node_id(node);
     let key = format!("{ui_id}:{prop_name}");
     let current = match effective {
-        ResolvedPropValue::Icon { name } => refinel_core::canonical_icon_name(name)
+        ResolvedPropValue::Icon { name, .. } => refinel_core::canonical_icon_name(name)
             .unwrap_or(name.as_str())
             .to_string(),
         ResolvedPropValue::Keyword { value } if !value.trim().is_empty() => {
@@ -2627,7 +2658,7 @@ pub(super) fn render_icon_editor(
     }
 
     // Quick curated strip remains visible while closed so choosing a common icon is one click.
-    if !is_open && is_set_or_live {
+    if !is_open && is_set_or_live && node.kind != "icon" {
         let on_commit = Rc::clone(&callbacks.on_commit_ops);
         let nid = edit_id.to_string();
         let pname = prop_name.to_string();
@@ -2792,7 +2823,7 @@ pub(super) fn render_dynamic_value_preview(
             .text_color(theme.text_primary)
             .child(keyword_display_label(fonts::normalize_keyword(value)).to_string())
             .into_any_element(),
-        ResolvedPropValue::Icon { name } => {
+        ResolvedPropValue::Icon { name, .. } => {
             catalog_icon(name, 14.0, theme.text_primary).into_any_element()
         }
         ResolvedPropValue::Asset { name, .. } => div()
@@ -3008,7 +3039,7 @@ pub(super) fn render_keyword_pills(
         let opt_s = opt.to_string();
         wrap = wrap.child(widgets::pill_button(
             format!("kw:{ui_id}:{prop_name}:{opt}"),
-            keyword_display_label(opt).to_string(),
+            prop_keyword_display_label(prop_name, opt).to_string(),
             None,
             is_sel,
             true,
@@ -3386,8 +3417,13 @@ pub(super) fn render_token_picker_strip(
     row.into_any_element()
 }
 
-pub const STRUCTURED_SHADOW_PROPS: [&str; 4] =
-    ["shadow-color", "shadow-x", "shadow-y", "shadow-blur"];
+pub const STRUCTURED_SHADOW_PROPS: [&str; 5] = [
+    "shadow-color",
+    "shadow-x",
+    "shadow-y",
+    "shadow-blur",
+    "shadow-spread",
+];
 
 /// Returns `true` when structured shadow controls (`shadow-color`, `shadow-x`, `shadow-y`,
 /// `shadow-blur`) should be revealed inside the `shadow` card.
@@ -3696,11 +3732,12 @@ pub(super) fn render_structured_shadow_controls(
         );
     }
 
-    // 2. Shadow X, Y, Blur
+    // 2. Shadow X, Y, Blur, Spread
     for (prop_name, label) in [
         ("shadow-x", "影 X"),
         ("shadow-y", "影 Y"),
         ("shadow-blur", "影のぼかし"),
+        ("shadow-spread", "影の広がり"),
     ] {
         let existing = node.props.iter().find(|p| p.name == prop_name).cloned();
         let has_live = live_override_value(client, node, prop_name).is_some();

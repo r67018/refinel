@@ -2409,10 +2409,13 @@ async fn toggle_stack_axis_move_node_and_icon_via_mcp_update_node() {
         .iter()
         .find(|p| p.name == "icon")
         .expect("icon prop on copy_btn");
+    let expected_shapes = refinel_core::resolve_icon_shapes("copy");
+    assert!(!expected_shapes.is_empty());
     assert_eq!(
         icon_prop.value,
         ResolvedPropValue::Icon {
-            name: "copy".to_string()
+            name: "copy".to_string(),
+            shapes: expected_shapes,
         }
     );
 

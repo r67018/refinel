@@ -255,9 +255,211 @@ public enum RefinelKeyboardTypeKind: String, Sendable, Equatable {
     case url
 }
 
+// MARK: - Vector Icons, Text Transform, Safe Area & Transitions
+
+public struct RefinelIconData: Sendable, Equatable {
+    public let name: String
+    public let shapes: [ResolvedIconShape]
+
+    public init(name: String, shapes: [ResolvedIconShape] = []) {
+        self.name = name
+        self.shapes = shapes
+    }
+}
+
+public enum RefinelSVGPathParser {
+    /// Parses an expanded SVG path string containing absolute `M`, `L`, `C`, and `Z` commands.
+    public static func parse(_ d: String) -> Path {
+        var path = Path()
+        let tokens = d.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
+        var i = 0
+        while i < tokens.count {
+            let cmd = tokens[i]
+            switch cmd {
+            case "M":
+                guard i + 2 < tokens.count,
+                      let x = Double(tokens[i + 1]),
+                      let y = Double(tokens[i + 2]) else {
+                    return path
+                }
+                path.move(to: CGPoint(x: x, y: y))
+                i += 3
+            case "L":
+                guard i + 2 < tokens.count,
+                      let x = Double(tokens[i + 1]),
+                      let y = Double(tokens[i + 2]) else {
+                    return path
+                }
+                path.addLine(to: CGPoint(x: x, y: y))
+                i += 3
+            case "C":
+                guard i + 6 < tokens.count,
+                      let x1 = Double(tokens[i + 1]),
+                      let y1 = Double(tokens[i + 2]),
+                      let x2 = Double(tokens[i + 3]),
+                      let y2 = Double(tokens[i + 4]),
+                      let x = Double(tokens[i + 5]),
+                      let y = Double(tokens[i + 6]) else {
+                    return path
+                }
+                path.addCurve(
+                    to: CGPoint(x: x, y: y),
+                    control1: CGPoint(x: x1, y: y1),
+                    control2: CGPoint(x: x2, y: y2)
+                )
+                i += 7
+            case "Z", "z":
+                path.closeSubpath()
+                i += 1
+            default:
+                i += 1
+            }
+        }
+        return path
+    }
+}
+
+public struct RefinelVectorIcon: View {
+    public let name: String
+    public let shapes: [ResolvedIconShape]
+    public let size: CGFloat
+    public let color: Color
+
+    public init(
+        name: String,
+        shapes: [ResolvedIconShape] = [],
+        size: CGFloat = 24,
+        color: Color = .primary
+    ) {
+        self.name = name
+        self.shapes = shapes
+        self.size = size
+        self.color = color
+    }
+
+    public init(icon: RefinelIconData, size: CGFloat = 24, color: Color = .primary) {
+        self.init(name: icon.name, shapes: icon.shapes, size: size, color: color)
+    }
+
+    public var body: some View {
+        if !shapes.isEmpty {
+            Canvas { context, canvasSize in
+                let scale = min(canvasSize.width, canvasSize.height) / 24.0
+                let transform = CGAffineTransform(scaleX: scale, y: scale)
+                let strokeStyle = StrokeStyle(
+                    lineWidth: max(1.0, 2.0 * scale),
+                    lineCap: .round,
+                    lineJoin: .round
+                )
+                for shape in shapes {
+                    let parsed = RefinelSVGPathParser.parse(shape.d)
+                    let scaled = parsed.applying(transform)
+                    if shape.filled {
+                        context.fill(scaled, with: .color(color))
+                    } else {
+                        context.stroke(scaled, with: .color(color), style: strokeStyle)
+                    }
+                }
+            }
+            .frame(width: size, height: size)
+        } else {
+            Image(systemName: RefinelIcons.sfSymbolName(for: name))
+                .font(.system(size: size))
+                .foregroundStyle(color)
+        }
+    }
+}
+
+/// Applies `:text-transform` (`:none`, `:uppercase`, `:lowercase`, `:capitalize`)
+/// with the exact word-boundary rules shared with `refinel_core::apply_text_transform`.
+public func refinelApplyTextTransform(_ text: String, _ mode: String) -> String {
+    let trimmed = mode.trimmingCharacters(in: .whitespacesAndNewlines)
+    let normalized = (trimmed.hasPrefix(":") ? String(trimmed.dropFirst()) : trimmed).lowercased()
+    switch normalized {
+    case "uppercase":
+        return text.uppercased()
+    case "lowercase":
+        return text.lowercased()
+    case "capitalize":
+        var out = ""
+        out.reserveCapacity(text.count)
+        var capitalizeNext = true
+        let letters = CharacterSet.letters
+        let alphanumerics = CharacterSet.alphanumerics
+        for scalar in text.unicodeScalars {
+            if capitalizeNext && letters.contains(scalar) {
+                out.append(String(scalar).uppercased())
+                capitalizeNext = false
+            } else {
+                out.unicodeScalars.append(scalar)
+                capitalizeNext = !alphanumerics.contains(scalar) && scalar != "'"
+            }
+        }
+        return out
+    default:
+        return text
+    }
+}
+
+struct RefinelIgnoresSafeAreaModifier: ViewModifier {
+    let edges: Edge.Set?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let edges {
+            content.ignoresSafeArea(.all, edges: edges)
+        } else {
+            content
+        }
+    }
+}
+
+private let refinelAnimatablePropKeys: [String] = [
+    "bg", "color", "size", "padding", "padding-x", "padding-y",
+    "padding-top", "padding-right", "padding-bottom", "padding-left",
+    "margin", "margin-x", "margin-y",
+    "margin-top", "margin-right", "margin-bottom", "margin-left",
+    "width", "height", "min-width", "max-width", "min-height", "max-height",
+    "radius", "radius-top", "radius-bottom",
+    "radius-top-left", "radius-top-right", "radius-bottom-right", "radius-bottom-left",
+    "border", "border-top", "border-right", "border-bottom", "border-left", "border-color",
+    "shadow", "shadow-color", "shadow-x", "shadow-y", "shadow-blur", "shadow-spread",
+    "backdrop-blur", "blur", "opacity", "scale", "rotate", "offset-x", "offset-y", "clip",
+    "line-height", "letter-spacing"
+]
+
+struct RefinelTransitionModifier: ViewModifier {
+    let props: [String: ResolvedPropValue]
+
+    private var signature: [String: ResolvedPropValue] {
+        var result: [String: ResolvedPropValue] = [:]
+        for key in refinelAnimatablePropKeys {
+            if let value = props[key] {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let animation = RefinelRendererHelpers.resolveTransitionAnimation(props: props) {
+            content.animation(animation, value: signature)
+        } else {
+            content
+        }
+    }
+}
+
 struct RefinelShadowModifier: ViewModifier {
     let props: [String: ResolvedPropValue]
     let colorScheme: ColorScheme
+    var corners: RefinelCornerRadii = RefinelCornerRadii(
+        topLeading: 0,
+        topTrailing: 0,
+        bottomTrailing: 0,
+        bottomLeading: 0
+    )
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -269,7 +471,19 @@ struct RefinelShadowModifier: ViewModifier {
             let x = RefinelRendererHelpers.numberValue(props["shadow-x"]) ?? 0
             let y = RefinelRendererHelpers.numberValue(props["shadow-y"]) ?? 4
             let blur = max(0, RefinelRendererHelpers.numberValue(props["shadow-blur"]) ?? 12)
-            content.shadow(color: color, radius: blur, x: x, y: y)
+            let spread = RefinelRendererHelpers.numberValue(props["shadow-spread"]) ?? 0
+            if abs(spread) > 0.0001 {
+                content.background {
+                    corners.shape
+                        .fill(color)
+                        .padding(-spread)
+                        .blur(radius: blur)
+                        .offset(x: x, y: y)
+                        .allowsHitTesting(false)
+                }
+            } else {
+                content.shadow(color: color, radius: blur, x: x, y: y)
+            }
         } else if let shadowVal = RefinelRendererHelpers.numberValue(props["shadow"]), shadowVal > 0 {
             let alpha = Double(min(max(shadowVal / 100.0, 0), 1))
             content.shadow(color: Color.black.opacity(alpha), radius: 12, x: 0, y: 4)
@@ -439,6 +653,13 @@ private struct RefinelSheetHostItem: View {
             return nil
         }()
         let radius = RefinelRendererHelpers.numberValue(p["radius"]) ?? 16
+        let sheetCorners = RefinelRendererHelpers.resolvedCornerRadii(p, defaultRadius: radius)
+        let sheetBorders = RefinelRendererHelpers.resolvedEdgeBorders(p)
+        let sheetBorderColor = RefinelRendererHelpers.colorValue(p["border-color"], colorScheme: activeColorScheme) ?? Color.primary
+        let sheetBorderStyle = RefinelRendererHelpers.resolveBorderStyle(p["border-style"])
+        let sheetMaxH = RefinelRendererHelpers.numberValue(p["max-height"])
+        let sheetBackdropBlur = RefinelRendererHelpers.numberValue(p["backdrop-blur"]) ?? 0
+        let sheetOpacity = RefinelRendererHelpers.resolveOpacityValue(p["opacity"])
         let gap = RefinelRendererHelpers.numberValue(p["gap"]) ?? 0
         let align = RefinelRendererHelpers.horizontalAlignment(from: RefinelRendererHelpers.keywordValue(p["align"]))
         let padInsets = RefinelRendererHelpers.resolvedPaddingEdges(p, defaultH: 20, defaultV: 20)
@@ -498,6 +719,19 @@ private struct RefinelSheetHostItem: View {
                 }
                 .modifier(RefinelIfTransitionAnimationsModifier(entries: ifEntries))
                 .padding(padInsets.edgeInsets)
+                .frame(maxHeight: sheetMaxH)
+                .modifier(RefinelSheetBackdropBlurModifier(radius: sheetBackdropBlur))
+                .modifier(RefinelConditionalClipFlagModifier(enabled: RefinelRendererHelpers.isClipEnabled(p), shape: sheetCorners.shape))
+                .modifier(RefinelShadowModifier(props: p, colorScheme: activeColorScheme, corners: sheetCorners))
+                .modifier(
+                    RefinelEdgeBorderModifier(
+                        borders: sheetBorders,
+                        color: sheetBorderColor,
+                        style: sheetBorderStyle,
+                        corners: sheetCorners
+                    )
+                )
+                .opacity(sheetOpacity ?? 1.0)
                 #if os(macOS)
                 .background {
                     if !hasOpenDialog {
@@ -666,6 +900,9 @@ private struct RefinelDialogHostItem: View {
         }()
         let widthVal = RefinelRendererHelpers.numberValue(p["width"])
         let maxW = RefinelRendererHelpers.numberValue(p["max-width"]) ?? 420
+        let maxH = RefinelRendererHelpers.numberValue(p["max-height"])
+        let dialogBackdropBlur = RefinelRendererHelpers.numberValue(p["backdrop-blur"]) ?? 0
+        let dialogOpacity = RefinelRendererHelpers.resolveOpacityValue(p["opacity"])
         let gap = RefinelRendererHelpers.numberValue(p["gap"]) ?? 0
         let align = RefinelRendererHelpers.horizontalAlignment(from: RefinelRendererHelpers.keywordValue(p["align"]))
         let padInsets = RefinelRendererHelpers.resolvedPaddingEdges(p, defaultH: 20, defaultV: 20)
@@ -713,12 +950,20 @@ private struct RefinelDialogHostItem: View {
                     .modifier(RefinelIfTransitionAnimationsModifier(entries: ifEntries))
                     .padding(padInsets.edgeInsets)
                     .modifier(RefinelDialogWidthModifier(width: widthVal, maxWidth: maxW))
+                    .frame(maxHeight: maxH)
+                    .modifier(RefinelSheetBackdropBlurModifier(radius: dialogBackdropBlur, corners: corners))
                     .background {
-                        RefinelBackgroundView(
-                            value: p["bg"],
-                            defaultColor: neutralBg,
-                            colorScheme: activeColorScheme
-                        )
+                        if p["bg"] != nil {
+                            RefinelBackgroundView(
+                                value: p["bg"],
+                                defaultColor: neutralBg,
+                                colorScheme: activeColorScheme
+                            )
+                            .clipShape(corners.shape)
+                        } else if dialogBackdropBlur <= 0 {
+                            neutralBg
+                                .clipShape(corners.shape)
+                        }
                     }
                     #if os(macOS)
                     .background {
@@ -736,7 +981,11 @@ private struct RefinelDialogHostItem: View {
                         .accessibilityHidden(true)
                     }
                     #endif
-                    .clipShape(corners.shape)
+                    .modifier(RefinelConditionalClipFlagModifier(enabled: {
+                        if case .bool(false) = p["clip"] { return false }
+                        return true
+                    }(), shape: corners.shape))
+                    .modifier(RefinelShadowModifier(props: p, colorScheme: activeColorScheme, corners: corners))
                     .modifier(
                         RefinelEdgeBorderModifier(
                             borders: borders,
@@ -745,7 +994,7 @@ private struct RefinelDialogHostItem: View {
                             corners: corners
                         )
                     )
-                    .modifier(RefinelShadowModifier(props: p, colorScheme: activeColorScheme))
+                    .opacity(dialogOpacity ?? 1.0)
                     .padding(.horizontal, 24)
                     .modifier(RefinelLayoutDirectionModifier(direction: layoutDir))
                     .accessibilityAddTraits(.isModal)
@@ -791,6 +1040,7 @@ private struct RefinelOverlayChildItem: View {
                         onInvokeAction: onInvokeAction,
                         onSetState: onSetState
                     )
+                    .id("\(child.id):\(child.activeBranch ?? true):\(active.id)")
                     .zIndex(z)
                     .transition(transition)
                 } else {
@@ -934,7 +1184,7 @@ struct RefinelTextAreaView: View {
             )
         }
         .clipShape(corners.shape)
-        .modifier(RefinelShadowModifier(props: props, colorScheme: colorScheme))
+        .modifier(RefinelShadowModifier(props: props, colorScheme: colorScheme, corners: corners))
         .modifier(
             RefinelEdgeBorderModifier(
                 borders: borders,
@@ -978,6 +1228,50 @@ struct RefinelTextAreaView: View {
             pendingEchoValues.removeAll()
             lastSentText = externalValue
             localText = externalValue
+        }
+    }
+}
+
+private struct RefinelSheetBackdropBlurModifier: ViewModifier {
+    let radius: CGFloat
+    var corners: RefinelCornerRadii? = nil
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if radius <= 0 {
+            content
+        } else if let corners {
+            if radius <= 8 {
+                content.background(.ultraThinMaterial, in: corners.shape)
+            } else if radius <= 16 {
+                content.background(.thinMaterial, in: corners.shape)
+            } else if radius <= 28 {
+                content.background(.regularMaterial, in: corners.shape)
+            } else {
+                content.background(.thickMaterial, in: corners.shape)
+            }
+        } else if radius <= 8 {
+            content.background(.ultraThinMaterial)
+        } else if radius <= 16 {
+            content.background(.thinMaterial)
+        } else if radius <= 28 {
+            content.background(.regularMaterial)
+        } else {
+            content.background(.thickMaterial)
+        }
+    }
+}
+
+private struct RefinelConditionalClipFlagModifier<S: Shape>: ViewModifier {
+    let enabled: Bool
+    let shape: S
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.clipShape(shape)
+        } else {
+            content
         }
     }
 }
@@ -1085,7 +1379,7 @@ struct RefinelPasswordFieldView: View {
                 )
             }
             .clipShape(corners.shape)
-            .modifier(RefinelShadowModifier(props: props, colorScheme: colorScheme))
+            .modifier(RefinelShadowModifier(props: props, colorScheme: colorScheme, corners: corners))
             .modifier(
                 RefinelEdgeBorderModifier(
                     borders: borders,

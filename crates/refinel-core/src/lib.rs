@@ -56,11 +56,15 @@ pub use runtime::{
     AssetSnapshot, CapabilityCallRecord, CapabilityHost, ColorPair, ColorTokenSnapshot,
     ComponentParamSummary, ComponentSummary, DEFAULT_VIEWPORT_HEIGHT, DEFAULT_VIEWPORT_WIDTH,
     InteractionState, MockCapabilityHost, NodePatch, NumberTokenSnapshot, PropProvenance,
-    RenderDiff, RenderNode, RenderNodeState, ResolvedGradientStop, ResolvedProp, ResolvedPropValue,
-    Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue, ScreenSummary, TokensSnapshot,
-    clamp_to_int32, compute_token_usage_counts, eval_pure_function, generate_uuid_v4,
-    http_invalid_url_result, http_ok_result, http_request_failed_result, is_allowed_external_url,
-    refinel_round, render_detached_node_from_source,
+    RenderDiff, RenderNode, RenderNodeState, ResolvedGradientStop, ResolvedIconShape, ResolvedProp,
+    ResolvedPropValue, Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue, ScreenSummary,
+    TokensSnapshot, clamp_to_int32, compute_token_usage_counts, eval_pure_function,
+    format_expanded_icon_path, generate_uuid_v4, http_invalid_url_result, http_ok_result,
+    http_request_failed_result, is_allowed_external_url, refinel_round,
+    render_detached_node_from_source, resolve_icon_shapes,
+};
+pub use schema::{
+    IGNORES_SAFE_AREA_KEYWORDS, TEXT_TRANSFORM_KEYWORDS, apply_text_transform,
 };
 pub use sexpr::{SExpr, SExprKind, parse_sexpr};
 pub use shadow::{

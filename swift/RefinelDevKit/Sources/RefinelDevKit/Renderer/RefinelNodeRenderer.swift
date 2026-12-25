@@ -409,6 +409,7 @@ public struct RefinelNodeRenderer: View {
     public let ancestorScrollV: Bool
     public let ancestorScrollH: Bool
     public let parentFlexAxis: Axis?
+    public let applyRootSafeArea: Bool
 
     @Environment(\.colorScheme) private var environmentColorScheme
 
@@ -421,7 +422,8 @@ public struct RefinelNodeRenderer: View {
         onSetState: ((String, RuntimeValue) -> Void)? = nil,
         ancestorScrollV: Bool = false,
         ancestorScrollH: Bool = false,
-        parentFlexAxis: Axis? = nil
+        parentFlexAxis: Axis? = nil,
+        applyRootSafeArea: Bool = true
     ) {
         self.node = node
         self.client = client
@@ -432,6 +434,7 @@ public struct RefinelNodeRenderer: View {
         self.ancestorScrollV = ancestorScrollV
         self.ancestorScrollH = ancestorScrollH
         self.parentFlexAxis = parentFlexAxis
+        self.applyRootSafeArea = applyRootSafeArea
     }
 
     private var activeColorScheme: ColorScheme {
@@ -476,6 +479,7 @@ public struct RefinelNodeRenderer: View {
                         ancestorScrollH: ancestorScrollH,
                         parentFlexAxis: parentFlexAxis
                     )
+                    .id("\(node.id):\(node.activeBranch ?? true):\(activeChild.id)")
                     .zIndex(resolvedZIndex(for: activeChild))
                     .transition(transition)
                 } else {
@@ -495,7 +499,15 @@ public struct RefinelNodeRenderer: View {
             AnyView(
                 renderedBody(props: resolvedProps)
                     .modifier(RefinelVisualEffectsModifier(props: resolvedProps))
+                    .modifier(RefinelTransitionModifier(props: resolvedProps))
                     .modifier(RefinelAccessibilityModifier(props: resolvedProps))
+                    .modifier(
+                        RefinelIgnoresSafeAreaModifier(
+                            edges: (isRoot && applyRootSafeArea)
+                                ? RefinelRendererHelpers.resolveIgnoresSafeAreaEdges(resolvedProps["ignores-safe-area"])
+                                : nil
+                        )
+                    )
                     .modifier(
                         RefinelInteractionTrackModifier(
                             nodeId: node.id,
@@ -804,8 +816,9 @@ public struct RefinelNodeRenderer: View {
                 .id(node.id)
 
         case "text":
-            let textValue = stringValue(props["value"]) ?? ""
-            let iconName = iconValue(props["icon"])
+            let rawTextValue = stringValue(props["value"]) ?? ""
+            let textValue = RefinelRendererHelpers.applyTextTransform(rawTextValue, props: props)
+            let iconData = iconDataValue(props["icon"])
             let size = numberValue(props["size"]) ?? 16
             let font = RefinelTypography.resolveFont(
                 fontProp: props["font"],
@@ -841,10 +854,9 @@ public struct RefinelNodeRenderer: View {
                         parentSize: size,
                         parentFg: fgColor ?? Color.primary
                     )
-                    if let iconName {
+                    if let iconData {
                         HStack(spacing: 6) {
-                            Image(systemName: RefinelIcons.sfSymbolName(for: iconName))
-                                .font(font)
+                            RefinelVectorIcon(icon: iconData, size: size, color: fgColor ?? Color.primary)
                             Text(attrText)
                                 .font(font)
                                 .multilineTextAlignment(alignKeyword.map(textAlignment(from:)) ?? .leading)
@@ -856,15 +868,12 @@ public struct RefinelNodeRenderer: View {
                             .foregroundStyle(fgColor ?? Color.primary)
                             .multilineTextAlignment(alignKeyword.map(textAlignment(from:)) ?? .leading)
                     }
-                } else if let iconName {
+                } else if let iconData {
                     if textValue.isEmpty {
-                        Image(systemName: RefinelIcons.sfSymbolName(for: iconName))
-                            .font(font)
-                            .foregroundStyle(fgColor ?? Color.primary)
+                        RefinelVectorIcon(icon: iconData, size: size, color: fgColor ?? Color.primary)
                     } else {
                         HStack(spacing: 6) {
-                            Image(systemName: RefinelIcons.sfSymbolName(for: iconName))
-                                .font(font)
+                            RefinelVectorIcon(icon: iconData, size: size, color: fgColor ?? Color.primary)
                             if let alignKeyword {
                                 Text(textValue)
                                     .font(font)
@@ -928,8 +937,8 @@ public struct RefinelNodeRenderer: View {
 
         case "button":
             let sourceID = node.sourceId ?? node.id
-            let labelText = stringValue(props["label"]) ?? ""
-            let iconName = iconValue(props["icon"])
+            let labelText = RefinelRendererHelpers.applyTextTransform(stringValue(props["label"]) ?? "", props: props)
+            let iconData = iconDataValue(props["icon"])
             let disabled = boolValue(props["disabled"]) ?? false
             let size = numberValue(props["size"]) ?? 16
             let font = RefinelTypography.resolveFont(
@@ -979,7 +988,8 @@ public struct RefinelNodeRenderer: View {
                 } else {
                     buttonLabelView(
                         labelText: labelText,
-                        iconName: iconName,
+                        iconData: iconData,
+                        iconSize: size,
                         font: font,
                         fgColor: fgColor,
                         padding: paddingVal,
@@ -1224,7 +1234,7 @@ public struct RefinelNodeRenderer: View {
             )
             .clipped()
             .clipShape(imageCorners.shape)
-            .modifier(RefinelShadowModifier(props: props, colorScheme: activeColorScheme))
+            .modifier(RefinelShadowModifier(props: props, colorScheme: activeColorScheme, corners: imageCorners))
             let borderedImage = framedImage.modifier(
                 RefinelEdgeBorderModifier(
                     borders: imageBorders,
@@ -1242,6 +1252,30 @@ public struct RefinelNodeRenderer: View {
             }
             applyHostGestures(
                 labeledImage.padding(marginInsets.edgeInsets),
+                props: props,
+                sourceID: node.sourceId ?? node.id
+            )
+            .id(node.id)
+
+        case "icon":
+            let iconData = iconDataValue(props["icon"]) ?? RefinelIconData(name: "circle")
+            let size = numberValue(props["size"]) ?? 24
+            let fgColor = colorValue(props["color"]) ?? Color.primary
+            let iconView = RefinelVectorIcon(icon: iconData, size: size, color: fgColor)
+            let boxedIcon = optionalLeafBox(
+                iconView,
+                padding: numberValue(props["padding"]),
+                margin: numberValue(props["margin"]),
+                width: numberValue(props["width"]),
+                height: numberValue(props["height"]),
+                widthPercent: isRoot ? nil : percentValue(props["width"]),
+                heightPercent: isRoot ? nil : percentValue(props["height"]),
+                shadow: numberValue(props["shadow"]),
+                isRoot: isRoot,
+                props: props
+            )
+            applyHostGestures(
+                boxedIcon,
                 props: props,
                 sourceID: node.sourceId ?? node.id
             )
@@ -1457,8 +1491,12 @@ public struct RefinelNodeRenderer: View {
                         ForEach(optionNodes) { optNode in
                             let oProps = resolvedProps(for: optNode)
                             let optVal = stringValue(oProps["value"]) ?? ""
-                            let optLabel = stringValue(oProps["label"]) ?? ""
-                            let optIcon = iconValue(oProps["icon"])
+                            let optLabel = RefinelRendererHelpers.applyTextTransform(
+                                stringValue(oProps["label"]) ?? "",
+                                props: oProps,
+                                fallbackProps: props
+                            )
+                            let optIconData = iconDataValue(oProps["icon"])
                             let optDisabled = boolValue(oProps["disabled"]) ?? false
                             let optChildren = RefinelRendererHelpers.filterLayoutChildren(optNode.children)
                             Button {
@@ -1472,8 +1510,17 @@ public struct RefinelNodeRenderer: View {
                             } label: {
                                 if !optChildren.isEmpty {
                                     renderInlineChildren(optChildren, spacing: 4)
-                                } else if let optIcon {
-                                    Label(optLabel.isEmpty ? optVal : optLabel, systemImage: RefinelIcons.sfSymbolName(for: optIcon))
+                                } else if let optIconData {
+                                    let display = optLabel.isEmpty ? optVal : optLabel
+                                    if !optIconData.shapes.isEmpty {
+                                        Label {
+                                            Text(display)
+                                        } icon: {
+                                            RefinelVectorIcon(icon: optIconData, size: 16, color: .primary)
+                                        }
+                                    } else {
+                                        Label(display, systemImage: RefinelIcons.sfSymbolName(for: optIconData.name))
+                                    }
                                 } else {
                                     Text(optLabel.isEmpty ? optVal : optLabel)
                                 }
@@ -1484,14 +1531,27 @@ public struct RefinelNodeRenderer: View {
                         HStack(spacing: 6) {
                             if let activeOption {
                                 let aProps = resolvedProps(for: activeOption)
-                                let aLabel = stringValue(aProps["label"]) ?? ""
-                                let aIcon = iconValue(aProps["icon"])
+                                let aLabel = RefinelRendererHelpers.applyTextTransform(
+                                    stringValue(aProps["label"]) ?? "",
+                                    props: aProps,
+                                    fallbackProps: props
+                                )
+                                let aIconData = iconDataValue(aProps["icon"])
                                 let aVal = stringValue(aProps["value"]) ?? ""
                                 let aChildren = RefinelRendererHelpers.filterLayoutChildren(activeOption.children)
                                 if !aChildren.isEmpty {
                                     renderInlineChildren(aChildren, spacing: 4)
-                                } else if let aIcon {
-                                    Label(aLabel.isEmpty ? aVal : aLabel, systemImage: RefinelIcons.sfSymbolName(for: aIcon))
+                                } else if let aIconData {
+                                    let display = aLabel.isEmpty ? aVal : aLabel
+                                    if !aIconData.shapes.isEmpty {
+                                        Label {
+                                            Text(display)
+                                        } icon: {
+                                            RefinelVectorIcon(icon: aIconData, size: 16, color: .primary)
+                                        }
+                                    } else {
+                                        Label(display, systemImage: RefinelIcons.sfSymbolName(for: aIconData.name))
+                                    }
                                 } else {
                                     Text(aLabel.isEmpty ? aVal : aLabel)
                                 }
@@ -1525,13 +1585,25 @@ public struct RefinelNodeRenderer: View {
                             ForEach(optionNodes) { optNode in
                                 let oProps = resolvedProps(for: optNode)
                                 let optVal = stringValue(oProps["value"]) ?? ""
-                                let optLabel = stringValue(oProps["label"]) ?? ""
-                                let optIcon = iconValue(oProps["icon"])
+                                let optLabel = RefinelRendererHelpers.applyTextTransform(
+                                    stringValue(oProps["label"]) ?? "",
+                                    props: oProps,
+                                    fallbackProps: props
+                                )
+                                let optIconData = iconDataValue(oProps["icon"])
                                 let optDisabled = boolValue(oProps["disabled"]) ?? false
                                 let display = optLabel.isEmpty ? optVal : optLabel
                                 Group {
-                                    if let optIcon {
-                                        Label(display, systemImage: RefinelIcons.sfSymbolName(for: optIcon))
+                                    if let optIconData {
+                                        if !optIconData.shapes.isEmpty {
+                                            Label {
+                                                Text(display)
+                                            } icon: {
+                                                RefinelVectorIcon(icon: optIconData, size: 16, color: .primary)
+                                            }
+                                        } else {
+                                            Label(display, systemImage: RefinelIcons.sfSymbolName(for: optIconData.name))
+                                        }
                                     } else {
                                         Text(display)
                                     }
@@ -1823,14 +1895,19 @@ public struct RefinelNodeRenderer: View {
                         ForEach(optionNodes) { optNode in
                             let oProps = resolvedProps(for: optNode)
                             let optVal = stringValue(oProps["value"]) ?? ""
-                            let optLabel = stringValue(oProps["label"]) ?? ""
-                            let optIcon = iconValue(oProps["icon"])
+                            let optLabel = RefinelRendererHelpers.applyTextTransform(
+                                stringValue(oProps["label"]) ?? "",
+                                props: oProps,
+                                fallbackProps: props
+                            )
+                            let optIconData = iconDataValue(oProps["icon"])
                             let optDisabled = boolValue(oProps["disabled"]) ?? false
                             let optAccent = colorValue(oProps["accent"]) ?? accent
                             let optFg = colorValue(oProps["color"]) ?? baseFg
+                            let optSize = numberValue(oProps["size"]) ?? baseSize
                             let optFont = RefinelTypography.resolveFont(
                                 fontProp: oProps["font"] ?? props["font"],
-                                size: numberValue(oProps["size"]) ?? baseSize,
+                                size: optSize,
                                 weightKeyword: keywordValue(oProps["weight"]) ?? keywordValue(props["weight"]),
                                 defaultWeight: "medium"
                             )
@@ -1851,8 +1928,12 @@ public struct RefinelNodeRenderer: View {
                                         renderInlineChildren(optChildren, spacing: 4)
                                     } else {
                                         HStack(spacing: 4) {
-                                            if let optIcon {
-                                                Image(systemName: RefinelIcons.sfSymbolName(for: optIcon))
+                                            if let optIconData {
+                                                RefinelVectorIcon(
+                                                    icon: optIconData,
+                                                    size: optSize,
+                                                    color: isSelected ? optAccent : optFg
+                                                )
                                             }
                                             if !optLabel.isEmpty {
                                                 Text(optLabel)
@@ -1901,12 +1982,16 @@ public struct RefinelNodeRenderer: View {
                             ForEach(optionNodes) { optNode in
                                 let oProps = resolvedProps(for: optNode)
                                 let optVal = stringValue(oProps["value"]) ?? ""
-                                let optLabel = stringValue(oProps["label"]) ?? ""
-                                let optIcon = iconValue(oProps["icon"])
+                                let optLabel = RefinelRendererHelpers.applyTextTransform(
+                                    stringValue(oProps["label"]) ?? "",
+                                    props: oProps,
+                                    fallbackProps: props
+                                )
+                                let optIconData = iconDataValue(oProps["icon"])
                                 let optDisabled = boolValue(oProps["disabled"]) ?? false
                                 Group {
-                                    if let optIcon, optLabel.isEmpty {
-                                        Image(systemName: RefinelIcons.sfSymbolName(for: optIcon))
+                                    if let optIconData, optLabel.isEmpty {
+                                        RefinelVectorIcon(icon: optIconData, size: baseSize, color: baseFg)
                                     } else {
                                         Text(optLabel.isEmpty ? optVal : optLabel)
                                     }
@@ -2008,8 +2093,8 @@ public struct RefinelNodeRenderer: View {
 
         case "link":
             let urlStr = (stringValue(props["url"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let labelText = stringValue(props["label"]) ?? ""
-            let iconName = iconValue(props["icon"])
+            let labelText = RefinelRendererHelpers.applyTextTransform(stringValue(props["label"]) ?? "", props: props)
+            let iconData = iconDataValue(props["icon"])
             let disabled = boolValue(props["disabled"]) ?? false
             let size = numberValue(props["size"]) ?? 16
             let font = RefinelTypography.resolveFont(
@@ -2028,9 +2113,8 @@ public struct RefinelNodeRenderer: View {
                     renderInlineChildren(labelChildren, spacing: 0)
                 } else {
                     HStack(spacing: 6) {
-                        if let iconName {
-                            Image(systemName: RefinelIcons.sfSymbolName(for: iconName))
-                                .font(font)
+                        if let iconData {
+                            RefinelVectorIcon(icon: iconData, size: size, color: fg)
                         }
                         if !labelText.isEmpty {
                             Text(labelText)
@@ -2109,8 +2193,11 @@ public struct RefinelNodeRenderer: View {
                 ForEach(tabNodes) { tabNode in
                     let tProps = resolvedProps(for: tabNode)
                     let tabValue = stringValue(tProps["value"]) ?? ""
-                    let tabLabel = stringValue(tProps["label"]) ?? ""
-                    let tabIcon = iconValue(tProps["icon"])
+                    let tabLabel = RefinelRendererHelpers.applyTextTransform(
+                        stringValue(tProps["label"]) ?? "",
+                        props: tProps
+                    )
+                    let tabIconData = iconDataValue(tProps["icon"])
                     let tabChildren = RefinelRendererHelpers.filterLayoutChildren(tabNode.children)
                     let tabIfEntries = collectIfTransitionEntries(tabChildren)
                     Group {
@@ -2137,8 +2224,16 @@ public struct RefinelNodeRenderer: View {
                     .modifier(RefinelIfTransitionAnimationsModifier(entries: tabIfEntries))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .tabItem {
-                        if let tabIcon {
-                            Label(tabLabel, systemImage: RefinelIcons.sfSymbolName(for: tabIcon))
+                        if let tabIconData {
+                            if !tabIconData.shapes.isEmpty {
+                                Label {
+                                    Text(tabLabel)
+                                } icon: {
+                                    RefinelVectorIcon(icon: tabIconData, size: 16, color: accent)
+                                }
+                            } else {
+                                Label(tabLabel, systemImage: RefinelIcons.sfSymbolName(for: tabIconData.name))
+                            }
                         } else {
                             Text(tabLabel)
                         }
@@ -2182,12 +2277,15 @@ public struct RefinelNodeRenderer: View {
                 ForEach(tabNodes) { tabNode in
                     let tProps = resolvedProps(for: tabNode)
                     let tabValue = stringValue(tProps["value"]) ?? ""
-                    let tabLabel = stringValue(tProps["label"]) ?? ""
-                    let tabIcon = iconValue(tProps["icon"])
+                    let tabLabel = RefinelRendererHelpers.applyTextTransform(
+                        stringValue(tProps["label"]) ?? "",
+                        props: tProps
+                    )
+                    let tabIconData = iconDataValue(tProps["icon"])
                     let tabDisabled = boolValue(tProps["disabled"]) ?? false
                     Group {
-                        if let tabIcon, tabLabel.isEmpty {
-                            Image(systemName: RefinelIcons.sfSymbolName(for: tabIcon))
+                        if let tabIconData, tabLabel.isEmpty {
+                            RefinelVectorIcon(icon: tabIconData, size: 16, color: accent)
                         } else {
                             Text(tabLabel.isEmpty ? tabValue : tabLabel)
                         }
@@ -2270,14 +2368,19 @@ public struct RefinelNodeRenderer: View {
                     ForEach(optionNodes) { optNode in
                         let oProps = resolvedProps(for: optNode)
                         let optVal = stringValue(oProps["value"]) ?? ""
-                        let optLabel = stringValue(oProps["label"]) ?? ""
-                        let optIcon = iconValue(oProps["icon"])
+                        let optLabel = RefinelRendererHelpers.applyTextTransform(
+                            stringValue(oProps["label"]) ?? "",
+                            props: oProps,
+                            fallbackProps: props
+                        )
+                        let optIconData = iconDataValue(oProps["icon"])
                         let optDisabled = boolValue(oProps["disabled"]) ?? false
                         let optAccent = colorValue(oProps["accent"]) ?? accent
                         let optFg = colorValue(oProps["color"]) ?? fg
+                        let optSize = numberValue(oProps["size"]) ?? size
                         let optFont = RefinelTypography.resolveFont(
                             fontProp: oProps["font"] ?? props["font"],
-                            size: numberValue(oProps["size"]) ?? size,
+                            size: optSize,
                             weightKeyword: keywordValue(oProps["weight"]) ?? keywordValue(props["weight"]),
                             defaultWeight: "regular"
                         )
@@ -2309,15 +2412,17 @@ public struct RefinelNodeRenderer: View {
                                 }
                                 if !optChildren.isEmpty {
                                     renderInlineChildren(optChildren, spacing: 4)
-                                } else if let optIcon {
+                                } else if let optIconData {
                                     if optLabel.isEmpty {
-                                        Image(systemName: RefinelIcons.sfSymbolName(for: optIcon))
-                                            .font(optFont)
-                                            .foregroundStyle(optFg)
+                                        RefinelVectorIcon(icon: optIconData, size: optSize, color: optFg)
                                     } else {
-                                        Label(optLabel, systemImage: RefinelIcons.sfSymbolName(for: optIcon))
-                                            .font(optFont)
-                                            .foregroundStyle(optFg)
+                                        Label {
+                                            Text(optLabel)
+                                        } icon: {
+                                            RefinelVectorIcon(icon: optIconData, size: optSize, color: optFg)
+                                        }
+                                        .font(optFont)
+                                        .foregroundStyle(optFg)
                                     }
                                 } else {
                                     Text(optLabel.isEmpty ? optVal : optLabel)
@@ -2403,20 +2508,33 @@ public struct RefinelNodeRenderer: View {
                             ForEach(optionNodes) { optNode in
                                 let oProps = resolvedProps(for: optNode)
                                 let optVal = stringValue(oProps["value"]) ?? ""
-                                let optLabel = stringValue(oProps["label"]) ?? ""
-                                let optIcon = iconValue(oProps["icon"])
+                                let optLabel = RefinelRendererHelpers.applyTextTransform(
+                                    stringValue(oProps["label"]) ?? "",
+                                    props: oProps,
+                                    fallbackProps: props
+                                )
+                                let optIconData = iconDataValue(oProps["icon"])
                                 let optDisabled = boolValue(oProps["disabled"]) ?? false
                                 let optFg = colorValue(oProps["color"]) ?? fg
+                                let optSize = numberValue(oProps["size"]) ?? size
                                 let optFont = RefinelTypography.resolveFont(
                                     fontProp: oProps["font"] ?? props["font"],
-                                    size: numberValue(oProps["size"]) ?? size,
+                                    size: optSize,
                                     weightKeyword: keywordValue(oProps["weight"]) ?? keywordValue(props["weight"]),
                                     defaultWeight: "regular"
                                 )
                                 let display = optLabel.isEmpty ? optVal : optLabel
                                 Group {
-                                    if let optIcon {
-                                        Label(display, systemImage: RefinelIcons.sfSymbolName(for: optIcon))
+                                    if let optIconData {
+                                        if !optIconData.shapes.isEmpty {
+                                            Label {
+                                                Text(display)
+                                            } icon: {
+                                                RefinelVectorIcon(icon: optIconData, size: optSize, color: optFg)
+                                            }
+                                        } else {
+                                            Label(display, systemImage: RefinelIcons.sfSymbolName(for: optIconData.name))
+                                        }
                                     } else {
                                         Text(display)
                                     }
@@ -2470,8 +2588,8 @@ public struct RefinelNodeRenderer: View {
         case "disclosure":
             let bound = stateBindValue(props["bind"])
             let isExpanded = bound?.value == "true"
-            let label = stringValue(props["label"]) ?? ""
-            let iconName = iconValue(props["icon"])
+            let label = RefinelRendererHelpers.applyTextTransform(stringValue(props["label"]) ?? "", props: props)
+            let iconData = iconDataValue(props["icon"])
             let disabled = boolValue(props["disabled"]) ?? false
             let gap = numberValue(props["gap"]) ?? 8
             let accent = colorValue(props["accent"])
@@ -2560,10 +2678,8 @@ public struct RefinelNodeRenderer: View {
                     }
                 } else {
                     HStack(spacing: 8) {
-                        if let iconName {
-                            Image(systemName: RefinelIcons.sfSymbolName(for: iconName))
-                                .font(.system(size: 16))
-                                .foregroundStyle(accent ?? fg)
+                        if let iconData {
+                            RefinelVectorIcon(icon: iconData, size: 16, color: accent ?? fg)
                         }
                         Text(label)
                             .font(font)
@@ -2710,6 +2826,7 @@ public struct RefinelNodeRenderer: View {
                         ancestorScrollH: childScrollH,
                         parentFlexAxis: parentFlexAxis
                     )
+                    .id("\(child.id):\(child.activeBranch ?? true):\(active.id)")
                     .zIndex(resolvedZIndex(for: active))
                     .transition(transition)
                 } else {
@@ -2974,23 +3091,26 @@ public struct RefinelNodeRenderer: View {
                 aspectRatio: nil,
                 alignment: alignment
             )
-        let frosted = percentFramed.modifier(RefinelBackdropBlurModifier(radius: backdropBlur))
+        let frosted = percentFramed.modifier(
+            RefinelBackdropBlurModifier(radius: backdropBlur, corners: hasCorners ? cornerRadii : nil)
+        )
         let backgrounded = frosted.background {
             RefinelBackgroundView(
                 value: props["bg"],
                 defaultColor: .clear,
                 colorScheme: activeColorScheme
             )
+            .modifier(RefinelOptionalClipModifier(corners: hasCorners ? cornerRadii : nil))
         }
         let decorated = Group {
-            if hasCorners {
+            if RefinelRendererHelpers.isClipEnabled(props) {
                 backgrounded.clipShape(cornerRadii.shape)
             } else {
                 backgrounded
             }
         }
         let shadowed = decorated.modifier(
-            RefinelShadowModifier(props: props, colorScheme: activeColorScheme)
+            RefinelShadowModifier(props: props, colorScheme: activeColorScheme, corners: cornerRadii)
         )
         let bordered = shadowed.modifier(
             RefinelEdgeBorderModifier(
@@ -3093,23 +3213,24 @@ public struct RefinelNodeRenderer: View {
                 aspectRatio: isRoot ? nil : positiveNumberValue(props["aspect-ratio"])
             )
         let step3 = step2
-            .modifier(RefinelBackdropBlurModifier(radius: backdropBlur))
+            .modifier(RefinelBackdropBlurModifier(radius: backdropBlur, corners: corners.anyPositive ? corners : nil))
             .background {
                 RefinelBackgroundView(
                     value: props["bg"],
                     defaultColor: .clear,
                     colorScheme: activeColorScheme
                 )
+                .modifier(RefinelOptionalClipModifier(corners: corners.anyPositive ? corners : nil))
             }
         let clipped = Group {
-            if corners.anyPositive {
+            if RefinelRendererHelpers.isClipEnabled(props) {
                 step3.clipShape(corners.shape)
             } else {
                 step3
             }
         }
         let shadowed = clipped.modifier(
-            RefinelShadowModifier(props: props, colorScheme: activeColorScheme)
+            RefinelShadowModifier(props: props, colorScheme: activeColorScheme, corners: corners)
         )
         let bordered = shadowed.modifier(
             RefinelEdgeBorderModifier(
@@ -3131,7 +3252,8 @@ public struct RefinelNodeRenderer: View {
     @ViewBuilder
     private func buttonLabelView(
         labelText: String,
-        iconName: String?,
+        iconData: RefinelIconData?,
+        iconSize: CGFloat,
         font: Font,
         fgColor: Color?,
         padding: CGFloat?,
@@ -3150,15 +3272,12 @@ public struct RefinelNodeRenderer: View {
         let isItalic = boolValue(props["italic"]) ?? false
         let isTabularNums = boolValue(props["tabular-nums"]) ?? false
         let base = Group {
-            if let iconName {
+            if let iconData {
                 if labelText.isEmpty {
-                    Image(systemName: RefinelIcons.sfSymbolName(for: iconName))
-                        .font(font)
-                        .foregroundStyle(fgColor ?? Color.primary)
+                    RefinelVectorIcon(icon: iconData, size: iconSize, color: fgColor ?? Color.primary)
                 } else {
                     HStack(spacing: 6) {
-                        Image(systemName: RefinelIcons.sfSymbolName(for: iconName))
-                            .font(font)
+                        RefinelVectorIcon(icon: iconData, size: iconSize, color: fgColor ?? Color.primary)
                         Text(labelText)
                             .font(font)
                             .italic(isItalic)
@@ -3175,7 +3294,7 @@ public struct RefinelNodeRenderer: View {
             }
         }
 
-        let isIconOnly = iconName != nil && labelText.isEmpty
+        let isIconOnly = iconData != nil && labelText.isEmpty
         let hasExplicitSize = !isRoot && (width != nil || height != nil)
         let defaultPadH: CGFloat = (isIconOnly && hasExplicitSize) ? 0 : (isIconOnly ? 10 : 16)
         let defaultPadV: CGFloat = (isIconOnly && hasExplicitSize) ? 0 : 10
@@ -3233,7 +3352,7 @@ public struct RefinelNodeRenderer: View {
                 )
             }
             .clipShape(buttonCorners.shape)
-            .modifier(RefinelShadowModifier(props: resolvedProps, colorScheme: activeColorScheme))
+            .modifier(RefinelShadowModifier(props: resolvedProps, colorScheme: activeColorScheme, corners: buttonCorners))
         let bordered = styled.modifier(
             RefinelEdgeBorderModifier(
                 borders: resolvedEdgeBorders(resolvedProps),
@@ -3326,7 +3445,12 @@ public struct RefinelNodeRenderer: View {
                 let sprops = applyPreviewOverrides
                     ? client.effectiveProps(for: child)
                     : Dictionary(uniqueKeysWithValues: child.props.map { ($0.name, $0.value) })
-                let val = stringValue(sprops["value"]) ?? ""
+                let rawVal = stringValue(sprops["value"]) ?? ""
+                let val = RefinelRendererHelpers.applyTextTransform(
+                    rawVal,
+                    props: sprops,
+                    fallbackProps: parentProps
+                )
                 var seg = AttributedString(val)
                 let segSize = numberValue(sprops["size"]) ?? parentSize
                 let segFont = RefinelTypography.resolveFont(
@@ -3383,26 +3507,19 @@ public struct RefinelNodeRenderer: View {
         case .bool(let b): return b ? "true" : "false"
         case .keyword(let k): return k
         case .stateBind(_, let v): return v
-        case .icon(let name): return name
+        case .icon(let name, _): return name
         case .asset(_, let path): return path
         case .stringList(let values): return values.joined(separator: ", ")
         case .percent, .color, .linearGradient, .radialGradient, .action: return nil
         }
     }
 
+    private func iconDataValue(_ value: ResolvedPropValue?) -> RefinelIconData? {
+        RefinelRendererHelpers.resolveIconData(value)
+    }
+
     private func iconValue(_ value: ResolvedPropValue?) -> String? {
-        switch value {
-        case .icon(let name):
-            return RefinelIcons.normalize(name)
-        case .keyword(let kw):
-            let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix(":icon/") || trimmed.hasPrefix("icon/") {
-                return RefinelIcons.normalize(trimmed)
-            }
-            return nil
-        default:
-            return nil
-        }
+        iconDataValue(value)?.name
     }
 
     private func numberValue(_ value: ResolvedPropValue?) -> CGFloat? {
@@ -3669,15 +3786,20 @@ private struct RefinelTextFieldView: View {
                 defaultColor: bgColor ?? .clear,
                 colorScheme: colorScheme
             )
+            .modifier(RefinelOptionalClipModifier(corners: corners.anyPositive ? corners : nil))
         }
         let clipped = Group {
-            if corners.anyPositive {
+            let shouldClip: Bool = {
+                if case .bool(let b) = props["clip"] { return b }
+                return true
+            }()
+            if shouldClip {
                 backgrounded.clipShape(corners.shape)
             } else {
                 backgrounded
             }
         }
-        let shadowed = clipped.modifier(RefinelShadowModifier(props: props, colorScheme: colorScheme))
+        let shadowed = clipped.modifier(RefinelShadowModifier(props: props, colorScheme: colorScheme, corners: corners))
         let bordered = shadowed.modifier(
             RefinelEdgeBorderModifier(
                 borders: borders,
@@ -3910,13 +4032,37 @@ struct RefinelEdgeBorders {
     }
 }
 
+private struct RefinelOptionalClipModifier: ViewModifier {
+    let corners: RefinelCornerRadii?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let corners {
+            content.clipShape(corners.shape)
+        } else {
+            content
+        }
+    }
+}
+
 private struct RefinelBackdropBlurModifier: ViewModifier {
     let radius: CGFloat
+    var corners: RefinelCornerRadii? = nil
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if radius <= 0 {
             content
+        } else if let corners {
+            if radius <= 8 {
+                content.background(.ultraThinMaterial, in: corners.shape)
+            } else if radius <= 16 {
+                content.background(.thinMaterial, in: corners.shape)
+            } else if radius <= 28 {
+                content.background(.regularMaterial, in: corners.shape)
+            } else {
+                content.background(.thickMaterial, in: corners.shape)
+            }
         } else if radius <= 8 {
             content.background(.ultraThinMaterial)
         } else if radius <= 16 {
@@ -4071,6 +4217,10 @@ private struct RefinelVisualEffectsModifier: ViewModifier {
         return 0
     }
 
+    private var staticOffset: CGSize {
+        RefinelRendererHelpers.resolvedOffset(props)
+    }
+
     @ViewBuilder
     func body(content: Content) -> some View {
         let blurred = Group {
@@ -4094,10 +4244,17 @@ private struct RefinelVisualEffectsModifier: ViewModifier {
                 faded
             }
         }
-        if abs(staticRotate) > 0.0001 {
-            scaled.rotationEffect(.degrees(staticRotate))
+        let rotated = Group {
+            if abs(staticRotate) > 0.0001 {
+                scaled.rotationEffect(.degrees(staticRotate))
+            } else {
+                scaled
+            }
+        }
+        if abs(staticOffset.width) > 0.0001 || abs(staticOffset.height) > 0.0001 {
+            rotated.offset(x: staticOffset.width, y: staticOffset.height)
         } else {
-            scaled
+            rotated
         }
     }
 }
@@ -4579,6 +4736,99 @@ public enum RefinelRendererHelpers {
             || props["shadow-x"] != nil
             || props["shadow-y"] != nil
             || props["shadow-blur"] != nil
+            || props["shadow-spread"] != nil
+    }
+
+    public static func isClipEnabled(_ props: [String: ResolvedPropValue]) -> Bool {
+        if case .bool(true) = props["clip"] { return true }
+        return false
+    }
+
+    public static func resolvedOffset(_ props: [String: ResolvedPropValue]) -> CGSize {
+        let x = numberValue(props["offset-x"]) ?? 0
+        let y = numberValue(props["offset-y"]) ?? 0
+        return CGSize(width: x, height: y)
+    }
+
+    public static func resolveOpacityValue(_ value: ResolvedPropValue?) -> Double? {
+        switch value {
+        case .number(let n): return min(max(n, 0), 1)
+        case .percent(let p): return min(max(p / 100.0, 0), 1)
+        default: return nil
+        }
+    }
+
+    public static func resolveIconData(_ value: ResolvedPropValue?) -> RefinelIconData? {
+        switch value {
+        case .icon(let name, let shapes):
+            return RefinelIconData(name: RefinelIcons.normalize(name), shapes: shapes)
+        case .keyword(let kw):
+            let trimmed = kw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix(":icon/") || trimmed.hasPrefix("icon/") {
+                return RefinelIconData(name: RefinelIcons.normalize(trimmed))
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
+
+    public static func applyTextTransform(
+        _ text: String,
+        props: [String: ResolvedPropValue],
+        fallbackProps: [String: ResolvedPropValue]? = nil
+    ) -> String {
+        let mode = keywordValue(props["text-transform"])
+            ?? fallbackProps.flatMap { keywordValue($0["text-transform"]) }
+        guard let mode else { return text }
+        return refinelApplyTextTransform(text, mode)
+    }
+
+    public static func resolveIgnoresSafeAreaEdges(_ prop: ResolvedPropValue?) -> Edge.Set? {
+        switch prop {
+        case .bool(true):
+            return .all
+        case .bool(false):
+            return nil
+        case .keyword(let kw), .string(let kw):
+            switch RefinelTypography.normalizeKeyword(kw)?.lowercased() {
+            case "all": return .all
+            case "top": return .top
+            case "bottom": return .bottom
+            case "horizontal": return .horizontal
+            case "vertical": return .vertical
+            default: return nil
+            }
+        default:
+            return nil
+        }
+    }
+
+    public static func resolveTransitionAnimation(props: [String: ResolvedPropValue]) -> Animation? {
+        guard let durMs = numberValue(props["transition-duration"]), durMs.isFinite, durMs > 0 else {
+            return nil
+        }
+        let durSec = Double(durMs) / 1000.0
+        let easingRaw: String? = {
+            switch props["transition-easing"] {
+            case .keyword(let kw), .string(let kw): return kw
+            default: return nil
+            }
+        }()
+        if let easingRaw {
+            if let named = RefinelAnimationEasing(keyword: easingRaw) {
+                if named == .linear {
+                    return .linear(duration: durSec)
+                }
+                let b = named.bezier
+                return .timingCurve(b.x1, b.y1, b.x2, b.y2, duration: durSec)
+            }
+            if let custom = try? RefinelCubicBezier.parse(easingRaw) {
+                return .timingCurve(custom.x1, custom.y1, custom.x2, custom.y2, duration: durSec)
+            }
+        }
+        let fallback = RefinelAnimationEasing.easeOut.bezier
+        return .timingCurve(fallback.x1, fallback.y1, fallback.x2, fallback.y2, duration: durSec)
     }
 
     public static func resolvedStructuredShadowColor(
@@ -4774,6 +5024,7 @@ public enum RefinelRendererHelpers {
             }()
             let hasIcon: Bool = {
                 switch p["icon"] {
+                case .icon(let name, _): return !name.isEmpty
                 case .keyword(let k): return !k.isEmpty
                 case .string(let s): return !s.isEmpty
                 default: return false

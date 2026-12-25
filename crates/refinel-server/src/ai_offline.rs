@@ -2357,12 +2357,12 @@ mod tests {
             "tab must not emit invalid radius prop, got: {tab_radius:?}"
         );
 
-        // sheet must NOT receive invalid border prop
+        // sheet now supports border prop
         let ctx = make_ctx(&session).await;
         let sheet_border = run_deterministic_node_assistant(&session, "sheet_el", "枠線を2にして", &ctx).await;
         assert!(
-            sheet_border.is_err(),
-            "sheet must not emit invalid border prop, got: {sheet_border:?}"
+            sheet_border.is_ok(),
+            "sheet border edit failed: {sheet_border:?}"
         );
     }
 }

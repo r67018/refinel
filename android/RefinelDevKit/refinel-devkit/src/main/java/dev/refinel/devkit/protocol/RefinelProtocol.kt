@@ -430,8 +430,18 @@ sealed interface ResolvedPropValue {
     data class Keyword(val value: String) : ResolvedPropValue
 
     @Serializable
+    data class ResolvedIconShape(
+        val d: String,
+        val filled: Boolean = false,
+    )
+
+    @Serializable
     @SerialName("icon")
-    data class Icon(val name: String) : ResolvedPropValue
+    data class Icon(
+        val name: String,
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        val shapes: List<ResolvedIconShape> = emptyList(),
+    ) : ResolvedPropValue
 
     @Serializable
     @SerialName("asset")
