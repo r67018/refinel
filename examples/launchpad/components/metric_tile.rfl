@@ -1,0 +1,29 @@
+(component MetricTile
+  (params
+    (label :string)
+    (value :string)
+    (accent :color :color/primary))
+  (view
+    (vstack :id "tile"
+      :gap :space/tight
+      :padding 14
+      :bg :color/surface
+      :radius :radius/medium
+      :width :fill
+      (hstack :id "header"
+        :gap :space/tight
+        :align :leading
+        :width :fill
+        (box :id "dot" :width 8 :height 8 :radius :radius/pill :bg accent)
+        (text :id "label"
+          :value label
+          :size 12
+          :weight :semibold
+          :color :color/muted))
+      (text :id "value"
+        :value value
+        :size 24
+        :weight :bold
+        :tabular-nums true
+        :color :color/text)
+      (slot))))

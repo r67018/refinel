@@ -1,0 +1,696 @@
+(app LaunchpadApp
+  (import "components/metric_tile.rfl")
+  (import "components/section_card.rfl")
+
+  (capabilities
+    (use clipboard/copy))
+
+  (assets
+    (image :cover "assets/cover.png"))
+
+  (tokens
+    (color :background :light "#F4F6FA" :dark "#0B1120")
+    (color :surface    :light "#FFFFFF" :dark "#162033")
+    (color :field      :light "#EEF2F7" :dark "#1F2D45")
+    (color :text       :light "#0F172A" :dark "#F8FAFC")
+    (color :muted      :light "#475569" :dark "#94A3B8")
+    (color :primary    :light "#2563EB" :dark "#3B82F6")
+    (color :on-accent  :light "#FFFFFF" :dark "#FFFFFF")
+    (color :success    :light "#15803D" :dark "#22C55E")
+    (color :warning    :light "#B45309" :dark "#F59E0B")
+    (color :danger     :light "#DC2626" :dark "#EF4444")
+    (color :sep        :light "#E2E8F0" :dark "#293852")
+    (color :badge-bg   :light "#0F172A" :dark "#0F172A")
+    (color :badge-text :light "#FFFFFF" :dark "#FFFFFF")
+    (space :tight 6)
+    (space :compact 10)
+    (space :normal 16)
+    (space :relaxed 20)
+    (radius :small 8)
+    (radius :medium 12)
+    (radius :large 16)
+    (radius :pill 999))
+
+  (record LaunchTask (id :int) (title :string) (env :string) (done :bool))
+
+  (fn toggle-item-done [items (list LaunchTask) target-id :int] (list LaunchTask)
+    (map items (fn [t]
+      (if (= (. t id) target-id)
+        (with t :done (not (. t done)))
+        t))))
+
+  (fn filter-by-env [items (list LaunchTask) env-filter :string] (list LaunchTask)
+    (if (= env-filter "all")
+      items
+      (filter items (fn [t] (= (. t env) env-filter)))))
+
+  (fn count-done-items [items (list LaunchTask)] :int
+    (fold items 0 (fn [acc t] (if (. t done) (+ acc 1) acc))))
+
+  (fn count-signoffs [d :bool q :bool docs :bool] :int
+    (+ (+ (if d 1 0) (if q 1 0)) (if docs 1 0)))
+
+  (fn readiness-ratio [items (list LaunchTask) d :bool q :bool docs :bool] :float
+    (let [total (+ (len items) 3)
+          done (+ (count-done-items items) (count-signoffs d q docs))]
+      (if (<= total 0)
+        0.0
+        (/ (to-float done) (to-float total)))))
+
+  (fn readiness-percent [items (list LaunchTask) d :bool q :bool docs :bool] :int
+    (to-int (round (* (readiness-ratio items d q docs) 100.0))))
+
+  (fn format-summary-lines [name :string channel :string date :string rollout :int notes :string] :string
+    (str name " · " (upper channel) " · " date " · " rollout "%\n" notes))
+
+  (screen Home
+    (state active-tab :string "overview")
+    (state project-name :string "Launchpad 2.4")
+    (state release-notes :string "Streamlined onboarding, faster sync, and refreshed workspace controls.")
+    (state access-code :string "orbit-2026")
+    (state live-sync :bool true)
+    (state require-code :bool true)
+    (state check-design :bool true)
+    (state check-qa :bool true)
+    (state check-docs :bool false)
+    (state rollout :int 65)
+    (state seat-count :int 12)
+    (state channel :string "stable")
+    (state launch-date :string "2026-12-30")
+    (state env-filter :string "all")
+    (state visibility :string "team")
+    (state details-open :bool true)
+    (state show-add-sheet :bool false)
+    (state show-preview-dialog :bool false)
+    (state show-reset-alert :bool false)
+    (state draft-task-title :string "")
+    (state draft-task-env :string "prod")
+    (state next-task-id :int 5)
+    (state copied :bool false)
+    (state tasks (list LaunchTask)
+      [(LaunchTask :id 1 :title "Verify mobile navigation" :env "prod" :done true)
+       (LaunchTask :id 2 :title "Audit dark mode contrast" :env "prod" :done true)
+       (LaunchTask :id 3 :title "Run staging load test" :env "staging" :done false)
+       (LaunchTask :id 4 :title "Publish changelog" :env "prod" :done false)])
+
+    (action toggle-task [target-id :int]
+      (set! tasks (toggle-item-done tasks target-id)))
+
+    (action open-add-sheet []
+      (set! show-add-sheet true))
+
+    (action close-add-sheet []
+      (set! show-add-sheet false))
+
+    (action add-task []
+      (let [cleaned (trim draft-task-title)]
+        (if (not (empty? cleaned))
+          (do
+            (set! tasks (append tasks (LaunchTask :id next-task-id :title cleaned :env draft-task-env :done false)))
+            (set! next-task-id (+ next-task-id 1))
+            (set! draft-task-title "")
+            (set! show-add-sheet false)))))
+
+    (action open-preview []
+      (set! show-preview-dialog true))
+
+    (action close-preview []
+      (set! show-preview-dialog false))
+
+    (action open-reset-alert []
+      (set! show-reset-alert true))
+
+    (action confirm-reset []
+      (do
+        (set! project-name "Launchpad 2.4")
+        (set! release-notes "Streamlined onboarding, faster sync, and refreshed workspace controls.")
+        (set! access-code "orbit-2026")
+        (set! live-sync true)
+        (set! require-code true)
+        (set! check-design true)
+        (set! check-qa true)
+        (set! check-docs false)
+        (set! rollout 65)
+        (set! seat-count 12)
+        (set! channel "stable")
+        (set! launch-date "2026-12-30")
+        (set! env-filter "all")
+        (set! visibility "team")
+        (set! copied false)
+        (set! next-task-id 5)
+        (set! tasks
+          [(LaunchTask :id 1 :title "Verify mobile navigation" :env "prod" :done true)
+           (LaunchTask :id 2 :title "Audit dark mode contrast" :env "prod" :done true)
+           (LaunchTask :id 3 :title "Run staging load test" :env "staging" :done false)
+           (LaunchTask :id 4 :title "Publish changelog" :env "prod" :done false)])))
+
+    (action copy-summary []
+      (do
+        (await (clipboard/copy (format-summary-lines project-name channel launch-date rollout release-notes)))
+        (set! copied true)))
+
+    (view
+      (vstack :id "root"
+        :width :fill
+        :height :fill
+        :scroll :vertical
+        :bg :color/background
+        :align :center
+        (vstack :id "shell"
+          :width :fill
+          :max-width 680
+          :padding-top 48
+          :padding-x :space/relaxed
+          :padding-bottom :space/relaxed
+          :gap 14
+
+          (hstack :id "top_bar"
+            :width :fill
+            :gap :space/compact
+            :align :center
+            (text :id "app_title"
+              :value project-name
+              :size 22
+              :weight :bold
+              :color :color/text)
+            (if :id "sync_spinner_switch" :transition :fade :duration 200 live-sync
+              (spinner :id "sync_spinner" :size 16 :color :color/primary))
+            (spacer :id "header_spacer")
+            (button :id "open_preview_btn"
+              :label "Preview"
+              :icon :icon/eye
+              :bg :color/surface
+              :color :color/text
+              :radius :radius/medium
+              :padding-x 12
+              :padding-y 8
+              :on-tap (call open-preview))
+            (button :id "open_add_btn"
+              :label "New Task"
+              :icon :icon/plus
+              :bg :color/primary
+              :color :color/on-accent
+              :radius :radius/medium
+              :padding-x 12
+              :padding-y 8
+              :on-tap (call open-add-sheet)))
+
+          (zstack :id "hero_banner"
+            :width :fill
+            :height 112
+            :radius :radius/large
+            :clip true
+            :align :bottom-leading
+            (image :id "hero_cover"
+              :src :asset/cover
+              :alt "Launchpad release cover"
+              :fit :cover
+              :width :fill
+              :height 112)
+            (hstack :id "hero_overlay"
+              :width :fill
+              :padding 12
+              :align :center
+              (box :id "hero_status_badge"
+                :bg :color/badge-bg
+                :radius :radius/pill
+                :padding-x 12
+                :padding-y 5
+                (text :id "hero_badge_text"
+                  :value (str (upper channel) " · " rollout "%")
+                  :size 12
+                  :weight :bold
+                  :tabular-nums true
+                  :color :color/badge-text))
+              (spacer :id "hero_spacer")
+              (box :id "hero_date_badge"
+                :bg :color/badge-bg
+                :radius :radius/pill
+                :padding-x 12
+                :padding-y 5
+                (text :id "hero_date_text"
+                  :value launch-date
+                  :size 12
+                  :weight :semibold
+                  :tabular-nums true
+                  :color :color/badge-text))))
+
+          (vstack :id "readiness_card"
+            :width :fill
+            :padding 14
+            :gap 8
+            :bg :color/surface
+            :radius :radius/large
+            (hstack :id "readiness_header"
+              :width :fill
+              :align :center
+              (text :id "readiness_rich"
+                :size 14
+                :color :color/text
+                (span :id "sp_prefix" :value "Readiness ")
+                (span :id "sp_pct"
+                  :value (str (readiness-percent tasks check-design check-qa check-docs) "%")
+                  :weight :bold
+                  :color :color/primary
+                  :tabular-nums true)
+                (span :id "sp_sep" :value " · Target ")
+                (span :id "sp_old_date"
+                  :value "2026-12-20"
+                  :color :color/muted
+                  :strikethrough true)
+                (span :id "sp_gap" :value " ")
+                (span :id "sp_new_date"
+                  :value launch-date
+                  :weight :semibold
+                  :underline true
+                  :tabular-nums true))
+              (spacer :id "readiness_spacer")
+              (text :id "readiness_seats"
+                :value (str seat-count " seats")
+                :size 13
+                :weight :medium
+                :color :color/muted
+                :tabular-nums true))
+            (progress :id "readiness_bar"
+              :value (readiness-ratio tasks check-design check-qa check-docs)
+              :max 1.0
+              :color :color/primary
+              :width :fill
+              :height 8
+              :radius :radius/pill :margin 36))
+
+          (tabs :id "workspace_tabs"
+            :bind active-tab
+            :position :top
+            :accent :color/primary
+            :color :color/text
+            :bg :color/background
+            :radius :radius/medium
+            :width :fill
+
+            (tab :id "tab_overview" :value "overview" :label "Overview" :icon :icon/house
+              (vstack :id "overview_body"
+                :width :fill
+                :gap 12
+                :padding-top 10
+
+                (grid :id "metrics_grid"
+                  :columns (if (>= viewport-width 480.0) 3 2)
+                  :gap :space/compact
+                  :width :fill
+                  (MetricTile :id "tile_tasks"
+                    :label "Completed"
+                    :value (str (count-done-items tasks) "/" (len tasks))
+                    :accent :color/success)
+                  (MetricTile :id "tile_rollout"
+                    :label "Rollout"
+                    :value (str rollout "%")
+                    :accent :color/primary)
+                  (MetricTile :id "tile_seats"
+                    :label "Team Seats"
+                    :value (str seat-count)
+                    :accent :color/warning))
+
+                (SectionCard :id "tasks_section" :title "Launch Checklist"
+                  (segmented :id "env_segmented"
+                    :bind env-filter
+                    :accent :color/primary
+                    :bg :color/field
+                    :color :color/text
+                    :radius :radius/small
+                    :width :fill
+                    (option :id "opt_env_all" :value "all" :label "All")
+                    (option :id "opt_env_prod" :value "prod" :label "Production")
+                    (option :id "opt_env_staging" :value "staging" :label "Staging"))
+                  (if :id "tasks_empty_switch" (empty? (filter-by-env tasks env-filter))
+                    (box :id "tasks_empty_box"
+                      :padding :space/normal
+                      :bg :color/field
+                      :radius :radius/medium
+                      :width :fill
+                      :align :center
+                      (text :id "tasks_empty_text"
+                        :value "No items in this track"
+                        :size 14
+                        :color :color/muted))
+                    (vstack :id "tasks_list_wrap"
+                      :gap :space/tight
+                      :width :fill
+                      (for :id "tasks_loop" [item (filter-by-env tasks env-filter)] :key (. item id)
+                        (hstack :id "task_row"
+                          :width :fill
+                          :padding-x 12
+                          :padding-y 8
+                          :gap :space/compact
+                          :bg :color/field
+                          :radius :radius/small
+                          :align :center
+                          :on-tap (call toggle-task (. item id))
+                          (box :id "task_dot"
+                            :width 9
+                            :height 9
+                            :radius :radius/pill
+                            :bg :color/muted
+                            (when :completed (. item done)
+                              :bg :color/success))
+                          (text :id "task_title"
+                            :value (. item title)
+                            :size 14
+                            :weight :medium
+                            :color :color/text
+                            (when :completed (. item done)
+                              :color :color/muted
+                              :strikethrough true))
+                          (spacer :id "task_row_spacer")
+                          (text :id "task_env_tag"
+                            :value (upper (. item env))
+                            :size 11
+                            :weight :bold
+                            :color :color/muted))))))
+
+                (disclosure :id "signoff_disclosure"
+                  :bind details-open
+                  :gap 8
+                  :bg :color/surface
+                  :radius :radius/large
+                  :padding 14
+                  :width :fill
+                  :accent :color/primary
+                  (disclosure-header :id "signoff_header"
+                    :gap :space/compact
+                    :align :center
+                    (text :id "signoff_heading"
+                      :value "Final Sign-Off"
+                      :size 15
+                      :weight :semibold
+                      :color :color/text)
+                    (spacer :id "signoff_hdr_spacer")
+                    (text :id "signoff_count"
+                      :value (str (count-signoffs check-design check-qa check-docs) "/3")
+                      :size 12
+                      :weight :bold
+                      :color :color/primary
+                      :tabular-nums true))
+                  (vstack :id "signoff_checks"
+                    :gap 8
+                    :width :fill
+                    :padding-top 4
+                    (checkbox :id "chk_design"
+                      :bind check-design
+                      :label "Design review approved"
+                      :accent :color/primary
+                      :color :color/text
+                      :width :fill)
+                    (checkbox :id "chk_qa"
+                      :bind check-qa
+                      :label "Regression suite green"
+                      :accent :color/primary
+                      :color :color/text
+                      :width :fill)
+                    (checkbox :id "chk_docs"
+                      :bind check-docs
+                      :label "Release notes published"
+                      :accent :color/primary
+                      :color :color/text
+                      :width :fill)))))
+
+            (tab :id "tab_configure" :value "configure" :label "Configure" :icon :icon/settings
+              (vstack :id "configure_body"
+                :width :fill
+                :gap 12
+                :padding-top 10
+
+                (SectionCard :id "general_section" :title "Release Details"
+                  (vstack :id "name_group" :gap :space/tight :width :fill
+                    (text :id "name_label"
+                      :value "Release Name"
+                      :size 13
+                      :weight :medium
+                      :color :color/muted)
+                    (text-field :id "project_name_input"
+                      :bind project-name
+                      :placeholder "Release name"
+                      :bg :color/field
+                      :color :color/text
+                      :radius :radius/small
+                      :width :fill))
+                  (hstack :id "channel_date_row" :gap :space/compact :width :fill
+                    (vstack :id "channel_col" :gap :space/tight :flex 1
+                      (text :id "channel_label"
+                        :value "Channel"
+                        :size 13
+                        :weight :medium
+                        :color :color/muted)
+                      (select :id "channel_select"
+                        :bind channel
+                        :placeholder "Channel"
+                        :bg :color/field
+                        :color :color/text
+                        :accent :color/primary
+                        :radius :radius/small
+                        :width :fill
+                        (option :id "ch_stable" :value "stable" :label "Stable" :icon :icon/check)
+                        (option :id "ch_beta" :value "beta" :label "Beta" :icon :icon/sparkles)
+                        (option :id "ch_nightly" :value "nightly" :label "Nightly" :icon :icon/clock)))
+                    (vstack :id "date_col" :gap :space/tight :flex 1
+                      (text :id "date_label"
+                        :value "Target Date"
+                        :size 13
+                        :weight :medium
+                        :color :color/muted)
+                      (date-picker :id "launch_date_picker"
+                        :bind launch-date
+                        :min "2026-01-01"
+                        :max "2027-12-31"
+                        :placeholder "YYYY-MM-DD"
+                        :bg :color/field
+                        :color :color/text
+                        :accent :color/primary
+                        :radius :radius/small
+                        :width :fill)))
+                  (divider :id "cfg_divider" :orientation :horizontal :thickness 1 :color :color/sep)
+                  (vstack :id "rollout_group" :gap :space/tight :width :fill
+                    (hstack :id "rollout_label_row" :width :fill :align :center
+                      (text :id "rollout_label"
+                        :value "Staged Rollout"
+                        :size 13
+                        :weight :medium
+                        :color :color/muted)
+                      (spacer :id "rollout_spacer")
+                      (text :id "rollout_value"
+                        :value (str rollout "%")
+                        :size 13
+                        :weight :bold
+                        :color :color/text
+                        :tabular-nums true))
+                    (slider :id "rollout_slider"
+                      :bind rollout
+                      :min 0
+                      :max 100
+                      :step 5
+                      :accent :color/primary
+                      :width :fill))
+                  (stepper :id "seats_stepper"
+                    :bind seat-count
+                    :label "Team Seats"
+                    :min 1
+                    :max 50
+                    :step 1
+                    :accent :color/primary
+                    :color :color/text
+                    :width :fill)
+                  (toggle :id "live_sync_toggle"
+                    :bind live-sync
+                    :label "Live Sync"
+                    :accent :color/primary
+                    :color :color/text
+                    :width :fill))
+
+                (SectionCard :id "notes_section" :title "Release Notes"
+                  (text-area :id "notes_area"
+                    :bind release-notes
+                    :placeholder "Write release highlights"
+                    :rows 2
+                    :bg :color/field
+                    :color :color/text
+                    :radius :radius/small
+                    :width :fill)
+                  (hstack :id "notes_actions" :width :fill :align :center :gap :space/compact
+                    (button :id "copy_summary_btn"
+                      :label (if copied "Copied" "Copy Summary")
+                      :icon :icon/copy
+                      :bg :color/field
+                      :color :color/text
+                      :radius :radius/small
+                      :padding-x 12
+                      :padding-y 8
+                      :on-tap (call copy-summary))
+                    (spacer :id "notes_spacer")
+                    (link :id "guide_link"
+                      :url "https://example.com/release-guide"
+                      :label "Release Guide"
+                      :icon :icon/link
+                      :color :color/primary
+                      :size 13
+                      :weight :semibold)))))
+
+            (tab :id "tab_access" :value "access" :label "Access" :icon :icon/lock
+              (vstack :id "access_body"
+                :width :fill
+                :gap 12
+                :padding-top 10
+
+                (SectionCard :id "visibility_section" :title "Workspace Visibility"
+                  (radio-group :id "visibility_radio"
+                    :bind visibility
+                    :direction :horizontal
+                    :gap :space/normal
+                    :accent :color/primary
+                    :color :color/text
+                    :width :fill
+                    (option :id "vis_public" :value "public" :label "Public")
+                    (option :id "vis_team" :value "team" :label "Team Only")
+                    (option :id "vis_private" :value "private" :label "Private"))
+                  (divider :id "access_divider" :orientation :horizontal :thickness 1 :color :color/sep)
+                  (toggle :id "passcode_toggle"
+                    :bind require-code
+                    :label "Require Passcode"
+                    :accent :color/primary
+                    :color :color/text
+                    :width :fill)
+                  (if :id "passcode_switch" :transition :fade :duration 180 require-code
+                    (vstack :id "passcode_group" :gap :space/tight :width :fill
+                      (text :id "passcode_label"
+                        :value "Invite Passcode"
+                        :size 13
+                        :weight :medium
+                        :color :color/muted)
+                      (password-field :id "passcode_input"
+                        :bind access-code
+                        :placeholder "Enter invite passcode"
+                        :bg :color/field
+                        :color :color/text
+                        :radius :radius/small
+                        :width :fill))))
+
+                (SectionCard :id "maintenance_section" :title "Workspace Reset"
+                  (hstack :id "reset_row" :width :fill :align :center :gap :space/normal
+                    (text :id "reset_label"
+                      :value "Restore default checklist and settings"
+                      :size 14
+                      :color :color/text)
+                    (spacer :id "reset_spacer")
+                    (button :id "open_reset_btn"
+                      :label "Reset"
+                      :icon :icon/refresh-cw
+                      :bg :color/danger
+                      :color :color/on-accent
+                      :radius :radius/small
+                      :padding-x 14
+                      :padding-y 8
+                      :on-tap (call open-reset-alert))))))))
+
+        (sheet :id "add_task_sheet"
+          :bind show-add-sheet
+          :bg :color/surface
+          :padding :space/relaxed
+          :radius :radius/large
+          :gap :space/normal
+          (hstack :id "sheet_header" :width :fill :align :center
+            (text :id "sheet_title"
+              :value "New Checklist Item"
+              :size 18
+              :weight :bold
+              :color :color/text)
+            (spacer :id "sheet_spacer")
+            (button :id "sheet_close_btn"
+              :label ""
+              :icon :icon/x
+              :bg :color/field
+              :color :color/text
+              :radius :radius/pill
+              :width 32
+              :height 32
+              :on-tap (call close-add-sheet)))
+          (text-field :id "draft_task_input"
+            :bind draft-task-title
+            :placeholder "Item title"
+            :bg :color/field
+            :color :color/text
+            :radius :radius/small
+            :width :fill
+            :on-submit (call add-task))
+          (segmented :id "draft_env_seg"
+            :bind draft-task-env
+            :accent :color/primary
+            :bg :color/field
+            :color :color/text
+            :radius :radius/small
+            :width :fill
+            (option :id "draft_env_prod" :value "prod" :label "Production")
+            (option :id "draft_env_staging" :value "staging" :label "Staging"))
+          (button :id "sheet_submit_btn"
+            :label "Add Item"
+            :icon :icon/plus
+            :bg :color/primary
+            :color :color/on-accent
+            :radius :radius/medium
+            :padding-y 10
+            :width :fill
+            :on-tap (call add-task)))
+
+        (dialog :id "preview_dialog"
+          :bind show-preview-dialog
+          :dismissible true
+          :bg :color/surface
+          :padding :space/relaxed
+          :radius :radius/large
+          :width 380
+          :gap :space/normal
+          (hstack :id "dialog_header" :width :fill :align :center
+            (text :id "dialog_title"
+              :value project-name
+              :size 18
+              :weight :bold
+              :color :color/text)
+            (spacer :id "dialog_spacer")
+            (text :id "dialog_channel"
+              :value (upper channel)
+              :size 12
+              :weight :bold
+              :color :color/primary))
+          (divider :id "dialog_divider" :orientation :horizontal :thickness 1 :color :color/sep)
+          (hstack :id "dialog_meta_row" :width :fill :align :center
+            (text :id "dialog_date_lbl"
+              :value launch-date
+              :size 13
+              :weight :semibold
+              :color :color/text
+              :tabular-nums true)
+            (spacer :id "dialog_meta_spacer")
+            (text :id "dialog_vis_lbl"
+              :value (str (upper visibility) " · " rollout "%")
+              :size 13
+              :color :color/muted
+              :tabular-nums true))
+          (text :id "dialog_notes_text"
+            :value release-notes
+            :size 14
+            :color :color/text
+            :line-height 20)
+          (button :id "dialog_close_btn"
+            :label "Done"
+            :bg :color/primary
+            :color :color/on-accent
+            :radius :radius/medium
+            :padding-y 10
+            :width :fill
+            :on-tap (call close-preview)))
+
+        (alert :id "reset_alert"
+          :bind show-reset-alert
+          :title "Reset Workspace"
+          :message "Restore all checklist items and configuration to defaults."
+          :confirm-label "Reset"
+          :cancel-label "Cancel"
+          :on-confirm (call confirm-reset))))))

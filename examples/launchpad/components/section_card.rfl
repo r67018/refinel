@@ -1,0 +1,16 @@
+(component SectionCard
+  (params
+    (title :string))
+  (view
+    (vstack :id "card"
+      :gap 12
+      :padding 14
+      :bg :color/surface
+      :radius :radius/large
+      :width :fill
+      (text :id "title"
+        :value title
+        :size 15
+        :weight :semibold
+        :color :color/text)
+      (slot))))
