@@ -46,7 +46,7 @@
 | action | パラメータ | 説明 |
 | --- | --- | --- |
 | `resize_window` | `width` 既定 `920`, `height` 既定 `620` | ウィンドウサイズを変更する |
-| `set_theme` | `mode`: `"light"` / `"dark"` / `"system"` | 外観テーマを切り替える |
+| `set_theme` | `mode`: `"light"` / `"dark"` | 外観テーマを切り替える |
 | `set_presentation` | `mode`: `"popover"` / `"side_panel"` | インスペクタの表示方式を切り替える |
 | `set_chat_presentation` | `mode`: `"popover"` / `"side_panel"` | チャットパネルの表示方式を切り替える |
 | `set_right_dock_tab` | `tab`: `"edit"` / `"chat"` | 右側ドックの表示タブを切り替える |

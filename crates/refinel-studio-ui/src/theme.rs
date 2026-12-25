@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ColorSchemePreference {
     #[default]
-    System,
+    #[serde(alias = "system")]
     Light,
     Dark,
 }
@@ -14,26 +14,20 @@ pub enum ColorSchemePreference {
 impl ColorSchemePreference {
     pub fn next(self) -> Self {
         match self {
-            Self::System => Self::Light,
             Self::Light => Self::Dark,
-            Self::Dark => Self::System,
+            Self::Dark => Self::Light,
         }
     }
 
     pub fn icon(self) -> Icon {
         match self {
-            Self::System => Icon::AutoTheme,
             Self::Light => Icon::Sun,
             Self::Dark => Icon::Moon,
         }
     }
 
-    pub fn is_dark(self, os_dark: bool) -> bool {
-        match self {
-            Self::System => os_dark,
-            Self::Light => false,
-            Self::Dark => true,
-        }
+    pub fn is_dark(self) -> bool {
+        matches!(self, Self::Dark)
     }
 }
 
@@ -262,7 +256,7 @@ pub fn resolve_studio_themes(
 ) -> (ResolvedTheme, ResolvedTheme) {
     (
         ResolvedTheme::for_dark(os_dark),
-        ResolvedTheme::for_dark(pref.is_dark(os_dark)),
+        ResolvedTheme::for_dark(pref.is_dark()),
     )
 }
 
@@ -876,18 +870,29 @@ mod tests {
 
     #[test]
     fn chrome_theme_ignores_preview_preference() {
-        for pref in [
-            ColorSchemePreference::System,
-            ColorSchemePreference::Light,
-            ColorSchemePreference::Dark,
-        ] {
+        for pref in [ColorSchemePreference::Light, ColorSchemePreference::Dark] {
             let (chrome, preview) = resolve_studio_themes(pref, true);
             assert!(chrome.is_dark);
-            assert_eq!(preview.is_dark, pref.is_dark(true));
+            assert_eq!(preview.is_dark, pref.is_dark());
 
             let (chrome, preview) = resolve_studio_themes(pref, false);
             assert!(!chrome.is_dark);
-            assert_eq!(preview.is_dark, pref.is_dark(false));
+            assert_eq!(preview.is_dark, pref.is_dark());
         }
+    }
+
+    #[test]
+    fn color_scheme_preference_toggles_between_light_and_dark() {
+        assert_eq!(ColorSchemePreference::default(), ColorSchemePreference::Light);
+        assert_eq!(
+            ColorSchemePreference::Light.next(),
+            ColorSchemePreference::Dark
+        );
+        assert_eq!(
+            ColorSchemePreference::Dark.next(),
+            ColorSchemePreference::Light
+        );
+        assert_eq!(ColorSchemePreference::Light.icon(), Icon::Sun);
+        assert_eq!(ColorSchemePreference::Dark.icon(), Icon::Moon);
     }
 }

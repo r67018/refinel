@@ -734,9 +734,8 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
             "set_theme" => {
                 let mode = item.get("mode").and_then(Value::as_str).unwrap_or("dark");
                 let pref = match mode {
-                    "light" => ColorSchemePreference::Light,
                     "dark" => ColorSchemePreference::Dark,
-                    _ => ColorSchemePreference::System,
+                    _ => ColorSchemePreference::Light,
                 };
                 TestStep::SetTheme { pref }
             }

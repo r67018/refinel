@@ -888,7 +888,7 @@ impl StudioView {
         });
 
         // Re-render immediately whenever the OS or native window updates effective appearance
-        // (e.g., live OS theme changes for Studio chrome or the preview's System mode).
+        // (e.g., live OS theme changes for Studio chrome).
         let appearance_sub = cx.observe_window_appearance(window, |_this, _window, cx| {
             cx.notify();
         });
@@ -2471,8 +2471,7 @@ impl StudioView {
                     .map(|e| (e.input.clone(), e.char_styles.clone(), e.is_text_node))
                     && is_text_node
                 {
-                    let is_dark = self.client.color_scheme_pref
-                        == crate::theme::ColorSchemePreference::Dark;
+                    let is_dark = self.client.color_scheme_pref.is_dark();
                     let spans = self.resolve_inline_rich_spans(val, &styles, is_dark);
                     input_entity.update(cx, |inp, cx| {
                         inp.set_rich_spans(spans, cx);

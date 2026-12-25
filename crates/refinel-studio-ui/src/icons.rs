@@ -32,7 +32,6 @@ pub enum Icon {
     Redo,
     Sun,
     Moon,
-    AutoTheme,
     Devices,
     Smartphone,
     Tablet,
@@ -230,7 +229,6 @@ impl Icon {
                 | Self::Redo
                 | Self::Sun
                 | Self::Moon
-                | Self::AutoTheme
                 | Self::SidebarLeft
                 | Self::SidebarRight
                 | Self::FloatPanel
@@ -583,11 +581,6 @@ fn paint_builtin_chrome_icon(window: &mut Window, bounds: Bounds<Pixels>, icon: 
                 pts.extend_from_slice(&inner[1..inner.len() - 1]);
             }
             paint_stroke(window, &pts, true);
-        }
-        Icon::AutoTheme => {
-            paint_circle_stroke(window, 12.0, 12.0, 8.2);
-            let half = arc_pts(12.0, 12.0, 8.2, -PI * 0.5, PI * 0.5, 18);
-            paint_fill(window, &half);
         }
         Icon::SidebarLeft => {
             paint_rounded_rect_stroke(window, 3.0, 4.5, 21.0, 19.5, 2.6);

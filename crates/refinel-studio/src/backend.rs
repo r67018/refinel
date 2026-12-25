@@ -287,7 +287,7 @@ impl StudioClientState {
             selected_property: None,
             selected_node_fallback: None,
             ai_request_note: String::new(),
-            color_scheme_pref: ColorSchemePreference::System,
+            color_scheme_pref: ColorSchemePreference::Light,
             viewport: ViewportConfig::Full,
             last_viewport_size: (
                 refinel_core::DEFAULT_VIEWPORT_WIDTH,

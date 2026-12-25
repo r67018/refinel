@@ -53,7 +53,7 @@ impl Default for StudioSettings {
     fn default() -> Self {
         Self {
             schema_version: STUDIO_SETTINGS_SCHEMA_VERSION,
-            color_scheme_pref: ColorSchemePreference::System,
+            color_scheme_pref: ColorSchemePreference::Light,
             viewport: ViewportConfig::Full,
             inspector_presentation: InspectorPresentation::Popover,
             chat_presentation: InspectorPresentation::SidePanel,
@@ -494,6 +494,31 @@ mod tests {
         );
         assert!(normal.is_enabled());
         assert_eq!(normal.load_settings(), custom_settings);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_system_color_scheme_pref_loads_as_light_preserving_other_settings() {
+        let (root, paths) = temp_storage_paths("legacy-system-theme");
+        let storage = StudioStorage::from_paths(paths.clone(), true);
+
+        let raw = r#"{
+            "schema_version": 1,
+            "color_scheme_pref": "system",
+            "mock_mode": true,
+            "left_drawer_pinned": true
+        }"#;
+        let settings_path = paths.studio_settings_path();
+        if let Some(parent) = settings_path.parent() {
+            std::fs::create_dir_all(parent).expect("create settings parent dir");
+        }
+        std::fs::write(&settings_path, raw).expect("write legacy settings");
+
+        let loaded = storage.load_settings();
+        assert_eq!(loaded.color_scheme_pref, ColorSchemePreference::Light);
+        assert!(loaded.mock_mode);
+        assert!(loaded.left_drawer_pinned);
 
         let _ = std::fs::remove_dir_all(&root);
     }
