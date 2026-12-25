@@ -14,8 +14,9 @@ use refinel_core::{
     Runtime, RuntimeError, RuntimeSnapshot, RuntimeValue, TargetId, TokensSnapshot, VerifyReport,
     apply_rewrite_to_project_in_screen, apply_rewrite_to_project_scoped, apply_rewrite_with_app,
     build_component_preview_app, default_component_file_path, http_invalid_url_result,
-    http_ok_result, http_request_failed_result, normalize_import_path, parse_scoped_node_id,
-    remove_component_source, resolve_app, resolve_app_from_path, upsert_component_source,
+    http_ok_result, http_request_failed_result, is_allowed_external_url, normalize_import_path,
+    parse_scoped_node_id, remove_component_source, resolve_app, resolve_app_from_path,
+    upsert_component_source,
 };
 #[cfg(feature = "target-compose")]
 use refinel_target_compose::ComposeCompiler;
@@ -131,6 +132,8 @@ pub struct StateResponse {
     pub state: BTreeMap<String, RuntimeValue>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shared_state: BTreeMap<String, RuntimeValue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub derived: BTreeMap<String, RuntimeValue>,
     pub revision: u64,
     pub mock_mode: bool,
     pub connected_clients: usize,
@@ -502,6 +505,7 @@ pub struct DevSession {
     mock_mode: AtomicBool,
     connected_clients: AtomicUsize,
     capability_history: Mutex<Vec<CapabilityCallRecord>>,
+    kv_storage: Mutex<BTreeMap<String, String>>,
     mock_host: MockCapabilityHost,
     tx: broadcast::Sender<ServerMessage>,
     pending_capabilities: Mutex<HashMap<String, PendingCapability>>,
@@ -592,6 +596,7 @@ impl DevSession {
             mock_mode: AtomicBool::new(false),
             connected_clients: AtomicUsize::new(0),
             capability_history: Mutex::new(Vec::new()),
+            kv_storage: Mutex::new(BTreeMap::new()),
             mock_host: MockCapabilityHost::default(),
             tx,
             pending_capabilities: Mutex::new(HashMap::new()),
@@ -1367,6 +1372,7 @@ impl DevSession {
             can_go_back: doc.runtime.can_go_back(),
             state: doc.runtime.state().clone(),
             shared_state: doc.runtime.shared_state().clone(),
+            derived: doc.runtime.derived_state(),
             revision: doc.runtime.revision(),
             mock_mode: self.is_mock_mode(),
             connected_clients: self.connected_clients(),
@@ -3048,11 +3054,40 @@ impl DevSession {
             });
         }
 
-        if matches!(capability, "http/get" | "http/post" | "http/post-json") {
+        if matches!(
+            capability,
+            "http/get"
+                | "http/post"
+                | "http/post-json"
+                | "http/put-json"
+                | "http/patch-json"
+                | "http/delete"
+        ) {
             if self.is_mock_mode() {
                 return self.mock_host.invoke(capability, args).await;
             }
             return execute_http_capability(capability, args).await;
+        }
+
+        if matches!(capability, "storage/get" | "storage/set" | "storage/remove") {
+            if self.is_mock_mode() {
+                return self.mock_host.invoke(capability, args).await;
+            }
+            return self.execute_storage_capability(capability, args);
+        }
+
+        if capability == "url/open" {
+            if self.is_mock_mode() {
+                return self.mock_host.invoke(capability, args).await;
+            }
+            return execute_url_open_capability(args);
+        }
+
+        if matches!(capability, "device/uuid" | "clock/now-ms") {
+            if self.is_mock_mode() {
+                return self.mock_host.invoke(capability, args).await;
+            }
+            return execute_device_clock_capability(capability, args);
         }
 
         if self.is_mock_mode() || self.connected_clients() == 0 {
@@ -3103,6 +3138,83 @@ impl DevSession {
                     ),
                 })
             }
+        }
+    }
+
+    fn execute_storage_capability(
+        &self,
+        capability: &str,
+        args: &[RuntimeValue],
+    ) -> Result<RuntimeValue, RuntimeError> {
+        match capability {
+            "storage/get" => {
+                if args.len() != 1 {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "storage/get expects exactly 1 argument".to_string(),
+                    });
+                }
+                let Some(RuntimeValue::Str(key)) = args.first() else {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "storage/get expects a string key".to_string(),
+                    });
+                };
+                let found = self
+                    .kv_storage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(key)
+                    .cloned();
+                Ok(match found {
+                    Some(value) => RuntimeValue::some(RuntimeValue::Str(value)),
+                    None => RuntimeValue::none(),
+                })
+            }
+            "storage/set" => {
+                if args.len() != 2 {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "storage/set expects a string key and string value".to_string(),
+                    });
+                }
+                let (Some(RuntimeValue::Str(key)), Some(RuntimeValue::Str(value))) =
+                    (args.first(), args.get(1))
+                else {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "storage/set expects a string key and string value".to_string(),
+                    });
+                };
+                self.kv_storage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key.clone(), value.clone());
+                Ok(RuntimeValue::Unit)
+            }
+            "storage/remove" => {
+                if args.len() != 1 {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "storage/remove expects a string key".to_string(),
+                    });
+                }
+                let Some(RuntimeValue::Str(key)) = args.first() else {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "storage/remove expects a string key".to_string(),
+                    });
+                };
+                self.kv_storage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(key);
+                Ok(RuntimeValue::Unit)
+            }
+            other => Err(RuntimeError::CapabilityFailed {
+                capability: other.to_string(),
+                message: "unsupported storage capability".to_string(),
+            }),
         }
     }
 }
@@ -3398,6 +3510,57 @@ async fn execute_http_capability(
                 2,
             )
         }
+        "http/put-json" => {
+            let Some(body) = args.get(1).and_then(RuntimeValue::as_str) else {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "http/put-json expects a string JSON body".to_string(),
+                });
+            };
+            if args.len() < 2 || args.len() > 3 {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "http/put-json expects a URL, a JSON body, and optional headers"
+                        .to_string(),
+                });
+            }
+            (
+                reqwest::Method::PUT,
+                Some(body),
+                Some("application/json"),
+                2,
+            )
+        }
+        "http/patch-json" => {
+            let Some(body) = args.get(1).and_then(RuntimeValue::as_str) else {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "http/patch-json expects a string JSON body".to_string(),
+                });
+            };
+            if args.len() < 2 || args.len() > 3 {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "http/patch-json expects a URL, a JSON body, and optional headers"
+                        .to_string(),
+                });
+            }
+            (
+                reqwest::Method::PATCH,
+                Some(body),
+                Some("application/json"),
+                2,
+            )
+        }
+        "http/delete" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "http/delete expects a URL and optional headers".to_string(),
+                });
+            }
+            (reqwest::Method::DELETE, None, None, 1)
+        }
         other => {
             return Err(RuntimeError::CapabilityFailed {
                 capability: other.to_string(),
@@ -3493,6 +3656,56 @@ async fn execute_http_capability(
             String::from_utf8_lossy(&body).into_owned(),
         )),
         Err(err) => Ok(http_request_failed_result(err.to_string())),
+    }
+}
+
+fn execute_url_open_capability(args: &[RuntimeValue]) -> Result<RuntimeValue, RuntimeError> {
+    if args.len() != 1 {
+        return Err(RuntimeError::CapabilityFailed {
+            capability: "url/open".to_string(),
+            message: "url/open expects a string URL".to_string(),
+        });
+    }
+    let Some(RuntimeValue::Str(url)) = args.first() else {
+        return Err(RuntimeError::CapabilityFailed {
+            capability: "url/open".to_string(),
+            message: "url/open expects a string URL".to_string(),
+        });
+    };
+    Ok(RuntimeValue::Bool(is_allowed_external_url(url)))
+}
+
+fn execute_device_clock_capability(
+    capability: &str,
+    args: &[RuntimeValue],
+) -> Result<RuntimeValue, RuntimeError> {
+    match capability {
+        "device/uuid" => {
+            if !args.is_empty() {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "device/uuid expects 0 arguments".to_string(),
+                });
+            }
+            Ok(RuntimeValue::Str(refinel_core::generate_uuid_v4()))
+        }
+        "clock/now-ms" => {
+            if !args.is_empty() {
+                return Err(RuntimeError::CapabilityFailed {
+                    capability: capability.to_string(),
+                    message: "clock/now-ms expects 0 arguments".to_string(),
+                });
+            }
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as f64;
+            Ok(RuntimeValue::Float(ms))
+        }
+        other => Err(RuntimeError::CapabilityFailed {
+            capability: other.to_string(),
+            message: "unsupported device/clock capability".to_string(),
+        }),
     }
 }
 

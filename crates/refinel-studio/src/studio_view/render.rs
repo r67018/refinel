@@ -92,6 +92,9 @@ impl StudioView {
         }
         // Drop entries for nodes that disappeared (e.g. loop items removed or animation removed)
         self.animation_node_starts.retain(|k, _| seen.contains(k));
+        let _ = self
+            .if_transitions
+            .sync_tree(&snapshot.tree, now_ms, &self.client, true);
         let _ = animated_active;
     }
 
@@ -289,6 +292,7 @@ impl Render for StudioView {
         self.drain_backend_events(window, cx);
         self.sync_selection_transitions(cx);
         self.update_animation_clock(cx);
+        self.poll_pending_long_press(now);
         let held = self.resolve_option_held(window);
         self.apply_option_held(held);
         self.sync_ticks_paused();
@@ -502,6 +506,14 @@ impl Render for StudioView {
                         });
                     })
                 },
+                on_start_long_press: {
+                    let vh_lp = view_handle.clone();
+                    Rc::new(move |start, _w, cx| {
+                        vh_lp.update(cx, |this, _| {
+                            this.start_pending_long_press(start);
+                        });
+                    })
+                },
                 on_toggle_select: {
                     let vh_sel_dd = view_handle.clone();
                     Rc::new(move |nid, _w, cx| {
@@ -657,7 +669,9 @@ impl Render for StudioView {
                         .map(|(id, y, m)| (id.as_str(), *y, *m))
                 },
                 revealed_passwords: Some(&self.revealed_passwords),
+                if_transitions: Some(&self.if_transitions),
                 is_component_preview,
+                is_ui_test_active: self.is_ui_test_active(),
             };
 
             let canvas_tree = canvas_view::render_canvas_tree(
@@ -764,6 +778,9 @@ impl Render for StudioView {
                         this.finish_inline_text_edit(cx);
                         window.focus(&this.focus_handle);
                         this.client.is_pinned_edit_mode = enabled;
+                        if enabled {
+                            this.pending_long_press = None;
+                        }
                         this.clear_left_drawer_hover();
                         this.sync_option_modifier(window, cx);
                         if !this.client.is_edit_mode() {
@@ -2342,10 +2359,8 @@ impl Render for StudioView {
         let has_live_animations = if self.animation_paused {
             false
         } else {
-            self.client
-                .snapshot
-                .as_ref()
-                .is_some_and(|snap| {
+            self.if_transitions.has_active(self.animation_now_ms)
+                || self.client.snapshot.as_ref().is_some_and(|snap| {
                     let mut stack = vec![&snap.tree];
                     let mut active = false;
                     while let Some(node) = stack.pop() {
@@ -2354,6 +2369,10 @@ impl Render for StudioView {
                             break;
                         }
                         let props = self.client.effective_props(node);
+                        if node.kind == "progress" && !props.contains_key("value") {
+                            active = true;
+                            break;
+                        }
                         if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
                             let triggered = props.contains_key("animate-on");
                             let start = match self.animation_node_starts.get(&node.id).copied() {

@@ -47,7 +47,16 @@ fn text_node_exposes_all_configurable_slots_across_categories() {
         .collect();
     assert_eq!(
         text_slots,
-        vec!["font", "weight", "size", "align", "wrap", "icon"]
+        vec![
+            "font",
+            "weight",
+            "size",
+            "italic",
+            "tabular-nums",
+            "align",
+            "wrap",
+            "icon"
+        ]
     );
 
     let layout_slots = category_prop_slots(&node, InspectorCategory::Layout);
@@ -56,7 +65,7 @@ fn text_node_exposes_all_configurable_slots_across_categories() {
             .iter()
             .map(|s| s.name.as_str())
             .collect::<Vec<_>>(),
-        vec!["padding", "margin", "width", "height"]
+        vec!["padding", "margin", "z-index", "width", "height"]
     );
 
     let appearance_slots = category_prop_slots(&node, InspectorCategory::Appearance);
@@ -140,6 +149,7 @@ fn border_properties_expose_numeric_and_color_editors() {
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
         shared_state: std::collections::BTreeMap::new(),
+        derived: std::collections::BTreeMap::new(),
         tree: node,
         revision: 1,
         component_prop_links: Default::default(),
@@ -294,7 +304,10 @@ fn button_and_text_field_hide_non_manual_action_and_bind_props() {
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert_eq!(btn_names, vec!["font", "weight", "size", "icon"]);
+    assert_eq!(
+        btn_names,
+        vec!["font", "weight", "size", "italic", "tabular-nums", "icon"]
+    );
 
     let tf = sample_node(
         "text-field",
@@ -327,7 +340,15 @@ fn button_and_text_field_hide_non_manual_action_and_bind_props() {
         .collect();
     assert_eq!(
         tf_names,
-        vec!["placeholder", "font", "weight", "size", "align"]
+        vec![
+            "placeholder",
+            "font",
+            "weight",
+            "size",
+            "italic",
+            "tabular-nums",
+            "align"
+        ]
     );
     assert_eq!(keyword_display_label("leading"), "左揃え");
     assert_eq!(keyword_display_label("top-trailing"), "右上");
@@ -426,7 +447,17 @@ fn icon_or_expression_text_keeps_inspector_text_field() {
             .collect();
     assert_eq!(
         icon_text_slots,
-        vec!["value", "font", "weight", "size", "align", "wrap", "icon"]
+        vec![
+            "value",
+            "font",
+            "weight",
+            "size",
+            "italic",
+            "tabular-nums",
+            "align",
+            "wrap",
+            "icon"
+        ]
     );
 
     let dynamic_button = sample_node(
@@ -448,7 +479,15 @@ fn icon_or_expression_text_keeps_inspector_text_field() {
             .collect();
     assert_eq!(
         dynamic_button_slots,
-        vec!["label", "font", "weight", "size", "icon"]
+        vec![
+            "label",
+            "font",
+            "weight",
+            "size",
+            "italic",
+            "tabular-nums",
+            "icon"
+        ]
     );
 }
 
@@ -488,6 +527,7 @@ fn unset_numeric_shows_auto_while_explicit_zero_shows_zero() {
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
         shared_state: std::collections::BTreeMap::new(),
+        derived: std::collections::BTreeMap::new(),
         tree: root_node,
         revision: 1,
         component_prop_links: Default::default(),
@@ -653,6 +693,7 @@ fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
         shared_state: std::collections::BTreeMap::new(),
+        derived: std::collections::BTreeMap::new(),
         tree: root,
         revision: 1,
         component_prop_links: Default::default(),
@@ -749,6 +790,7 @@ fn root_node_hides_width_and_height_even_when_present_while_children_keep_them()
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
         shared_state: std::collections::BTreeMap::new(),
+        derived: std::collections::BTreeMap::new(),
         tree: root,
         revision: 1,
         component_prop_links: Default::default(),
@@ -768,7 +810,7 @@ fn root_node_hides_width_and_height_even_when_present_while_children_keep_them()
             .collect();
     assert_eq!(
         root_slot_names,
-        vec!["gap", "padding", "margin", "align"]
+        vec!["gap", "padding", "margin", "align", "layout-direction"]
     );
 
     let root_specs = collect_inspector_input_specs(&client, &ui, false);
@@ -875,6 +917,7 @@ fn element_color_token_slot_uses_detach_picker_input() {
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
         shared_state: std::collections::BTreeMap::new(),
+        derived: std::collections::BTreeMap::new(),
         tree: btn,
         revision: 1,
         component_prop_links: Default::default(),
@@ -1139,6 +1182,7 @@ fn motion_input_specs_include_timing_and_selected_keyframe_fields() {
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
         shared_state: std::collections::BTreeMap::new(),
+        derived: std::collections::BTreeMap::new(),
         tree: root_node,
         revision: 1,
         component_prop_links: Default::default(),
@@ -1411,6 +1455,7 @@ fn width_height_mode_switch_handles_content_fill_and_fixed() {
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
         shared_state: std::collections::BTreeMap::new(),
+        derived: std::collections::BTreeMap::new(),
         tree: root_node,
         revision: 1,
         component_prop_links: Default::default(),
@@ -1524,6 +1569,7 @@ fn animation_trigger_sources_collect_target_ids_for_events() {
         capabilities: Vec::new(),
         state: std::collections::BTreeMap::new(),
         shared_state: std::collections::BTreeMap::new(),
+        derived: std::collections::BTreeMap::new(),
         tree,
         revision: 1,
         component_prop_links: Default::default(),
@@ -2207,4 +2253,1542 @@ fn inspector_specs_and_state_overrides_cover_grid_constraints_aspect_ratio_and_r
         false,
     );
     assert!(slots.iter().any(|s| s.name == "max-width"));
+}
+
+#[test]
+fn scale_in_preset_and_keyframe_scale_rotate_channels_edit_and_roundtrip() {
+    assert_eq!(keyword_display_label("scale-in"), "ズームイン");
+    assert_eq!(KeyframeChannel::Scale.key(), "scale");
+    assert_eq!(KeyframeChannel::Rotate.key(), "rotate");
+    assert_eq!(KeyframeChannel::from_key("scale"), Some(KeyframeChannel::Scale));
+    assert_eq!(KeyframeChannel::from_key("rotate"), Some(KeyframeChannel::Rotate));
+    assert_eq!(KeyframeChannel::Scale.unit(), "×");
+    assert_eq!(KeyframeChannel::Rotate.unit(), "°");
+
+    // Converting :scale-in preset to custom preserves scale=0.92 -> 1.0 and verifies cleanly.
+    let source = r#"(app ScaleInMotion
+  (screen Home
+    (view
+      (vstack :id "root"
+        (box :id "card" :animate :scale-in :duration 400)))))
+"#;
+    let app = refinel_core::parse_app(source).expect("parse");
+    let card = app.screens[0].view.find_by_id("card").expect("card");
+    let spec = AnimationSpec::from_view_node(card).expect("scale-in spec");
+    assert_eq!(spec.preset, Some(AnimationPreset::ScaleIn));
+    let conv_ops = motion_custom_conversion_ops(
+        "card",
+        Some(&spec),
+        card.prop("duration").is_some(),
+        card.prop("loop").is_some(),
+    );
+    let converted = refinel_core::apply_rewrites(source, &conv_ops).expect("convert");
+    let report = refinel_core::verify_source(&converted);
+    assert!(report.valid, "converted scale-in valid: {:?}", report.diagnostics);
+    assert!(converted.contains("scale=0.92"));
+
+    // Midpoint insertion interpolates scale and rotate, and channel edits clamp cleanly.
+    let mut kfs =
+        parse_keyframes("0% opacity=0 scale=0.8 rotate=-20; 100% opacity=100 scale=1.2 rotate=20")
+            .expect("parse");
+    let (mut inserted, mid_idx) = insert_keyframe_at_midpoint(&kfs, 0).expect("midpoint");
+    assert_eq!(mid_idx, 1);
+    assert!((inserted[1].scale - 1.0).abs() < 1e-4);
+    assert!((inserted[1].rotate - 0.0).abs() < 1e-4);
+
+    let applied_scale = update_keyframe_channel(&mut inserted, 1, KeyframeChannel::Scale, 1.356);
+    assert!((applied_scale - 1.36).abs() < 1e-4);
+    assert!((inserted[1].scale - 1.36).abs() < 1e-4);
+    let clamped_scale = update_keyframe_channel(&mut kfs, 0, KeyframeChannel::Scale, 99.0);
+    assert!((clamped_scale - 5.0).abs() < 1e-4);
+
+    let applied_rot = update_keyframe_channel(&mut inserted, 1, KeyframeChannel::Rotate, 45.4);
+    assert_eq!(applied_rot, 45.0);
+    let clamped_rot = update_keyframe_channel(&mut kfs, 0, KeyframeChannel::Rotate, -999.0);
+    assert_eq!(clamped_rot, -360.0);
+
+    // Input key roundtrip and Motion tab input spec collection for scale & rotate.
+    let scale_key = keyframe_input_key("card", 1, KeyframeChannel::Scale);
+    let rot_key = keyframe_input_key("card", 1, KeyframeChannel::Rotate);
+    assert_eq!(
+        parse_keyframe_input_key(&scale_key),
+        Some(("card".to_string(), 1, KeyframeChannel::Scale))
+    );
+    assert_eq!(
+        parse_keyframe_input_key(&rot_key),
+        Some(("card".to_string(), 1, KeyframeChannel::Rotate))
+    );
+
+    let runtime =
+        refinel_core::Runtime::new(refinel_core::parse_app(&converted).expect("reparse"))
+            .expect("rt");
+    let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".to_string(), true);
+    client.apply_server_message(refinel_server::ServerMessage::Snapshot {
+        snapshot: runtime.snapshot(),
+        source: converted,
+        can_undo: false,
+        can_redo: false,
+    });
+    client.selected_node_id = Some("card".to_string());
+    let mut ui = InspectorUiState::default();
+    ui.set_category(InspectorCategory::Motion);
+    let specs = collect_inspector_input_specs(&client, &ui, false);
+    assert_eq!(
+        specs
+            .iter()
+            .find(|s| s.key == "kf:card:0:scale")
+            .expect("scale spec")
+            .initial_value,
+        "0.92"
+    );
+    assert_eq!(
+        specs
+            .iter()
+            .find(|s| s.key == "kf:card:0:rotate")
+            .expect("rotate spec")
+            .initial_value,
+        "0"
+    );
+}
+
+#[test]
+fn four_sided_padding_and_margin_resolution_mode_switch_and_specs() {
+    let src = r##"(app SpacingInspector
+  (tokens
+    (space :md 16)
+    (space :sm 8))
+  (screen Home
+    (view
+      (vstack :id "root" :padding :space/md
+        (box :id "mixed" :padding 8 :padding-x 16 :padding-top 24 :margin-bottom 12)
+        (box :id "uniform_tok" :padding :space/md :margin 10)))))
+"##;
+    let runtime =
+        refinel_core::Runtime::new(refinel_core::parse_app(src).expect("parse")).expect("rt");
+    let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".to_string(), true);
+    client.apply_server_message(refinel_server::ServerMessage::Snapshot {
+        snapshot: runtime.snapshot(),
+        source: src.to_string(),
+        can_undo: false,
+        can_redo: false,
+    });
+
+    // Mixed node: per-side precedence top(24) > y/base(8), right(16) > base(8), bottom(8), left(16).
+    client.selected_node_id = Some("mixed".to_string());
+    let mixed = client.selected_node().expect("mixed").clone();
+    assert!(is_per_side_spacing(&client, &mixed, "padding"));
+    assert!(is_per_side_spacing(&client, &mixed, "margin"));
+    assert_eq!(
+        resolve_spacing_side_values(&client, &mixed, "padding"),
+        [24.0, 16.0, 8.0, 16.0]
+    );
+    assert_eq!(
+        resolve_spacing_side_values(&client, &mixed, "margin"),
+        [0.0, 0.0, 12.0, 0.0]
+    );
+
+    // Layout slots do not create duplicate cards for padding-x/padding-top/margin-bottom.
+    let layout_names: Vec<String> = category_prop_slots(&mixed, InspectorCategory::Layout)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(layout_names.contains(&"padding".to_string()));
+    assert!(layout_names.contains(&"margin".to_string()));
+    assert!(!layout_names.contains(&"padding-top".to_string()));
+    assert!(!layout_names.contains(&"padding-x".to_string()));
+    assert!(!layout_names.contains(&"margin-bottom".to_string()));
+
+    // Per-side input specs emit all 4 sides with resolved values instead of a single uniform input.
+    let mut ui = InspectorUiState::default();
+    ui.set_category(InspectorCategory::Layout);
+    let specs = collect_inspector_input_specs(&client, &ui, false);
+    assert!(!specs.iter().any(|s| s.key == "num:mixed:padding"));
+    assert_eq!(
+        specs
+            .iter()
+            .find(|s| s.key == "num:mixed:padding-top")
+            .expect("padding-top spec")
+            .initial_value,
+        "24"
+    );
+    assert_eq!(
+        specs
+            .iter()
+            .find(|s| s.key == "num:mixed:padding-right")
+            .expect("padding-right spec")
+            .initial_value,
+        "16"
+    );
+    assert_eq!(
+        specs
+            .iter()
+            .find(|s| s.key == "num:mixed:padding-bottom")
+            .expect("padding-bottom spec")
+            .initial_value,
+        "8"
+    );
+    assert_eq!(
+        specs
+            .iter()
+            .find(|s| s.key == "num:mixed:padding-left")
+            .expect("padding-left spec")
+            .initial_value,
+        "16"
+    );
+    assert_eq!(
+        specs
+            .iter()
+            .find(|s| s.key == "num:mixed:margin-bottom")
+            .expect("margin-bottom spec")
+            .initial_value,
+        "12"
+    );
+
+    // Switching uniform token node to per-side preserves :space/md across all 4 sides and verifies.
+    client.selected_node_id = Some("uniform_tok".to_string());
+    let utok = client.selected_node().expect("uniform_tok").clone();
+    assert!(!is_per_side_spacing(&client, &utok, "padding"));
+    let to_split = spacing_mode_switch_ops(&utok, "uniform_tok", "padding", true, &client);
+    let split_src = refinel_core::apply_rewrites(src, &to_split).expect("apply split");
+    let report = refinel_core::verify_source(&split_src);
+    assert!(report.valid, "split padding valid: {:?}", report.diagnostics);
+    for side in PADDING_EDGE_PROPS {
+        assert!(
+            split_src.contains(&format!(":{side} :space/md")),
+            "expected :{side} :space/md in {split_src}"
+        );
+    }
+
+    // Switching back from per-side to uniform collapses cleanly and verifies.
+    let to_uniform = spacing_mode_switch_ops(&mixed, "mixed", "padding", false, &client);
+    let collapsed_src = refinel_core::apply_rewrites(src, &to_uniform).expect("apply collapse");
+    let report = refinel_core::verify_source(&collapsed_src);
+    assert!(report.valid, "collapsed padding valid: {:?}", report.diagnostics);
+    assert!(collapsed_src.contains(":padding 24"));
+    assert!(!collapsed_src.contains(":padding-top"));
+    assert!(!collapsed_src.contains(":padding-x"));
+}
+
+#[test]
+fn z_index_and_typography_toggles_behave_cleanly() {
+    assert_eq!(prop_display_title("box", "z-index"), "重なり順");
+    assert_eq!(prop_display_title("text", "italic"), "斜体");
+    assert_eq!(prop_display_title("text", "tabular-nums"), "等幅数字");
+    assert_eq!(
+        InspectorCategory::for_prop("box", "z-index"),
+        InspectorCategory::Layout
+    );
+    assert_eq!(
+        InspectorCategory::for_prop("text", "italic"),
+        InspectorCategory::Text
+    );
+    assert_eq!(
+        InspectorCategory::for_prop("link", "tabular-nums"),
+        InspectorCategory::Text
+    );
+
+    // Root hides z-index while zstack child exposes it with unitless integer clamping.
+    let root = sample_node("zstack", Vec::new());
+    let root_slots: Vec<String> =
+        category_prop_slots_for_node(&root, InspectorCategory::Layout, true)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+    assert!(!root_slots.contains(&"z-index".to_string()));
+    let child_slots: Vec<String> =
+        category_prop_slots_for_node(&root, InspectorCategory::Layout, false)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+    assert!(child_slots.contains(&"z-index".to_string()));
+    assert_eq!(number_to_literal("z-index", 12.4), LiteralValue::Int(12));
+    assert_eq!(number_to_literal("z-index", -5.0), LiteralValue::Int(-5));
+
+    // Typography italic/tabular-nums appear on every text-bearing view that supports them.
+    for kind in [
+        "text",
+        "span",
+        "button",
+        "text-field",
+        "text-area",
+        "password-field",
+        "link",
+    ] {
+        let node = sample_node(kind, Vec::new());
+        let slots: Vec<String> = category_prop_slots(&node, InspectorCategory::Text)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(slots.contains(&"italic".to_string()), "{kind} missing italic");
+        assert!(
+            slots.contains(&"tabular-nums".to_string()),
+            "{kind} missing tabular-nums"
+        );
+    }
+    // Non-italic views (toggle, checkbox, stepper, select, date-picker) omit them.
+    for kind in ["toggle", "checkbox", "stepper", "select", "date-picker"] {
+        let node = sample_node(kind, Vec::new());
+        let slots: Vec<String> = category_prop_slots(&node, InspectorCategory::Text)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(!slots.contains(&"italic".to_string()), "{kind} should omit italic");
+        assert!(
+            !slots.contains(&"tabular-nums".to_string()),
+            "{kind} should omit tabular-nums"
+        );
+    }
+
+    // Toggle ops handle off->on, on->remove (local), and on->false (inherited style override).
+    assert_eq!(
+        text_bool_toggle_ops("t1", "italic", false, false),
+        vec![RewriteOp::SetNodePropLiteral {
+            node_id: "t1".to_string(),
+            prop: "italic".to_string(),
+            value: LiteralValue::Bool(true),
+        }]
+    );
+    assert_eq!(
+        text_bool_toggle_ops("t1", "italic", true, false),
+        vec![RewriteOp::RemoveNodeProp {
+            node_id: "t1".to_string(),
+            prop: "italic".to_string(),
+        }]
+    );
+    assert_eq!(
+        text_bool_toggle_ops("t1", "tabular-nums", true, true),
+        vec![RewriteOp::SetNodePropLiteral {
+            node_id: "t1".to_string(),
+            prop: "tabular-nums".to_string(),
+            value: LiteralValue::Bool(false),
+        }]
+    );
+}
+
+#[test]
+fn phase1_views_expose_only_visual_spatial_temporal_controls_and_hide_logic_props() {
+    // 1. progress: Appearance/Layout/Motion only, exposes :color tint, hides :bg, :value, :max.
+    assert_eq!(
+        InspectorCategory::for_kind("progress"),
+        &[
+            InspectorCategory::Appearance,
+            InspectorCategory::Layout,
+            InspectorCategory::Motion,
+        ]
+    );
+    assert_eq!(node_kind_display_name("progress"), "プログレスバー");
+    assert_eq!(prop_display_title("progress", "color"), "色");
+    let progress = sample_node(
+        "progress",
+        vec![
+            ResolvedProp {
+                name: "value".to_string(),
+                value: ResolvedPropValue::Number { value: 0.6 },
+                provenance: PropProvenance::Literal {
+                    source: "0.6".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "max".to_string(),
+                value: ResolvedPropValue::Number { value: 1.0 },
+                provenance: PropProvenance::Literal {
+                    source: "1.0".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "a11y-label".to_string(),
+                value: ResolvedPropValue::String {
+                    value: "Loading".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "\"Loading\"".to_string(),
+                },
+            },
+        ],
+    );
+    let progress_app: Vec<String> = category_prop_slots(&progress, InspectorCategory::Appearance)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(progress_app.contains(&"color".to_string()));
+    assert!(!progress_app.contains(&"bg".to_string()));
+    assert!(!progress_app.contains(&"value".to_string()));
+    assert!(!progress_app.contains(&"max".to_string()));
+    assert!(!progress_app.contains(&"a11y-label".to_string()));
+
+    // 2. segmented: Appearance/Layout/Motion, exposes accent/color/bg, hides bind/options/disabled.
+    assert_eq!(
+        InspectorCategory::for_kind("segmented"),
+        &[
+            InspectorCategory::Appearance,
+            InspectorCategory::Layout,
+            InspectorCategory::Motion,
+        ]
+    );
+    assert_eq!(node_kind_display_name("segmented"), "セグメント");
+    let segmented = sample_node(
+        "segmented",
+        vec![
+            ResolvedProp {
+                name: "disabled".to_string(),
+                value: ResolvedPropValue::Bool { value: true },
+                provenance: PropProvenance::Literal {
+                    source: "true".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "options".to_string(),
+                value: ResolvedPropValue::StringList {
+                    values: vec!["A".to_string(), "B".to_string()],
+                },
+                provenance: PropProvenance::Literal {
+                    source: "(list \"A\" \"B\")".to_string(),
+                },
+            },
+        ],
+    );
+    let seg_app: Vec<String> = category_prop_slots(&segmented, InspectorCategory::Appearance)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(seg_app.contains(&"accent".to_string()));
+    assert!(seg_app.contains(&"color".to_string()));
+    assert!(seg_app.contains(&"bg".to_string()));
+    assert!(!seg_app.contains(&"disabled".to_string()));
+    assert!(!seg_app.contains(&"options".to_string()));
+
+    // 3. stepper: all 4 tabs, exposes accent/color/bg + font/weight/size, hides min/max/step/disabled.
+    assert_eq!(InspectorCategory::for_kind("stepper"), &InspectorCategory::ALL);
+    assert_eq!(node_kind_display_name("stepper"), "ステッパー");
+    let stepper = sample_node(
+        "stepper",
+        vec![
+            ResolvedProp {
+                name: "min".to_string(),
+                value: ResolvedPropValue::Number { value: 0.0 },
+                provenance: PropProvenance::Literal {
+                    source: "0".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "max".to_string(),
+                value: ResolvedPropValue::Number { value: 10.0 },
+                provenance: PropProvenance::Literal {
+                    source: "10".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "step".to_string(),
+                value: ResolvedPropValue::Number { value: 1.0 },
+                provenance: PropProvenance::Literal {
+                    source: "1".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "disabled".to_string(),
+                value: ResolvedPropValue::Bool { value: false },
+                provenance: PropProvenance::Literal {
+                    source: "false".to_string(),
+                },
+            },
+        ],
+    );
+    let step_app: Vec<String> = category_prop_slots(&stepper, InspectorCategory::Appearance)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(step_app.contains(&"accent".to_string()));
+    assert!(step_app.contains(&"color".to_string()));
+    assert!(step_app.contains(&"bg".to_string()));
+    for forbidden in ["min", "max", "step", "disabled"] {
+        assert!(
+            !step_app.contains(&forbidden.to_string()),
+            "stepper must not expose {forbidden}"
+        );
+    }
+
+    // 4. link: all 4 tabs, exposes typography/icon/color, hides url.
+    assert_eq!(InspectorCategory::for_kind("link"), &InspectorCategory::ALL);
+    assert_eq!(node_kind_display_name("link"), "リンク");
+    let link = sample_node(
+        "link",
+        vec![ResolvedProp {
+            name: "url".to_string(),
+            value: ResolvedPropValue::String {
+                value: "https://example.com".to_string(),
+            },
+            provenance: PropProvenance::Literal {
+                source: "\"https://example.com\"".to_string(),
+            },
+        }],
+    );
+    let link_text: Vec<String> = category_prop_slots(&link, InspectorCategory::Text)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(link_text.contains(&"italic".to_string()));
+    assert!(link_text.contains(&"tabular-nums".to_string()));
+    assert!(link_text.contains(&"icon".to_string()));
+    assert!(!link_text.contains(&"url".to_string()));
+    let link_app: Vec<String> = category_prop_slots(&link, InspectorCategory::Appearance)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(link_app.contains(&"color".to_string()));
+    assert!(!link_app.contains(&"url".to_string()));
+
+    // 5. alert: non-spatial overlay exposes zero tabs, zero slots, and is skipped by flatten_nodes.
+    assert!(InspectorCategory::for_kind("alert").is_empty());
+    assert_eq!(node_kind_display_name("alert"), "アラート");
+    let alert = sample_node(
+        "alert",
+        vec![
+            ResolvedProp {
+                name: "title".to_string(),
+                value: ResolvedPropValue::String {
+                    value: "Confirm".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "\"Confirm\"".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "message".to_string(),
+                value: ResolvedPropValue::String {
+                    value: "Proceed?".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "\"Proceed?\"".to_string(),
+                },
+            },
+        ],
+    );
+    for cat in InspectorCategory::ALL {
+        assert!(category_prop_slots(&alert, cat).is_empty());
+    }
+    let mut flat = Vec::new();
+    flatten_nodes(&alert, &mut flat);
+    assert!(flat.is_empty());
+
+    // 6. Structure/data/logic props never leak into fallback slots on existing views either.
+    let annotated_box = sample_node(
+        "box",
+        vec![
+            ResolvedProp {
+                name: "on-long-press".to_string(),
+                value: ResolvedPropValue::Action {
+                    name: "open".to_string(),
+                    args: Vec::new(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "(call open)".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "on-double-tap".to_string(),
+                value: ResolvedPropValue::Action {
+                    name: "like".to_string(),
+                    args: Vec::new(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "(call like)".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "a11y-label".to_string(),
+                value: ResolvedPropValue::String {
+                    value: "Card".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "\"Card\"".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "a11y-hidden".to_string(),
+                value: ResolvedPropValue::Bool { value: false },
+                provenance: PropProvenance::Literal {
+                    source: "false".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "a11y-role".to_string(),
+                value: ResolvedPropValue::Keyword {
+                    value: "button".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: ":button".to_string(),
+                },
+            },
+        ],
+    );
+    for cat in InspectorCategory::ALL {
+        let names: Vec<String> = category_prop_slots(&annotated_box, cat)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        for forbidden in [
+            "on-long-press",
+            "on-double-tap",
+            "a11y-label",
+            "a11y-hidden",
+            "a11y-role",
+        ] {
+            assert!(
+                !names.contains(&forbidden.to_string()),
+                "box {cat:?} leaked {forbidden}"
+            );
+        }
+    }
+
+    let tf_ime = sample_node(
+        "text-field",
+        vec![ResolvedProp {
+            name: "ime-action".to_string(),
+            value: ResolvedPropValue::Keyword {
+                value: "search".to_string(),
+            },
+            provenance: PropProvenance::Literal {
+                source: ":search".to_string(),
+            },
+        }],
+    );
+    for cat in InspectorCategory::ALL {
+        assert!(
+            !category_prop_slots(&tf_ime, cat)
+                .iter()
+                .any(|s| s.name == "ime-action")
+        );
+    }
+
+    let disabled_btn = sample_node(
+        "button",
+        vec![ResolvedProp {
+            name: "disabled".to_string(),
+            value: ResolvedPropValue::Bool { value: true },
+            provenance: PropProvenance::Literal {
+                source: "true".to_string(),
+            },
+        }],
+    );
+    for cat in InspectorCategory::ALL {
+        assert!(
+            !category_prop_slots(&disabled_btn, cat)
+                .iter()
+                .any(|s| s.name == "disabled")
+        );
+    }
+}
+
+#[test]
+fn phase2_spatial_flex_and_layout_direction_controls() {
+    assert_eq!(prop_display_title("box", "flex"), "伸縮比率");
+    assert_eq!(prop_display_title("hstack", "layout-direction"), "書字方向");
+    assert_eq!(keyword_display_label("ltr"), "左から右");
+    assert_eq!(keyword_display_label("rtl"), "右から左");
+    assert_eq!(
+        InspectorCategory::for_prop("box", "flex"),
+        InspectorCategory::Layout
+    );
+    assert_eq!(
+        InspectorCategory::for_prop("vstack", "layout-direction"),
+        InspectorCategory::Layout
+    );
+
+    // Positive clamping for :flex
+    assert_eq!(clamp_prop_numeric_value("flex", 0.0), 0.1);
+    assert_eq!(clamp_prop_numeric_value("flex", -3.0), 0.1);
+    assert_eq!(clamp_prop_numeric_value("flex", 2.0), 2.0);
+    assert_eq!(number_to_literal("flex", 2.0), LiteralValue::Int(2));
+    assert_eq!(number_to_literal("flex", 1.5), LiteralValue::Float(1.5));
+
+    // Build a real verified document with hstack > child, box > child, hstack > spacer, hstack > sheet
+    let src = r##"(app FlexRtl
+  (screen Home
+    (state open :bool false)
+    (view
+      (vstack :id "root" :gap 12
+        (hstack :id "row" :gap 8
+          (box :id "flex_child" :flex 2 :bg "#FFFFFF"
+            (text :id "in_box" :value "Inside Box"))
+          (spacer :id "row_spacer")
+          (sheet :id "row_sheet" :bind open
+            (text :id "sheet_text" :value "Sheet")))))))"##;
+    let report = refinel_core::verify_source(src);
+    assert!(report.valid, "source valid: {:?}", report.diagnostics);
+    let runtime =
+        refinel_core::Runtime::new(refinel_core::parse_app(src).expect("parse")).expect("rt");
+    let snapshot = runtime.snapshot();
+
+    // Parent detection: flex_child is inside hstack -> true; root -> false;
+    // in_box is inside box -> false; spacer & sheet -> false!
+    assert_eq!(parent_kind_for_node(&snapshot.tree, "root"), None);
+    assert_eq!(parent_kind_for_node(&snapshot.tree, "flex_child"), Some("hstack"));
+    assert_eq!(parent_kind_for_node(&snapshot.tree, "in_box"), Some("box"));
+    assert!(!parent_is_flex_stack(&snapshot.tree, "root"));
+    assert!(parent_is_flex_stack(&snapshot.tree, "row"));
+    assert!(parent_is_flex_stack(&snapshot.tree, "flex_child"));
+    assert!(!parent_is_flex_stack(&snapshot.tree, "in_box"));
+    assert!(!parent_is_flex_stack(&snapshot.tree, "row_spacer"));
+    assert!(!parent_is_flex_stack(&snapshot.tree, "row_sheet"));
+
+    // Slots & input specs for flex_child include :flex, while in_box and root omit :flex.
+    let mut client = StudioClientState::new("ws://localhost:0".to_string(), true);
+    client.source_code = src.to_string();
+    client.snapshot = Some(snapshot);
+
+    let mut ui = InspectorUiState::default();
+    ui.set_category(InspectorCategory::Layout);
+
+    client.selected_node_id = Some("flex_child".to_string());
+    let flex_specs = collect_inspector_input_specs(&client, &ui, false);
+    let flex_spec = flex_specs
+        .iter()
+        .find(|s| s.key == "num:flex_child:flex")
+        .expect("flex numeric input spec on hstack child");
+    assert_eq!(flex_spec.initial_value, "2");
+
+    client.selected_node_id = Some("in_box".to_string());
+    let box_child_specs = collect_inspector_input_specs(&client, &ui, false);
+    assert!(!box_child_specs.iter().any(|s| s.key == "num:in_box:flex"));
+
+    client.selected_node_id = Some("root".to_string());
+    let root_specs = collect_inspector_input_specs(&client, &ui, false);
+    assert!(!root_specs.iter().any(|s| s.key == "num:root:flex"));
+
+    // :layout-direction rewrite roundtrip verifies cleanly (no raw keyword UI leak).
+    let rtl_ops = layout_direction_ops("row", true);
+    let updated = refinel_core::apply_rewrites(src, &rtl_ops).expect("apply rtl");
+    let rtl_report = refinel_core::verify_source(&updated);
+    assert!(rtl_report.valid, "rtl valid: {:?}", rtl_report.diagnostics);
+    assert!(updated.contains(":layout-direction :rtl"));
+
+    // All layout-direction-capable containers expose layout-direction in Layout tab.
+    for kind in [
+        "vstack",
+        "hstack",
+        "zstack",
+        "box",
+        "grid",
+        "tabs",
+        "disclosure",
+        "sheet",
+        "dialog",
+    ] {
+        let node = sample_node(kind, Vec::new());
+        let layout_names: Vec<String> = category_prop_slots(&node, InspectorCategory::Layout)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(
+            layout_names.contains(&"layout-direction".to_string()),
+            "{kind} missing layout-direction in Layout"
+        );
+    }
+    // Non-container leaves omit layout-direction.
+    for kind in ["text", "button", "radio-group", "image", "slider"] {
+        let node = sample_node(kind, Vec::new());
+        let layout_names: Vec<String> = category_prop_slots(&node, InspectorCategory::Layout)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(
+            !layout_names.contains(&"layout-direction".to_string()),
+            "{kind} should not expose layout-direction"
+        );
+    }
+}
+
+#[test]
+fn phase2_border_style_and_structured_shadow_integrated_cards() {
+    assert_eq!(prop_display_title("box", "border-style"), "線の種類");
+    assert_eq!(keyword_display_label("solid"), "実線");
+    assert_eq!(keyword_display_label("dashed"), "破線");
+    assert_eq!(keyword_display_label("dotted"), "点線");
+    assert_eq!(prop_display_title("box", "shadow-color"), "影の色");
+    assert_eq!(prop_display_title("box", "shadow-x"), "影 X");
+    assert_eq!(prop_display_title("box", "shadow-y"), "影 Y");
+    assert_eq!(prop_display_title("box", "shadow-blur"), "影のぼかし");
+    assert_eq!(clamp_prop_numeric_value("shadow-x", -12.4), -12.0);
+    assert_eq!(clamp_prop_numeric_value("shadow-y", 8.2), 8.0);
+    assert_eq!(clamp_prop_numeric_value("shadow-blur", -5.0), 0.0);
+
+    let src = r##"(app CardStyle
+  (screen Home
+    (view
+      (vstack :id "root" :gap 12
+        (box :id "plain_card" :bg "#FFFFFF"
+          (text :id "t1" :value "Plain"))
+        (box :id "styled_card" :bg "#FFFFFF" :border 2 :border-style :dashed :shadow 30 :shadow-color "#1E3A8A" :shadow-x 4 :shadow-y 6 :shadow-blur 16
+          (text :id "t2" :value "Styled"))))))"##;
+    let report = refinel_core::verify_source(src);
+    assert!(report.valid, "card style valid: {:?}", report.diagnostics);
+    let runtime =
+        refinel_core::Runtime::new(refinel_core::parse_app(src).expect("parse")).expect("rt");
+    let snapshot = runtime.snapshot();
+
+    let mut client = StudioClientState::new("ws://localhost:0".to_string(), true);
+    client.source_code = src.to_string();
+    client.snapshot = Some(snapshot);
+
+    // border-style and shadow-* are integrated inside border/shadow cards (NOT duplicated as separate top-level Appearance slots).
+    client.selected_node_id = Some("styled_card".to_string());
+    let styled = client.selected_node().expect("styled_card").clone();
+    let app_slots: Vec<String> = category_prop_slots(&styled, InspectorCategory::Appearance)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(
+        app_slots,
+        vec!["bg", "border-color", "radius", "shadow", "border"]
+    );
+    assert!(has_active_shadow(&client, &styled));
+
+    let mut ui = InspectorUiState::default();
+    ui.set_category(InspectorCategory::Appearance);
+    ui.expand_color_picker("lit_color:styled_card:shadow-color");
+    let styled_specs = collect_inspector_input_specs(&client, &ui, false);
+    assert_eq!(
+        styled_specs
+            .iter()
+            .find(|s| s.key == "num:styled_card:shadow-x")
+            .expect("shadow-x spec")
+            .initial_value,
+        "4"
+    );
+    assert_eq!(
+        styled_specs
+            .iter()
+            .find(|s| s.key == "num:styled_card:shadow-y")
+            .expect("shadow-y spec")
+            .initial_value,
+        "6"
+    );
+    assert_eq!(
+        styled_specs
+            .iter()
+            .find(|s| s.key == "num:styled_card:shadow-blur")
+            .expect("shadow-blur spec")
+            .initial_value,
+        "16"
+    );
+    assert_eq!(
+        styled_specs
+            .iter()
+            .find(|s| s.key == "hex:lit_color:styled_card:shadow-color")
+            .expect("shadow-color hex spec")
+            .initial_value,
+        "#1E3A8A"
+    );
+
+    // Plain card without shadow does NOT emit shadow-* sub-specs until shadow > 0 or shadow-* is set.
+    client.selected_node_id = Some("plain_card".to_string());
+    let plain = client.selected_node().expect("plain_card").clone();
+    assert!(!has_active_shadow(&client, &plain));
+    let plain_specs = collect_inspector_input_specs(&client, &ui, false);
+    assert!(!plain_specs.iter().any(|s| s.key == "num:plain_card:shadow-x"));
+    assert!(!plain_specs.iter().any(|s| s.key == "num:plain_card:shadow-blur"));
+
+    // Live override shadow > 0 immediately activates structured shadow controls.
+    client.set_live_node_override(
+        "plain_card",
+        "shadow",
+        ResolvedPropValue::Number { value: 20.0 },
+    );
+    assert!(has_active_shadow(&client, &plain));
+    let live_specs = collect_inspector_input_specs(&client, &ui, false);
+    assert!(live_specs.iter().any(|s| s.key == "num:plain_card:shadow-x"));
+    assert!(live_specs.iter().any(|s| s.key == "num:plain_card:shadow-y"));
+    assert!(live_specs.iter().any(|s| s.key == "num:plain_card:shadow-blur"));
+
+    // border-style rewrite roundtrip verifies cleanly.
+    let dotted_ops = border_style_ops("styled_card", "dotted");
+    let updated = refinel_core::apply_rewrites(src, &dotted_ops).expect("apply dotted");
+    let dot_report = refinel_core::verify_source(&updated);
+    assert!(dot_report.valid, "dotted valid: {:?}", dot_report.diagnostics);
+    assert!(updated.contains(":border-style :dotted"));
+}
+
+#[test]
+fn phase2_radial_and_linear_gradient_live_editing_roundtrips() {
+    let src = r##"(app GradEdit
+  (tokens
+    (color :brand :light "#2563EB" :dark "#60A5FA")
+    (color :accent :light "#EC4899" :dark "#F472B6"))
+  (screen Home
+    (view
+      (vstack :id "root" :gap 12
+        (box :id "lin_box" :bg (linear-gradient 135 :color/brand :color/accent)
+          (text :id "t1" :value "Linear"))
+        (box :id "rad_box" :bg (radial-gradient "#2563EB" "#7C3AED")
+          (text :id "t2" :value "Radial"))))))"##;
+    let report = refinel_core::verify_source(src);
+    assert!(report.valid, "gradient src valid: {:?}", report.diagnostics);
+    let runtime =
+        refinel_core::Runtime::new(refinel_core::parse_app(src).expect("parse")).expect("rt");
+    let snapshot = runtime.snapshot();
+
+    let lin_node = snapshot.tree.find_by_id("lin_box").expect("lin_box");
+    let lin_prop = lin_node.props.iter().find(|p| p.name == "bg").expect("bg");
+    let rad_node = snapshot.tree.find_by_id("rad_box").expect("rad_box");
+    let rad_prop = rad_node.props.iter().find(|p| p.name == "bg").expect("bg");
+
+    // 1. Switching linear -> radial preserves :color/<token> stops and verifies cleanly.
+    let to_radial_ops =
+        gradient_mode_switch_ops("lin_box", Some(lin_prop), &lin_prop.value, true, false);
+    assert_eq!(to_radial_ops.len(), 1);
+    let after_to_radial = refinel_core::apply_rewrites(src, &to_radial_ops).expect("to radial");
+    let r1 = refinel_core::verify_source(&after_to_radial);
+    assert!(r1.valid, "linear->radial valid: {:?}", r1.diagnostics);
+    assert!(after_to_radial.contains("(radial-gradient :color/brand :color/accent)"));
+
+    // 2. Switching radial -> linear preserves stops and verifies cleanly.
+    let to_linear_ops =
+        gradient_mode_switch_ops("rad_box", Some(rad_prop), &rad_prop.value, false, false);
+    assert_eq!(to_linear_ops.len(), 1);
+    let after_to_linear = refinel_core::apply_rewrites(src, &to_linear_ops).expect("to linear");
+    let r2 = refinel_core::verify_source(&after_to_linear);
+    assert!(r2.valid, "radial->linear valid: {:?}", r2.diagnostics);
+    assert!(after_to_linear.contains("(linear-gradient 135"));
+
+    // 3. Updating linear gradient angle works without breaking stops.
+    let angle_ops = gradient_angle_ops("lin_box", Some(lin_prop), &lin_prop.value, 90.0, false);
+    let after_angle = refinel_core::apply_rewrites(src, &angle_ops).expect("angle");
+    let r3 = refinel_core::verify_source(&after_angle);
+    assert!(r3.valid, "angle valid: {:?}", r3.diagnostics);
+    assert!(after_angle.contains("(linear-gradient 90 :color/brand :color/accent)"));
+
+    // 4. Replacing a radial gradient stop color live works and verifies cleanly.
+    let stop_ops = gradient_replace_stop_color_ops(
+        "rad_box",
+        Some(rad_prop),
+        &rad_prop.value,
+        1,
+        refinel_core::ast::GradientColor::Token {
+            name: "accent".to_string(),
+            raw: ":color/accent".to_string(),
+        },
+        false,
+    );
+    let after_stop = refinel_core::apply_rewrites(src, &stop_ops).expect("replace stop");
+    let r4 = refinel_core::verify_source(&after_stop);
+    assert!(r4.valid, "replace stop valid: {:?}", r4.diagnostics);
+    assert!(after_stop.contains("(radial-gradient \"#2563EB\" :color/accent)"));
+
+    // 5. Reversing stops preserves radial gradient kind and verifies cleanly.
+    let rev_ops = gradient_reverse_stops_ops("rad_box", Some(rad_prop), &rad_prop.value, false);
+    let after_rev = refinel_core::apply_rewrites(src, &rev_ops).expect("reverse stops");
+    let r5 = refinel_core::verify_source(&after_rev);
+    assert!(r5.valid, "reverse valid: {:?}", r5.diagnostics);
+    assert!(after_rev.contains("(radial-gradient \"#7C3AED\" \"#2563EB\")"));
+}
+
+#[test]
+fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
+    // 1. sheet: Appearance + Layout only; canvas-selectable via flatten_nodes; ZERO bind/on-dismiss/dismissible/title.
+    assert_eq!(
+        InspectorCategory::for_kind("sheet"),
+        &[InspectorCategory::Appearance, InspectorCategory::Layout]
+    );
+    assert_eq!(node_kind_display_name("sheet"), "シート");
+    let sheet = sample_node(
+        "sheet",
+        vec![
+            ResolvedProp {
+                name: "bind".to_string(),
+                value: ResolvedPropValue::StateBind {
+                    state_name: "open".to_string(),
+                    value: "true".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "open".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "on-dismiss".to_string(),
+                value: ResolvedPropValue::Action {
+                    name: "closed".to_string(),
+                    args: Vec::new(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "(call closed)".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "title".to_string(),
+                value: ResolvedPropValue::String {
+                    value: "Details".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "\"Details\"".to_string(),
+                },
+            },
+        ],
+    );
+    let sheet_app: Vec<String> = category_prop_slots(&sheet, InspectorCategory::Appearance)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(sheet_app, vec!["bg", "radius"]);
+    let sheet_layout: Vec<String> = category_prop_slots(&sheet, InspectorCategory::Layout)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(sheet_layout, vec!["gap", "padding", "align", "layout-direction"]);
+    for cat in InspectorCategory::ALL {
+        let names: Vec<String> = category_prop_slots(&sheet, cat)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        for forbidden in ["bind", "on-dismiss", "dismissible", "title"] {
+            assert!(!names.contains(&forbidden.to_string()), "sheet leaked {forbidden}");
+        }
+    }
+    let mut flat_sheet = Vec::new();
+    flatten_nodes(&sheet, &mut flat_sheet);
+    assert_eq!(flat_sheet.len(), 1);
+    assert_eq!(flat_sheet[0].kind, "sheet");
+
+    // 2. dialog: Appearance + Layout only; canvas-selectable via flatten_nodes; ZERO bind/dismissible/on-dismiss/title.
+    assert_eq!(
+        InspectorCategory::for_kind("dialog"),
+        &[InspectorCategory::Appearance, InspectorCategory::Layout]
+    );
+    assert_eq!(node_kind_display_name("dialog"), "ダイアログ");
+    let dialog = sample_node(
+        "dialog",
+        vec![
+            ResolvedProp {
+                name: "bind".to_string(),
+                value: ResolvedPropValue::StateBind {
+                    state_name: "open".to_string(),
+                    value: "true".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "open".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "dismissible".to_string(),
+                value: ResolvedPropValue::Bool { value: false },
+                provenance: PropProvenance::Literal {
+                    source: "false".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "on-dismiss".to_string(),
+                value: ResolvedPropValue::Action {
+                    name: "closed".to_string(),
+                    args: Vec::new(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "(call closed)".to_string(),
+                },
+            },
+        ],
+    );
+    let dialog_app: Vec<String> = category_prop_slots(&dialog, InspectorCategory::Appearance)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(dialog_app, vec!["bg", "border-color", "radius", "shadow", "border"]);
+    let dialog_layout: Vec<String> = category_prop_slots(&dialog, InspectorCategory::Layout)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(
+        dialog_layout,
+        vec!["gap", "padding", "align", "width", "max-width", "layout-direction"]
+    );
+    for cat in InspectorCategory::ALL {
+        let names: Vec<String> = category_prop_slots(&dialog, cat)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        for forbidden in ["bind", "dismissible", "on-dismiss", "title"] {
+            assert!(!names.contains(&forbidden.to_string()), "dialog leaked {forbidden}");
+        }
+    }
+    let mut flat_dialog = Vec::new();
+    flatten_nodes(&dialog, &mut flat_dialog);
+    assert_eq!(flat_dialog.len(), 1);
+    assert_eq!(flat_dialog[0].kind, "dialog");
+
+    // 3. tabs: visual/spatial tabs ONLY — ZERO bind, position, on-change.
+    assert_eq!(InspectorCategory::for_kind("tabs"), &InspectorCategory::ALL);
+    assert_eq!(node_kind_display_name("tabs"), "タブ");
+    let tabs = sample_node(
+        "tabs",
+        vec![
+            ResolvedProp {
+                name: "bind".to_string(),
+                value: ResolvedPropValue::StateBind {
+                    state_name: "tab".to_string(),
+                    value: "home".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "tab".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "position".to_string(),
+                value: ResolvedPropValue::Keyword {
+                    value: "bottom".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: ":bottom".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "on-change".to_string(),
+                value: ResolvedPropValue::Action {
+                    name: "tab-changed".to_string(),
+                    args: Vec::new(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "(call tab-changed)".to_string(),
+                },
+            },
+        ],
+    );
+    for cat in InspectorCategory::ALL {
+        let names: Vec<String> = category_prop_slots(&tabs, cat)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        for forbidden in ["bind", "position", "on-change"] {
+            assert!(!names.contains(&forbidden.to_string()), "tabs {cat:?} leaked {forbidden}");
+        }
+    }
+    let tabs_app: Vec<String> = category_prop_slots(&tabs, InspectorCategory::Appearance)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(tabs_app.contains(&"accent".to_string()));
+    assert!(tabs_app.contains(&"color".to_string()));
+    assert!(tabs_app.contains(&"bg".to_string()));
+    assert!(tabs_app.contains(&"radius".to_string()));
+
+    // 4. tab: included in flatten_nodes; exposes ONLY visual/typography props, ZERO key/value/label/disabled.
+    assert_eq!(node_kind_display_name("tab"), "タブ項目");
+    assert_eq!(
+        InspectorCategory::for_kind("tab"),
+        &[InspectorCategory::Text, InspectorCategory::Appearance]
+    );
+    assert_eq!(
+        InspectorCategory::for_prop("tab", "icon"),
+        InspectorCategory::Text
+    );
+    let mut tab = sample_node(
+        "tab",
+        vec![
+            ResolvedProp {
+                name: "value".to_string(),
+                value: ResolvedPropValue::String {
+                    value: "home".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "\"home\"".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "key".to_string(),
+                value: ResolvedPropValue::String {
+                    value: "home".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "\"home\"".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "label".to_string(),
+                value: ResolvedPropValue::String {
+                    value: "Home".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "\"Home\"".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "disabled".to_string(),
+                value: ResolvedPropValue::Bool { value: true },
+                provenance: PropProvenance::Literal {
+                    source: "true".to_string(),
+                },
+            },
+        ],
+    );
+    tab.id = "tab_home".to_string();
+    let mut flat_tab = Vec::new();
+    flatten_nodes(&tab, &mut flat_tab);
+    assert_eq!(flat_tab.len(), 1);
+    assert_eq!(flat_tab[0].id, "tab_home");
+    let tab_text: Vec<String> = category_prop_slots(&tab, InspectorCategory::Text)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(tab_text, vec!["font", "weight", "size", "icon"]);
+    let tab_app: Vec<String> = category_prop_slots(&tab, InspectorCategory::Appearance)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(tab_app, vec!["color", "accent"]);
+    let tab_layout: Vec<String> = category_prop_slots(&tab, InspectorCategory::Layout)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(tab_layout.is_empty());
+    for cat in InspectorCategory::ALL {
+        let names: Vec<String> = category_prop_slots(&tab, cat)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        for forbidden in ["key", "value", "label", "disabled"] {
+            assert!(!names.contains(&forbidden.to_string()), "tab {cat:?} leaked {forbidden}");
+        }
+    }
+
+    // 4b. option: included in flatten_nodes; exposes ONLY visual/typography props, ZERO value/label/disabled/key/options.
+    assert_eq!(node_kind_display_name("option"), "選択肢");
+    assert_eq!(
+        InspectorCategory::for_kind("option"),
+        &[InspectorCategory::Text, InspectorCategory::Appearance]
+    );
+    assert_eq!(
+        InspectorCategory::for_prop("option", "icon"),
+        InspectorCategory::Text
+    );
+    let mut opt = sample_node(
+        "option",
+        vec![
+            ResolvedProp {
+                name: "value".to_string(),
+                value: ResolvedPropValue::String {
+                    value: "pro".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "\"pro\"".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "label".to_string(),
+                value: ResolvedPropValue::String {
+                    value: "Pro".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "\"Pro\"".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "disabled".to_string(),
+                value: ResolvedPropValue::Bool { value: false },
+                provenance: PropProvenance::Literal {
+                    source: "false".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "key".to_string(),
+                value: ResolvedPropValue::String {
+                    value: "pro".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "\"pro\"".to_string(),
+                },
+            },
+        ],
+    );
+    opt.id = "opt_pro".to_string();
+    let mut flat_opt = Vec::new();
+    flatten_nodes(&opt, &mut flat_opt);
+    assert_eq!(flat_opt.len(), 1);
+    assert_eq!(flat_opt[0].id, "opt_pro");
+    let opt_text: Vec<String> = category_prop_slots(&opt, InspectorCategory::Text)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(opt_text, vec!["font", "weight", "size", "icon"]);
+    let opt_app: Vec<String> = category_prop_slots(&opt, InspectorCategory::Appearance)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(opt_app, vec!["color", "accent"]);
+    let opt_layout: Vec<String> = category_prop_slots(&opt, InspectorCategory::Layout)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(opt_layout.is_empty());
+    for cat in InspectorCategory::ALL {
+        let names: Vec<String> = category_prop_slots(&opt, cat)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        for forbidden in ["key", "value", "label", "disabled", "bind", "options"] {
+            assert!(!names.contains(&forbidden.to_string()), "option {cat:?} leaked {forbidden}");
+        }
+    }
+
+    // 4c. disclosure-header: included in flatten_nodes; spatial/typography/appearance only.
+    assert_eq!(node_kind_display_name("disclosure-header"), "ヘッダー");
+    assert_eq!(
+        InspectorCategory::for_kind("disclosure-header"),
+        &[
+            InspectorCategory::Text,
+            InspectorCategory::Appearance,
+            InspectorCategory::Layout,
+        ]
+    );
+    let mut dh = sample_node(
+        "disclosure-header",
+        vec![
+            ResolvedProp {
+                name: "bind".to_string(),
+                value: ResolvedPropValue::StateBind {
+                    state_name: "open".to_string(),
+                    value: "false".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "open".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "disabled".to_string(),
+                value: ResolvedPropValue::Bool { value: false },
+                provenance: PropProvenance::Literal {
+                    source: "false".to_string(),
+                },
+            },
+        ],
+    );
+    dh.id = "faq_hdr".to_string();
+    let mut flat_dh = Vec::new();
+    flatten_nodes(&dh, &mut flat_dh);
+    assert_eq!(flat_dh.len(), 1);
+    assert_eq!(flat_dh[0].id, "faq_hdr");
+    let dh_layout: Vec<String> = category_prop_slots(&dh, InspectorCategory::Layout)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(dh_layout, vec!["gap", "padding", "align", "layout-direction"]);
+    let dh_text: Vec<String> = category_prop_slots(&dh, InspectorCategory::Text)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(dh_text, vec!["font", "weight", "size"]);
+    let dh_app: Vec<String> = category_prop_slots(&dh, InspectorCategory::Appearance)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(dh_app, vec!["color", "accent", "bg", "radius"]);
+    for cat in InspectorCategory::ALL {
+        let names: Vec<String> = category_prop_slots(&dh, cat)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        for forbidden in ["bind", "disabled", "value", "label", "options"] {
+            assert!(
+                !names.contains(&forbidden.to_string()),
+                "disclosure-header {cat:?} leaked {forbidden}"
+            );
+        }
+    }
+
+    // 5. radio-group: visual/spatial ONLY — ZERO bind, options, disabled, on-change.
+    assert_eq!(InspectorCategory::for_kind("radio-group"), &InspectorCategory::ALL);
+    assert_eq!(node_kind_display_name("radio-group"), "ラジオ選択");
+    let radio = sample_node(
+        "radio-group",
+        vec![
+            ResolvedProp {
+                name: "bind".to_string(),
+                value: ResolvedPropValue::StateBind {
+                    state_name: "choice".to_string(),
+                    value: "A".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "choice".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "options".to_string(),
+                value: ResolvedPropValue::StringList {
+                    values: vec!["A".to_string(), "B".to_string()],
+                },
+                provenance: PropProvenance::Literal {
+                    source: "(list \"A\" \"B\")".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "disabled".to_string(),
+                value: ResolvedPropValue::Bool { value: true },
+                provenance: PropProvenance::Literal {
+                    source: "true".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "on-change".to_string(),
+                value: ResolvedPropValue::Action {
+                    name: "picked".to_string(),
+                    args: Vec::new(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "(call picked)".to_string(),
+                },
+            },
+        ],
+    );
+    for cat in InspectorCategory::ALL {
+        let names: Vec<String> = category_prop_slots(&radio, cat)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        for forbidden in ["bind", "options", "disabled", "on-change"] {
+            assert!(
+                !names.contains(&forbidden.to_string()),
+                "radio-group {cat:?} leaked {forbidden}"
+            );
+        }
+    }
+
+    // 6. disclosure: visual/spatial ONLY — ZERO bind, label, disabled, on-change.
+    assert_eq!(InspectorCategory::for_kind("disclosure"), &InspectorCategory::ALL);
+    assert_eq!(node_kind_display_name("disclosure"), "開閉パネル");
+    let disclosure = sample_node(
+        "disclosure",
+        vec![
+            ResolvedProp {
+                name: "bind".to_string(),
+                value: ResolvedPropValue::StateBind {
+                    state_name: "expanded".to_string(),
+                    value: "false".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "expanded".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "label".to_string(),
+                value: ResolvedPropValue::String {
+                    value: "More".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "\"More\"".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "disabled".to_string(),
+                value: ResolvedPropValue::Bool { value: false },
+                provenance: PropProvenance::Literal {
+                    source: "false".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "on-change".to_string(),
+                value: ResolvedPropValue::Action {
+                    name: "toggled".to_string(),
+                    args: Vec::new(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: "(call toggled)".to_string(),
+                },
+            },
+        ],
+    );
+    for cat in InspectorCategory::ALL {
+        let names: Vec<String> = category_prop_slots(&disclosure, cat)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        for forbidden in ["bind", "label", "disabled", "on-change"] {
+            assert!(
+                !names.contains(&forbidden.to_string()),
+                "disclosure {cat:?} leaked {forbidden}"
+            );
+        }
+    }
+
+    // 7. All Phase 2 AI-handled props are strictly blocked from fallback slots on existing views too.
+    let scroll_stack = sample_node(
+        "vstack",
+        vec![ResolvedProp {
+            name: "on-refresh".to_string(),
+            value: ResolvedPropValue::Action {
+                name: "reload".to_string(),
+                args: Vec::new(),
+            },
+            provenance: PropProvenance::Literal {
+                source: "(call reload)".to_string(),
+            },
+        }],
+    );
+    for cat in InspectorCategory::ALL {
+        assert!(
+            !category_prop_slots(&scroll_stack, cat)
+                .iter()
+                .any(|s| s.name == "on-refresh")
+        );
+    }
+
+    let constrained_tf = sample_node(
+        "text-field",
+        vec![
+            ResolvedProp {
+                name: "keyboard-type".to_string(),
+                value: ResolvedPropValue::Keyword {
+                    value: "email".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: ":email".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "max-length".to_string(),
+                value: ResolvedPropValue::Number { value: 40.0 },
+                provenance: PropProvenance::Literal {
+                    source: "40".to_string(),
+                },
+            },
+        ],
+    );
+    for cat in InspectorCategory::ALL {
+        let names: Vec<String> = category_prop_slots(&constrained_tf, cat)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(!names.contains(&"keyboard-type".to_string()));
+        assert!(!names.contains(&"max-length".to_string()));
+    }
+
+    // 8. `if` with :transition / :duration exposes zero slots, and transition labels are localized Japanese.
+    let if_node = sample_node(
+        "if",
+        vec![
+            ResolvedProp {
+                name: "transition".to_string(),
+                value: ResolvedPropValue::Keyword {
+                    value: "slide-down".to_string(),
+                },
+                provenance: PropProvenance::Literal {
+                    source: ":slide-down".to_string(),
+                },
+            },
+            ResolvedProp {
+                name: "duration".to_string(),
+                value: ResolvedPropValue::Number { value: 250.0 },
+                provenance: PropProvenance::Literal {
+                    source: "250".to_string(),
+                },
+            },
+        ],
+    );
+    assert!(InspectorCategory::for_kind("if").is_empty());
+    for cat in InspectorCategory::ALL {
+        assert!(category_prop_slots(&if_node, cat).is_empty());
+    }
+    assert_eq!(prop_display_title("if", "transition"), "切り替わり");
+    assert_eq!(keyword_display_label("none"), "なし");
+    assert_eq!(keyword_display_label("fade"), "フェード");
+    assert_eq!(keyword_display_label("scale"), "拡大縮小");
+    assert_eq!(keyword_display_label("slide-up"), "下から");
+    assert_eq!(keyword_display_label("slide-down"), "上から");
+    assert_eq!(keyword_display_label("slide-left"), "右から");
+    assert_eq!(keyword_display_label("slide-right"), "左から");
 }

@@ -8,53 +8,80 @@ public struct HomeView: View {
     public init() {}
 
     public var body: some View {
-        VStack(alignment: .center, spacing: RefinelTokens.spaceMd) {
-            Text("Count: \(count)")
-                .font(.system(size: 42, weight: .medium, design: .rounded))
-                .foregroundStyle(RefinelTokens.colorText)
-                .id("title")
-            TextField("Type here", text: $memo)
-                .textFieldStyle(.plain)
-                .font(.system(size: 16, weight: .medium, design: .default))
-                .foregroundStyle(RefinelTokens.colorText)
-                .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
-                .clipShape(RoundedRectangle(cornerRadius: 0, style: .continuous))
-                .id("memo_input")
+        VStack(alignment: .leading, spacing: RefinelTokens.spaceRelaxed) {
+            VStack(alignment: .leading, spacing: RefinelTokens.spaceCompact) {
+                Text("CURRENT COUNT")
+                    .font(Font.custom("Futura", size: 12).weight(.bold))
+                    .foregroundStyle(RefinelTokens.colorPrimary)
+                    .id("subtitle")
+                Text("\(count)")
+                    .font(Font.custom("Helvetica Neue", size: 72).weight(.bold))
+                    .foregroundStyle(RefinelTokens.colorText)
+                    .id("title")
+            }
+            .padding(0)
+            .id("header_group")
+            ZStack(alignment: .topLeading) {
+                TextField("Type a note...", text: $memo)
+                    .textFieldStyle(.plain)
+                    .font(Font.custom("Helvei", size: 16).weight(.semibold))
+                    .foregroundStyle(RefinelTokens.colorText)
+                    .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+                    .clipShape(RoundedRectangle(cornerRadius: 0, style: .continuous))
+                    .id("memo_input")
+            }
+            .padding(RefinelTokens.spaceNormal)
+            .frame(width: 215, alignment: .topLeading)
+            .background(RefinelTokens.colorSurface)
+            .clipShape(RoundedRectangle(cornerRadius: RefinelTokens.radiusMedium, style: .continuous))
+            .id("input_card")
             Group {
                 if copied {
-                    ZStack(alignment: .center) {
+                    ZStack(alignment: .topLeading) {
                         Text("Copied")
-                            .font(.system(size: 14, weight: .regular, design: .default))
-                            .foregroundStyle(RefinelTokens.colorText)
+                            .font(.system(size: 14, weight: .bold, design: .default))
+                            .foregroundStyle(RefinelTokens.colorPrimary)
                             .id("badge_text")
                     }
-                    .padding(RefinelTokens.spaceSm)
+                    .padding(RefinelTokens.spaceCompact)
                     .background(RefinelTokens.colorSurface)
-                    .clipShape(RoundedRectangle(cornerRadius: RefinelTokens.radiusMd, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: RefinelTokens.radiusMedium, style: .continuous))
                     .id("badge")
                 } else {
-                    ZStack(alignment: .center) {
+                    ZStack(alignment: .topLeading) {
                         EmptyView()
                     }
                     .padding(0)
-                    .frame(height: 0)
+                    .frame(height: 0, alignment: .topLeading)
                     .id("spacer")
                 }
             }
             .id("copied_notice")
-            HStack(alignment: .center, spacing: RefinelTokens.spaceSm) {
+            HStack(alignment: .center, spacing: RefinelTokens.spaceCompact) {
                 Button(action: {
                     increment()
                 }) {
                     Text("+1")
                         .font(.system(size: 16, weight: .medium, design: .default))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(RefinelTokens.colorBackground)
                         .padding(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
-                        .background(RefinelTokens.colorSurface)
-                        .clipShape(RoundedRectangle(cornerRadius: RefinelTokens.radiusMd, style: .continuous))
+                        .background(RefinelTokens.colorText)
+                        .clipShape(RoundedRectangle(cornerRadius: RefinelTokens.radiusMedium, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .id("inc_btn")
+                Button(action: {
+                    incrementFive()
+                }) {
+                    Text("+5")
+                        .font(.system(size: 16, weight: .medium, design: .default))
+                        .foregroundStyle(RefinelTokens.colorBackground)
+                        .padding(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                        .background(RefinelTokens.colorText)
+                        .clipShape(RoundedRectangle(cornerRadius: RefinelTokens.radiusMedium, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .id("inc5_btn")
                 Button(action: {
                     Task {
                         await copyCount()
@@ -65,7 +92,7 @@ public struct HomeView: View {
                         .foregroundStyle(RefinelTokens.colorOnAccent)
                         .padding(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                         .background(RefinelTokens.colorPrimary)
-                        .clipShape(RoundedRectangle(cornerRadius: RefinelTokens.radiusMd, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: RefinelTokens.radiusMedium, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .id("copy_btn")
@@ -73,14 +100,19 @@ public struct HomeView: View {
             .padding(0)
             .id("buttons")
         }
-        .padding(RefinelTokens.spaceLg)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(RefinelTokens.colorBg)
+        .padding(RefinelTokens.spaceRelaxed)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(RefinelTokens.colorBackground)
         .id("home")
     }
 
     private func increment() {
         count = count + 1
+        copied = false
+    }
+
+    private func incrementFive() {
+        count = count + 5
         copied = false
     }
 

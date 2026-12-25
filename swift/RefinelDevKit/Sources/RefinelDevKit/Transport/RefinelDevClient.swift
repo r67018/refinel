@@ -69,11 +69,13 @@ public final class RefinelDevClient {
     public let wsURL: URL
     public let realCapabilityExecutor: any RefinelCapabilityExecutor
     public let mockClipboard: MockClipboardCapability
+    private let mockCapabilityExecutor: any RefinelCapabilityExecutor
 
     public private(set) var snapshot: RuntimeSnapshot?
     public private(set) var sourceCode: String = ""
     public private(set) var connectionState: RefinelConnectionState = .disconnected
     public private(set) var animationReplayTokens: [String: Int] = [:]
+    public private(set) var cachedIfChildren: [String: RenderNode] = [:]
 
     public var colorSchemeOverride: RefinelColorSchemePreference = .system
     public var mockCapabilitiesEnabled: Bool = false {
@@ -101,12 +103,29 @@ public final class RefinelDevClient {
 
     public init(
         wsURL: URL = URL(string: "ws://127.0.0.1:4190/ws")!,
-        realCapabilityExecutor: any RefinelCapabilityExecutor = ClipboardCapability(),
+        realCapabilityExecutor: any RefinelCapabilityExecutor = CompositeCapabilityExecutor(
+            executors: [
+                ClipboardCapability(),
+                StorageCapability(),
+                URLOpenCapability(),
+                DeviceUUIDCapability(),
+                ClockNowMsCapability()
+            ]
+        ),
         mockClipboard: MockClipboardCapability = MockClipboardCapability()
     ) {
         self.wsURL = wsURL
         self.realCapabilityExecutor = realCapabilityExecutor
         self.mockClipboard = mockClipboard
+        self.mockCapabilityExecutor = CompositeCapabilityExecutor(
+            executors: [
+                mockClipboard,
+                MockStorageCapability(),
+                MockURLOpenCapability(),
+                MockDeviceUUIDCapability(),
+                MockClockNowMsCapability()
+            ]
+        )
     }
 
     /// Applies opt-in UI test scenario environment variables when present.
@@ -308,6 +327,8 @@ public final class RefinelDevClient {
         case .snapshot(let incomingSnapshot, let source, _, _):
             self.snapshot = incomingSnapshot
             self.animationReplayTokens = [:]
+            self.cachedIfChildren = [:]
+            self.updateIfChildCache(from: incomingSnapshot.tree)
             self.sourceCode = source
             self.connectionState = .connected
             self.remotePreviewOverrides = RefinelPreviewOverlay()
@@ -317,7 +338,9 @@ public final class RefinelDevClient {
                 animationReplayTokens[nodeID, default: 0] += 1
             }
             if let current = snapshot {
-                self.snapshot = current.applyingDiff(diff)
+                let updated = current.applyingDiff(diff)
+                self.snapshot = updated
+                self.updateIfChildCache(from: updated.tree)
             }
             if !diff.nodePatches.isEmpty || diff.tokensChanged || diff.fullTree != nil {
                 self.remotePreviewOverrides = RefinelPreviewOverlay()
@@ -375,9 +398,36 @@ public final class RefinelDevClient {
         }
     }
 
+    public func cachedIfChild(for nodeID: String) -> RenderNode? {
+        cachedIfChildren[nodeID]
+    }
+
+    public func evictCachedIfChild(for nodeID: String) {
+        cachedIfChildren.removeValue(forKey: nodeID)
+    }
+
+    private func updateIfChildCache(from root: RenderNode) {
+        var presentIfIDs: Set<String> = []
+        func walk(_ node: RenderNode) {
+            if node.kind == "if" {
+                presentIfIDs.insert(node.id)
+                if node.activeBranch == true, let first = node.children.first {
+                    cachedIfChildren[node.id] = first
+                }
+            }
+            for child in node.children {
+                walk(child)
+            }
+        }
+        walk(root)
+        for key in cachedIfChildren.keys where !presentIfIDs.contains(key) {
+            cachedIfChildren.removeValue(forKey: key)
+        }
+    }
+
     private func executeCapabilityRequest(requestId: String, capability: String, args: [RuntimeValue]) async {
         do {
-            let executor: any RefinelCapabilityExecutor = mockCapabilitiesEnabled ? mockClipboard : realCapabilityExecutor
+            let executor: any RefinelCapabilityExecutor = mockCapabilitiesEnabled ? mockCapabilityExecutor : realCapabilityExecutor
             let value = try await executor.execute(capability: capability, args: args)
             sendClientMessage(.capabilityResult(requestId: requestId, ok: true, value: value, error: nil))
         } catch {

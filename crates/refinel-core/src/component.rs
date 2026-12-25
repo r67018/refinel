@@ -925,6 +925,7 @@ pub fn component_param_default_preview(param: &ComponentParam) -> Option<String>
             PropValue::IconRef { name, .. } => Some(format!(":icon/{name}")),
             PropValue::AssetRef { name, .. } => Some(format!(":asset/{name}")),
             PropValue::LinearGradient(grad) => Some(grad.to_sexpr_string()),
+            PropValue::RadialGradient(grad) => Some(grad.to_sexpr_string()),
             PropValue::Expr { raw_source, .. } => Some(raw_source.clone()),
             PropValue::ActionCall { name, .. } => Some(name.clone()),
             PropValue::StyleRef { name, .. } => Some(format!(":style/{name}")),
@@ -1251,6 +1252,7 @@ pub fn build_component_preview_app(
         name_span: span,
         params: Vec::new(),
         states: Vec::new(),
+        derived: Vec::new(),
         functions: Vec::new(),
         actions: vec![noop_action],
         ticks: Vec::new(),
@@ -1798,7 +1800,8 @@ fn subst_prop_value(
         | PropValue::StyleRef { .. }
         | PropValue::IconRef { .. }
         | PropValue::AssetRef { .. }
-        | PropValue::LinearGradient(_) => {}
+        | PropValue::LinearGradient(_)
+        | PropValue::RadialGradient(_) => {}
     }
     Ok(())
 }

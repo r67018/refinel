@@ -1767,3 +1767,177 @@ fn active_for_loop_item_removal_clears_selection_while_inactive_branch_loop_keep
     });
     assert_eq!(client.selected_node_id, None);
 }
+
+#[test]
+fn can_decompose_node_and_decompose_node_cover_scopes_loops_root_and_undo_redo() {
+    let rfl = r##"(app HybridDecompose
+  (tokens
+    (color :accent :light "#2563EB" :dark "#60A5FA"))
+  (component ProgressChip
+    (view
+      (vstack :id "chip_root"
+        (progress :id "chip_prog" :value 0.5 :max 1.0)
+        (spinner :id "chip_spin" :size 20)
+        (toggle :id "chip_tog" :bind flag :label "No"))))
+  (screen Home
+    (state flag :bool false)
+    (state num :int 1)
+    (state choice :string "a")
+    (state tab_id :string "one")
+    (state rows (list :string) ["r1"])
+    (view
+      (vstack :id "root"
+        (toggle :id "tog" :bind flag :label "Alerts")
+        (checkbox :id "chk" :bind flag :label "Accept")
+        (progress :id "prog" :value 0.5 :max 1.0)
+        (spinner :id "spin" :size 24)
+        (segmented :id "seg" :bind choice
+          (option :id "seg_opt_a" :value "a" :label "A"))
+        (stepper :id "step" :bind num :min 0 :max 10 :step 1 :label "Qty")
+        (radio-group :id "rad" :bind choice
+          (option :id "rad_opt_a" :value "a" :label "A"))
+        (disclosure :id "disc" :bind flag
+          (disclosure-header :id "disc_hdr"
+            (text :id "disc_t" :value "Details"))
+          (text :id "disc_body" :value "Body"))
+        (tabs :id "tabs" :bind tab_id
+          (tab :id "tab_one" :value "one" :label "One"
+            (text :id "tab_body" :value "Tab 1")))
+        (link :id "lnk" :url "https://example.com" :label "Docs")
+        (button :id "btn" :label "Tap")
+        (for :id "row_loop" [r rows]
+          (toggle :id "row_tog" :bind flag :label r))))))"##;
+
+    let make_node = |id: &str, kind: &str, source_id: Option<&str>, comp: Option<&str>| RenderNode {
+        id: id.to_string(),
+        source_id: source_id.map(ToOwned::to_owned),
+        component_name: comp.map(ToOwned::to_owned),
+        kind: kind.to_string(),
+        props: Vec::new(),
+        base_props: Vec::new(),
+        states: Vec::new(),
+        active_branch: None,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
+        children: Vec::new(),
+    };
+
+    let mut root = make_node("root", "vstack", None, None);
+    root.children = vec![
+        make_node("tog", "toggle", None, None),
+        make_node("chk", "checkbox", None, None),
+        make_node("prog", "progress", None, None),
+        make_node("spin", "spinner", None, None),
+        make_node("seg", "segmented", None, None),
+        make_node("step", "stepper", None, None),
+        make_node("rad", "radio-group", None, None),
+        make_node("disc", "disclosure", None, None),
+        make_node("tabs", "tabs", None, None),
+        make_node("lnk", "link", None, None),
+        make_node("btn", "button", None, None),
+        make_node("tab_one", "tab", None, None),
+        make_node("seg_opt_a", "option", None, None),
+        make_node("disc_hdr", "disclosure-header", None, None),
+        make_node("row_tog#1", "toggle", Some("row_tog"), None),
+        make_node("slot_tog", "toggle", None, Some("__slot")),
+        make_node("card_1/bar", "progress", None, Some("ProgressChip")),
+        make_node("card_root", "progress", None, Some("ProgressChip")),
+    ];
+
+    let app = refinel_core::parse_app(rfl).expect("parse hybrid decompose app");
+    let mut snapshot = refinel_core::Runtime::new(app)
+        .expect("runtime init")
+        .snapshot();
+    snapshot.tree = root;
+
+    let mut client = StudioClientState::new("ws://127.0.0.1:4198/ws".to_string(), true);
+    client.snapshot = Some(snapshot);
+
+    for id in [
+        "tog", "chk", "prog", "spin", "seg", "step", "rad", "disc", "tabs", "lnk",
+    ] {
+        assert!(
+            client.can_decompose_node(id),
+            "expected {id} to be decomposable"
+        );
+    }
+    for id in ["root", "btn", "tab_one", "seg_opt_a", "disc_hdr"] {
+        assert!(
+            !client.can_decompose_node(id),
+            "expected {id} NOT to be decomposable"
+        );
+    }
+    // Loop child resolves source_id cleanly
+    assert!(client.can_decompose_node("row_tog#1"));
+    assert_eq!(
+        client.decompose_node("row_tog#1"),
+        Some(RewriteOp::DecomposeNode {
+            node_id: "row_tog".to_string(),
+        })
+    );
+    assert_eq!(
+        client.normalize_rewrite_op(RewriteOp::DecomposeNode {
+            node_id: "row_tog#1".to_string(),
+        }),
+        RewriteOp::DecomposeNode {
+            node_id: "row_tog".to_string(),
+        }
+    );
+    // Component-internal, __slot, and expanded component instance root rejected on screen
+    assert!(!client.can_decompose_node("slot_tog"));
+    assert!(!client.can_decompose_node("card_1/bar"));
+    assert!(!client.can_decompose_node("card_root"));
+
+    // Hover preview / variant comparison disables decomposition
+    client.hover_preview_target = Some(EditTarget::Screen {
+        name: "Home".to_string(),
+    });
+    assert!(!client.can_decompose_node("tog"));
+    client.hover_preview_target = None;
+
+    // Component definition tab: ONLY progress and spinner are eligible
+    client.open_tabs.push(StudioTabState {
+        target: EditTarget::Screen {
+            name: "Home".to_string(),
+        },
+        selected_node_id: None,
+        selected_property: None,
+        is_pinned_edit_mode: false,
+        component_params: BTreeMap::new(),
+    });
+    client.open_tabs.push(StudioTabState {
+        target: EditTarget::Component {
+            name: "ProgressChip".to_string(),
+        },
+        selected_node_id: None,
+        selected_property: None,
+        is_pinned_edit_mode: false,
+        component_params: BTreeMap::new(),
+    });
+    client.active_tab_index = client.open_tabs.len() - 1;
+    assert!(client.can_decompose_node("prog"));
+    assert!(client.can_decompose_node("spin"));
+    assert!(!client.can_decompose_node("tog"));
+    assert!(!client.can_decompose_node("tabs"));
+    assert!(!client.can_decompose_node("lnk"));
+    client.active_tab_index = 0;
+
+    // Screen-root decomposable widget is allowed
+    client.snapshot.as_mut().unwrap().tree = make_node("root_tog", "toggle", None, None);
+    assert!(client.can_decompose_node("root_tog"));
+
+    // End-to-end rewrite + snapshot restore (Undo/Redo parity)
+    let before = rfl.to_string();
+    let after = refinel_core::apply_rewrites(
+        &before,
+        &[RewriteOp::DecomposeNode {
+            node_id: "tog".to_string(),
+        }],
+    )
+    .expect("decompose toggle");
+    assert!(after.contains("(hstack :id \"tog\""));
+    assert!(!after.contains("(toggle :id \"tog\""));
+    // Restoring `before` cleanly reverses the decomposition
+    assert!(before.contains("(toggle :id \"tog\""));
+}

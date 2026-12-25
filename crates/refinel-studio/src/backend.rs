@@ -790,6 +790,57 @@ impl StudioClientState {
         !matches!(parent.kind.as_str(), "if" | "for")
     }
 
+    /// Returns `true` when `node_id` can be explicitly decomposed into pure Refinel primitives
+    /// in the active screen or component definition.
+    pub fn can_decompose_node(&self, node_id: &str) -> bool {
+        if self.is_comparing_variants() || self.hover_preview_target.is_some() {
+            return false;
+        }
+        let Some(snap) = self.snapshot.as_ref() else {
+            return false;
+        };
+        let Some(node) = snap.tree.find_by_id(node_id) else {
+            return false;
+        };
+        if node.component_name.as_deref() == Some("__slot") {
+            return false;
+        }
+        let editable_id = self.resolve_editable_node_id(node_id);
+        if editable_id.is_empty() || editable_id.contains('/') {
+            return false;
+        }
+        if let Some(comp) = node.component_name.as_deref()
+            && self.active_component_name() != Some(comp)
+        {
+            return false;
+        }
+        let Some(kind) = refinel_core::ast::ViewKind::from_tag(&node.kind) else {
+            return false;
+        };
+        if !refinel_core::is_decomposable_view_kind(kind) {
+            return false;
+        }
+        if self.active_component_name().is_some() {
+            return matches!(
+                kind,
+                refinel_core::ast::ViewKind::Progress | refinel_core::ast::ViewKind::Spinner
+            );
+        }
+        true
+    }
+
+    /// Builds a `RewriteOp::DecomposeNode` targeting the resolved editable source node ID when
+    /// `node_id` is eligible for primitive decomposition.
+    pub fn decompose_node(&self, node_id: &str) -> Option<RewriteOp> {
+        if !self.can_decompose_node(node_id) {
+            return None;
+        }
+        let editable_id = self.resolve_editable_node_id(node_id);
+        Some(RewriteOp::DecomposeNode {
+            node_id: editable_id,
+        })
+    }
+
     /// Returns `true` when `target_id` is `ancestor_id` itself or one of its descendants
     /// in the active render tree.
     pub fn node_contains_id(&self, ancestor_id: &str, target_id: &str) -> bool {
@@ -1060,6 +1111,9 @@ impl StudioClientState {
             | RewriteOp::Remove { .. }
             | RewriteOp::AddImport { .. }
             | RewriteOp::RemoveImport { .. }) => other,
+            RewriteOp::DecomposeNode { node_id } => RewriteOp::DecomposeNode {
+                node_id: self.resolve_editable_node_id(&node_id),
+            },
         }
     }
 
@@ -2315,7 +2369,25 @@ pub fn editable_node_id(node: &RenderNode) -> &str {
 pub fn prop_edits_resize_siblings(prop: &str) -> bool {
     matches!(
         prop,
-        "width" | "height" | "radius" | "size" | "padding" | "gap" | "margin"
+        "width"
+            | "height"
+            | "radius"
+            | "size"
+            | "padding"
+            | "padding-x"
+            | "padding-y"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "gap"
+            | "margin"
+            | "margin-x"
+            | "margin-y"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
     )
 }
 

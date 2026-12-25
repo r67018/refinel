@@ -1,17 +1,40 @@
 package dev.refinel.devkit.renderer
 
+import android.graphics.BitmapFactory
+import android.graphics.BlurMaskFilter
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Build
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -24,7 +47,12 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.BasicText
@@ -32,6 +60,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Notifications
@@ -83,14 +112,49 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SelectableDates
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.TabRowDefaults
+import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -100,31 +164,76 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
+import dev.refinel.devkit.capabilities.isAllowedExternalUrl
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.net.URL
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.round
 import kotlin.math.sin
 import dev.refinel.devkit.protocol.RefinelRgba
 import dev.refinel.devkit.protocol.RenderNode
@@ -274,6 +383,11 @@ fun RefinelRgba.toComposeColor(): Color = Color(red = red, green = green, blue =
 
 fun parseRefinelHexColor(hex: String): Color? = RefinelRgba.parseHex(hex)?.toComposeColor()
 
+private sealed interface RefinelFlexScope {
+    data class Row(val scope: RowScope) : RefinelFlexScope
+    data class Column(val scope: ColumnScope) : RefinelFlexScope
+}
+
 /**
  * Recursively renders a Refinel [RenderNode] tree with visual parity to `refinel-target-compose`.
  * Merges 60fps remote `PreviewPatch` overlays without disturbing live runtime state.
@@ -286,6 +400,36 @@ fun RefinelNodeRenderer(
     onInvokeAction: (String, List<RuntimeValue>) -> Unit = { _, _ -> },
     onInvokeEvent: (String, String) -> Unit = { _, _ -> },
     onSetState: (String, RuntimeValue) -> Unit = { _, _ -> },
+    ancestorScrollV: Boolean = false,
+    ancestorScrollH: Boolean = false,
+    assetBaseUrl: String? = null,
+) {
+    RefinelNodeRendererImpl(
+        node = node,
+        uiState = uiState,
+        isRoot = isRoot,
+        onInvokeAction = onInvokeAction,
+        onInvokeEvent = onInvokeEvent,
+        onSetState = onSetState,
+        ancestorScrollV = ancestorScrollV,
+        ancestorScrollH = ancestorScrollH,
+        assetBaseUrl = assetBaseUrl,
+        parentFlexScope = null,
+    )
+}
+
+@Composable
+private fun RefinelNodeRendererImpl(
+    node: RenderNode,
+    uiState: RefinelUiState,
+    isRoot: Boolean,
+    onInvokeAction: (String, List<RuntimeValue>) -> Unit,
+    onInvokeEvent: (String, String) -> Unit,
+    onSetState: (String, RuntimeValue) -> Unit,
+    ancestorScrollV: Boolean,
+    ancestorScrollH: Boolean,
+    assetBaseUrl: String?,
+    parentFlexScope: RefinelFlexScope?,
 ) {
     val isDark = isSystemInDarkTheme()
     val defaultForeground = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A)
@@ -301,6 +445,11 @@ fun RefinelNodeRenderer(
         return
     }
 
+    if (isOverlayNode(node)) {
+        // Overlays (`sheet`, `dialog`, `alert`) have zero layout footprint and are hoisted at root.
+        return
+    }
+
     val effectiveKind = when {
         node.kind == "vstack" || node.kind == "hstack" -> when (keywordValue(props["direction"])?.lowercase()) {
             "horizontal" -> "hstack"
@@ -312,6 +461,7 @@ fun RefinelNodeRenderer(
 
     when (effectiveKind) {
         "vstack" -> {
+            val visibleChildren = filterNonOverlayChildren(node.children)
             val anchor = alignAnchor(keywordValue(props["align"]))
             val alignment = when (anchor.horizontal) {
                 0 -> Alignment.Start
@@ -333,35 +483,117 @@ fun RefinelNodeRenderer(
                 "end", "bottom" -> Arrangement.spacedBy(spacing, alignment = Alignment.Bottom)
                 else -> Arrangement.spacedBy(spacing, alignment = arrangementAlignment)
             }
-            val modifier = buildContainerModifier(
-                props = props,
-                isRoot = isRoot,
-                isDark = isDark,
-                nodeId = node.id,
-                replayKey = uiState.animationReplayToken(node),
-                onInvokeAction = onInvokeAction,
+            val scrollAxis = resolveScrollAxis(props["scroll"])
+            val scrollsVertically = scrollAxis in setOf("vertical", "y", "both", "xy")
+            val refreshAction = if (scrollsVertically) actionValue(props["on-refresh"]) else null
+            val useLazy = shouldUseLazyStack(
+                stackKind = "vstack",
+                scrollAxis = scrollAxis,
+                wraps = false,
+                ancestorScrollV = ancestorScrollV,
+                ancestorScrollH = ancestorScrollH,
+                children = visibleChildren,
             )
-            Column(
-                modifier = modifier,
-                verticalArrangement = verticalArrangement,
-                horizontalAlignment = alignment,
-            ) {
-                node.children.forEach { child ->
-                    key(child.id) {
-                        RefinelNodeRenderer(
-                            node = child,
-                            uiState = uiState,
-                            isRoot = false,
-                            onInvokeAction = onInvokeAction,
-                            onInvokeEvent = onInvokeEvent,
-                            onSetState = onSetState,
-                        )
+            val childScrollV = ancestorScrollV || scrollsVertically
+            val childScrollH = ancestorScrollH || scrollAxis in setOf("horizontal", "x", "both", "xy")
+            val contentBody: @Composable (Modifier) -> Unit = { containerMod ->
+                if (useLazy) {
+                    val entries = remember(visibleChildren) { buildLazyListEntries(visibleChildren) }
+                    LazyColumn(
+                        modifier = containerMod,
+                        verticalArrangement = verticalArrangement,
+                        horizontalAlignment = alignment,
+                    ) {
+                        items(items = entries, key = { it.key }) { entry ->
+                            RefinelNodeRendererImpl(
+                                node = entry.node,
+                                uiState = uiState,
+                                isRoot = false,
+                                onInvokeAction = onInvokeAction,
+                                onInvokeEvent = onInvokeEvent,
+                                onSetState = onSetState,
+                                ancestorScrollV = true,
+                                ancestorScrollH = childScrollH,
+                                assetBaseUrl = assetBaseUrl,
+                                parentFlexScope = null,
+                            )
+                        }
                     }
+                } else {
+                    Column(
+                        modifier = containerMod,
+                        verticalArrangement = verticalArrangement,
+                        horizontalAlignment = alignment,
+                    ) {
+                        val childFlexScope = if (!scrollsVertically) RefinelFlexScope.Column(this) else null
+                        visibleChildren.forEach { child ->
+                            key(child.id) {
+                                RefinelNodeRendererImpl(
+                                    node = child,
+                                    uiState = uiState,
+                                    isRoot = false,
+                                    onInvokeAction = onInvokeAction,
+                                    onInvokeEvent = onInvokeEvent,
+                                    onSetState = onSetState,
+                                    ancestorScrollV = childScrollV,
+                                    ancestorScrollH = childScrollH,
+                                    assetBaseUrl = assetBaseUrl,
+                                    parentFlexScope = childFlexScope,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            WithLayoutDirection(props["layout-direction"]) {
+                if (refreshAction != null) {
+                    val outerMod = buildPullToRefreshOuterModifier(
+                        props = props,
+                        isRoot = isRoot,
+                        replayKey = uiState.animationReplayToken(node),
+                        parentFlexScope = parentFlexScope,
+                        defaultFillWidth = false,
+                    )
+                    val innerMod = buildContainerModifier(
+                        props = props,
+                        isRoot = isRoot,
+                        isDark = isDark,
+                        nodeId = node.id,
+                        replayKey = uiState.animationReplayToken(node),
+                        onInvokeAction = onInvokeAction,
+                        applyScroll = !useLazy,
+                        parentFlexScope = null,
+                        applyOuterLayout = false,
+                        fillParentInPullRefresh = isRoot ||
+                            hasExplicitHeight(props) ||
+                            (parentFlexScope is RefinelFlexScope.Column && resolveFlexWeight(props["flex"]) != null),
+                    )
+                    RefinelPullToRefreshHost(
+                        nodeId = node.id,
+                        refreshAction = refreshAction,
+                        outerModifier = outerMod,
+                        onInvokeAction = onInvokeAction,
+                    ) {
+                        contentBody(innerMod)
+                    }
+                } else {
+                    val modifier = buildContainerModifier(
+                        props = props,
+                        isRoot = isRoot,
+                        isDark = isDark,
+                        nodeId = node.id,
+                        replayKey = uiState.animationReplayToken(node),
+                        onInvokeAction = onInvokeAction,
+                        applyScroll = !useLazy,
+                        parentFlexScope = parentFlexScope,
+                    )
+                    contentBody(modifier)
                 }
             }
         }
 
         "hstack" -> {
+            val visibleChildren = filterNonOverlayChildren(node.children)
             val alignKw = keywordValue(props["align"])
             val anchor = if (alignKw == null) AlignAnchor(0, 1) else alignAnchor(alignKw)
             val alignment = when (anchor.vertical) {
@@ -389,50 +621,97 @@ fun RefinelNodeRenderer(
                 is ResolvedPropValue.Keyword -> w.value.trimStart(':').equals("wrap", ignoreCase = true)
                 else -> false
             }
-            val modifier = buildContainerModifier(
-                props = props,
-                isRoot = isRoot,
-                isDark = isDark,
-                nodeId = node.id,
-                replayKey = uiState.animationReplayToken(node),
-                onInvokeAction = onInvokeAction,
+            val scrollAxis = resolveScrollAxis(props["scroll"])
+            val scrollsHorizontally = scrollAxis in setOf("horizontal", "x", "both", "xy")
+            val useLazy = shouldUseLazyStack(
+                stackKind = "hstack",
+                scrollAxis = scrollAxis,
+                wraps = wraps,
+                ancestorScrollV = ancestorScrollV,
+                ancestorScrollH = ancestorScrollH,
+                children = visibleChildren,
             )
-            if (wraps) {
-                @OptIn(ExperimentalLayoutApi::class)
-                FlowRow(
-                    modifier = modifier,
-                    horizontalArrangement = horizontalArrangement,
-                    verticalArrangement = Arrangement.spacedBy(spacing),
-                ) {
-                    node.children.forEach { child ->
-                        key(child.id) {
-                            RefinelNodeRenderer(
-                                node = child,
+            val childScrollV = ancestorScrollV || scrollAxis in setOf("vertical", "y", "both", "xy")
+            val childScrollH = ancestorScrollH || scrollsHorizontally
+            WithLayoutDirection(props["layout-direction"]) {
+                val modifier = buildContainerModifier(
+                    props = props,
+                    isRoot = isRoot,
+                    isDark = isDark,
+                    nodeId = node.id,
+                    replayKey = uiState.animationReplayToken(node),
+                    onInvokeAction = onInvokeAction,
+                    applyScroll = !useLazy,
+                    parentFlexScope = parentFlexScope,
+                )
+                if (useLazy) {
+                    val entries = remember(visibleChildren) { buildLazyListEntries(visibleChildren) }
+                    LazyRow(
+                        modifier = modifier,
+                        horizontalArrangement = horizontalArrangement,
+                        verticalAlignment = alignment,
+                    ) {
+                        items(items = entries, key = { it.key }) { entry ->
+                            RefinelNodeRendererImpl(
+                                node = entry.node,
                                 uiState = uiState,
                                 isRoot = false,
                                 onInvokeAction = onInvokeAction,
                                 onInvokeEvent = onInvokeEvent,
                                 onSetState = onSetState,
+                                ancestorScrollV = childScrollV,
+                                ancestorScrollH = true,
+                                assetBaseUrl = assetBaseUrl,
+                                parentFlexScope = null,
                             )
                         }
                     }
-                }
-            } else {
-                Row(
-                    modifier = modifier,
-                    horizontalArrangement = horizontalArrangement,
-                    verticalAlignment = alignment,
-                ) {
-                    node.children.forEach { child ->
-                        key(child.id) {
-                            RefinelNodeRenderer(
-                                node = child,
-                                uiState = uiState,
-                                isRoot = false,
-                                onInvokeAction = onInvokeAction,
-                                onInvokeEvent = onInvokeEvent,
-                                onSetState = onSetState,
-                            )
+                } else if (wraps) {
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(
+                        modifier = modifier,
+                        horizontalArrangement = horizontalArrangement,
+                        verticalArrangement = Arrangement.spacedBy(spacing),
+                    ) {
+                        visibleChildren.forEach { child ->
+                            key(child.id) {
+                                RefinelNodeRendererImpl(
+                                    node = child,
+                                    uiState = uiState,
+                                    isRoot = false,
+                                    onInvokeAction = onInvokeAction,
+                                    onInvokeEvent = onInvokeEvent,
+                                    onSetState = onSetState,
+                                    ancestorScrollV = childScrollV,
+                                    ancestorScrollH = childScrollH,
+                                    assetBaseUrl = assetBaseUrl,
+                                    parentFlexScope = null,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = modifier,
+                        horizontalArrangement = horizontalArrangement,
+                        verticalAlignment = alignment,
+                    ) {
+                        val childFlexScope = if (!scrollsHorizontally) RefinelFlexScope.Row(this) else null
+                        visibleChildren.forEach { child ->
+                            key(child.id) {
+                                RefinelNodeRendererImpl(
+                                    node = child,
+                                    uiState = uiState,
+                                    isRoot = false,
+                                    onInvokeAction = onInvokeAction,
+                                    onInvokeEvent = onInvokeEvent,
+                                    onSetState = onSetState,
+                                    ancestorScrollV = childScrollV,
+                                    ancestorScrollH = childScrollH,
+                                    assetBaseUrl = assetBaseUrl,
+                                    parentFlexScope = childFlexScope,
+                                )
+                            }
                         }
                     }
                 }
@@ -440,6 +719,7 @@ fun RefinelNodeRenderer(
         }
 
         "box", "zstack" -> {
+            val visibleChildren = filterNonOverlayChildren(node.children)
             val anchor = alignAnchor(keywordValue(props["align"]))
             val alignment = when (anchor.horizontal to anchor.vertical) {
                 0 to 1 -> Alignment.CenterStart
@@ -452,35 +732,89 @@ fun RefinelNodeRenderer(
                 2 to 2 -> Alignment.BottomEnd
                 else -> Alignment.Center
             }
-            val modifier = buildContainerModifier(
-                props = props,
-                isRoot = isRoot,
-                isDark = isDark,
-                nodeId = node.id,
-                replayKey = uiState.animationReplayToken(node),
-                onInvokeAction = onInvokeAction,
-            )
-            Box(
-                modifier = modifier,
-                contentAlignment = alignment,
-            ) {
-                node.children.forEach { child ->
-                    key(child.id) {
-                        RefinelNodeRenderer(
-                            node = child,
-                            uiState = uiState,
-                            isRoot = false,
-                            onInvokeAction = onInvokeAction,
-                            onInvokeEvent = onInvokeEvent,
-                            onSetState = onSetState,
-                        )
+            val scrollAxis = resolveScrollAxis(props["scroll"])
+            val scrollsVertically = scrollAxis in setOf("vertical", "y", "both", "xy")
+            val refreshAction = if (scrollsVertically) actionValue(props["on-refresh"]) else null
+            val childScrollV = ancestorScrollV || scrollsVertically
+            val childScrollH = ancestorScrollH || scrollAxis in setOf("horizontal", "x", "both", "xy")
+            val contentBody: @Composable (Modifier) -> Unit = { containerMod ->
+                Box(
+                    modifier = containerMod,
+                    contentAlignment = alignment,
+                ) {
+                    visibleChildren.forEach { child ->
+                        key(child.id) {
+                            RefinelNodeRendererImpl(
+                                node = child,
+                                uiState = uiState,
+                                isRoot = false,
+                                onInvokeAction = onInvokeAction,
+                                onInvokeEvent = onInvokeEvent,
+                                onSetState = onSetState,
+                                ancestorScrollV = childScrollV,
+                                ancestorScrollH = childScrollH,
+                                assetBaseUrl = assetBaseUrl,
+                                parentFlexScope = null,
+                            )
+                        }
                     }
+                }
+            }
+            WithLayoutDirection(props["layout-direction"]) {
+                if (refreshAction != null) {
+                    val outerMod = buildPullToRefreshOuterModifier(
+                        props = props,
+                        isRoot = isRoot,
+                        replayKey = uiState.animationReplayToken(node),
+                        parentFlexScope = parentFlexScope,
+                        defaultFillWidth = false,
+                    )
+                    val innerMod = buildContainerModifier(
+                        props = props,
+                        isRoot = isRoot,
+                        isDark = isDark,
+                        nodeId = node.id,
+                        replayKey = uiState.animationReplayToken(node),
+                        onInvokeAction = onInvokeAction,
+                        parentFlexScope = null,
+                        applyOuterLayout = false,
+                        fillParentInPullRefresh = isRoot ||
+                            hasExplicitHeight(props) ||
+                            (parentFlexScope is RefinelFlexScope.Column && resolveFlexWeight(props["flex"]) != null),
+                    )
+                    RefinelPullToRefreshHost(
+                        nodeId = node.id,
+                        refreshAction = refreshAction,
+                        outerModifier = outerMod,
+                        onInvokeAction = onInvokeAction,
+                    ) {
+                        contentBody(innerMod)
+                    }
+                } else {
+                    val modifier = buildContainerModifier(
+                        props = props,
+                        isRoot = isRoot,
+                        isDark = isDark,
+                        nodeId = node.id,
+                        replayKey = uiState.animationReplayToken(node),
+                        onInvokeAction = onInvokeAction,
+                        parentFlexScope = parentFlexScope,
+                    )
+                    contentBody(modifier)
                 }
             }
         }
 
         "spacer" -> {
-            Spacer(modifier = Modifier.applySizeModifiers(props, false).testTag(node.id))
+            val hasExplicitSize = props.containsKey("width") || props.containsKey("height")
+            val spacerMod = when {
+                hasExplicitSize -> Modifier.applyFlexWeight(props, parentFlexScope).applySizeModifiers(props, false)
+                props.containsKey("flex") -> Modifier.applyFlexWeight(props, parentFlexScope)
+                parentFlexScope is RefinelFlexScope.Row -> with(parentFlexScope.scope) { Modifier.weight(1f) }
+                parentFlexScope is RefinelFlexScope.Column -> with(parentFlexScope.scope) { Modifier.weight(1f) }
+                else -> Modifier
+            }
+            Spacer(modifier = spacerMod.testTag(node.id))
         }
 
         "text" -> {
@@ -500,10 +834,14 @@ fun RefinelNodeRenderer(
             val lineHeightSp = resolvedLineHeightSp(props["line-height"], sizeNum)
             val letterSpacingSp = numberValue(props["letter-spacing"])?.sp ?: TextUnit.Unspecified
             val textDecoration = resolvedTextDecoration(props)
+            val isItalic = boolValue(props["italic"]) == true
+            val isTabularNums = boolValue(props["tabular-nums"]) == true
             val style = TextStyle(
                 fontSize = sizeNum.sp,
                 fontWeight = fontWeight,
                 fontFamily = fontFamily,
+                fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                fontFeatureSettings = if (isTabularNums) "tnum" else null,
                 color = fg,
                 lineHeight = lineHeightSp,
                 letterSpacing = letterSpacingSp,
@@ -519,7 +857,8 @@ fun RefinelNodeRenderer(
                 defaultHorizontalPadding = null,
                 defaultVerticalPadding = null,
                 alwaysClip = false,
-            )
+                parentFlexScope = parentFlexScope,
+            ).refinelGestureClickable(props = props, onInvokeAction = onInvokeAction)
             val hasSpans = node.children.isNotEmpty()
             if (hasSpans) {
                 val annotated = buildRichAnnotatedString(
@@ -613,30 +952,27 @@ fun RefinelNodeRenderer(
             val sizeNum = numberValue(props["size"]) ?: 16.0
             val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Medium)
             val fontFamily = RefinelTypography.fontFamily(props["font"])
-            val fg = colorValue(props["color"], isDark) ?: defaultForeground
-            val radiusNum = numberValue(props["radius"]) ?: 0.0
-            val radius = radiusNum.dp
-            val bg = colorValue(props["bg"], isDark)
-            val borderWidth = numberValue(props["border"]) ?: 0.0
-            val borderColor = colorValue(props["border-color"], isDark) ?: defaultForeground
-            val paddingVal = numberValue(props["padding"])
-            val marginVal = numberValue(props["margin"]) ?: 0.0
+            val isItalic = boolValue(props["italic"]) == true
+            val isTabularNums = boolValue(props["tabular-nums"]) == true
+            val disabled = boolValue(props["disabled"]) == true
+            val fg = (colorValue(props["color"], isDark) ?: defaultForeground)
+                .let { if (disabled) it.copy(alpha = it.alpha * 0.5f) else it }
+            val radii = resolvedCornerRadii(props)
+            val shape = radii.toShape()
             val action = actionValue(props["on-tap"])
             val sourceId = node.editableNodeId
             val hasTapTrigger = uiState.hasAnimationTrigger("tap", sourceId)
 
             var modifier = Modifier
+                .applyFlexWeight(props, parentFlexScope)
+                .refinelZIndex(props)
                 .refinelMotion(props, uiState.animationReplayToken(node))
                 .applySizeModifiers(props, isRoot)
-                .refinelShadow(props)
-                .clip(RoundedCornerShape(radius))
-            if (bg != null) {
-                modifier = modifier.background(bg)
-            }
-            if (borderWidth > 0.0) {
-                modifier = modifier.border(borderWidth.dp, borderColor, RoundedCornerShape(radius))
-            }
-            modifier = modifier.clickable {
+                .refinelShadow(props, isDark, radii)
+                .clip(shape)
+            modifier = modifier.refinelBackground(props, isDark)
+            modifier = modifier.refinelBorder(props, isDark, radii)
+            modifier = modifier.clickable(enabled = !disabled) {
                 if (action != null) {
                     onInvokeAction(action.name, action.args)
                 }
@@ -649,24 +985,43 @@ fun RefinelNodeRenderer(
             }
             val isIconOnly = iconName != null && labelText.isEmpty()
             val hasExplicitSize = numberValue(props["width"]) != null || percentValue(props["width"]) != null || numberValue(props["height"]) != null || percentValue(props["height"]) != null
-            modifier = if (paddingVal != null) {
-                modifier.padding(paddingVal.dp)
-            } else if (isIconOnly && hasExplicitSize) {
-                modifier
-            } else if (isIconOnly) {
-                modifier.padding(10.dp)
-            } else {
-                modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+            val defaultPadH = when {
+                isIconOnly && hasExplicitSize -> 0.0
+                isIconOnly -> 10.0
+                else -> 16.0
             }
-            if (marginVal > 0.0) {
-                modifier = modifier.padding(marginVal.dp)
+            val defaultPadV = when {
+                isIconOnly && hasExplicitSize -> 0.0
+                isIconOnly -> 10.0
+                else -> 10.0
             }
-            modifier = modifier.testTag(node.id)
+            val padEdges = resolvedPaddingEdges(props, defaultH = defaultPadH, defaultV = defaultPadV)
+            modifier = modifier.padding(
+                start = padEdges.left.dp,
+                top = padEdges.top.dp,
+                end = padEdges.right.dp,
+                bottom = padEdges.bottom.dp,
+            )
+            val marginEdges = resolvedMarginEdges(props)
+            if (marginEdges.anyPositive) {
+                modifier = modifier.padding(
+                    start = marginEdges.left.dp,
+                    top = marginEdges.top.dp,
+                    end = marginEdges.right.dp,
+                    bottom = marginEdges.bottom.dp,
+                )
+            }
+            modifier = modifier
+                .refinelVisualEffects(props)
+                .refinelAccessibility(props)
+                .testTag(node.id)
 
             val textStyle = TextStyle(
                 fontSize = sizeNum.sp,
                 fontWeight = fontWeight,
                 fontFamily = fontFamily,
+                fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                fontFeatureSettings = if (isTabularNums) "tnum" else null,
                 color = fg,
             )
 
@@ -705,15 +1060,23 @@ fun RefinelNodeRenderer(
         "text-field" -> {
             val placeholder = stringValue(props["placeholder"]) ?: ""
             val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val disabled = boolValue(props["disabled"]) == true
             val sizeNum = numberValue(props["size"]) ?: 16.0
             val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Normal)
             val fontFamily = RefinelTypography.fontFamily(props["font"])
-            val fg = colorValue(props["color"], isDark) ?: defaultForeground
+            val fg = (colorValue(props["color"], isDark) ?: defaultForeground)
+                .let { if (disabled) it.copy(alpha = it.alpha * 0.5f) else it }
             val alignKw = keywordValue(props["align"])
             val submitAction = actionValue(props["on-submit"])
             val changeAction = actionValue(props["on-change"])
             val sourceId = node.editableNodeId
             val hasSubmitTrigger = uiState.hasAnimationTrigger("submit", sourceId)
+
+            val isItalic = boolValue(props["italic"]) == true
+            val isTabularNums = boolValue(props["tabular-nums"]) == true
+            val imeAction = resolveImeAction(props["ime-action"], hasSubmit = submitAction != null || hasSubmitTrigger)
+            val keyboardType = resolveKeyboardType(props["keyboard-type"])
+            val maxLength = resolveMaxLength(props["max-length"])
 
             RefinelTextFieldNode(
                 nodeId = node.id,
@@ -724,10 +1087,18 @@ fun RefinelNodeRenderer(
                 isRoot = isRoot,
                 isDark = isDark,
                 replayKey = uiState.animationReplayToken(node),
+                enabled = !disabled,
+                singleLine = true,
+                imeAction = imeAction,
+                keyboardType = keyboardType,
+                maxLength = maxLength,
+                parentFlexScope = parentFlexScope,
                 textStyle = TextStyle(
                     fontSize = sizeNum.sp,
                     fontWeight = fontWeight,
                     fontFamily = fontFamily,
+                    fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                    fontFeatureSettings = if (isTabularNums) "tnum" else null,
                     color = fg,
                     textAlign = if (alignKw != null) RefinelTypography.textAlign(alignKw) else TextAlign.Unspecified,
                 ),
@@ -735,6 +1106,139 @@ fun RefinelNodeRenderer(
                     fontSize = sizeNum.sp,
                     fontWeight = fontWeight,
                     fontFamily = fontFamily,
+                    fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                    color = fg.copy(alpha = 0.5f),
+                ),
+                onSetState = { name, value ->
+                    onSetState(name, value)
+                    if (changeAction != null) {
+                        onInvokeAction(changeAction.name, changeAction.args)
+                    }
+                },
+                onSubmit = if (submitAction != null || hasSubmitTrigger) {
+                    {
+                        if (submitAction != null) {
+                            onInvokeAction(submitAction.name, submitAction.args)
+                        }
+                        if (hasSubmitTrigger) {
+                            onInvokeEvent("submit", sourceId)
+                        }
+                    }
+                } else {
+                    null
+                },
+            )
+        }
+
+        "text-area" -> {
+            val placeholder = stringValue(props["placeholder"]) ?: ""
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val disabled = boolValue(props["disabled"]) == true
+            val rows = (numberValue(props["rows"])?.toInt() ?: 4).coerceAtLeast(2)
+            val sizeNum = numberValue(props["size"]) ?: 16.0
+            val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Normal)
+            val fontFamily = RefinelTypography.fontFamily(props["font"])
+            val fg = (colorValue(props["color"], isDark) ?: defaultForeground)
+                .let { if (disabled) it.copy(alpha = it.alpha * 0.5f) else it }
+            val alignKw = keywordValue(props["align"])
+            val changeAction = actionValue(props["on-change"])
+            val isItalic = boolValue(props["italic"]) == true
+            val isTabularNums = boolValue(props["tabular-nums"]) == true
+            val keyboardType = resolveKeyboardType(props["keyboard-type"])
+            val maxLength = resolveMaxLength(props["max-length"])
+
+            RefinelTextFieldNode(
+                nodeId = node.id,
+                placeholder = placeholder,
+                stateName = bound?.stateName,
+                externalValue = bound?.value ?: "",
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                replayKey = uiState.animationReplayToken(node),
+                enabled = !disabled,
+                singleLine = false,
+                minLines = rows,
+                minHeightDp = (rows * 22).dp,
+                contentAlignment = Alignment.TopStart,
+                keyboardType = keyboardType,
+                maxLength = maxLength,
+                parentFlexScope = parentFlexScope,
+                textStyle = TextStyle(
+                    fontSize = sizeNum.sp,
+                    fontWeight = fontWeight,
+                    fontFamily = fontFamily,
+                    fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                    fontFeatureSettings = if (isTabularNums) "tnum" else null,
+                    color = fg,
+                    textAlign = if (alignKw != null) RefinelTypography.textAlign(alignKw) else TextAlign.Unspecified,
+                ),
+                placeholderStyle = TextStyle(
+                    fontSize = sizeNum.sp,
+                    fontWeight = fontWeight,
+                    fontFamily = fontFamily,
+                    fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                    color = fg.copy(alpha = 0.5f),
+                ),
+                onSetState = { name, value ->
+                    onSetState(name, value)
+                    if (changeAction != null) {
+                        onInvokeAction(changeAction.name, changeAction.args)
+                    }
+                },
+                onSubmit = null,
+            )
+        }
+
+        "password-field" -> {
+            val placeholder = stringValue(props["placeholder"]) ?: ""
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val disabled = boolValue(props["disabled"]) == true
+            val sizeNum = numberValue(props["size"]) ?: 16.0
+            val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Normal)
+            val fontFamily = RefinelTypography.fontFamily(props["font"])
+            val fg = (colorValue(props["color"], isDark) ?: defaultForeground)
+                .let { if (disabled) it.copy(alpha = it.alpha * 0.5f) else it }
+            val alignKw = keywordValue(props["align"])
+            val submitAction = actionValue(props["on-submit"])
+            val changeAction = actionValue(props["on-change"])
+            val sourceId = node.editableNodeId
+            val hasSubmitTrigger = uiState.hasAnimationTrigger("submit", sourceId)
+            val isItalic = boolValue(props["italic"]) == true
+            val isTabularNums = boolValue(props["tabular-nums"]) == true
+            val imeAction = resolveImeAction(props["ime-action"], hasSubmit = submitAction != null || hasSubmitTrigger)
+            val maxLength = resolveMaxLength(props["max-length"])
+
+            RefinelTextFieldNode(
+                nodeId = node.id,
+                placeholder = placeholder,
+                stateName = bound?.stateName,
+                externalValue = bound?.value ?: "",
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                replayKey = uiState.animationReplayToken(node),
+                enabled = !disabled,
+                singleLine = true,
+                imeAction = imeAction,
+                keyboardType = KeyboardType.Password,
+                maxLength = maxLength,
+                parentFlexScope = parentFlexScope,
+                visualTransformation = PasswordVisualTransformation(),
+                textStyle = TextStyle(
+                    fontSize = sizeNum.sp,
+                    fontWeight = fontWeight,
+                    fontFamily = fontFamily,
+                    fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                    fontFeatureSettings = if (isTabularNums) "tnum" else null,
+                    color = fg,
+                    textAlign = if (alignKw != null) RefinelTypography.textAlign(alignKw) else TextAlign.Unspecified,
+                ),
+                placeholderStyle = TextStyle(
+                    fontSize = sizeNum.sp,
+                    fontWeight = fontWeight,
+                    fontFamily = fontFamily,
+                    fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
                     color = fg.copy(alpha = 0.5f),
                 ),
                 onSetState = { name, value ->
@@ -759,113 +1263,762 @@ fun RefinelNodeRenderer(
         }
 
         "image" -> {
-            val alt = stringValue(props["alt"]) ?: stringValue(props["src"]) ?: "Image"
-            val widthVal = numberValue(props["width"]) ?: 200.0
-            val heightVal = numberValue(props["height"]) ?: 140.0
-            Box(
-                modifier = Modifier
-                    .width(widthVal.dp)
-                    .height(heightVal.dp)
-                    .background(defaultForeground.copy(alpha = 0.08f))
-                    .testTag(node.id),
-                contentAlignment = Alignment.Center,
-            ) {
-                BasicText(text = alt, style = TextStyle(color = defaultForeground.copy(alpha = 0.6f)))
+            val src = when (val s = props["src"]) {
+                is ResolvedPropValue.Asset -> s.path
+                is ResolvedPropValue.Str -> s.value
+                else -> ""
             }
+            val alt = stringValue(props["alt"]) ?: ""
+            val fit = when (keywordValue(props["fit"])?.lowercase()) {
+                "contain" -> ContentScale.Fit
+                "fill" -> ContentScale.FillBounds
+                else -> ContentScale.Crop
+            }
+            val hasExplicitW = numberValue(props["width"]) != null ||
+                percentValue(props["width"]) != null ||
+                keywordValue(props["width"])?.equals("fill", ignoreCase = true) == true
+            val hasExplicitH = numberValue(props["height"]) != null ||
+                percentValue(props["height"]) != null ||
+                keywordValue(props["height"])?.equals("fill", ignoreCase = true) == true
+            val hasAspect = (numberValue(props["aspect-ratio"]) ?: 0.0) > 0.0
+            var imageModifier = buildLeafModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
+                defaultHorizontalPadding = null,
+                defaultVerticalPadding = null,
+                alwaysClip = true,
+                parentFlexScope = parentFlexScope,
+            )
+            val hasFlexWidth = parentFlexScope is RefinelFlexScope.Row && resolveFlexWeight(props["flex"]) != null
+            val hasFlexHeight = parentFlexScope is RefinelFlexScope.Column && resolveFlexWeight(props["flex"]) != null
+            if (!isRoot && !hasExplicitW && !hasFlexWidth && !(hasAspect && hasExplicitH)) {
+                imageModifier = imageModifier.width(200.dp)
+            }
+            if (!isRoot && !hasExplicitH && !hasFlexHeight && !hasAspect) {
+                imageModifier = imageModifier.height(140.dp)
+            }
+            imageModifier = imageModifier.refinelGestureClickable(props = props, onInvokeAction = onInvokeAction)
+            RefinelDevImage(
+                src = src,
+                alt = alt,
+                contentScale = fit,
+                assetBaseUrl = assetBaseUrl,
+                modifier = imageModifier,
+            )
         }
 
         "toggle" -> {
             val label = stringValue(props["label"]) ?: ""
+            val labelChildren = richLabelChildren(node)
             val bound = props["bind"] as? ResolvedPropValue.StateBind
             val checked = bound?.value == "true"
+            val disabled = boolValue(props["disabled"]) == true
             val accent = colorValue(props["accent"], isDark) ?: Color(0xFF2563EB)
             val changeAction = actionValue(props["on-change"])
+            val sizeNum = numberValue(props["size"]) ?: 16.0
+            val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Normal)
+            val fontFamily = RefinelTypography.fontFamily(props["font"])
+            val fg = (colorValue(props["color"], isDark) ?: defaultForeground)
+                .let { if (disabled) it.copy(alpha = it.alpha * 0.5f) else it }
+            val modifier = buildLeafModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
+                defaultHorizontalPadding = null,
+                defaultVerticalPadding = null,
+                alwaysClip = false,
+                parentFlexScope = parentFlexScope,
+            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier
-                    .clickable {
+                modifier = modifier,
+            ) {
+                if (labelChildren.isNotEmpty()) {
+                    RefinelInlineChildren(
+                        children = labelChildren,
+                        rowScope = this,
+                        uiState = uiState,
+                        onInvokeAction = onInvokeAction,
+                        onInvokeEvent = onInvokeEvent,
+                        onSetState = onSetState,
+                        ancestorScrollV = ancestorScrollV,
+                        ancestorScrollH = ancestorScrollH,
+                        assetBaseUrl = assetBaseUrl,
+                    )
+                } else if (label.isNotEmpty()) {
+                    BasicText(
+                        text = label,
+                        style = TextStyle(
+                            fontSize = sizeNum.sp,
+                            fontWeight = fontWeight,
+                            fontFamily = fontFamily,
+                            color = fg,
+                        ),
+                    )
+                }
+                Switch(
+                    checked = checked,
+                    onCheckedChange = { next ->
                         if (bound != null) {
-                            onSetState(bound.stateName, RuntimeValue.Bool(!checked))
+                            onSetState(bound.stateName, RuntimeValue.BoolVal(next))
                         }
                         if (changeAction != null) {
                             onInvokeAction(changeAction.name, changeAction.args)
                         }
-                    }
-                    .testTag(node.id),
-            ) {
-                if (label.isNotEmpty()) {
-                    BasicText(text = label, style = TextStyle(color = defaultForeground))
-                }
-                Box(
-                    modifier = Modifier
-                        .width(44.dp)
-                        .height(24.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (checked) accent else defaultForeground.copy(alpha = 0.2f))
-                        .padding(2.dp),
-                    contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(20.dp)
-                            .height(20.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(Color.White),
-                    )
-                }
+                    },
+                    enabled = !disabled,
+                    colors = SwitchDefaults.colors(checkedTrackColor = accent),
+                )
             }
         }
 
         "checkbox" -> {
             val label = stringValue(props["label"]) ?: ""
+            val labelChildren = richLabelChildren(node)
             val bound = props["bind"] as? ResolvedPropValue.StateBind
             val checked = bound?.value == "true"
+            val disabled = boolValue(props["disabled"]) == true
             val accent = colorValue(props["accent"], isDark) ?: Color(0xFF2563EB)
             val changeAction = actionValue(props["on-change"])
+            val sizeNum = numberValue(props["size"]) ?: 16.0
+            val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Normal)
+            val fontFamily = RefinelTypography.fontFamily(props["font"])
+            val fg = (colorValue(props["color"], isDark) ?: defaultForeground)
+                .let { if (disabled) it.copy(alpha = it.alpha * 0.5f) else it }
+            val modifier = buildLeafModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
+                defaultHorizontalPadding = null,
+                defaultVerticalPadding = null,
+                alwaysClip = false,
+                parentFlexScope = parentFlexScope,
+            )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier
-                    .clickable {
+                modifier = modifier,
+            ) {
+                Checkbox(
+                    checked = checked,
+                    onCheckedChange = { next ->
                         if (bound != null) {
-                            onSetState(bound.stateName, RuntimeValue.Bool(!checked))
+                            onSetState(bound.stateName, RuntimeValue.BoolVal(next))
                         }
                         if (changeAction != null) {
                             onInvokeAction(changeAction.name, changeAction.args)
                         }
-                    }
-                    .testTag(node.id),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .width(20.dp)
-                        .height(20.dp)
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(if (checked) accent else defaultForeground.copy(alpha = 0.14f)),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (checked) {
-                        BasicText(text = "✓", style = TextStyle(color = Color.White, fontSize = 13.sp))
-                    }
-                }
-                if (label.isNotEmpty()) {
-                    BasicText(text = label, style = TextStyle(color = defaultForeground))
+                    },
+                    enabled = !disabled,
+                    colors = CheckboxDefaults.colors(checkedColor = accent),
+                )
+                if (labelChildren.isNotEmpty()) {
+                    RefinelInlineChildren(
+                        children = labelChildren,
+                        rowScope = this,
+                        uiState = uiState,
+                        onInvokeAction = onInvokeAction,
+                        onInvokeEvent = onInvokeEvent,
+                        onSetState = onSetState,
+                        ancestorScrollV = ancestorScrollV,
+                        ancestorScrollH = ancestorScrollH,
+                        assetBaseUrl = assetBaseUrl,
+                    )
+                } else if (label.isNotEmpty()) {
+                    BasicText(
+                        text = label,
+                        style = TextStyle(
+                            fontSize = sizeNum.sp,
+                            fontWeight = fontWeight,
+                            fontFamily = fontFamily,
+                            color = fg,
+                        ),
+                    )
                 }
             }
         }
 
-        "slider", "select", "date-picker", "text-area", "password-field", "spinner" -> {
+        "slider" -> {
             val bound = props["bind"] as? ResolvedPropValue.StateBind
-            val placeholder = stringValue(props["placeholder"]) ?: node.kind
-            val display = bound?.value?.ifEmpty { placeholder } ?: placeholder
+            val minVal = (numberValue(props["min"]) ?: 0.0).toFloat()
+            val maxVal = (numberValue(props["max"]) ?: 100.0).toFloat().coerceAtLeast(minVal + 0.001f)
+            val stepVal = (numberValue(props["step"]) ?: 0.0).toFloat().coerceAtLeast(0f)
+            val disabled = boolValue(props["disabled"]) == true
+            val accent = colorValue(props["accent"], isDark)
+            val changeAction = actionValue(props["on-change"])
+            val externalVal = (bound?.value?.toFloatOrNull() ?: minVal).coerceIn(minVal, maxVal)
+            val isInt = isIntBoundState(uiState, bound?.stateName)
+            var localVal by remember(node.id, bound?.stateName) { mutableFloatStateOf(externalVal) }
+            LaunchedEffect(externalVal) {
+                localVal = externalVal
+            }
+            val steps = computeSliderSteps(minVal, maxVal, stepVal)
+            val modifier = buildLeafModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
+                defaultHorizontalPadding = null,
+                defaultVerticalPadding = null,
+                alwaysClip = false,
+                parentFlexScope = parentFlexScope,
+            )
+            Slider(
+                value = localVal.coerceIn(minVal, maxVal),
+                onValueChange = { raw ->
+                    val snapped = snapSliderValue(raw, minVal, maxVal, stepVal)
+                    localVal = snapped
+                    if (bound != null) {
+                        val rv = if (isInt) {
+                            RuntimeValue.IntVal(round(snapped.toDouble()).toLong())
+                        } else {
+                            RuntimeValue.FloatVal(snapped.toDouble())
+                        }
+                        onSetState(bound.stateName, rv)
+                    }
+                    if (changeAction != null) {
+                        onInvokeAction(changeAction.name, changeAction.args)
+                    }
+                },
+                valueRange = minVal..maxVal,
+                steps = steps,
+                enabled = !disabled,
+                colors = if (accent != null) {
+                    SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
+                } else {
+                    SliderDefaults.colors()
+                },
+                modifier = modifier,
+            )
+        }
+
+        "select" -> {
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val options = resolveOptionItems(node, props) { uiState.effectiveProps(it) }
+            val placeholder = stringValue(props["placeholder"]) ?: "Select"
+            val disabled = boolValue(props["disabled"]) == true
+            val accent = colorValue(props["accent"], isDark)
+            val changeAction = actionValue(props["on-change"])
+            val sizeNum = numberValue(props["size"]) ?: 16.0
+            val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Normal)
+            val fontFamily = RefinelTypography.fontFamily(props["font"])
+            val fg = (colorValue(props["color"], isDark) ?: defaultForeground)
+                .let { if (disabled) it.copy(alpha = it.alpha * 0.5f) else it }
+            val currentVal = bound?.value ?: ""
+            val matchedOption = options.firstOrNull { it.value == currentVal }
+            val matchedRichChildren = matchedOption?.node?.let { filterNonOverlayChildren(it.children) }.orEmpty()
+            val displayText = resolveSelectedOptionLabel(options, currentVal, placeholder)
+            var expanded by remember(node.id) { mutableStateOf(false) }
+            val modifier = buildLeafModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
+                defaultHorizontalPadding = 12.dp,
+                defaultVerticalPadding = 10.dp,
+                alwaysClip = true,
+                parentFlexScope = parentFlexScope,
+            )
             Box(
-                modifier = Modifier
-                    .background(defaultForeground.copy(alpha = 0.08f))
-                    .padding(horizontal = 12.dp, vertical = 10.dp)
-                    .testTag(node.id),
+                modifier = modifier.clickable(enabled = !disabled) { expanded = true },
+                contentAlignment = Alignment.CenterStart,
             ) {
-                BasicText(text = display, style = TextStyle(color = defaultForeground))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (matchedRichChildren.isNotEmpty()) {
+                        RefinelInlineChildren(
+                            children = matchedRichChildren,
+                            rowScope = this,
+                            uiState = uiState,
+                            onInvokeAction = onInvokeAction,
+                            onInvokeEvent = onInvokeEvent,
+                            onSetState = onSetState,
+                            ancestorScrollV = ancestorScrollV,
+                            ancestorScrollH = ancestorScrollH,
+                            assetBaseUrl = assetBaseUrl,
+                        )
+                    } else {
+                        if (matchedOption?.icon != null) {
+                            Icon(
+                                imageVector = RefinelIcons.vectorFor(matchedOption.icon),
+                                contentDescription = null,
+                                tint = fg,
+                                modifier = Modifier.size(sizeNum.dp),
+                            )
+                        }
+                        BasicText(
+                            text = displayText,
+                            style = TextStyle(
+                                fontSize = sizeNum.sp,
+                                fontWeight = fontWeight,
+                                fontFamily = fontFamily,
+                                color = if (currentVal.isEmpty()) fg.copy(alpha = 0.5f) else fg,
+                            ),
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.ArrowDropDown,
+                        contentDescription = null,
+                        tint = fg,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = expanded,
+                    onDismissRequest = { expanded = false },
+                ) {
+                    options.forEachIndexed { idx, opt ->
+                        val isSelected = opt.value == currentVal
+                        val optDisabled = disabled || opt.disabled
+                        val optAccent = colorValue(opt.props["accent"], isDark) ?: accent
+                        val optColor = (colorValue(opt.props["color"], isDark) ?: defaultForeground)
+                            .let { if (optDisabled) it.copy(alpha = it.alpha * 0.45f) else it }
+                        val optSize = numberValue(opt.props["size"]) ?: sizeNum
+                        val optWeight = RefinelTypography.fontWeight(
+                            keywordValue(opt.props["weight"]) ?: keywordValue(props["weight"]),
+                            if (isSelected) FontWeight.SemiBold else fontWeight,
+                        )
+                        val optFont = RefinelTypography.fontFamily(opt.props["font"] ?: props["font"])
+                        val richChildren = opt.node?.let { filterNonOverlayChildren(it.children) }.orEmpty()
+                        key("${opt.id}:$idx") {
+                            DropdownMenuItem(
+                                enabled = !optDisabled,
+                                leadingIcon = opt.icon?.let { iconName ->
+                                    {
+                                        Icon(
+                                            imageVector = RefinelIcons.vectorFor(iconName),
+                                            contentDescription = null,
+                                            tint = if (isSelected && optAccent != null) optAccent else optColor,
+                                            modifier = Modifier.size(optSize.dp),
+                                        )
+                                    }
+                                },
+                                text = {
+                                    if (richChildren.isNotEmpty()) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            richChildren.forEach { child ->
+                                                key(child.id) {
+                                                    RefinelNodeRendererImpl(
+                                                        node = child,
+                                                        uiState = uiState,
+                                                        isRoot = false,
+                                                        onInvokeAction = onInvokeAction,
+                                                        onInvokeEvent = onInvokeEvent,
+                                                        onSetState = onSetState,
+                                                        ancestorScrollV = ancestorScrollV,
+                                                        ancestorScrollH = ancestorScrollH,
+                                                        assetBaseUrl = assetBaseUrl,
+                                                        parentFlexScope = RefinelFlexScope.Row(this),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        BasicText(
+                                            text = opt.label.ifEmpty { opt.value },
+                                            style = TextStyle(
+                                                fontSize = optSize.sp,
+                                                fontWeight = optWeight,
+                                                fontFamily = optFont,
+                                                color = if (isSelected && optAccent != null && !optDisabled) optAccent else optColor,
+                                            ),
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    if (!optDisabled) {
+                                        expanded = false
+                                        if (bound != null) {
+                                            onSetState(bound.stateName, RuntimeValue.StringVal(opt.value))
+                                        }
+                                        if (changeAction != null) {
+                                            onInvokeAction(changeAction.name, changeAction.args)
+                                        }
+                                    }
+                                },
+                                modifier = if (opt.node != null) Modifier.testTag(opt.id) else Modifier,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        "date-picker" -> {
+            RefinelDatePickerNode(
+                nodeId = node.id,
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                defaultForeground = defaultForeground,
+                replayKey = uiState.animationReplayToken(node),
+                onSetState = onSetState,
+                onInvokeAction = onInvokeAction,
+                parentFlexScope = parentFlexScope,
+            )
+        }
+
+        "spinner" -> {
+            val sizeDp = (numberValue(props["size"]) ?: 24.0).dp
+            val tint = colorValue(props["color"], isDark) ?: Color(0xFF2563EB)
+            val modifier = buildLeafModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
+                defaultHorizontalPadding = null,
+                defaultVerticalPadding = null,
+                alwaysClip = false,
+                parentFlexScope = parentFlexScope,
+            )
+            CircularProgressIndicator(
+                color = tint,
+                strokeWidth = 2.5.dp,
+                modifier = modifier.size(sizeDp),
+            )
+        }
+
+        "progress" -> {
+            // `progress` intentionally does NOT support `:bg` track color override.
+            val progressProps = props.filterKeys { it != "bg" }
+            val valueNum = numberValue(props["value"])
+            val maxNum = (numberValue(props["max"]) ?: 1.0).coerceAtLeast(0.0001)
+            val tint = colorValue(props["color"], isDark) ?: Color(0xFF2563EB)
+            val modifier = buildLeafModifier(
+                props = progressProps,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
+                defaultHorizontalPadding = null,
+                defaultVerticalPadding = null,
+                alwaysClip = false,
+                parentFlexScope = parentFlexScope,
+            )
+            if (valueNum != null) {
+                val fraction = (valueNum / maxNum).coerceIn(0.0, 1.0).toFloat()
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    color = tint,
+                    modifier = modifier,
+                )
+            } else {
+                LinearProgressIndicator(
+                    color = tint,
+                    modifier = modifier,
+                )
+            }
+        }
+
+        "segmented" -> {
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val options = resolveOptionItems(node, props) { uiState.effectiveProps(it) }
+            val currentVal = bound?.value ?: ""
+            val disabled = boolValue(props["disabled"]) == true
+            val accent = colorValue(props["accent"], isDark)
+            val fg = colorValue(props["color"], isDark) ?: defaultForeground
+            val sizeNum = numberValue(props["size"]) ?: 14.0
+            val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Normal)
+            val fontFamily = RefinelTypography.fontFamily(props["font"])
+            val changeAction = actionValue(props["on-change"])
+            val modifier = buildLeafModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
+                defaultHorizontalPadding = null,
+                defaultVerticalPadding = null,
+                alwaysClip = false,
+                parentFlexScope = parentFlexScope,
+            )
+            if (options.isNotEmpty()) {
+                SingleChoiceSegmentedButtonRow(modifier = modifier) {
+                    options.forEachIndexed { idx, opt ->
+                        val isSelected = currentVal == opt.value
+                        val optDisabled = disabled || opt.disabled
+                        val optAccent = colorValue(opt.props["accent"], isDark) ?: accent
+                        val optColor = (colorValue(opt.props["color"], isDark) ?: fg)
+                            .let { if (optDisabled) it.copy(alpha = it.alpha * 0.5f) else it }
+                        val optSize = numberValue(opt.props["size"]) ?: sizeNum
+                        val optWeight = RefinelTypography.fontWeight(
+                            keywordValue(opt.props["weight"]) ?: keywordValue(props["weight"]),
+                            if (isSelected) FontWeight.SemiBold else fontWeight,
+                        )
+                        val optFont = RefinelTypography.fontFamily(opt.props["font"] ?: props["font"])
+                        val richChildren = opt.node?.let { filterNonOverlayChildren(it.children) }.orEmpty()
+                        SegmentedButton(
+                            selected = isSelected,
+                            onClick = {
+                                if (!optDisabled) {
+                                    if (bound != null) {
+                                        onSetState(bound.stateName, RuntimeValue.StringVal(opt.value))
+                                    }
+                                    if (changeAction != null) {
+                                        onInvokeAction(changeAction.name, changeAction.args)
+                                    }
+                                }
+                            },
+                            enabled = !optDisabled,
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = options.size),
+                            colors = if (optAccent != null) {
+                                SegmentedButtonDefaults.colors(
+                                    activeContainerColor = optAccent.copy(alpha = 0.18f),
+                                    activeContentColor = optAccent,
+                                )
+                            } else {
+                                SegmentedButtonDefaults.colors()
+                            },
+                            icon = {
+                                if (opt.icon != null) {
+                                    Icon(
+                                        imageVector = RefinelIcons.vectorFor(opt.icon),
+                                        contentDescription = null,
+                                        tint = if (isSelected && optAccent != null && !optDisabled) optAccent else optColor,
+                                        modifier = Modifier.size(SegmentedButtonDefaults.IconSize),
+                                    )
+                                } else if (richChildren.isEmpty()) {
+                                    SegmentedButtonDefaults.Icon(active = isSelected)
+                                }
+                            },
+                            modifier = if (opt.node != null) Modifier.testTag(opt.id) else Modifier,
+                        ) {
+                            if (richChildren.isNotEmpty()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    richChildren.forEach { child ->
+                                        key(child.id) {
+                                            RefinelNodeRendererImpl(
+                                                node = child,
+                                                uiState = uiState,
+                                                isRoot = false,
+                                                onInvokeAction = onInvokeAction,
+                                                onInvokeEvent = onInvokeEvent,
+                                                onSetState = onSetState,
+                                                ancestorScrollV = ancestorScrollV,
+                                                ancestorScrollH = ancestorScrollH,
+                                                assetBaseUrl = assetBaseUrl,
+                                                parentFlexScope = RefinelFlexScope.Row(this),
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                BasicText(
+                                    text = opt.label.ifEmpty { opt.value },
+                                    style = TextStyle(
+                                        fontSize = optSize.sp,
+                                        fontWeight = optWeight,
+                                        fontFamily = optFont,
+                                        color = if (isSelected && optAccent != null && !optDisabled) optAccent else optColor,
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        "stepper" -> {
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val label = stringValue(props["label"]) ?: ""
+            val labelChildren = richLabelChildren(node)
+            val minVal = numberValue(props["min"]) ?: 0.0
+            val maxVal = (numberValue(props["max"]) ?: 100.0).coerceAtLeast(minVal)
+            val stepVal = (numberValue(props["step"]) ?: 1.0).coerceAtLeast(0.0001)
+            val disabled = boolValue(props["disabled"]) == true
+            val accent = colorValue(props["accent"], isDark) ?: Color(0xFF2563EB)
+            val fg = (colorValue(props["color"], isDark) ?: defaultForeground)
+                .let { if (disabled) it.copy(alpha = it.alpha * 0.5f) else it }
+            val changeAction = actionValue(props["on-change"])
+            val isInt = isIntBoundState(uiState, bound?.stateName)
+            val curVal = (bound?.value?.toDoubleOrNull() ?: minVal).coerceIn(minVal, maxVal)
+            val displayVal = formatStepperDisplayValue(curVal, isInt)
+            val modifier = buildLeafModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
+                defaultHorizontalPadding = null,
+                defaultVerticalPadding = null,
+                alwaysClip = false,
+                parentFlexScope = parentFlexScope,
+            )
+            val canDecrement = !disabled && curVal > minVal + 1e-9
+            val canIncrement = !disabled && curVal < maxVal - 1e-9
+            fun applyDelta(delta: Double) {
+                val nextVal = stepClampedValue(curVal, delta, minVal, maxVal)
+                if (bound != null) {
+                    val rv = if (isInt) {
+                        RuntimeValue.IntVal(round(nextVal).toLong())
+                    } else {
+                        RuntimeValue.FloatVal(nextVal)
+                    }
+                    onSetState(bound.stateName, rv)
+                }
+                if (changeAction != null) {
+                    onInvokeAction(changeAction.name, changeAction.args)
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = modifier,
+            ) {
+                if (labelChildren.isNotEmpty()) {
+                    RefinelInlineChildren(
+                        children = labelChildren,
+                        rowScope = this,
+                        uiState = uiState,
+                        onInvokeAction = onInvokeAction,
+                        onInvokeEvent = onInvokeEvent,
+                        onSetState = onSetState,
+                        ancestorScrollV = ancestorScrollV,
+                        ancestorScrollH = ancestorScrollH,
+                        assetBaseUrl = assetBaseUrl,
+                    )
+                } else if (label.isNotEmpty()) {
+                    BasicText(
+                        text = label,
+                        style = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.Medium, color = fg),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(accent.copy(alpha = if (canDecrement) 0.14f else 0.06f))
+                        .clickable(enabled = canDecrement) { applyDelta(-stepVal) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    BasicText(
+                        text = "−",
+                        style = TextStyle(
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (canDecrement) accent else fg.copy(alpha = 0.35f),
+                        ),
+                    )
+                }
+                BasicText(
+                    text = displayVal,
+                    style = TextStyle(
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum",
+                        color = fg,
+                    ),
+                )
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(accent.copy(alpha = if (canIncrement) 0.14f else 0.06f))
+                        .clickable(enabled = canIncrement) { applyDelta(stepVal) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    BasicText(
+                        text = "+",
+                        style = TextStyle(
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (canIncrement) accent else fg.copy(alpha = 0.35f),
+                        ),
+                    )
+                }
+            }
+        }
+
+        "link" -> {
+            val url = stringValue(props["url"]) ?: ""
+            val labelText = stringValue(props["label"]) ?: ""
+            val labelChildren = richLabelChildren(node)
+            val iconName = iconValue(props["icon"])
+            val disabled = boolValue(props["disabled"]) == true
+            val sizeNum = numberValue(props["size"]) ?: 16.0
+            val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Medium)
+            val fontFamily = RefinelTypography.fontFamily(props["font"])
+            val isItalic = boolValue(props["italic"]) == true
+            val isTabularNums = boolValue(props["tabular-nums"]) == true
+            val underline = boolValue(props["underline"]) ?: true
+            val fg = (colorValue(props["color"], isDark) ?: Color(0xFF2563EB))
+                .let { if (disabled) it.copy(alpha = it.alpha * 0.5f) else it }
+            val uriHandler = LocalUriHandler.current
+            val canOpen = !disabled && isAllowedExternalUrl(url)
+            val modifier = buildLeafModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
+                defaultHorizontalPadding = null,
+                defaultVerticalPadding = null,
+                alwaysClip = false,
+                parentFlexScope = parentFlexScope,
+            ).clickable(enabled = canOpen) {
+                runCatching { uriHandler.openUri(url.trim()) }
+            }
+            val textStyle = TextStyle(
+                fontSize = sizeNum.sp,
+                fontWeight = fontWeight,
+                fontFamily = fontFamily,
+                fontStyle = if (isItalic) FontStyle.Italic else FontStyle.Normal,
+                fontFeatureSettings = if (isTabularNums) "tnum" else null,
+                textDecoration = if (underline) TextDecoration.Underline else TextDecoration.None,
+                color = fg,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = modifier,
+            ) {
+                if (labelChildren.isNotEmpty()) {
+                    RefinelInlineChildren(
+                        children = labelChildren,
+                        rowScope = this,
+                        uiState = uiState,
+                        onInvokeAction = onInvokeAction,
+                        onInvokeEvent = onInvokeEvent,
+                        onSetState = onSetState,
+                        ancestorScrollV = ancestorScrollV,
+                        ancestorScrollH = ancestorScrollH,
+                        assetBaseUrl = assetBaseUrl,
+                    )
+                } else {
+                    if (iconName != null) {
+                        Icon(
+                            imageVector = RefinelIcons.vectorFor(iconName),
+                            contentDescription = null,
+                            tint = fg,
+                            modifier = Modifier.size(sizeNum.dp),
+                        )
+                    }
+                    if (labelText.isNotEmpty()) {
+                        BasicText(text = labelText, style = textStyle)
+                    }
+                }
             }
         }
 
@@ -875,34 +2028,630 @@ fun RefinelNodeRenderer(
             val colGap = (numberValue(props["column-gap"]) ?: baseGap).dp
             val rowGap = (numberValue(props["row-gap"]) ?: baseGap).dp
             val cols = (numberValue(props["columns"])?.let { kotlin.math.round(it).toInt() } ?: 2).coerceAtLeast(1)
-            val modifier = buildContainerModifier(
+            val scrollAxis = resolveScrollAxis(props["scroll"])
+            val scrollsVertically = scrollAxis in setOf("vertical", "y", "both", "xy")
+            val refreshAction = if (scrollsVertically) actionValue(props["on-refresh"]) else null
+            val childScrollV = ancestorScrollV || scrollsVertically
+            val childScrollH = ancestorScrollH || scrollAxis in setOf("horizontal", "x", "both", "xy")
+            val defaultFillWidth = !(parentFlexScope is RefinelFlexScope.Row && resolveFlexWeight(props["flex"]) != null)
+            val flatChildren = flattenGridChildren(node.children)
+            val contentBody: @Composable (Modifier) -> Unit = { gridMod ->
+                RefinelDevGrid(
+                    columns = cols,
+                    columnGap = colGap,
+                    rowGap = rowGap,
+                    horizontalAlignment = anchor.horizontal,
+                    verticalAlignment = anchor.vertical,
+                    modifier = gridMod,
+                ) {
+                    flatChildren.forEach { child ->
+                        key(child.id) {
+                            RefinelNodeRendererImpl(
+                                node = child,
+                                uiState = uiState,
+                                isRoot = false,
+                                onInvokeAction = onInvokeAction,
+                                onInvokeEvent = onInvokeEvent,
+                                onSetState = onSetState,
+                                ancestorScrollV = childScrollV,
+                                ancestorScrollH = childScrollH,
+                                assetBaseUrl = assetBaseUrl,
+                                parentFlexScope = null,
+                            )
+                        }
+                    }
+                }
+            }
+            WithLayoutDirection(props["layout-direction"]) {
+                if (refreshAction != null) {
+                    val outerMod = buildPullToRefreshOuterModifier(
+                        props = props,
+                        isRoot = isRoot,
+                        replayKey = uiState.animationReplayToken(node),
+                        parentFlexScope = parentFlexScope,
+                        defaultFillWidth = defaultFillWidth,
+                    )
+                    val innerMod = buildContainerModifier(
+                        props = props,
+                        isRoot = isRoot,
+                        isDark = isDark,
+                        nodeId = node.id,
+                        replayKey = uiState.animationReplayToken(node),
+                        onInvokeAction = onInvokeAction,
+                        defaultFillWidth = defaultFillWidth,
+                        parentFlexScope = null,
+                        applyOuterLayout = false,
+                        fillParentInPullRefresh = isRoot ||
+                            hasExplicitHeight(props) ||
+                            (parentFlexScope is RefinelFlexScope.Column && resolveFlexWeight(props["flex"]) != null),
+                    )
+                    RefinelPullToRefreshHost(
+                        nodeId = node.id,
+                        refreshAction = refreshAction,
+                        outerModifier = outerMod,
+                        onInvokeAction = onInvokeAction,
+                    ) {
+                        contentBody(innerMod)
+                    }
+                } else {
+                    val modifier = buildContainerModifier(
+                        props = props,
+                        isRoot = isRoot,
+                        isDark = isDark,
+                        nodeId = node.id,
+                        replayKey = uiState.animationReplayToken(node),
+                        onInvokeAction = onInvokeAction,
+                        defaultFillWidth = defaultFillWidth,
+                        parentFlexScope = parentFlexScope,
+                    )
+                    contentBody(modifier)
+                }
+            }
+        }
+
+        "tabs" -> {
+            val tabNodes = node.children.filter { it.kind == "tab" }
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val boundValue = bound?.value ?: ""
+            val isBottom = resolveTabsPosition(props["position"]) == "bottom"
+            val changeAction = actionValue(props["on-change"])
+            val accent = colorValue(props["accent"], isDark) ?: Color(0xFF2563EB)
+            val fg = colorValue(props["color"], isDark) ?: defaultForeground
+            val sizeNum = numberValue(props["size"])
+            val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Medium)
+            val hairlineColor = fg.copy(alpha = 0.12f)
+            val rawActiveIdx = resolveActiveTabIndex(tabNodes, boundValue) { uiState.effectiveProps(it) }
+            val safeActiveIdx = clampTabIndex(rawActiveIdx, tabNodes.size)
+            val activeTab = if (safeActiveIdx in tabNodes.indices) tabNodes[safeActiveIdx] else null
+            val defaultFillWidth = !(parentFlexScope is RefinelFlexScope.Row && resolveFlexWeight(props["flex"]) != null)
+
+            WithLayoutDirection(props["layout-direction"]) {
+                val containerModifier = buildContainerModifier(
+                    props = props,
+                    isRoot = isRoot,
+                    isDark = isDark,
+                    nodeId = node.id,
+                    replayKey = uiState.animationReplayToken(node),
+                    onInvokeAction = onInvokeAction,
+                    defaultFillWidth = defaultFillWidth,
+                    applyScroll = false,
+                    parentFlexScope = parentFlexScope,
+                )
+                Column(modifier = containerModifier) {
+                    if (!isBottom) {
+                        if (tabNodes.isNotEmpty()) {
+                            val activeTabProps = uiState.effectiveProps(tabNodes[safeActiveIdx])
+                            val activeAccent = colorValue(activeTabProps["accent"], isDark) ?: accent
+                            TabRow(
+                                selectedTabIndex = safeActiveIdx,
+                                modifier = Modifier.fillMaxWidth(),
+                                containerColor = Color.Transparent,
+                                contentColor = fg,
+                                indicator = { tabPositions ->
+                                    if (safeActiveIdx in tabPositions.indices) {
+                                        TabRowDefaults.SecondaryIndicator(
+                                            modifier = Modifier.tabIndicatorOffset(tabPositions[safeActiveIdx]),
+                                            color = activeAccent,
+                                        )
+                                    }
+                                },
+                                divider = {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(1.dp)
+                                            .background(hairlineColor),
+                                    )
+                                },
+                            ) {
+                                tabNodes.forEachIndexed { idx, tabNode ->
+                                    key(tabNode.id) {
+                                        val tabProps = uiState.effectiveProps(tabNode)
+                                        val tabValue = stringValue(tabProps["value"]) ?: ""
+                                        val tabLabel = stringValue(tabProps["label"]) ?: tabValue
+                                        val tabIcon = iconValue(tabProps["icon"])
+                                        val tabDisabled = boolValue(tabProps["disabled"]) == true
+                                        val isActive = idx == safeActiveIdx
+                                        val tabAccent = colorValue(tabProps["accent"], isDark) ?: accent
+                                        val tabColor = colorValue(tabProps["color"], isDark) ?: fg
+                                        val tabSize = numberValue(tabProps["size"]) ?: sizeNum ?: 14.0
+                                        val tabWeight = RefinelTypography.fontWeight(
+                                            keywordValue(tabProps["weight"]) ?: keywordValue(props["weight"]),
+                                            if (isActive) FontWeight.SemiBold else fontWeight,
+                                        )
+                                        val tabFont = RefinelTypography.fontFamily(tabProps["font"] ?: props["font"])
+                                        val tint = when {
+                                            tabDisabled -> tabColor.copy(alpha = 0.35f)
+                                            isActive -> tabAccent
+                                            else -> tabColor.copy(alpha = 0.65f)
+                                        }
+                                        Tab(
+                                            selected = isActive,
+                                            onClick = {
+                                                if (!tabDisabled) {
+                                                    if (bound != null) {
+                                                        onSetState(bound.stateName, RuntimeValue.StringVal(tabValue))
+                                                    }
+                                                    if (changeAction != null) {
+                                                        onInvokeAction(changeAction.name, changeAction.args)
+                                                    }
+                                                }
+                                            },
+                                            enabled = !tabDisabled,
+                                            selectedContentColor = tabAccent,
+                                            unselectedContentColor = tabColor.copy(alpha = 0.65f),
+                                            modifier = Modifier.testTag(tabNode.id),
+                                            text = {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
+                                                    if (tabIcon != null) {
+                                                        Icon(
+                                                            imageVector = RefinelIcons.vectorFor(tabIcon),
+                                                            contentDescription = null,
+                                                            tint = tint,
+                                                            modifier = Modifier.size(16.dp),
+                                                        )
+                                                    }
+                                                    BasicText(
+                                                        text = tabLabel,
+                                                        style = TextStyle(
+                                                            fontSize = tabSize.sp,
+                                                            fontWeight = tabWeight,
+                                                            fontFamily = tabFont,
+                                                            color = tint,
+                                                        ),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (activeTab != null) {
+                            val bodyChildren = filterNonOverlayChildren(activeTab.children)
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                bodyChildren.forEach { child ->
+                                    key(child.id) {
+                                        RefinelNodeRendererImpl(
+                                            node = child,
+                                            uiState = uiState,
+                                            isRoot = false,
+                                            onInvokeAction = onInvokeAction,
+                                            onInvokeEvent = onInvokeEvent,
+                                            onSetState = onSetState,
+                                            ancestorScrollV = ancestorScrollV,
+                                            ancestorScrollH = ancestorScrollH,
+                                            assetBaseUrl = assetBaseUrl,
+                                            parentFlexScope = RefinelFlexScope.Column(this),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            contentAlignment = Alignment.TopStart,
+                        ) {
+                            if (activeTab != null) {
+                                val bodyChildren = filterNonOverlayChildren(activeTab.children)
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    bodyChildren.forEach { child ->
+                                        key(child.id) {
+                                            RefinelNodeRendererImpl(
+                                                node = child,
+                                                uiState = uiState,
+                                                isRoot = false,
+                                                onInvokeAction = onInvokeAction,
+                                                onInvokeEvent = onInvokeEvent,
+                                                onSetState = onSetState,
+                                                ancestorScrollV = ancestorScrollV,
+                                                ancestorScrollH = ancestorScrollH,
+                                                assetBaseUrl = assetBaseUrl,
+                                                parentFlexScope = RefinelFlexScope.Column(this),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (tabNodes.isNotEmpty()) {
+                            NavigationBar(
+                                modifier = Modifier.fillMaxWidth(),
+                                containerColor = colorValue(props["bg"], isDark) ?: neutralSurfaceColor(isDark),
+                                contentColor = fg,
+                            ) {
+                                tabNodes.forEachIndexed { idx, tabNode ->
+                                    key(tabNode.id) {
+                                        val tabProps = uiState.effectiveProps(tabNode)
+                                        val tabValue = stringValue(tabProps["value"]) ?: ""
+                                        val tabLabel = stringValue(tabProps["label"]) ?: tabValue
+                                        val tabIcon = iconValue(tabProps["icon"])
+                                        val tabDisabled = boolValue(tabProps["disabled"]) == true
+                                        val isActive = idx == safeActiveIdx
+                                        val tabAccent = colorValue(tabProps["accent"], isDark) ?: accent
+                                        val tabColor = colorValue(tabProps["color"], isDark) ?: fg
+                                        val tabSize = numberValue(tabProps["size"]) ?: sizeNum ?: 11.0
+                                        val tabWeight = RefinelTypography.fontWeight(
+                                            keywordValue(tabProps["weight"]) ?: keywordValue(props["weight"]),
+                                            if (isActive) FontWeight.SemiBold else fontWeight,
+                                        )
+                                        val tabFont = RefinelTypography.fontFamily(tabProps["font"] ?: props["font"])
+                                        val tint = when {
+                                            tabDisabled -> tabColor.copy(alpha = 0.35f)
+                                            isActive -> tabAccent
+                                            else -> tabColor.copy(alpha = 0.65f)
+                                        }
+                                        NavigationBarItem(
+                                            selected = isActive,
+                                            onClick = {
+                                                if (!tabDisabled) {
+                                                    if (bound != null) {
+                                                        onSetState(bound.stateName, RuntimeValue.StringVal(tabValue))
+                                                    }
+                                                    if (changeAction != null) {
+                                                        onInvokeAction(changeAction.name, changeAction.args)
+                                                    }
+                                                }
+                                            },
+                                            enabled = !tabDisabled,
+                                            modifier = Modifier.testTag(tabNode.id),
+                                            colors = NavigationBarItemDefaults.colors(
+                                                selectedIconColor = tabAccent,
+                                                selectedTextColor = tabAccent,
+                                                indicatorColor = tabAccent.copy(alpha = 0.16f),
+                                                unselectedIconColor = tabColor.copy(alpha = 0.65f),
+                                                unselectedTextColor = tabColor.copy(alpha = 0.65f),
+                                                disabledIconColor = tabColor.copy(alpha = 0.35f),
+                                                disabledTextColor = tabColor.copy(alpha = 0.35f),
+                                            ),
+                                            icon = {
+                                                if (tabIcon != null) {
+                                                    Icon(
+                                                        imageVector = RefinelIcons.vectorFor(tabIcon),
+                                                        contentDescription = null,
+                                                        tint = tint,
+                                                        modifier = Modifier.size(20.dp),
+                                                    )
+                                                }
+                                            },
+                                            label = {
+                                                BasicText(
+                                                    text = tabLabel,
+                                                    style = TextStyle(
+                                                        fontSize = tabSize.sp,
+                                                        fontWeight = tabWeight,
+                                                        fontFamily = tabFont,
+                                                        color = tint,
+                                                    ),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        "tab", "option", "disclosure-header" -> Unit
+
+        "radio-group" -> {
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val options = resolveOptionItems(node, props) { uiState.effectiveProps(it) }
+            val currentVal = bound?.value ?: ""
+            val isHorizontal = keywordValue(props["direction"])?.lowercase() == "horizontal"
+            val gap = (numberValue(props["gap"]) ?: 8.0).dp
+            val disabled = boolValue(props["disabled"]) == true
+            val accent = colorValue(props["accent"], isDark) ?: Color(0xFF2563EB)
+            val fg = colorValue(props["color"], isDark) ?: defaultForeground
+            val sizeNum = numberValue(props["size"]) ?: 15.0
+            val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Normal)
+            val fontFamily = RefinelTypography.fontFamily(props["font"])
+            val changeAction = actionValue(props["on-change"])
+            val modifier = buildLeafModifier(
                 props = props,
                 isRoot = isRoot,
                 isDark = isDark,
                 nodeId = node.id,
                 replayKey = uiState.animationReplayToken(node),
-                onInvokeAction = onInvokeAction,
-                defaultFillWidth = true,
-            )
-            val flatChildren = flattenGridChildren(node.children)
-            RefinelDevGrid(
-                columns = cols,
-                columnGap = colGap,
-                rowGap = rowGap,
-                horizontalAlignment = anchor.horizontal,
-                verticalAlignment = anchor.vertical,
-                modifier = modifier,
-            ) {
-                flatChildren.forEach { child ->
-                    key(child.id) {
-                        RefinelNodeRenderer(
-                            node = child,
-                            uiState = uiState,
-                            isRoot = false,
-                            onInvokeAction = onInvokeAction,
-                            onInvokeEvent = onInvokeEvent,
-                            onSetState = onSetState,
+                defaultHorizontalPadding = null,
+                defaultVerticalPadding = null,
+                alwaysClip = false,
+                parentFlexScope = parentFlexScope,
+            ).selectableGroup()
+            val renderOption: @Composable (Int, RefinelOptionItem) -> Unit = { idx, opt ->
+                val isSelected = opt.value == currentVal
+                val optDisabled = disabled || opt.disabled
+                val optAccent = colorValue(opt.props["accent"], isDark) ?: accent
+                val optColor = (colorValue(opt.props["color"], isDark) ?: fg)
+                    .let { if (optDisabled) it.copy(alpha = it.alpha * 0.5f) else it }
+                val optSize = numberValue(opt.props["size"]) ?: sizeNum
+                val optWeight = RefinelTypography.fontWeight(
+                    keywordValue(opt.props["weight"]) ?: keywordValue(props["weight"]),
+                    fontWeight,
+                )
+                val optFont = RefinelTypography.fontFamily(opt.props["font"] ?: props["font"])
+                val richChildren = opt.node?.let { filterNonOverlayChildren(it.children) }.orEmpty()
+                key("${opt.id}:$idx") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .selectable(
+                                selected = isSelected,
+                                enabled = !optDisabled,
+                                role = Role.RadioButton,
+                                onClick = {
+                                    if (bound != null) {
+                                        onSetState(bound.stateName, RuntimeValue.StringVal(opt.value))
+                                    }
+                                    if (changeAction != null) {
+                                        onInvokeAction(changeAction.name, changeAction.args)
+                                    }
+                                },
+                            )
+                            .then(if (opt.node != null) Modifier.testTag(opt.id) else Modifier),
+                    ) {
+                        RadioButton(
+                            selected = isSelected,
+                            onClick = null,
+                            enabled = !optDisabled,
+                            colors = RadioButtonDefaults.colors(
+                                selectedColor = optAccent,
+                                unselectedColor = optColor.copy(alpha = 0.6f),
+                                disabledSelectedColor = optAccent.copy(alpha = 0.38f),
+                                disabledUnselectedColor = optColor.copy(alpha = 0.38f),
+                            ),
                         )
+                        if (richChildren.isNotEmpty()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                richChildren.forEach { child ->
+                                    key(child.id) {
+                                        RefinelNodeRendererImpl(
+                                            node = child,
+                                            uiState = uiState,
+                                            isRoot = false,
+                                            onInvokeAction = onInvokeAction,
+                                            onInvokeEvent = onInvokeEvent,
+                                            onSetState = onSetState,
+                                            ancestorScrollV = ancestorScrollV,
+                                            ancestorScrollH = ancestorScrollH,
+                                            assetBaseUrl = assetBaseUrl,
+                                            parentFlexScope = RefinelFlexScope.Row(this),
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            if (opt.icon != null) {
+                                Icon(
+                                    imageVector = RefinelIcons.vectorFor(opt.icon),
+                                    contentDescription = null,
+                                    tint = if (isSelected && !optDisabled) optAccent else optColor,
+                                    modifier = Modifier.size(optSize.dp),
+                                )
+                            }
+                            if (opt.label.isNotEmpty()) {
+                                BasicText(
+                                    text = opt.label,
+                                    style = TextStyle(
+                                        fontSize = optSize.sp,
+                                        fontWeight = optWeight,
+                                        fontFamily = optFont,
+                                        color = optColor,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (isHorizontal) {
+                Row(
+                    modifier = modifier,
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    options.forEachIndexed { idx, opt -> renderOption(idx, opt) }
+                }
+            } else {
+                Column(
+                    modifier = modifier,
+                    verticalArrangement = Arrangement.spacedBy(gap),
+                ) {
+                    options.forEachIndexed { idx, opt -> renderOption(idx, opt) }
+                }
+            }
+        }
+
+        "disclosure" -> {
+            val bound = props["bind"] as? ResolvedPropValue.StateBind
+            val expanded = bound?.value == "true"
+            val label = stringValue(props["label"]) ?: ""
+            val iconName = iconValue(props["icon"])
+            val disabled = boolValue(props["disabled"]) == true
+            val gap = (numberValue(props["gap"]) ?: 8.0).dp
+            val accent = colorValue(props["accent"], isDark)
+            val fg = (colorValue(props["color"], isDark) ?: defaultForeground)
+                .let { if (disabled) it.copy(alpha = it.alpha * 0.5f) else it }
+            val chevronTint = (accent ?: fg).let { if (disabled) it.copy(alpha = it.alpha * 0.5f) else it }
+            val sizeNum = numberValue(props["size"]) ?: 16.0
+            val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Medium)
+            val fontFamily = RefinelTypography.fontFamily(props["font"])
+            val changeAction = actionValue(props["on-change"])
+            val parts = splitDisclosureParts(node.children)
+            val headerNode = parts.header
+            val headerProps = headerNode?.let { uiState.effectiveProps(it) }
+            val headerChildren = headerNode?.let { filterNonOverlayChildren(it.children) }.orEmpty()
+            val visibleChildren = parts.bodyChildren
+            val headerBg = headerProps?.let { colorValue(it["bg"], isDark) }
+            val headerRadius = headerProps?.let { numberValue(it["radius"]) }?.coerceAtLeast(0.0)?.dp
+            val headerPad = headerProps?.let { resolvedPaddingEdges(it) }
+            val headerGap = (headerProps?.let { numberValue(it["gap"]) } ?: 8.0).dp
+            val headerAlignAnchor = alignAnchor(headerProps?.let { keywordValue(it["align"]) })
+            val headerVerticalAlign = when (headerAlignAnchor.vertical) {
+                0 -> Alignment.Top
+                2 -> Alignment.Bottom
+                else -> Alignment.CenterVertically
+            }
+            val headerChevronTint = headerProps?.let { colorValue(it["accent"], isDark) }
+                ?.let { if (disabled) it.copy(alpha = it.alpha * 0.5f) else it }
+                ?: chevronTint
+
+            WithLayoutDirection(props["layout-direction"]) {
+                val containerModifier = buildContainerModifier(
+                    props = props,
+                    isRoot = isRoot,
+                    isDark = isDark,
+                    nodeId = node.id,
+                    replayKey = uiState.animationReplayToken(node),
+                    onInvokeAction = onInvokeAction,
+                    applyScroll = false,
+                    parentFlexScope = parentFlexScope,
+                )
+                Column(modifier = containerModifier) {
+                    var headerMod = Modifier.fillMaxWidth().heightIn(min = 36.dp)
+                    if (headerRadius != null && headerRadius > 0.dp) {
+                        headerMod = headerMod.clip(RoundedCornerShape(headerRadius))
+                    }
+                    if (headerBg != null) {
+                        headerMod = headerMod.background(headerBg)
+                    }
+                    headerMod = headerMod.clickable(enabled = !disabled) {
+                        val next = !expanded
+                        if (bound != null) {
+                            onSetState(bound.stateName, RuntimeValue.BoolVal(next))
+                        }
+                        if (changeAction != null) {
+                            onInvokeAction(changeAction.name, changeAction.args)
+                        }
+                    }
+                    if (headerPad != null && headerPad.anyPositive) {
+                        headerMod = headerMod.padding(
+                            start = headerPad.left.dp,
+                            top = headerPad.top.dp,
+                            end = headerPad.right.dp,
+                            bottom = headerPad.bottom.dp,
+                        )
+                    }
+                    if (headerNode != null) {
+                        headerMod = headerMod.testTag(headerNode.id)
+                    }
+                    WithLayoutDirection(headerProps?.get("layout-direction")) {
+                        Row(
+                            modifier = headerMod,
+                            verticalAlignment = if (headerNode != null) headerVerticalAlign else Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(headerGap),
+                        ) {
+                            if (headerNode != null && headerChildren.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    verticalAlignment = headerVerticalAlign,
+                                    horizontalArrangement = Arrangement.spacedBy(headerGap),
+                                ) {
+                                    headerChildren.forEach { child ->
+                                        key(child.id) {
+                                            RefinelNodeRendererImpl(
+                                                node = child,
+                                                uiState = uiState,
+                                                isRoot = false,
+                                                onInvokeAction = onInvokeAction,
+                                                onInvokeEvent = onInvokeEvent,
+                                                onSetState = onSetState,
+                                                ancestorScrollV = ancestorScrollV,
+                                                ancestorScrollH = ancestorScrollH,
+                                                assetBaseUrl = assetBaseUrl,
+                                                parentFlexScope = RefinelFlexScope.Row(this),
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                if (iconName != null) {
+                                    Icon(
+                                        imageVector = RefinelIcons.vectorFor(iconName),
+                                        contentDescription = null,
+                                        tint = chevronTint,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                                BasicText(
+                                    text = label,
+                                    style = TextStyle(
+                                        fontSize = sizeNum.sp,
+                                        fontWeight = fontWeight,
+                                        fontFamily = fontFamily,
+                                        color = fg,
+                                    ),
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            RefinelChevronIcon(expanded = expanded, tint = headerChevronTint)
+                        }
+                    }
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = expanded,
+                        enter = expandVertically(tween(220, easing = FastOutSlowInEasing)) + fadeIn(tween(220)),
+                        exit = shrinkVertically(tween(220, easing = FastOutSlowInEasing)) + fadeOut(tween(220)),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = gap),
+                            verticalArrangement = Arrangement.spacedBy(gap),
+                        ) {
+                            visibleChildren.forEach { child ->
+                                key(child.id) {
+                                    RefinelNodeRendererImpl(
+                                        node = child,
+                                        uiState = uiState,
+                                        isRoot = false,
+                                        onInvokeAction = onInvokeAction,
+                                        onInvokeEvent = onInvokeEvent,
+                                        onSetState = onSetState,
+                                        ancestorScrollV = ancestorScrollV,
+                                        ancestorScrollH = ancestorScrollH,
+                                        assetBaseUrl = assetBaseUrl,
+                                        parentFlexScope = RefinelFlexScope.Column(this),
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -912,29 +2661,112 @@ fun RefinelNodeRenderer(
             val vertical = keywordValue(props["orientation"]) == "vertical"
             val thickness = numberValue(props["thickness"]) ?: 1.0
             val color = colorValue(props["color"], isDark) ?: defaultForeground.copy(alpha = 0.2f)
+            val baseMod = buildLeafModifier(
+                props = props,
+                isRoot = isRoot,
+                isDark = isDark,
+                nodeId = node.id,
+                replayKey = uiState.animationReplayToken(node),
+                defaultHorizontalPadding = null,
+                defaultVerticalPadding = null,
+                alwaysClip = false,
+                parentFlexScope = parentFlexScope,
+            )
             Box(
                 modifier = (if (vertical) {
-                    Modifier.fillMaxHeight().width(thickness.dp)
+                    baseMod.fillMaxHeight().width(thickness.dp)
                 } else {
-                    Modifier.fillMaxWidth().height(thickness.dp)
-                })
-                    .background(color)
-                    .testTag(node.id),
+                    baseMod.fillMaxWidth().height(thickness.dp)
+                }).background(color),
             )
         }
 
         "if" -> {
-            val activeChild = node.children.firstOrNull()
-            if (activeChild != null) {
+            val transitionKind = resolveTransitionKind(props["transition"])
+            if (transitionKind == null) {
+                val activeChild = node.children.firstOrNull()
+                if (activeChild != null) {
+                    key(node.id) {
+                        RefinelNodeRendererImpl(
+                            node = activeChild,
+                            uiState = uiState,
+                            isRoot = isRoot,
+                            onInvokeAction = onInvokeAction,
+                            onInvokeEvent = onInvokeEvent,
+                            onSetState = onSetState,
+                            ancestorScrollV = ancestorScrollV,
+                            ancestorScrollH = ancestorScrollH,
+                            assetBaseUrl = assetBaseUrl,
+                            parentFlexScope = parentFlexScope,
+                        )
+                    }
+                }
+            } else {
+                val durationMs = (numberValue(props["duration"])?.let { kotlin.math.round(it).toInt() } ?: 250)
+                    .coerceAtLeast(1)
+                val isVisible = node.activeBranch ?: node.children.isNotEmpty()
+                val currentChild = node.children.firstOrNull()
+                var cachedChild by remember(node.id) { mutableStateOf(currentChild) }
+                if (currentChild != null) {
+                    cachedChild = currentChild
+                }
+                LaunchedEffect(node.id, isVisible, durationMs) {
+                    if (!isVisible) {
+                        delay(durationMs.toLong() + 64L)
+                        cachedChild = null
+                    }
+                }
+                val renderedChild = currentChild ?: cachedChild
+                val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+                val enter = when (transitionKind) {
+                    "fade" -> fadeIn(tween(durationMs, easing = FastOutSlowInEasing))
+                    "scale" -> scaleIn(tween(durationMs, easing = FastOutSlowInEasing), initialScale = 0.85f) +
+                        fadeIn(tween(durationMs, easing = FastOutSlowInEasing))
+                    "slide-up" -> slideInVertically(tween(durationMs, easing = FastOutSlowInEasing)) { it } +
+                        fadeIn(tween(durationMs, easing = FastOutSlowInEasing))
+                    "slide-down" -> slideInVertically(tween(durationMs, easing = FastOutSlowInEasing)) { -it } +
+                        fadeIn(tween(durationMs, easing = FastOutSlowInEasing))
+                    "slide-left" -> slideInHorizontally(tween(durationMs, easing = FastOutSlowInEasing)) { if (isRtl) -it else it } +
+                        fadeIn(tween(durationMs, easing = FastOutSlowInEasing))
+                    "slide-right" -> slideInHorizontally(tween(durationMs, easing = FastOutSlowInEasing)) { if (isRtl) it else -it } +
+                        fadeIn(tween(durationMs, easing = FastOutSlowInEasing))
+                    else -> fadeIn(tween(durationMs, easing = FastOutSlowInEasing))
+                }
+                val exit = when (transitionKind) {
+                    "fade" -> fadeOut(tween(durationMs, easing = FastOutSlowInEasing))
+                    "scale" -> scaleOut(tween(durationMs, easing = FastOutSlowInEasing), targetScale = 0.85f) +
+                        fadeOut(tween(durationMs, easing = FastOutSlowInEasing))
+                    "slide-up" -> slideOutVertically(tween(durationMs, easing = FastOutSlowInEasing)) { it } +
+                        fadeOut(tween(durationMs, easing = FastOutSlowInEasing))
+                    "slide-down" -> slideOutVertically(tween(durationMs, easing = FastOutSlowInEasing)) { -it } +
+                        fadeOut(tween(durationMs, easing = FastOutSlowInEasing))
+                    "slide-left" -> slideOutHorizontally(tween(durationMs, easing = FastOutSlowInEasing)) { if (isRtl) -it else it } +
+                        fadeOut(tween(durationMs, easing = FastOutSlowInEasing))
+                    "slide-right" -> slideOutHorizontally(tween(durationMs, easing = FastOutSlowInEasing)) { if (isRtl) it else -it } +
+                        fadeOut(tween(durationMs, easing = FastOutSlowInEasing))
+                    else -> fadeOut(tween(durationMs, easing = FastOutSlowInEasing))
+                }
                 key(node.id) {
-                    RefinelNodeRenderer(
-                        node = activeChild,
-                        uiState = uiState,
-                        isRoot = isRoot,
-                        onInvokeAction = onInvokeAction,
-                        onInvokeEvent = onInvokeEvent,
-                        onSetState = onSetState,
-                    )
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = isVisible,
+                        enter = enter,
+                        exit = exit,
+                    ) {
+                        if (renderedChild != null) {
+                            RefinelNodeRendererImpl(
+                                node = renderedChild,
+                                uiState = uiState,
+                                isRoot = isRoot,
+                                onInvokeAction = onInvokeAction,
+                                onInvokeEvent = onInvokeEvent,
+                                onSetState = onSetState,
+                                ancestorScrollV = ancestorScrollV,
+                                ancestorScrollH = ancestorScrollH,
+                                assetBaseUrl = assetBaseUrl,
+                                parentFlexScope = null,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -942,13 +2774,17 @@ fun RefinelNodeRenderer(
         "for" -> {
             node.children.forEach { child ->
                 key(child.id) {
-                    RefinelNodeRenderer(
+                    RefinelNodeRendererImpl(
                         node = child,
                         uiState = uiState,
                         isRoot = false,
                         onInvokeAction = onInvokeAction,
                         onInvokeEvent = onInvokeEvent,
                         onSetState = onSetState,
+                        ancestorScrollV = ancestorScrollV,
+                        ancestorScrollH = ancestorScrollH,
+                        assetBaseUrl = assetBaseUrl,
+                        parentFlexScope = parentFlexScope,
                     )
                 }
             }
@@ -956,6 +2792,7 @@ fun RefinelNodeRenderer(
 
         else -> {
             val modifier = (if (isRoot) Modifier.fillMaxSize().safeDrawingPadding() else Modifier)
+                .applyFlexWeight(props, parentFlexScope)
                 .testTag(node.id)
             BasicText(
                 text = node.kind,
@@ -965,6 +2802,417 @@ fun RefinelNodeRenderer(
                     color = defaultForeground.copy(alpha = 0.6f),
                 ),
                 modifier = modifier,
+            )
+        }
+    }
+
+    if (isRoot) {
+        // Unified screen-root overlay pass in strict z-order: sheet < dialog < alert.
+        RefinelSheetOverlayHost(
+            root = node,
+            uiState = uiState,
+            isDark = isDark,
+            onSetState = onSetState,
+            onInvokeAction = onInvokeAction,
+            onInvokeEvent = onInvokeEvent,
+            assetBaseUrl = assetBaseUrl,
+        )
+        RefinelDialogOverlayHost(
+            root = node,
+            uiState = uiState,
+            isDark = isDark,
+            onSetState = onSetState,
+            onInvokeAction = onInvokeAction,
+            onInvokeEvent = onInvokeEvent,
+            assetBaseUrl = assetBaseUrl,
+        )
+        RefinelAlertOverlayHost(
+            root = node,
+            uiState = uiState,
+            defaultForeground = defaultForeground,
+            onSetState = onSetState,
+            onInvokeAction = onInvokeAction,
+        )
+    }
+}
+
+@Composable
+private fun WithLayoutDirection(
+    prop: ResolvedPropValue?,
+    content: @Composable () -> Unit,
+) {
+    val dir = resolveLayoutDirection(prop)
+    if (dir != null) {
+        CompositionLocalProvider(LocalLayoutDirection provides dir) {
+            content()
+        }
+    } else {
+        content()
+    }
+}
+
+@Composable
+private fun RefinelChevronIcon(
+    expanded: Boolean,
+    tint: Color,
+) {
+    val rotation by animateFloatAsState(
+        targetValue = if (expanded) 90f else 0f,
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        label = "refinel_disclosure_chevron",
+    )
+    Canvas(
+        modifier = Modifier
+            .size(14.dp)
+            .graphicsLayer { rotationZ = rotation },
+    ) {
+        val path = Path().apply {
+            moveTo(size.width * 0.35f, size.height * 0.2f)
+            lineTo(size.width * 0.7f, size.height * 0.5f)
+            lineTo(size.width * 0.35f, size.height * 0.8f)
+        }
+        drawPath(
+            path = path,
+            color = tint,
+            style = Stroke(
+                width = 2.dp.toPx(),
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+            ),
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RefinelPullToRefreshHost(
+    nodeId: String,
+    refreshAction: ResolvedPropValue.Action,
+    outerModifier: Modifier,
+    onInvokeAction: (String, List<RuntimeValue>) -> Unit,
+    content: @Composable () -> Unit,
+) {
+    var isRefreshing by remember(nodeId) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    PullToRefreshBox(
+        isRefreshing = isRefreshing,
+        onRefresh = {
+            if (!isRefreshing) {
+                isRefreshing = true
+                scope.launch {
+                    try {
+                        onInvokeAction(refreshAction.name, refreshAction.args)
+                        delay(350L)
+                    } finally {
+                        isRefreshing = false
+                    }
+                }
+            }
+        },
+        modifier = outerModifier,
+    ) {
+        content()
+    }
+}
+
+private fun neutralSurfaceColor(isDark: Boolean): Color =
+    if (isDark) Color(0xFF1C1C1E) else Color(0xFFFFFFFF)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RefinelSheetOverlayHost(
+    root: RenderNode,
+    uiState: RefinelUiState,
+    isDark: Boolean,
+    onSetState: (String, RuntimeValue) -> Unit,
+    onInvokeAction: (String, List<RuntimeValue>) -> Unit,
+    onInvokeEvent: (String, String) -> Unit,
+    assetBaseUrl: String?,
+) {
+    val openSheets = remember(root, uiState.remotePreviewOverrides) {
+        collectSheetNodes(root).mapNotNull { sheetNode ->
+            val sheetProps = uiState.effectiveProps(sheetNode)
+            val visible = (sheetProps["visible"] as? ResolvedPropValue.Bool)?.value != false
+            val bound = sheetProps["bind"] as? ResolvedPropValue.StateBind
+            if (visible && bound?.value == "true") sheetNode to sheetProps else null
+        }
+    }
+    openSheets.forEach { (sheetNode, sheetProps) ->
+        key("sheet:${sheetNode.id}") {
+            val bound = sheetProps["bind"] as? ResolvedPropValue.StateBind
+            val onDismiss = actionValue(sheetProps["on-dismiss"])
+            val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            val containerColor = colorValue(sheetProps["bg"], isDark) ?: neutralSurfaceColor(isDark)
+            val radius = (numberValue(sheetProps["radius"]) ?: 16.0).dp
+            val padEdges = resolvedPaddingEdges(sheetProps)
+            val gap = (numberValue(sheetProps["gap"]) ?: 0.0).dp
+            val anchor = alignAnchor(keywordValue(sheetProps["align"]))
+            val alignment = when (anchor.horizontal) {
+                0 -> Alignment.Start
+                2 -> Alignment.End
+                else -> Alignment.CenterHorizontally
+            }
+            val visibleChildren = filterNonOverlayChildren(sheetNode.children)
+
+            ModalBottomSheet(
+                onDismissRequest = {
+                    if (bound != null) {
+                        onSetState(bound.stateName, RuntimeValue.BoolVal(false))
+                    }
+                    if (onDismiss != null) {
+                        onInvokeAction(onDismiss.name, onDismiss.args)
+                    }
+                },
+                sheetState = sheetState,
+                containerColor = containerColor,
+                dragHandle = null,
+                shape = RoundedCornerShape(topStart = radius, topEnd = radius),
+                modifier = Modifier.testTag(sheetNode.id),
+            ) {
+                WithLayoutDirection(sheetProps["layout-direction"]) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                start = padEdges.left.dp,
+                                top = padEdges.top.dp,
+                                end = padEdges.right.dp,
+                                bottom = padEdges.bottom.dp,
+                            ),
+                        verticalArrangement = Arrangement.spacedBy(gap),
+                        horizontalAlignment = alignment,
+                    ) {
+                        visibleChildren.forEach { child ->
+                            key(child.id) {
+                                RefinelNodeRendererImpl(
+                                    node = child,
+                                    uiState = uiState,
+                                    isRoot = false,
+                                    onInvokeAction = onInvokeAction,
+                                    onInvokeEvent = onInvokeEvent,
+                                    onSetState = onSetState,
+                                    ancestorScrollV = false,
+                                    ancestorScrollH = false,
+                                    assetBaseUrl = assetBaseUrl,
+                                    parentFlexScope = RefinelFlexScope.Column(this),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RefinelDialogOverlayHost(
+    root: RenderNode,
+    uiState: RefinelUiState,
+    isDark: Boolean,
+    onSetState: (String, RuntimeValue) -> Unit,
+    onInvokeAction: (String, List<RuntimeValue>) -> Unit,
+    onInvokeEvent: (String, String) -> Unit,
+    assetBaseUrl: String?,
+) {
+    val openDialogs = remember(root, uiState.remotePreviewOverrides) {
+        collectDialogNodes(root).mapNotNull { dialogNode ->
+            val dialogProps = uiState.effectiveProps(dialogNode)
+            val visible = (dialogProps["visible"] as? ResolvedPropValue.Bool)?.value != false
+            val bound = dialogProps["bind"] as? ResolvedPropValue.StateBind
+            if (visible && bound?.value == "true") dialogNode to dialogProps else null
+        }
+    }
+    openDialogs.forEach { (dialogNode, dialogProps) ->
+        key("dialog:${dialogNode.id}") {
+            val bound = dialogProps["bind"] as? ResolvedPropValue.StateBind
+            val onDismiss = actionValue(dialogProps["on-dismiss"])
+            val dismissible = boolValue(dialogProps["dismissible"]) ?: true
+            val maxW = numberValue(dialogProps["max-width"]) ?: 420.0
+            val explicitW = numberValue(dialogProps["width"])
+            val radii = resolvedCornerRadii(dialogProps, defaultRadius = 16.0)
+            val shape = radii.toShape()
+            val padEdges = resolvedPaddingEdges(dialogProps, defaultH = 20.0, defaultV = 20.0)
+            val gap = (numberValue(dialogProps["gap"]) ?: 0.0).dp
+            val anchor = alignAnchor(keywordValue(dialogProps["align"]))
+            val alignment = when (anchor.horizontal) {
+                0 -> Alignment.Start
+                2 -> Alignment.End
+                else -> Alignment.CenterHorizontally
+            }
+            val visibleChildren = filterNonOverlayChildren(dialogNode.children)
+
+            // Exact B5 dialogCardModifier order:
+            // 1. 24.dp outer horizontal margin + width/maxWidth
+            var cardMod = Modifier.padding(horizontal = 24.dp)
+            cardMod = if (explicitW != null) {
+                cardMod.width(minOf(explicitW, maxW).dp)
+            } else {
+                cardMod.fillMaxWidth().widthIn(max = maxW.dp)
+            }
+            // 2. Shadow
+            cardMod = cardMod.refinelShadow(dialogProps, isDark, radii)
+            // 3. Clip + Background (with adaptive neutral default)
+            cardMod = cardMod.clip(shape)
+            cardMod = if (dialogProps["bg"] != null) {
+                cardMod.refinelBackground(dialogProps, isDark)
+            } else {
+                cardMod.background(neutralSurfaceColor(isDark))
+            }
+            // 4. Border
+            cardMod = cardMod.refinelBorder(dialogProps, isDark, radii)
+            // 5. Inner padding + testTag
+            cardMod = cardMod
+                .padding(
+                    start = padEdges.left.dp,
+                    top = padEdges.top.dp,
+                    end = padEdges.right.dp,
+                    bottom = padEdges.bottom.dp,
+                )
+                .testTag(dialogNode.id)
+
+            Dialog(
+                onDismissRequest = {
+                    if (dismissible) {
+                        if (bound != null) {
+                            onSetState(bound.stateName, RuntimeValue.BoolVal(false))
+                        }
+                        if (onDismiss != null) {
+                            onInvokeAction(onDismiss.name, onDismiss.args)
+                        }
+                    }
+                },
+                properties = DialogProperties(
+                    dismissOnBackPress = dismissible,
+                    dismissOnClickOutside = dismissible,
+                    usePlatformDefaultWidth = false,
+                ),
+            ) {
+                WithLayoutDirection(dialogProps["layout-direction"]) {
+                    Column(
+                        modifier = cardMod,
+                        verticalArrangement = Arrangement.spacedBy(gap),
+                        horizontalAlignment = alignment,
+                    ) {
+                        visibleChildren.forEach { child ->
+                            key(child.id) {
+                                RefinelNodeRendererImpl(
+                                    node = child,
+                                    uiState = uiState,
+                                    isRoot = false,
+                                    onInvokeAction = onInvokeAction,
+                                    onInvokeEvent = onInvokeEvent,
+                                    onSetState = onSetState,
+                                    ancestorScrollV = false,
+                                    ancestorScrollH = false,
+                                    assetBaseUrl = assetBaseUrl,
+                                    parentFlexScope = RefinelFlexScope.Column(this),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RefinelAlertOverlayHost(
+    root: RenderNode,
+    uiState: RefinelUiState,
+    defaultForeground: Color,
+    onSetState: (String, RuntimeValue) -> Unit,
+    onInvokeAction: (String, List<RuntimeValue>) -> Unit,
+) {
+    val openAlerts = remember(root, uiState.remotePreviewOverrides) {
+        collectAlertNodes(root).mapNotNull { alertNode ->
+            val alertProps = uiState.effectiveProps(alertNode)
+            val bound = alertProps["bind"] as? ResolvedPropValue.StateBind
+            if (bound?.value == "true") alertNode to alertProps else null
+        }
+    }
+    openAlerts.forEach { (alertNode, alertProps) ->
+        key("alert:${alertNode.id}") {
+            val bound = alertProps["bind"] as? ResolvedPropValue.StateBind
+            val title = stringValue(alertProps["title"]) ?: ""
+            val message = stringValue(alertProps["message"])
+            val confirmLabel = stringValue(alertProps["confirm-label"]) ?: "OK"
+            val cancelLabel = stringValue(alertProps["cancel-label"])
+            val onConfirm = actionValue(alertProps["on-confirm"])
+            val onDismiss = actionValue(alertProps["on-dismiss"])
+            val hasCancel = !cancelLabel.isNullOrEmpty()
+            AlertDialog(
+                onDismissRequest = {
+                    if (hasCancel) {
+                        if (bound != null) {
+                            onSetState(bound.stateName, RuntimeValue.BoolVal(false))
+                        }
+                        if (onDismiss != null) {
+                            onInvokeAction(onDismiss.name, onDismiss.args)
+                        }
+                    }
+                },
+                properties = DialogProperties(
+                    dismissOnBackPress = hasCancel,
+                    dismissOnClickOutside = false,
+                ),
+                title = {
+                    BasicText(
+                        text = title,
+                        style = TextStyle(
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = defaultForeground,
+                        ),
+                    )
+                },
+                text = message?.let { msg ->
+                    {
+                        BasicText(
+                            text = msg,
+                            style = TextStyle(fontSize = 14.sp, color = defaultForeground.copy(alpha = 0.8f)),
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            if (bound != null) {
+                                onSetState(bound.stateName, RuntimeValue.BoolVal(false))
+                            }
+                            if (onConfirm != null) {
+                                onInvokeAction(onConfirm.name, onConfirm.args)
+                            }
+                        },
+                    ) {
+                        BasicText(
+                            text = confirmLabel,
+                            style = TextStyle(fontWeight = FontWeight.SemiBold, color = Color(0xFF2563EB)),
+                        )
+                    }
+                },
+                dismissButton = if (hasCancel) {
+                    {
+                        TextButton(
+                            onClick = {
+                                if (bound != null) {
+                                    onSetState(bound.stateName, RuntimeValue.BoolVal(false))
+                                }
+                                if (onDismiss != null) {
+                                    onInvokeAction(onDismiss.name, onDismiss.args)
+                                }
+                            },
+                        ) {
+                            BasicText(
+                                text = cancelLabel ?: "Cancel",
+                                style = TextStyle(color = defaultForeground.copy(alpha = 0.7f)),
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
             )
         }
     }
@@ -984,6 +3232,16 @@ private fun RefinelTextFieldNode(
     placeholderStyle: TextStyle,
     onSetState: (String, RuntimeValue) -> Unit,
     onSubmit: (() -> Unit)? = null,
+    enabled: Boolean = true,
+    singleLine: Boolean = true,
+    minLines: Int = 1,
+    minHeightDp: Dp? = null,
+    contentAlignment: Alignment = Alignment.CenterStart,
+    imeAction: ImeAction = ImeAction.Default,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    maxLength: Int? = null,
+    parentFlexScope: RefinelFlexScope? = null,
+    visualTransformation: VisualTransformation = VisualTransformation.None,
 ) {
     var localText by remember(nodeId, stateName) { mutableStateOf(externalValue) }
     val pendingEchoes = remember(nodeId, stateName) { mutableStateListOf<String>() }
@@ -1000,7 +3258,7 @@ private fun RefinelTextFieldNode(
         }
     }
 
-    val fieldModifier = buildLeafModifier(
+    var fieldModifier = buildLeafModifier(
         props = props,
         isRoot = isRoot,
         isDark = isDark,
@@ -1009,29 +3267,58 @@ private fun RefinelTextFieldNode(
         defaultHorizontalPadding = 12.dp,
         defaultVerticalPadding = 10.dp,
         alwaysClip = true,
+        parentFlexScope = parentFlexScope,
     )
+    if (minHeightDp != null) {
+        fieldModifier = fieldModifier.heightIn(min = minHeightDp)
+    }
+
+    val keyboardOptions = KeyboardOptions(
+        keyboardType = keyboardType,
+        imeAction = if (singleLine) imeAction else ImeAction.Default,
+    )
+    val keyboardActions = if (onSubmit != null && singleLine) {
+        KeyboardActions(
+            onDone = { onSubmit() },
+            onGo = { onSubmit() },
+            onNext = { onSubmit() },
+            onSearch = { onSubmit() },
+            onSend = { onSubmit() },
+        )
+    } else {
+        KeyboardActions.Default
+    }
 
     BasicTextField(
         value = localText,
         onValueChange = { nextValue ->
-            if (nextValue == localText) return@BasicTextField
-            localText = nextValue
+            if (!enabled) return@BasicTextField
+            val truncated = if (maxLength != null) {
+                refinelTruncateScalars(nextValue, maxLength)
+            } else {
+                nextValue
+            }
+            if (truncated == localText) return@BasicTextField
+            localText = truncated
             if (stateName != null) {
-                pendingEchoes.add(nextValue)
+                pendingEchoes.add(truncated)
                 if (pendingEchoes.size > 32) {
                     pendingEchoes.removeAt(0)
                 }
-                onSetState(stateName, RuntimeValue.StringVal(nextValue))
+                onSetState(stateName, RuntimeValue.StringVal(truncated))
             }
         },
-        singleLine = true,
-        keyboardOptions = if (onSubmit != null) KeyboardOptions(imeAction = ImeAction.Done) else KeyboardOptions.Default,
-        keyboardActions = if (onSubmit != null) KeyboardActions(onDone = { onSubmit() }) else KeyboardActions.Default,
+        enabled = enabled,
+        singleLine = singleLine,
+        minLines = if (singleLine) 1 else minLines,
+        visualTransformation = visualTransformation,
+        keyboardOptions = keyboardOptions,
+        keyboardActions = keyboardActions,
         textStyle = textStyle,
         cursorBrush = SolidColor(textStyle.color),
         modifier = fieldModifier,
         decorationBox = { innerTextField ->
-            Box(contentAlignment = Alignment.CenterStart) {
+            Box(contentAlignment = contentAlignment) {
                 if (localText.isEmpty()) {
                     BasicText(text = placeholder, style = placeholderStyle)
                 }
@@ -1041,24 +3328,741 @@ private fun RefinelTextFieldNode(
     )
 }
 
-private fun Modifier.refinelShadow(props: Map<String, ResolvedPropValue>): Modifier {
+@Composable
+private fun RefinelDevImage(
+    src: String,
+    alt: String,
+    contentScale: ContentScale,
+    assetBaseUrl: String?,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    var bitmap by remember(src, assetBaseUrl) { mutableStateOf<ImageBitmap?>(null) }
+
+    LaunchedEffect(src, assetBaseUrl) {
+        bitmap = if (src.isBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    if (src.startsWith("http://") || src.startsWith("https://")) {
+                        URL(src).openConnection().getInputStream().use { stream ->
+                            BitmapFactory.decodeStream(stream)?.asImageBitmap()
+                        }
+                    } else {
+                        val relPath = normalizeAssetRelativePath(src)
+                        val fromAssets = runCatching {
+                            context.assets.open(relPath).use { stream ->
+                                BitmapFactory.decodeStream(stream)?.asImageBitmap()
+                            }
+                        }.getOrNull()
+                        if (fromAssets != null) {
+                            fromAssets
+                        } else {
+                            val resName = sanitizeDrawableResourceName(src)
+                            val resId = if (resName.isNotEmpty()) {
+                                context.resources.getIdentifier(resName, "drawable", context.packageName)
+                            } else {
+                                0
+                            }
+                            if (resId != 0) {
+                                BitmapFactory.decodeResource(context.resources, resId)?.asImageBitmap()
+                            } else if (!assetBaseUrl.isNullOrBlank()) {
+                                URL("$assetBaseUrl/assets/$relPath").openConnection().getInputStream().use { stream ->
+                                    BitmapFactory.decodeStream(stream)?.asImageBitmap()
+                                }
+                            } else {
+                                null
+                            }
+                        }
+                    }
+                }.getOrNull()
+            }
+        }
+    }
+
+    val loaded = bitmap
+    if (loaded != null) {
+        Image(
+            bitmap = loaded,
+            contentDescription = alt.ifEmpty { null },
+            contentScale = contentScale,
+            modifier = modifier,
+        )
+    } else {
+        Box(
+            modifier = modifier
+                .background(Color.Gray.copy(alpha = 0.12f))
+                .semantics {
+                    if (alt.isNotEmpty()) {
+                        contentDescription = alt
+                    }
+                },
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RefinelDatePickerNode(
+    nodeId: String,
+    props: Map<String, ResolvedPropValue>,
+    isRoot: Boolean,
+    isDark: Boolean,
+    defaultForeground: Color,
+    replayKey: Int,
+    onSetState: (String, RuntimeValue) -> Unit,
+    onInvokeAction: (String, List<RuntimeValue>) -> Unit,
+    parentFlexScope: RefinelFlexScope? = null,
+) {
+    val bound = props["bind"] as? ResolvedPropValue.StateBind
+    val currentVal = bound?.value ?: ""
+    val placeholder = stringValue(props["placeholder"]) ?: "Select date"
+    val disabled = boolValue(props["disabled"]) == true
+    val minMillis = parseIsoDateToUtcMillis(stringValue(props["min"]))
+    val maxMillis = parseIsoDateToUtcMillis(stringValue(props["max"]))
+    val accent = colorValue(props["accent"], isDark)
+    val changeAction = actionValue(props["on-change"])
+    val sizeNum = numberValue(props["size"]) ?: 16.0
+    val fontWeight = RefinelTypography.fontWeight(keywordValue(props["weight"]), FontWeight.Normal)
+    val fontFamily = RefinelTypography.fontFamily(props["font"])
+    val fg = (colorValue(props["color"], isDark) ?: defaultForeground)
+        .let { if (disabled) it.copy(alpha = it.alpha * 0.5f) else it }
+
+    var showPicker by remember(nodeId) { mutableStateOf(false) }
+
+    val triggerModifier = buildLeafModifier(
+        props = props,
+        isRoot = isRoot,
+        isDark = isDark,
+        nodeId = nodeId,
+        replayKey = replayKey,
+        defaultHorizontalPadding = 12.dp,
+        defaultVerticalPadding = 10.dp,
+        alwaysClip = true,
+        parentFlexScope = parentFlexScope,
+    )
+
+    Box(
+        modifier = triggerModifier.clickable(enabled = !disabled) { showPicker = true },
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        BasicText(
+            text = currentVal.ifEmpty { placeholder },
+            style = TextStyle(
+                fontSize = sizeNum.sp,
+                fontWeight = fontWeight,
+                fontFamily = fontFamily,
+                color = if (currentVal.isEmpty()) fg.copy(alpha = 0.5f) else fg,
+            ),
+        )
+    }
+
+    if (showPicker) {
+        val initialMillis = parseIsoDateToUtcMillis(currentVal)
+        val selectableDates = remember(minMillis, maxMillis) {
+            object : SelectableDates {
+                override fun isSelectableDate(utcTimeMillis: Long): Boolean =
+                    isUtcDateMillisInRange(utcTimeMillis, minMillis, maxMillis)
+            }
+        }
+        val pickerState = rememberDatePickerState(
+            initialSelectedDateMillis = initialMillis,
+            selectableDates = selectableDates,
+        )
+        DatePickerDialog(
+            onDismissRequest = { showPicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val selectedMillis = pickerState.selectedDateMillis
+                        if (selectedMillis != null) {
+                            val iso = formatUtcMillisToIsoDate(selectedMillis)
+                            if (bound != null) {
+                                onSetState(bound.stateName, RuntimeValue.StringVal(iso))
+                            }
+                            if (changeAction != null) {
+                                onInvokeAction(changeAction.name, changeAction.args)
+                            }
+                        }
+                        showPicker = false
+                    },
+                ) {
+                    BasicText(
+                        text = "OK",
+                        style = TextStyle(color = accent ?: defaultForeground, fontWeight = FontWeight.SemiBold),
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPicker = false }) {
+                    BasicText(
+                        text = "Cancel",
+                        style = TextStyle(color = defaultForeground.copy(alpha = 0.7f)),
+                    )
+                }
+            },
+        ) {
+            DatePicker(state = pickerState)
+        }
+    }
+}
+
+internal data class RefinelLazyListEntry(
+    val key: String,
+    val node: RenderNode,
+)
+
+internal fun resolveScrollAxis(prop: ResolvedPropValue?): String = when (prop) {
+    is ResolvedPropValue.Bool -> if (prop.value) "vertical" else "none"
+    is ResolvedPropValue.Keyword -> prop.value.trimStart(':').lowercase()
+    else -> "none"
+}
+
+internal fun shouldUseLazyStack(
+    stackKind: String,
+    scrollAxis: String,
+    wraps: Boolean,
+    ancestorScrollV: Boolean,
+    ancestorScrollH: Boolean,
+    children: List<RenderNode>,
+): Boolean {
+    if (wraps) return false
+    if (hasTransitionedIfChild(children)) return false
+    if (children.none { it.kind == "for" }) return false
+    return when (stackKind) {
+        "vstack" -> (scrollAxis == "vertical" || scrollAxis == "y") && !ancestorScrollV
+        "hstack" -> (scrollAxis == "horizontal" || scrollAxis == "x") && !ancestorScrollH
+        else -> false
+    }
+}
+
+internal fun hasTransitionedIfChild(children: List<RenderNode>): Boolean =
+    children.any { child ->
+        child.kind == "if" && resolveTransitionKind(child.prop("transition")?.value) != null
+    }
+
+internal fun isOverlayNode(node: RenderNode): Boolean =
+    node.kind == "alert" || node.kind == "sheet" || node.kind == "dialog"
+
+internal fun filterNonOverlayChildren(children: List<RenderNode>): List<RenderNode> =
+    children.filter { !isOverlayNode(it) }
+
+internal fun filterNonAlertChildren(children: List<RenderNode>): List<RenderNode> =
+    filterNonOverlayChildren(children)
+
+internal fun collectSheetNodes(node: RenderNode): List<RenderNode> {
+    val out = mutableListOf<RenderNode>()
+    fun walk(current: RenderNode) {
+        if (current.kind == "sheet") {
+            out.add(current)
+            return
+        }
+        if (current.kind == "dialog" || current.kind == "alert") return
+        current.children.forEach(::walk)
+    }
+    walk(node)
+    return out
+}
+
+internal fun collectDialogNodes(node: RenderNode): List<RenderNode> {
+    val out = mutableListOf<RenderNode>()
+    fun walk(current: RenderNode) {
+        if (current.kind == "dialog") {
+            out.add(current)
+            return
+        }
+        if (current.kind == "sheet" || current.kind == "alert") return
+        current.children.forEach(::walk)
+    }
+    walk(node)
+    return out
+}
+
+internal fun collectAlertNodes(node: RenderNode): List<RenderNode> {
+    val out = mutableListOf<RenderNode>()
+    fun walk(current: RenderNode) {
+        if (current.kind == "alert") {
+            out.add(current)
+            return
+        }
+        if (current.kind == "sheet" || current.kind == "dialog") return
+        current.children.forEach(::walk)
+    }
+    walk(node)
+    return out
+}
+
+@Composable
+private fun RefinelInlineChildren(
+    children: List<RenderNode>,
+    rowScope: RowScope,
+    uiState: RefinelUiState,
+    onInvokeAction: (String, List<RuntimeValue>) -> Unit,
+    onInvokeEvent: (String, String) -> Unit,
+    onSetState: (String, RuntimeValue) -> Unit,
+    ancestorScrollV: Boolean,
+    ancestorScrollH: Boolean,
+    assetBaseUrl: String?,
+) {
+    if (children.size == 1) {
+        val child = children[0]
+        key(child.id) {
+            RefinelNodeRendererImpl(
+                node = child,
+                uiState = uiState,
+                isRoot = false,
+                onInvokeAction = onInvokeAction,
+                onInvokeEvent = onInvokeEvent,
+                onSetState = onSetState,
+                ancestorScrollV = ancestorScrollV,
+                ancestorScrollH = ancestorScrollH,
+                assetBaseUrl = assetBaseUrl,
+                parentFlexScope = RefinelFlexScope.Row(rowScope),
+            )
+        }
+    } else {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            children.forEach { child ->
+                key(child.id) {
+                    RefinelNodeRendererImpl(
+                        node = child,
+                        uiState = uiState,
+                        isRoot = false,
+                        onInvokeAction = onInvokeAction,
+                        onInvokeEvent = onInvokeEvent,
+                        onSetState = onSetState,
+                        ancestorScrollV = ancestorScrollV,
+                        ancestorScrollH = ancestorScrollH,
+                        assetBaseUrl = assetBaseUrl,
+                        parentFlexScope = RefinelFlexScope.Row(this),
+                    )
+                }
+            }
+        }
+    }
+}
+
+internal data class RefinelOptionItem(
+    val id: String,
+    val value: String,
+    val label: String,
+    val icon: String?,
+    val disabled: Boolean,
+    val node: RenderNode?,
+    val props: Map<String, ResolvedPropValue>,
+) {
+    val hasRichChildren: Boolean
+        get() = node != null && filterNonOverlayChildren(node.children).isNotEmpty()
+}
+
+internal fun resolveOptionItems(
+    node: RenderNode,
+    props: Map<String, ResolvedPropValue>,
+    effectivePropsOf: (RenderNode) -> Map<String, ResolvedPropValue> = { optNode ->
+        optNode.props.associate { it.name to it.value }
+    },
+): List<RefinelOptionItem> {
+    val optionNodes = node.children.filter { it.kind == "option" }
+    if (optionNodes.isNotEmpty()) {
+        return optionNodes.map { optNode ->
+            val optProps = effectivePropsOf(optNode)
+            val value = stringValue(optProps["value"]) ?: ""
+            val hasChildren = filterNonOverlayChildren(optNode.children).isNotEmpty()
+            val label = stringValue(optProps["label"]) ?: if (hasChildren) "" else value
+            val icon = iconValue(optProps["icon"])
+            val disabled = boolValue(optProps["disabled"]) == true
+            RefinelOptionItem(
+                id = optNode.id,
+                value = value,
+                label = label,
+                icon = icon,
+                disabled = disabled,
+                node = optNode,
+                props = optProps,
+            )
+        }
+    }
+    val stringOptions = (props["options"] as? ResolvedPropValue.StringList)?.values ?: emptyList()
+    return stringOptions.mapIndexed { idx, opt ->
+        RefinelOptionItem(
+            id = "${node.id}:opt:$idx",
+            value = opt,
+            label = opt,
+            icon = null,
+            disabled = false,
+            node = null,
+            props = emptyMap(),
+        )
+    }
+}
+
+internal fun resolveSelectedOptionLabel(
+    options: List<RefinelOptionItem>,
+    currentValue: String,
+    placeholder: String,
+): String {
+    if (currentValue.isEmpty()) return placeholder
+    val matched = options.firstOrNull { it.value == currentValue }
+    return if (matched != null) matched.label.ifEmpty { matched.value } else currentValue
+}
+
+internal data class RefinelDisclosureParts(
+    val header: RenderNode?,
+    val bodyChildren: List<RenderNode>,
+)
+
+internal fun splitDisclosureParts(children: List<RenderNode>): RefinelDisclosureParts {
+    val nonOverlays = filterNonOverlayChildren(children)
+    val header = nonOverlays.firstOrNull { it.kind == "disclosure-header" }
+    val body = nonOverlays.filter { it.kind != "disclosure-header" }
+    return RefinelDisclosureParts(header = header, bodyChildren = body)
+}
+
+internal fun richLabelChildren(node: RenderNode): List<RenderNode> =
+    filterNonOverlayChildren(node.children)
+
+internal fun hasRichLabelChildren(node: RenderNode): Boolean =
+    richLabelChildren(node).isNotEmpty()
+
+internal fun resolveTabsPosition(prop: ResolvedPropValue?): String =
+    if (keywordValue(prop)?.lowercase() == "bottom") "bottom" else "top"
+
+internal fun clampTabIndex(index: Int, count: Int): Int =
+    if (count <= 0) -1 else index.coerceIn(0, count - 1)
+
+internal fun resolveActiveTabIndex(
+    tabs: List<RenderNode>,
+    boundValue: String,
+    effectivePropsOf: (RenderNode) -> Map<String, ResolvedPropValue> = { tab ->
+        tab.props.associate { it.name to it.value }
+    },
+): Int {
+    if (tabs.isEmpty()) return -1
+    val exactIdx = tabs.indexOfFirst { tab ->
+        stringValue(effectivePropsOf(tab)["value"]) == boundValue
+    }
+    if (exactIdx >= 0) return exactIdx.coerceIn(0, tabs.lastIndex)
+    val firstEnabled = tabs.indexOfFirst { tab ->
+        boolValue(effectivePropsOf(tab)["disabled"]) != true
+    }
+    return (if (firstEnabled >= 0) firstEnabled else 0).coerceIn(0, tabs.lastIndex)
+}
+
+internal fun resolveFlexWeight(prop: ResolvedPropValue?): Float? {
+    val raw = numberValue(prop) ?: return null
+    if (!raw.isFinite() || raw <= 0.0) return null
+    return raw.toFloat().coerceAtLeast(0.001f)
+}
+
+internal fun resolveKeyboardType(prop: ResolvedPropValue?): KeyboardType =
+    when (keywordValue(prop)?.lowercase()) {
+        "email" -> KeyboardType.Email
+        "number" -> KeyboardType.Number
+        "decimal" -> KeyboardType.Decimal
+        "phone" -> KeyboardType.Phone
+        "url" -> KeyboardType.Uri
+        else -> KeyboardType.Text
+    }
+
+internal fun resolveMaxLength(prop: ResolvedPropValue?): Int? {
+    val raw = numberValue(prop) ?: return null
+    if (!raw.isFinite()) return null
+    return round(raw).toInt().coerceAtLeast(0)
+}
+
+internal fun refinelTruncateScalars(text: String, maxLength: Int): String {
+    if (maxLength <= 0) return ""
+    val count = text.codePointCount(0, text.length)
+    if (count <= maxLength) return text
+    val endIndex = text.offsetByCodePoints(0, maxLength)
+    return text.substring(0, endIndex)
+}
+
+internal fun resolveTransitionKind(prop: ResolvedPropValue?): String? {
+    val kw = keywordValue(prop)?.lowercase() ?: return null
+    return when (kw) {
+        "fade", "scale", "slide-up", "slide-down", "slide-left", "slide-right" -> kw
+        else -> null
+    }
+}
+
+internal fun resolveLayoutDirection(prop: ResolvedPropValue?): LayoutDirection? =
+    when (keywordValue(prop)?.lowercase()) {
+        "ltr" -> LayoutDirection.Ltr
+        "rtl" -> LayoutDirection.Rtl
+        else -> null
+    }
+
+private fun hasExplicitHeight(props: Map<String, ResolvedPropValue>): Boolean =
+    numberValue(props["height"]) != null ||
+        percentValue(props["height"]) != null ||
+        keywordValue(props["height"])?.equals("fill", ignoreCase = true) == true
+
+private fun Modifier.applyFlexWeight(
+    props: Map<String, ResolvedPropValue>,
+    parentFlexScope: RefinelFlexScope?,
+): Modifier {
+    val weight = resolveFlexWeight(props["flex"]) ?: return this
+    return when (parentFlexScope) {
+        is RefinelFlexScope.Row -> with(parentFlexScope.scope) { this@applyFlexWeight.weight(weight, fill = true) }
+        is RefinelFlexScope.Column -> with(parentFlexScope.scope) { this@applyFlexWeight.weight(weight, fill = true) }
+        null -> this
+    }
+}
+
+internal fun buildLazyListEntries(children: List<RenderNode>): List<RefinelLazyListEntry> {
+    val result = mutableListOf<RefinelLazyListEntry>()
+    val usedKeys = HashSet<String>()
+    fun uniqueKey(base: String): String {
+        if (usedKeys.add(base)) return base
+        var suffix = 1
+        while (!usedKeys.add("$base#$suffix")) {
+            suffix += 1
+        }
+        return "$base#$suffix"
+    }
+    for (child in children) {
+        if (isOverlayNode(child)) continue
+        if (child.kind == "for") {
+            child.children.forEachIndexed { idx, itemNode ->
+                if (isOverlayNode(itemNode)) return@forEachIndexed
+                val rawKey = if (itemNode.id.isNotEmpty()) {
+                    "f:${child.id}:${itemNode.id}"
+                } else {
+                    "f:${child.id}:$idx"
+                }
+                result.add(RefinelLazyListEntry(key = uniqueKey(rawKey), node = itemNode))
+            }
+        } else {
+            result.add(RefinelLazyListEntry(key = uniqueKey("s:${child.id}"), node = child))
+        }
+    }
+    return result
+}
+
+internal data class RefinelEdgeInsets(
+    val top: Double,
+    val right: Double,
+    val bottom: Double,
+    val left: Double,
+) {
+    val anyPositive: Boolean
+        get() = top > 0.0 || right > 0.0 || bottom > 0.0 || left > 0.0
+}
+
+internal fun resolvedPaddingEdges(
+    props: Map<String, ResolvedPropValue>,
+    defaultH: Double = 0.0,
+    defaultV: Double = 0.0,
+): RefinelEdgeInsets {
+    val base = numberValue(props["padding"])
+    val axisX = numberValue(props["padding-x"]) ?: base ?: defaultH
+    val axisY = numberValue(props["padding-y"]) ?: base ?: defaultV
+    return RefinelEdgeInsets(
+        top = numberValue(props["padding-top"]) ?: axisY,
+        right = numberValue(props["padding-right"]) ?: axisX,
+        bottom = numberValue(props["padding-bottom"]) ?: axisY,
+        left = numberValue(props["padding-left"]) ?: axisX,
+    )
+}
+
+internal fun resolvedMarginEdges(props: Map<String, ResolvedPropValue>): RefinelEdgeInsets {
+    val base = numberValue(props["margin"]) ?: 0.0
+    val axisX = numberValue(props["margin-x"]) ?: base
+    val axisY = numberValue(props["margin-y"]) ?: base
+    return RefinelEdgeInsets(
+        top = numberValue(props["margin-top"]) ?: axisY,
+        right = numberValue(props["margin-right"]) ?: axisX,
+        bottom = numberValue(props["margin-bottom"]) ?: axisY,
+        left = numberValue(props["margin-left"]) ?: axisX,
+    )
+}
+
+internal fun resolveImeAction(prop: ResolvedPropValue?, hasSubmit: Boolean): ImeAction {
+    val kw = keywordValue(prop)?.lowercase()
+    return when (kw) {
+        "done" -> ImeAction.Done
+        "go" -> ImeAction.Go
+        "next" -> ImeAction.Next
+        "search" -> ImeAction.Search
+        "send" -> ImeAction.Send
+        "default" -> ImeAction.Default
+        else -> if (hasSubmit) ImeAction.Done else ImeAction.Default
+    }
+}
+
+internal fun stepClampedValue(current: Double, delta: Double, minVal: Double, maxVal: Double): Double =
+    (current + delta).coerceIn(minVal, maxVal)
+
+internal fun formatStepperDisplayValue(value: Double, isInt: Boolean): String =
+    if (isInt || value % 1.0 == 0.0) {
+        round(value).toLong().toString()
+    } else {
+        String.format(java.util.Locale.US, "%.2f", value).trimEnd('0').trimEnd('.')
+    }
+
+internal fun normalizeAssetRelativePath(src: String): String =
+    src.trim().trimStart('/', '.').trimStart('/')
+
+internal fun sanitizeDrawableResourceName(src: String): String =
+    File(src).nameWithoutExtension.lowercase().replace(Regex("[^a-z0-9_]"), "_")
+
+internal fun computeSliderSteps(minVal: Float, maxVal: Float, stepVal: Float): Int =
+    if (stepVal > 0f && maxVal > minVal) {
+        (((maxVal - minVal) / stepVal).toInt() - 1).coerceAtLeast(0)
+    } else {
+        0
+    }
+
+internal fun snapSliderValue(raw: Float, minVal: Float, maxVal: Float, stepVal: Float): Float {
+    val clamped = raw.coerceIn(minVal, maxVal)
+    if (stepVal <= 0f) return clamped
+    val snapped = minVal + round((clamped - minVal) / stepVal) * stepVal
+    return snapped.coerceIn(minVal, maxVal)
+}
+
+internal fun parseIsoDateToUtcMillis(iso: String?): Long? {
+    if (iso.isNullOrBlank()) return null
+    return runCatching {
+        LocalDate.parse(iso.trim()).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+    }.getOrNull()
+}
+
+internal fun formatUtcMillisToIsoDate(utcMillis: Long): String =
+    Instant.ofEpochMilli(utcMillis).atZone(ZoneOffset.UTC).toLocalDate().toString()
+
+internal fun isUtcDateMillisInRange(utcMillis: Long, minMillis: Long?, maxMillis: Long?): Boolean =
+    (minMillis == null || utcMillis >= minMillis) && (maxMillis == null || utcMillis <= maxMillis)
+
+private fun isIntBoundState(uiState: RefinelUiState, stateName: String?): Boolean {
+    if (stateName == null) return false
+    val snap = uiState.snapshot ?: return false
+    val v = snap.state[stateName] ?: snap.sharedState[stateName]
+    return v is RuntimeValue.IntVal
+}
+
+private fun Modifier.refinelShadow(
+    props: Map<String, ResolvedPropValue>,
+    isDark: Boolean,
+    radii: RefinelCornerRadii,
+): Modifier {
+    val hasStructuredShadow = props.containsKey("shadow-color") ||
+        props.containsKey("shadow-x") ||
+        props.containsKey("shadow-y") ||
+        props.containsKey("shadow-blur")
+    if (hasStructuredShadow) {
+        val color = colorValue(props["shadow-color"], isDark)
+            ?: numberValue(props["shadow"])?.let { strength ->
+                val alpha = (strength / 100.0).coerceIn(0.0, 1.0)
+                Color.Black.copy(alpha = alpha.toFloat())
+            }
+            ?: Color.Black.copy(alpha = 0.20f)
+        val offsetX = (numberValue(props["shadow-x"]) ?: 0.0).dp
+        val offsetY = (numberValue(props["shadow-y"]) ?: 4.0).dp
+        val blurRadius = (numberValue(props["shadow-blur"]) ?: 12.0).coerceAtLeast(0.0).dp
+        return this.refinelDropShadow(
+            color = color,
+            offsetX = offsetX,
+            offsetY = offsetY,
+            blurRadius = blurRadius,
+            topStart = radii.topStart.dp,
+            topEnd = radii.topEnd.dp,
+            bottomEnd = radii.bottomEnd.dp,
+            bottomStart = radii.bottomStart.dp,
+        )
+    }
     val strength = numberValue(props["shadow"]) ?: return this
     val alpha = (strength / 100.0).coerceIn(0.0, 1.0)
     if (alpha <= 0.0) return this
-    val radius = numberValue(props["radius"]) ?: 0.0
     val elevation = (4.0 + alpha * 12.0).dp
     return this.shadow(
         elevation = elevation,
-        shape = RoundedCornerShape(radius.dp),
+        shape = radii.toShape(),
         clip = false,
         ambientColor = Color.Black.copy(alpha = alpha.toFloat()),
         spotColor = Color.Black.copy(alpha = alpha.toFloat()),
     )
 }
 
+private fun Modifier.refinelDropShadow(
+    color: Color,
+    offsetX: Dp,
+    offsetY: Dp,
+    blurRadius: Dp,
+    topStart: Dp,
+    topEnd: Dp,
+    bottomEnd: Dp,
+    bottomStart: Dp,
+): Modifier {
+    if (color.alpha <= 0f) return this
+    return this.drawBehind {
+        val dx = offsetX.toPx()
+        val dy = offsetY.toPx()
+        val blurPx = blurRadius.toPx().coerceAtLeast(0f)
+        val ts = topStart.toPx().coerceAtLeast(0f)
+        val te = topEnd.toPx().coerceAtLeast(0f)
+        val be = bottomEnd.toPx().coerceAtLeast(0f)
+        val bs = bottomStart.toPx().coerceAtLeast(0f)
+        val isRtl = layoutDirection == LayoutDirection.Rtl
+        val tl = if (isRtl) te else ts
+        val tr = if (isRtl) ts else te
+        val br = if (isRtl) bs else be
+        val bl = if (isRtl) be else bs
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            drawIntoCanvas { canvas ->
+                val paint = Paint()
+                val fwPaint = paint.asFrameworkPaint().apply {
+                    isAntiAlias = true
+                    this.color = color.toArgb()
+                    if (blurPx > 0.5f) {
+                        maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+                    }
+                }
+                val radiiArr = floatArrayOf(tl, tl, tr, tr, br, br, bl, bl)
+                val nativePath = android.graphics.Path().apply {
+                    addRoundRect(
+                        RectF(dx, dy, dx + size.width, dy + size.height),
+                        radiiArr,
+                        android.graphics.Path.Direction.CW,
+                    )
+                }
+                canvas.nativeCanvas.drawPath(nativePath, fwPaint)
+            }
+        } else {
+            // API 26-27 hardware-safe 4-layer feathered fallback
+            val layers = if (blurPx > 0.5f) 4 else 1
+            for (i in layers downTo 1) {
+                val frac = i.toFloat() / layers.toFloat()
+                val spread = blurPx * frac * 0.6f
+                val layerAlpha = (color.alpha / (layers * 1.4f)) * (1.2f - frac * 0.6f)
+                val layerColor = color.copy(alpha = layerAlpha.coerceIn(0f, 1f))
+                val shape = RoundedCornerShape(
+                    topStart = (ts + spread).coerceAtLeast(0f),
+                    topEnd = (te + spread).coerceAtLeast(0f),
+                    bottomEnd = (be + spread).coerceAtLeast(0f),
+                    bottomStart = (bs + spread).coerceAtLeast(0f),
+                )
+                val outline = shape.createOutline(
+                    Size(size.width + spread * 2f, size.height + spread * 2f),
+                    layoutDirection,
+                    this,
+                )
+                translate(dx - spread, dy - spread) {
+                    drawOutline(outline = outline, color = layerColor)
+                }
+            }
+        }
+    }
+}
+
 private fun flattenGridChildren(children: List<RenderNode>): List<RenderNode> {
     val result = mutableListOf<RenderNode>()
     for (child in children) {
+        if (isOverlayNode(child)) continue
         if (child.kind == "if" || child.kind == "for") {
             result.addAll(flattenGridChildren(child.children))
         } else {
@@ -1239,6 +4243,31 @@ private fun Modifier.applySizeModifiers(
 }
 
 @Composable
+private fun buildPullToRefreshOuterModifier(
+    props: Map<String, ResolvedPropValue>,
+    isRoot: Boolean,
+    replayKey: Int,
+    parentFlexScope: RefinelFlexScope?,
+    defaultFillWidth: Boolean,
+): Modifier {
+    var modifier = Modifier
+        .applyFlexWeight(props, parentFlexScope)
+        .refinelZIndex(props)
+        .refinelMotion(props, replayKey)
+        .applySizeModifiers(props, isRoot, defaultFillWidth)
+    val marginEdges = resolvedMarginEdges(props)
+    if (marginEdges.anyPositive) {
+        modifier = modifier.padding(
+            start = marginEdges.left.dp,
+            top = marginEdges.top.dp,
+            end = marginEdges.right.dp,
+            bottom = marginEdges.bottom.dp,
+        )
+    }
+    return modifier
+}
+
+@Composable
 private fun buildContainerModifier(
     props: Map<String, ResolvedPropValue>,
     isRoot: Boolean,
@@ -1247,46 +4276,64 @@ private fun buildContainerModifier(
     replayKey: Int,
     onInvokeAction: (String, List<RuntimeValue>) -> Unit = { _, _ -> },
     defaultFillWidth: Boolean = false,
+    applyScroll: Boolean = true,
+    parentFlexScope: RefinelFlexScope? = null,
+    applyOuterLayout: Boolean = true,
+    fillParentInPullRefresh: Boolean = false,
 ): Modifier {
-    val shape = resolvedCornerShape(props)
+    val radii = resolvedCornerRadii(props)
+    val shape = radii.toShape()
     val hasCorners = hasAnyCornerRadius(props)
-    var modifier = Modifier
-        .refinelMotion(props, replayKey)
-        .applySizeModifiers(props, isRoot, defaultFillWidth)
-        .refinelShadow(props)
+    var modifier = if (applyOuterLayout) {
+        Modifier
+            .applyFlexWeight(props, parentFlexScope)
+            .refinelZIndex(props)
+            .refinelMotion(props, replayKey)
+            .applySizeModifiers(props, isRoot, defaultFillWidth)
+    } else {
+        if (fillParentInPullRefresh) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
+    }
+    modifier = modifier.refinelShadow(props, isDark, radii)
     if (hasCorners) {
         modifier = modifier.clip(shape)
     }
     modifier = modifier.refinelBackground(props, isDark)
-    modifier = modifier.refinelBorder(props, isDark, shape)
-    val tapAction = actionValue(props["on-tap"])
-    if (tapAction != null) {
-        modifier = modifier.clickable { onInvokeAction(tapAction.first, tapAction.second) }
-    }
-    val scrollAxis = when (val s = props["scroll"]) {
-        is ResolvedPropValue.Bool -> if (s.value) "vertical" else "none"
-        is ResolvedPropValue.Keyword -> s.value.trimStart(':').lowercase()
-        else -> "none"
-    }
-    when (scrollAxis) {
-        "vertical", "y" -> modifier = modifier.verticalScroll(rememberScrollState())
-        "horizontal", "x" -> modifier = modifier.horizontalScroll(rememberScrollState())
-        "both", "xy" -> modifier = modifier.verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState())
+    modifier = modifier.refinelBorder(props, isDark, radii)
+    modifier = modifier.refinelGestureClickable(props = props, onInvokeAction = onInvokeAction)
+    if (applyScroll) {
+        when (resolveScrollAxis(props["scroll"])) {
+            "vertical", "y" -> modifier = modifier.verticalScroll(rememberScrollState())
+            "horizontal", "x" -> modifier = modifier.horizontalScroll(rememberScrollState())
+            "both", "xy" -> modifier = modifier.verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState())
+        }
     }
     if (isRoot) {
         modifier = modifier.safeDrawingPadding()
     }
-    val basePad = numberValue(props["padding"]) ?: 0.0
-    val padX = (numberValue(props["padding-x"]) ?: basePad).dp
-    val padY = (numberValue(props["padding-y"]) ?: basePad).dp
-    modifier = modifier.padding(horizontal = padX, vertical = padY)
-    val baseMargin = numberValue(props["margin"]) ?: 0.0
-    val marginX = numberValue(props["margin-x"]) ?: baseMargin
-    val marginY = numberValue(props["margin-y"]) ?: baseMargin
-    if (marginX > 0.0 || marginY > 0.0) {
-        modifier = modifier.padding(horizontal = marginX.dp, vertical = marginY.dp)
+    val padEdges = resolvedPaddingEdges(props)
+    if (padEdges.anyPositive) {
+        modifier = modifier.padding(
+            start = padEdges.left.dp,
+            top = padEdges.top.dp,
+            end = padEdges.right.dp,
+            bottom = padEdges.bottom.dp,
+        )
     }
-    return modifier.refinelVisualEffects(props).testTag(nodeId)
+    if (applyOuterLayout) {
+        val marginEdges = resolvedMarginEdges(props)
+        if (marginEdges.anyPositive) {
+            modifier = modifier.padding(
+                start = marginEdges.left.dp,
+                top = marginEdges.top.dp,
+                end = marginEdges.right.dp,
+                bottom = marginEdges.bottom.dp,
+            )
+        }
+    }
+    return modifier
+        .refinelVisualEffects(props)
+        .refinelAccessibility(props)
+        .testTag(nodeId)
 }
 
 @Composable
@@ -1299,34 +4346,104 @@ private fun buildLeafModifier(
     defaultHorizontalPadding: Dp?,
     defaultVerticalPadding: Dp?,
     alwaysClip: Boolean,
+    parentFlexScope: RefinelFlexScope? = null,
 ): Modifier {
-    val shape = resolvedCornerShape(props)
+    val radii = resolvedCornerRadii(props)
+    val shape = radii.toShape()
     val hasCorners = hasAnyCornerRadius(props)
     var modifier = Modifier
+        .applyFlexWeight(props, parentFlexScope)
+        .refinelZIndex(props)
         .refinelMotion(props, replayKey)
         .applySizeModifiers(props, isRoot)
-        .refinelShadow(props)
+        .refinelShadow(props, isDark, radii)
     when {
         hasCorners -> modifier = modifier.clip(shape)
         alwaysClip -> modifier = modifier.clip(RoundedCornerShape(0.dp))
     }
     modifier = modifier.refinelBackground(props, isDark)
-    modifier = modifier.refinelBorder(props, isDark, shape)
+    modifier = modifier.refinelBorder(props, isDark, radii)
     if (isRoot) {
         modifier = modifier.safeDrawingPadding()
     }
-    val paddingVal = numberValue(props["padding"])
-    modifier = when {
-        paddingVal != null -> modifier.padding(paddingVal.dp)
-        defaultHorizontalPadding != null && defaultVerticalPadding != null ->
-            modifier.padding(horizontal = defaultHorizontalPadding, vertical = defaultVerticalPadding)
-        else -> modifier
+    val padEdges = resolvedPaddingEdges(
+        props = props,
+        defaultH = defaultHorizontalPadding?.value?.toDouble() ?: 0.0,
+        defaultV = defaultVerticalPadding?.value?.toDouble() ?: 0.0,
+    )
+    if (padEdges.anyPositive) {
+        modifier = modifier.padding(
+            start = padEdges.left.dp,
+            top = padEdges.top.dp,
+            end = padEdges.right.dp,
+            bottom = padEdges.bottom.dp,
+        )
     }
-    val marginVal = numberValue(props["margin"])
-    if (marginVal != null && marginVal > 0.0) {
-        modifier = modifier.padding(marginVal.dp)
+    val marginEdges = resolvedMarginEdges(props)
+    if (marginEdges.anyPositive) {
+        modifier = modifier.padding(
+            start = marginEdges.left.dp,
+            top = marginEdges.top.dp,
+            end = marginEdges.right.dp,
+            bottom = marginEdges.bottom.dp,
+        )
     }
-    return modifier.refinelVisualEffects(props).testTag(nodeId)
+    return modifier
+        .refinelVisualEffects(props)
+        .refinelAccessibility(props)
+        .testTag(nodeId)
+}
+
+private fun Modifier.refinelZIndex(props: Map<String, ResolvedPropValue>): Modifier {
+    val z = numberValue(props["z-index"]) ?: return this
+    return if (z.isFinite()) this.zIndex(z.toFloat()) else this
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+private fun Modifier.refinelGestureClickable(
+    props: Map<String, ResolvedPropValue>,
+    onInvokeAction: (String, List<RuntimeValue>) -> Unit,
+): Modifier {
+    val tapAction = actionValue(props["on-tap"])
+    val doubleTapAction = actionValue(props["on-double-tap"])
+    val longPressAction = actionValue(props["on-long-press"])
+    return when {
+        doubleTapAction != null || longPressAction != null -> this.combinedClickable(
+            onClick = {
+                if (tapAction != null) {
+                    onInvokeAction(tapAction.name, tapAction.args)
+                }
+            },
+            onDoubleClick = doubleTapAction?.let { act ->
+                { onInvokeAction(act.name, act.args) }
+            },
+            onLongClick = longPressAction?.let { act ->
+                { onInvokeAction(act.name, act.args) }
+            },
+        )
+        tapAction != null -> this.clickable { onInvokeAction(tapAction.name, tapAction.args) }
+        else -> this
+    }
+}
+
+private fun Modifier.refinelAccessibility(props: Map<String, ResolvedPropValue>): Modifier {
+    val hidden = boolValue(props["a11y-hidden"]) == true
+    if (hidden) {
+        return this.clearAndSetSemantics {}
+    }
+    val label = stringValue(props["a11y-label"])
+    val roleKw = keywordValue(props["a11y-role"])?.lowercase()
+    if (label == null && roleKw == null) return this
+    return this.semantics {
+        if (label != null) {
+            contentDescription = label
+        }
+        when (roleKw) {
+            "header" -> heading()
+            "button" -> role = Role.Button
+            "image" -> role = Role.Image
+        }
+    }
 }
 
 private fun stringValue(value: ResolvedPropValue?): String? = when (value) {
@@ -1339,11 +4456,18 @@ private fun stringValue(value: ResolvedPropValue?): String? = when (value) {
     is ResolvedPropValue.Icon -> value.name
     is ResolvedPropValue.Asset -> value.path
     is ResolvedPropValue.StringList -> value.values.joinToString(", ")
-    is ResolvedPropValue.Color, is ResolvedPropValue.LinearGradient, is ResolvedPropValue.Action, null -> null
+    is ResolvedPropValue.Color,
+    is ResolvedPropValue.LinearGradient,
+    is ResolvedPropValue.RadialGradient,
+    is ResolvedPropValue.Action,
+    null -> null
 }
 
 private fun numberValue(value: ResolvedPropValue?): Double? =
     (value as? ResolvedPropValue.Number)?.value
+
+private fun boolValue(value: ResolvedPropValue?): Boolean? =
+    (value as? ResolvedPropValue.Bool)?.value
 
 private fun percentValue(value: ResolvedPropValue?): Double? =
     (value as? ResolvedPropValue.Percent)?.value
@@ -1406,15 +4530,33 @@ private fun hasAnyCornerRadius(props: Map<String, ResolvedPropValue>): Boolean =
         "radius-bottom-left",
     ).any { numberValue(props[it]) != null }
 
-private fun resolvedCornerShape(props: Map<String, ResolvedPropValue>): RoundedCornerShape {
-    val base = numberValue(props["radius"]) ?: 0.0
+internal data class RefinelCornerRadii(
+    val topStart: Double,
+    val topEnd: Double,
+    val bottomEnd: Double,
+    val bottomStart: Double,
+) {
+    fun toShape(): RoundedCornerShape = RoundedCornerShape(
+        topStart = topStart.dp,
+        topEnd = topEnd.dp,
+        bottomEnd = bottomEnd.dp,
+        bottomStart = bottomStart.dp,
+    )
+}
+
+private fun resolvedCornerRadii(
+    props: Map<String, ResolvedPropValue>,
+    defaultRadius: Double = 0.0,
+): RefinelCornerRadii {
+    val base = numberValue(props["radius"]) ?: defaultRadius
     val top = numberValue(props["radius-top"]) ?: base
     val bottom = numberValue(props["radius-bottom"]) ?: base
-    val tl = (numberValue(props["radius-top-left"]) ?: top).dp
-    val tr = (numberValue(props["radius-top-right"]) ?: top).dp
-    val br = (numberValue(props["radius-bottom-right"]) ?: bottom).dp
-    val bl = (numberValue(props["radius-bottom-left"]) ?: bottom).dp
-    return RoundedCornerShape(topStart = tl, topEnd = tr, bottomEnd = br, bottomStart = bl)
+    return RefinelCornerRadii(
+        topStart = (numberValue(props["radius-top-left"]) ?: top).coerceAtLeast(0.0),
+        topEnd = (numberValue(props["radius-top-right"]) ?: top).coerceAtLeast(0.0),
+        bottomEnd = (numberValue(props["radius-bottom-right"]) ?: bottom).coerceAtLeast(0.0),
+        bottomStart = (numberValue(props["radius-bottom-left"]) ?: bottom).coerceAtLeast(0.0),
+    )
 }
 
 private fun Modifier.refinelBackground(
@@ -1450,6 +4592,20 @@ private fun Modifier.refinelBackground(
                 )
             }
         }
+        is ResolvedPropValue.RadialGradient -> {
+            if (bg.stops.size < 2) return out
+            val stops = bg.stops.map { stop ->
+                val hex = if (isDark) stop.dark else stop.light
+                stop.position.toFloat() to (parseRefinelHexColor(hex) ?: Color.Transparent)
+            }.toTypedArray()
+            out.drawBehind {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colorStops = stops,
+                    ),
+                )
+            }
+        }
         else -> {
             val c = colorValue(bg, isDark)
             if (c != null) out.background(c) else out
@@ -1457,10 +4613,27 @@ private fun Modifier.refinelBackground(
     }
 }
 
+private fun borderDashSpecPx(
+    borderStyle: String,
+    strokeWidthPx: Float,
+    density: Density,
+): Pair<StrokeCap, FloatArray> = with(density) {
+    when (borderStyle) {
+        "dotted" -> StrokeCap.Round to floatArrayOf(
+            0.01f,
+            maxOf(strokeWidthPx * 2.5f, 4.dp.toPx()),
+        )
+        else -> StrokeCap.Butt to floatArrayOf(
+            maxOf(strokeWidthPx * 4f, 6.dp.toPx()),
+            maxOf(strokeWidthPx * 3f, 4.dp.toPx()),
+        )
+    }
+}
+
 private fun Modifier.refinelBorder(
     props: Map<String, ResolvedPropValue>,
     isDark: Boolean,
-    shape: RoundedCornerShape,
+    radii: RefinelCornerRadii,
 ): Modifier {
     val base = numberValue(props["border"]) ?: 0.0
     val top = numberValue(props["border-top"]) ?: base
@@ -1470,8 +4643,43 @@ private fun Modifier.refinelBorder(
     if (top <= 0.0 && right <= 0.0 && bottom <= 0.0 && left <= 0.0) return this
     val defaultColor = if (isDark) Color(0xFFF8FAFC) else Color(0xFF0F172A)
     val color = colorValue(props["border-color"], isDark) ?: defaultColor
+    val borderStyle = keywordValue(props["border-style"])?.lowercase() ?: "solid"
+    val isStyled = borderStyle == "dashed" || borderStyle == "dotted"
+
     if (top == right && top == bottom && top == left) {
-        return this.border(top.dp, color, shape)
+        if (!isStyled) {
+            return this.border(top.dp, color, radii.toShape())
+        }
+        return this.drawWithContent {
+            drawContent()
+            val w = top.dp.toPx()
+            val half = w / 2f
+            if (w > 0f && size.width > w && size.height > w) {
+                val insetShape = RoundedCornerShape(
+                    topStart = (radii.topStart.dp.toPx() - half).coerceAtLeast(0f),
+                    topEnd = (radii.topEnd.dp.toPx() - half).coerceAtLeast(0f),
+                    bottomEnd = (radii.bottomEnd.dp.toPx() - half).coerceAtLeast(0f),
+                    bottomStart = (radii.bottomStart.dp.toPx() - half).coerceAtLeast(0f),
+                )
+                val outline = insetShape.createOutline(
+                    Size(size.width - w, size.height - w),
+                    layoutDirection,
+                    this,
+                )
+                val (cap, intervals) = borderDashSpecPx(borderStyle, w, this)
+                translate(half, half) {
+                    drawOutline(
+                        outline = outline,
+                        color = color,
+                        style = Stroke(
+                            width = w,
+                            cap = cap,
+                            pathEffect = PathEffect.dashPathEffect(intervals, 0f),
+                        ),
+                    )
+                }
+            }
+        }
     }
     return this.drawWithContent {
         drawContent()
@@ -1479,10 +4687,26 @@ private fun Modifier.refinelBorder(
         val r = right.dp.toPx()
         val b = bottom.dp.toPx()
         val l = left.dp.toPx()
-        if (t > 0f) drawLine(color, Offset(0f, t / 2f), Offset(size.width, t / 2f), strokeWidth = t)
-        if (b > 0f) drawLine(color, Offset(0f, size.height - b / 2f), Offset(size.width, size.height - b / 2f), strokeWidth = b)
-        if (l > 0f) drawLine(color, Offset(l / 2f, 0f), Offset(l / 2f, size.height), strokeWidth = l)
-        if (r > 0f) drawLine(color, Offset(size.width - r / 2f, 0f), Offset(size.width - r / 2f, size.height), strokeWidth = r)
+        fun drawEdge(start: Offset, end: Offset, w: Float) {
+            if (w <= 0f) return
+            if (isStyled) {
+                val (cap, intervals) = borderDashSpecPx(borderStyle, w, this)
+                drawLine(
+                    color = color,
+                    start = start,
+                    end = end,
+                    strokeWidth = w,
+                    cap = cap,
+                    pathEffect = PathEffect.dashPathEffect(intervals, 0f),
+                )
+            } else {
+                drawLine(color, start, end, strokeWidth = w)
+            }
+        }
+        drawEdge(Offset(0f, t / 2f), Offset(size.width, t / 2f), t)
+        drawEdge(Offset(0f, size.height - b / 2f), Offset(size.width, size.height - b / 2f), b)
+        drawEdge(Offset(l / 2f, 0f), Offset(l / 2f, size.height), l)
+        drawEdge(Offset(size.width - r / 2f, 0f), Offset(size.width - r / 2f, size.height), r)
     }
 }
 
@@ -1561,13 +4785,17 @@ private fun buildRichAnnotatedString(
             val fontFamily = sp["font"]?.let { RefinelTypography.fontFamily(it) }
             val letterSpacing = numberValue(sp["letter-spacing"])?.sp ?: TextUnit.Unspecified
             val decoration = resolvedTextDecoration(sp)
+            val fontStyle = if (boolValue(sp["italic"]) == true) FontStyle.Italic else null
+            val fontFeatureSettings = if (boolValue(sp["tabular-nums"]) == true) "tnum" else null
             withStyle(
                 SpanStyle(
                     color = col,
                     background = bg,
                     fontSize = fontSize,
                     fontWeight = fontWeight,
+                    fontStyle = fontStyle,
                     fontFamily = fontFamily,
+                    fontFeatureSettings = fontFeatureSettings,
                     letterSpacing = letterSpacing,
                     textDecoration = decoration,
                 ),

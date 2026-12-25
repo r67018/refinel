@@ -837,6 +837,14 @@ fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usi
                     }
                 }
             }
+            PropValue::RadialGradient(grad) => {
+                for stop in &grad.stops {
+                    if let GradientColor::Token { name, .. } = &stop.color {
+                        let key = format!(":color/{name}");
+                        *counts.entry(key).or_insert(0) += 1;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -854,6 +862,14 @@ fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usi
                     *counts.entry(key).or_insert(0) += 1;
                 }
                 PropValue::LinearGradient(grad) => {
+                    for stop in &grad.stops {
+                        if let GradientColor::Token { name, .. } = &stop.color {
+                            let key = format!(":color/{name}");
+                            *counts.entry(key).or_insert(0) += 1;
+                        }
+                    }
+                }
+                PropValue::RadialGradient(grad) => {
                     for stop in &grad.stops {
                         if let GradientColor::Token { name, .. } = &stop.color {
                             let key = format!(":color/{name}");
@@ -908,6 +924,9 @@ pub enum ResolvedPropValue {
     Color { light: String, dark: String },
     LinearGradient {
         angle: f64,
+        stops: Vec<ResolvedGradientStop>,
+    },
+    RadialGradient {
         stops: Vec<ResolvedGradientStop>,
     },
     Keyword { value: String },
@@ -1017,6 +1036,8 @@ pub struct RuntimeSnapshot {
     pub state: BTreeMap<String, RuntimeValue>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shared_state: BTreeMap<String, RuntimeValue>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub derived: BTreeMap<String, RuntimeValue>,
     pub tree: RenderNode,
     pub revision: u64,
     /// Maps node id -> property -> shared definition key for component properties.
@@ -1178,14 +1199,135 @@ pub trait CapabilityHost: Send + Sync {
     ) -> impl Future<Output = Result<RuntimeValue, RuntimeError>> + Send;
 }
 
+/// Generates a zero-dependency lowercase RFC 4122 version 4 UUID using
+/// `SystemTime`, a process-wide atomic counter, and SplitMix64 mixing.
+pub fn generate_uuid_v4() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id() as u64;
+    let seed1 = nanos ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (pid << 32);
+    let hi = splitmix64(seed1);
+    let lo = splitmix64(hi ^ seq.wrapping_add(1));
+
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&hi.to_be_bytes());
+    bytes[8..].copy_from_slice(&lo.to_be_bytes());
+    // RFC 4122 version 4 and variant 10xx
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
 #[derive(Debug, Default)]
 pub struct MockCapabilityHost {
     calls: Mutex<Vec<CapabilityCallRecord>>,
+    storage: Mutex<BTreeMap<String, String>>,
+    uuid_counter: std::sync::atomic::AtomicU64,
+    fixed_now_ms: Mutex<Option<f64>>,
+}
+
+/// Validates whether a URL uses an allowed external scheme (`http`, `https`, `mailto`, or `tel`).
+pub fn is_allowed_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    {
+        !rest.is_empty() && !rest.starts_with('/')
+    } else if let Some(rest) = lower
+        .strip_prefix("mailto:")
+        .or_else(|| lower.strip_prefix("tel:"))
+    {
+        !rest.is_empty()
+    } else {
+        false
+    }
+}
+
+/// Clamps a floating-point value to the signed 32-bit integer range, mapping `NaN` to `0`
+/// and `±Infinity` / overflow to `[-2^31, 2^31 - 1]` for identical cross-target semantics.
+pub fn clamp_to_int32(x: f64) -> i64 {
+    if x.is_nan() {
+        return 0;
+    }
+    if x >= 2_147_483_647.0 {
+        return 2_147_483_647;
+    }
+    if x <= -2_147_483_648.0 {
+        return -2_147_483_648;
+    }
+    x as i64
+}
+
+/// Truncation-based half-away-from-zero rounding with `clamp_to_int32` saturation,
+/// matching Swift and Kotlin AOT targets bit-for-bit.
+pub fn refinel_round(x: f64) -> i64 {
+    if x.is_nan() {
+        return 0;
+    }
+    if !x.is_finite() {
+        return clamp_to_int32(x);
+    }
+    let t = x.trunc();
+    let r = if (x - t).abs() >= 0.5 {
+        t + x.signum()
+    } else {
+        t
+    };
+    clamp_to_int32(r)
 }
 
 impl MockCapabilityHost {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_fixed_now_ms(self, ms: f64) -> Self {
+        *self.fixed_now_ms.lock().unwrap() = Some(ms);
+        self
+    }
+
+    pub fn set_fixed_now_ms(&self, ms: Option<f64>) {
+        *self.fixed_now_ms.lock().unwrap() = ms;
     }
 
     pub fn calls(&self) -> Vec<CapabilityCallRecord> {
@@ -1217,19 +1359,21 @@ impl CapabilityHost for MockCapabilityHost {
         match capability {
             "clipboard/copy" | "haptics/impact" => Ok(RuntimeValue::Unit),
             "biometrics/authenticate" => Ok(RuntimeValue::Bool(true)),
-            "http/get" => {
+            "http/get" | "http/delete" => {
                 if args.is_empty()
                     || args.len() > 2
                     || !matches!(args.first(), Some(RuntimeValue::Str(_)))
                 {
                     return Err(RuntimeError::CapabilityFailed {
                         capability: capability.to_string(),
-                        message: "http/get expects a string URL and optional headers".to_string(),
+                        message: format!(
+                            "{capability} expects a string URL and optional headers"
+                        ),
                     });
                 }
                 Ok(http_ok_result(200, std::iter::empty(), String::new()))
             }
-            "http/post" | "http/post-json" => {
+            "http/post" | "http/post-json" | "http/put-json" | "http/patch-json" => {
                 if args.len() < 2
                     || args.len() > 3
                     || !matches!(args.first(), Some(RuntimeValue::Str(_)))
@@ -1243,6 +1387,106 @@ impl CapabilityHost for MockCapabilityHost {
                     });
                 }
                 Ok(http_ok_result(200, std::iter::empty(), String::new()))
+            }
+            "storage/get" => {
+                let Some(RuntimeValue::Str(key)) = args.first() else {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "storage/get expects a string key".to_string(),
+                    });
+                };
+                if args.len() != 1 {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "storage/get expects exactly 1 argument".to_string(),
+                    });
+                }
+                let found = self.storage.lock().unwrap().get(key).cloned();
+                Ok(match found {
+                    Some(v) => RuntimeValue::some(RuntimeValue::Str(v)),
+                    None => RuntimeValue::none(),
+                })
+            }
+            "storage/set" => {
+                if args.len() != 2 {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "storage/set expects a string key and string value".to_string(),
+                    });
+                }
+                let (Some(RuntimeValue::Str(key)), Some(RuntimeValue::Str(value))) =
+                    (args.first(), args.get(1))
+                else {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "storage/set expects a string key and string value".to_string(),
+                    });
+                };
+                self.storage
+                    .lock()
+                    .unwrap()
+                    .insert(key.clone(), value.clone());
+                Ok(RuntimeValue::Unit)
+            }
+            "storage/remove" => {
+                if args.len() != 1 {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "storage/remove expects a string key".to_string(),
+                    });
+                }
+                let Some(RuntimeValue::Str(key)) = args.first() else {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "storage/remove expects a string key".to_string(),
+                    });
+                };
+                self.storage.lock().unwrap().remove(key);
+                Ok(RuntimeValue::Unit)
+            }
+            "url/open" => {
+                if args.len() != 1 {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "url/open expects a string URL".to_string(),
+                    });
+                }
+                let Some(RuntimeValue::Str(url)) = args.first() else {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "url/open expects a string URL".to_string(),
+                    });
+                };
+                Ok(RuntimeValue::Bool(is_allowed_external_url(url)))
+            }
+            "device/uuid" => {
+                if !args.is_empty() {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "device/uuid expects 0 arguments".to_string(),
+                    });
+                }
+                let n = self
+                    .uuid_counter
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                Ok(RuntimeValue::Str(format!(
+                    "00000000-0000-4000-8000-{n:012x}"
+                )))
+            }
+            "clock/now-ms" => {
+                if !args.is_empty() {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability: capability.to_string(),
+                        message: "clock/now-ms expects 0 arguments".to_string(),
+                    });
+                }
+                let ms = self
+                    .fixed_now_ms
+                    .lock()
+                    .unwrap()
+                    .unwrap_or(1_700_000_000_000.0);
+                Ok(RuntimeValue::Float(ms))
             }
             other => Err(RuntimeError::CapabilityFailed {
                 capability: other.to_string(),
@@ -1335,15 +1579,75 @@ struct ScreenInstance {
     change_watch_values: Vec<Option<RuntimeValue>>,
 }
 
+fn eval_deriveds_topo(
+    app: &App,
+    screen: Option<&Screen>,
+    base_state: &BTreeMap<String, RuntimeValue>,
+) -> Result<BTreeMap<String, RuntimeValue>, RuntimeError> {
+    if app.derived.is_empty() && screen.is_none_or(|s| s.derived.is_empty()) {
+        return Ok(BTreeMap::new());
+    }
+    let mut env = base_state.clone();
+    let mut out = BTreeMap::new();
+    if !app.derived.is_empty() {
+        let order = crate::ast::topo_sort_deriveds(&app.derived).map_err(|cycle| {
+            RuntimeError::TypeError(format!(
+                "derived state dependency cycle: {}",
+                cycle.join(" -> ")
+            ))
+        })?;
+        for idx in order {
+            let decl = &app.derived[idx];
+            let val = eval_expr_pure(&decl.expr, app, None, &env, 0)?
+                .coerce_to(&decl.ty, app)?;
+            env.insert(decl.name.clone(), val.clone());
+            out.insert(decl.name.clone(), val);
+        }
+    }
+    if let Some(scr) = screen
+        && !scr.derived.is_empty()
+    {
+        let order = crate::ast::topo_sort_deriveds(&scr.derived).map_err(|cycle| {
+            RuntimeError::TypeError(format!(
+                "derived state dependency cycle in screen '{}': {}",
+                scr.name,
+                cycle.join(" -> ")
+            ))
+        })?;
+        for idx in order {
+            let decl = &scr.derived[idx];
+            let val = eval_expr_pure(&decl.expr, app, Some(scr), &env, 0)?
+                .coerce_to(&decl.ty, app)?;
+            env.insert(decl.name.clone(), val.clone());
+            out.insert(decl.name.clone(), val);
+        }
+    }
+    Ok(out)
+}
+
+fn with_derived_env(
+    app: &App,
+    screen: Option<&Screen>,
+    base_state: &BTreeMap<String, RuntimeValue>,
+) -> Result<BTreeMap<String, RuntimeValue>, RuntimeError> {
+    let mut env = base_state.clone();
+    let derived = eval_deriveds_topo(app, screen, base_state)?;
+    for (k, v) in derived {
+        env.insert(k, v);
+    }
+    Ok(env)
+}
+
 fn eval_change_watch_values(
     app: &App,
     screen: &Screen,
     state: &BTreeMap<String, RuntimeValue>,
 ) -> Vec<Option<RuntimeValue>> {
+    let env = with_derived_env(app, Some(screen), state).unwrap_or_else(|_| state.clone());
     screen
         .on_change
         .iter()
-        .map(|hook| eval_expr_pure(&hook.watch, app, Some(screen), state, 0).ok())
+        .map(|hook| eval_expr_pure(&hook.watch, app, Some(screen), &env, 0).ok())
         .collect()
 }
 
@@ -1675,6 +1979,9 @@ impl Runtime {
             &empty_interaction,
         )?;
 
+        let derived = eval_deriveds_topo(&self.app, Some(target_screen), &preview_state)
+            .unwrap_or_default();
+
         Ok(RuntimeSnapshot {
             app_name: self.app.name.clone(),
             screen: target_screen.name.clone(),
@@ -1689,6 +1996,7 @@ impl Runtime {
                 .collect(),
             state: preview_state,
             shared_state: self.shared_state.clone(),
+            derived,
             tree,
             revision: self.revision,
             component_prop_links: component_prop_links_for(&self.app, &target_screen.name),
@@ -1747,8 +2055,15 @@ impl Runtime {
         &self.tree
     }
 
+    pub fn derived_state(&self) -> BTreeMap<String, RuntimeValue> {
+        let active = self.active_screen();
+        let screen = self.app.screens.iter().find(|s| s.name == active);
+        eval_deriveds_topo(&self.app, screen, &self.state).unwrap_or_default()
+    }
+
     pub fn snapshot(&self) -> RuntimeSnapshot {
         let active_screen = self.active_screen().to_string();
+        let derived = self.derived_state();
         RuntimeSnapshot {
             app_name: self.app.name.clone(),
             screen: active_screen.clone(),
@@ -1763,6 +2078,7 @@ impl Runtime {
                 .collect(),
             state: self.state.clone(),
             shared_state: self.shared_state.clone(),
+            derived,
             tree: self.tree.clone(),
             revision: self.revision,
             component_prop_links: component_prop_links_for(&self.app, &active_screen),
@@ -2249,7 +2565,9 @@ impl Runtime {
             self.tick_states
                 .resize(screen.ticks.len(), TickRuntimeState::default());
         }
-        let tick_env = with_viewport_env(&self.state, self.viewport_width, self.viewport_height);
+        let derived_state =
+            with_derived_env(&self.app, Some(screen), &self.state).unwrap_or_else(|_| self.state.clone());
+        let tick_env = with_viewport_env(&derived_state, self.viewport_width, self.viewport_height);
         for (idx, tick) in screen.ticks.iter().enumerate() {
             let is_enabled = match &tick.when {
                 None => true,
@@ -2291,7 +2609,9 @@ impl Runtime {
         let Some(screen) = self.app.screens.iter().find(|s| s.name == active) else {
             return false;
         };
-        let tick_env = with_viewport_env(&self.state, self.viewport_width, self.viewport_height);
+        let derived_state =
+            with_derived_env(&self.app, Some(screen), &self.state).unwrap_or_else(|_| self.state.clone());
+        let tick_env = with_viewport_env(&derived_state, self.viewport_width, self.viewport_height);
         screen.ticks.iter().enumerate().any(|(idx, tick)| {
             let is_enabled = match &tick.when {
                 None => true,
@@ -2379,10 +2699,10 @@ impl Runtime {
                     got: hook.args.len(),
                 });
             }
+            let hook_env = with_derived_env(&self.app, Some(&screen), &working_state)?;
             let mut locals = BTreeMap::new();
             for (param, arg_expr) in action.params.iter().zip(hook.args.iter()) {
-                let arg_val =
-                    eval_expr_pure(arg_expr, &self.app, Some(&screen), &working_state, 0)?;
+                let arg_val = eval_expr_pure(arg_expr, &self.app, Some(&screen), &hook_env, 0)?;
                 let val = match &param.ty {
                     Some(ty) => arg_val.coerce_to(ty, &self.app)?,
                     None => arg_val,
@@ -3484,7 +3804,8 @@ fn render_view(
     interaction: &InteractionState,
 ) -> Result<RenderNode, RuntimeError> {
     let targets = collect_view_interaction_targets(&screen.view);
-    let env = with_viewport_env(state, viewport_width, viewport_height);
+    let state_with_derived = with_derived_env(app, Some(screen), state)?;
+    let env = with_viewport_env(&state_with_derived, viewport_width, viewport_height);
     render_node(
         app,
         screen,
@@ -3687,6 +4008,131 @@ fn render_node(
         });
     }
 
+    if node.kind == ViewKind::Tabs {
+        let bound_value = effective_props
+            .iter()
+            .find(|p| p.name == "bind")
+            .and_then(|p| match &p.value {
+                ResolvedPropValue::StateBind { value, .. } => Some(value.as_str()),
+                _ => None,
+            })
+            .unwrap_or("");
+
+        // First resolve each child tab's own props to determine active_idx per M5 fallback rule.
+        struct TabMeta {
+            id: String,
+            source_id: Option<String>,
+            props: Vec<ResolvedProp>,
+            value: Option<String>,
+            disabled: bool,
+        }
+        let mut tab_metas: Vec<TabMeta> = Vec::with_capacity(node.children.len());
+        for child in &node.children {
+            let child_raw_id = child.id.clone().unwrap_or_default();
+            let (child_id, child_source_id) = if id_suffix.is_empty() {
+                (child_raw_id, None)
+            } else {
+                (format!("{child_raw_id}{id_suffix}"), Some(child_raw_id))
+            };
+            let mut tab_props = Vec::with_capacity(child.props.len());
+            for prop in &child.props {
+                tab_props.push(resolve_prop(app, Some(screen), prop, env, state)?);
+            }
+            let tab_value = tab_props
+                .iter()
+                .find(|p| p.name == "value")
+                .and_then(|p| match &p.value {
+                    ResolvedPropValue::String { value } => Some(value.clone()),
+                    _ => None,
+                });
+            let disabled = tab_props
+                .iter()
+                .find(|p| p.name == "disabled")
+                .is_some_and(|p| matches!(p.value, ResolvedPropValue::Bool { value: true }));
+            tab_metas.push(TabMeta {
+                id: child_id,
+                source_id: child_source_id,
+                props: tab_props,
+                value: tab_value,
+                disabled,
+            });
+        }
+
+        let active_idx = tab_metas
+            .iter()
+            .position(|m| m.value.as_deref() == Some(bound_value))
+            .or_else(|| tab_metas.iter().position(|m| !m.disabled))
+            .unwrap_or(0);
+
+        let mut tab_nodes = Vec::with_capacity(node.children.len());
+        for (idx, (child, meta)) in node.children.iter().zip(tab_metas).enumerate() {
+            let TabMeta {
+                id: child_id,
+                source_id: child_source_id,
+                props: tab_props,
+                ..
+            } = meta;
+            let is_active = idx == active_idx;
+            let tab_children = if is_active {
+                let mut evaluated = Vec::with_capacity(child.children.len());
+                for grand in &child.children {
+                    evaluated.push(render_node(
+                        app,
+                        screen,
+                        grand,
+                        env,
+                        state,
+                        interaction,
+                        targets,
+                        id_suffix,
+                    )?);
+                }
+                evaluated
+            } else {
+                Vec::new()
+            };
+            let child_comp = child
+                .instance
+                .as_ref()
+                .map(|inst| inst.component.clone())
+                .or_else(|| child.component.clone());
+            tab_nodes.push(RenderNode {
+                id: child_id,
+                source_id: child_source_id,
+                component_name: child_comp,
+                kind: child.kind.as_str().to_string(),
+                props: tab_props,
+                base_props: Vec::new(),
+                states: Vec::new(),
+                tracks_hover: false,
+                tracks_press: false,
+                tracks_focus: false,
+                active_branch: Some(is_active),
+                children: tab_children,
+            });
+        }
+
+        let component_name = node
+            .instance
+            .as_ref()
+            .map(|inst| inst.component.clone())
+            .or_else(|| node.component.clone());
+        return Ok(RenderNode {
+            id,
+            source_id,
+            component_name,
+            kind: node.kind.as_str().to_string(),
+            props: effective_props,
+            base_props: stored_base_props,
+            states: rendered_states,
+            tracks_hover,
+            tracks_press,
+            tracks_focus,
+            active_branch: None,
+            children: tab_nodes,
+        });
+    }
+
     let mut children = Vec::with_capacity(node.children.len());
     for child in &node.children {
         children.push(render_node(
@@ -3768,7 +4214,9 @@ pub fn render_detached_node_from_source(
 
     let ast_id = source_id.as_deref().unwrap_or(selected_id);
     let enclosing_for_id = find_enclosing_for_loop_id(root_view, ast_id, None);
-    let env = with_viewport_env(state, viewport_width, viewport_height);
+    let state_with_derived =
+        with_derived_env(&app, screen, state).unwrap_or_else(|_| state.clone());
+    let env = with_viewport_env(&state_with_derived, viewport_width, viewport_height);
 
     let prev_base_props = previous.map(|prev| {
         if !prev.base_props.is_empty() {
@@ -3886,6 +4334,7 @@ fn fallback_unresolved_prop(prop: &PropEntry) -> ResolvedProp {
         PropValue::ActionCall { name, .. } => format!("(call {name})"),
         PropValue::StateBind { name } => name.clone(),
         PropValue::LinearGradient(g) => g.to_sexpr_string(),
+        PropValue::RadialGradient(g) => g.to_sexpr_string(),
         PropValue::Expr { raw_source, .. } => raw_source.clone(),
     };
     ResolvedProp {
@@ -3906,7 +4355,7 @@ fn resolve_prop(
 ) -> Result<ResolvedProp, RuntimeError> {
     let is_color_prop = matches!(
         prop.name.as_str(),
-        "bg" | "color" | "border-color" | "accent"
+        "bg" | "color" | "border-color" | "accent" | "shadow-color"
     );
 
     let (value, provenance) = match &prop.value {
@@ -4028,6 +4477,33 @@ fn resolve_prop(
                     angle: grad.angle,
                     stops,
                 },
+                PropProvenance::Literal {
+                    source: grad.to_sexpr_string(),
+                },
+            )
+        }
+        PropValue::RadialGradient(grad) => {
+            let positions = grad.resolved_positions();
+            let mut stops = Vec::with_capacity(grad.stops.len());
+            for (stop, pos) in grad.stops.iter().zip(positions) {
+                let (light, dark) = match &stop.color {
+                    GradientColor::Hex(hex) => (hex.clone(), hex.clone()),
+                    GradientColor::Token { name, raw } => {
+                        let c = app
+                            .tokens
+                            .find_color(name)
+                            .ok_or_else(|| RuntimeError::UnknownToken(raw.clone()))?;
+                        (c.light.clone(), c.dark.clone())
+                    }
+                };
+                stops.push(ResolvedGradientStop {
+                    light,
+                    dark,
+                    position: pos,
+                });
+            }
+            (
+                ResolvedPropValue::RadialGradient { stops },
                 PropProvenance::Literal {
                     source: grad.to_sexpr_string(),
                 },
@@ -4436,11 +4912,18 @@ fn eval_expr_async<'a, H: CapabilityHost>(
             Expr::Float(f, _) => Ok(RuntimeValue::Float(*f)),
             Expr::Bool(b, _) => Ok(RuntimeValue::Bool(*b)),
             Expr::Str(s, _) => Ok(RuntimeValue::Str(s.clone())),
-            Expr::Var(name, _) => locals
-                .get(name)
-                .or_else(|| state.get(name))
-                .cloned()
-                .ok_or_else(|| RuntimeError::UnknownVariable(name.clone())),
+            Expr::Var(name, _) => {
+                if let Some(val) = locals.get(name).or_else(|| state.get(name)) {
+                    Ok(val.clone())
+                } else if let Some(decl) = screen.find_derived(name) {
+                    eval_expr_pure(&decl.expr, app, Some(screen), state, 1)?
+                        .coerce_to(&decl.ty, app)
+                } else if let Some(decl) = app.find_derived(name) {
+                    eval_expr_pure(&decl.expr, app, None, state, 1)?.coerce_to(&decl.ty, app)
+                } else {
+                    Err(RuntimeError::UnknownVariable(name.clone()))
+                }
+            }
             Expr::ListLiteral { items, .. } => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
@@ -5178,6 +5661,101 @@ fn eval_first_order_builtin(
                 got: 0,
             }),
         },
+        "floor" => {
+            if args.len() != 1 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "floor".to_string(),
+                    expected: 1,
+                    got: args.len(),
+                });
+            }
+            let v = args.pop().unwrap();
+            match v.as_f64() {
+                Some(f) => Ok(RuntimeValue::Int(clamp_to_int32(f.floor()))),
+                None => Err(RuntimeError::TypeError(format!(
+                    "floor expects numeric value, got {}",
+                    v.type_label()
+                ))),
+            }
+        }
+        "ceil" => {
+            if args.len() != 1 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "ceil".to_string(),
+                    expected: 1,
+                    got: args.len(),
+                });
+            }
+            let v = args.pop().unwrap();
+            match v.as_f64() {
+                Some(f) => Ok(RuntimeValue::Int(clamp_to_int32(f.ceil()))),
+                None => Err(RuntimeError::TypeError(format!(
+                    "ceil expects numeric value, got {}",
+                    v.type_label()
+                ))),
+            }
+        }
+        "round" => {
+            if args.len() != 1 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "round".to_string(),
+                    expected: 1,
+                    got: args.len(),
+                });
+            }
+            let v = args.pop().unwrap();
+            match v.as_f64() {
+                Some(f) => Ok(RuntimeValue::Int(refinel_round(f))),
+                None => Err(RuntimeError::TypeError(format!(
+                    "round expects numeric value, got {}",
+                    v.type_label()
+                ))),
+            }
+        }
+        "sqrt" => {
+            if args.len() != 1 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "sqrt".to_string(),
+                    expected: 1,
+                    got: args.len(),
+                });
+            }
+            let v = args.pop().unwrap();
+            match v.as_f64() {
+                Some(f) => {
+                    let res = if !f.is_finite() || f <= 0.0 {
+                        0.0
+                    } else {
+                        f.sqrt()
+                    };
+                    Ok(RuntimeValue::Float(res))
+                }
+                None => Err(RuntimeError::TypeError(format!(
+                    "sqrt expects numeric value, got {}",
+                    v.type_label()
+                ))),
+            }
+        }
+        "pow" => {
+            if args.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "pow".to_string(),
+                    expected: 2,
+                    got: args.len(),
+                });
+            }
+            let exp = args.pop().unwrap();
+            let base = args.pop().unwrap();
+            match (base.as_f64(), exp.as_f64()) {
+                (Some(b), Some(e)) => {
+                    let r = b.powf(e);
+                    Ok(RuntimeValue::Float(if r.is_finite() { r } else { 0.0 }))
+                }
+                _ => Err(RuntimeError::TypeError(
+                    "pow expects numeric operands".to_string(),
+                )),
+            }
+        }
         "trim" => match args.pop() {
             Some(RuntimeValue::Str(s)) => Ok(RuntimeValue::Str(s.trim().to_string())),
             Some(other) => Err(RuntimeError::TypeError(format!(
@@ -5277,6 +5855,55 @@ fn eval_first_order_builtin(
                 }
                 _ => Err(RuntimeError::TypeError(
                     "replace expects (:string, :string, :string)".to_string(),
+                )),
+            }
+        }
+        "substring" => {
+            if args.len() != 3 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "substring".to_string(),
+                    expected: 3,
+                    got: args.len(),
+                });
+            }
+            let end_val = args.pop().unwrap();
+            let start_val = args.pop().unwrap();
+            let s_val = args.pop().unwrap();
+            match (s_val, start_val, end_val) {
+                (RuntimeValue::Str(sv), RuntimeValue::Int(start), RuntimeValue::Int(end)) => {
+                    let chars: Vec<char> = sv.chars().collect();
+                    let n = chars.len() as i64;
+                    let lo = start.clamp(0, n) as usize;
+                    let hi = end.clamp(lo as i64, n) as usize;
+                    Ok(RuntimeValue::Str(chars[lo..hi].iter().collect()))
+                }
+                _ => Err(RuntimeError::TypeError(
+                    "substring expects (:string, :int, :int)".to_string(),
+                )),
+            }
+        }
+        "index-of" => {
+            if args.len() != 2 {
+                return Err(RuntimeError::ArityMismatch {
+                    action: "index-of".to_string(),
+                    expected: 2,
+                    got: args.len(),
+                });
+            }
+            let needle_val = args.pop().unwrap();
+            let s_val = args.pop().unwrap();
+            match (s_val, needle_val) {
+                (RuntimeValue::Str(sv), RuntimeValue::Str(needle)) => {
+                    if needle.is_empty() {
+                        Ok(RuntimeValue::Int(0))
+                    } else if let Some(byte_idx) = sv.find(&needle) {
+                        Ok(RuntimeValue::Int(sv[..byte_idx].chars().count() as i64))
+                    } else {
+                        Ok(RuntimeValue::Int(-1))
+                    }
+                }
+                _ => Err(RuntimeError::TypeError(
+                    "index-of expects (:string, :string)".to_string(),
                 )),
             }
         }
@@ -5613,10 +6240,23 @@ fn eval_expr_pure(
         Expr::Float(f, _) => Ok(RuntimeValue::Float(*f)),
         Expr::Bool(b, _) => Ok(RuntimeValue::Bool(*b)),
         Expr::Str(s, _) => Ok(RuntimeValue::Str(s.clone())),
-        Expr::Var(name, _) => env
-            .get(name)
-            .cloned()
-            .ok_or_else(|| RuntimeError::UnknownVariable(name.clone())),
+        Expr::Var(name, _) => {
+            if let Some(val) = env.get(name) {
+                Ok(val.clone())
+            } else if depth < MAX_PURE_CALL_DEPTH {
+                if let Some(decl) = screen.and_then(|s| s.find_derived(name)) {
+                    eval_expr_pure(&decl.expr, app, screen, env, depth + 1)?
+                        .coerce_to(&decl.ty, app)
+                } else if let Some(decl) = app.find_derived(name) {
+                    eval_expr_pure(&decl.expr, app, None, env, depth + 1)?
+                        .coerce_to(&decl.ty, app)
+                } else {
+                    Err(RuntimeError::UnknownVariable(name.clone()))
+                }
+            } else {
+                Err(RuntimeError::RecursionLimitExceeded(name.clone()))
+            }
+        }
         Expr::ListLiteral { items, .. } => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {

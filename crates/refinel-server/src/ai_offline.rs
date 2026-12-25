@@ -114,7 +114,7 @@ pub(crate) async fn run_deterministic_node_assistant(
         }
     }
 
-    if is_icon_intent(&norm, &lower) && matches!(node.kind.as_str(), "button" | "text") {
+    if is_icon_intent(&norm, &lower) && node_supports_prop(node, "icon") {
         let icon = detect_icon_name(&norm, &lower).unwrap_or("sparkles");
         ops.push(RewriteOp::SetNodePropIcon {
             node_id: node.id.clone(),
@@ -179,6 +179,33 @@ pub(crate) async fn run_deterministic_node_assistant(
                 });
                 descriptions.push(format!("{} の角丸と余白を整えました", node.id));
             }
+            "progress" => {
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "color".to_string(),
+                    value: LiteralValue::Str("#2563EB".to_string()),
+                });
+                descriptions.push(format!("{} のバーの色を整えました", node.id));
+            }
+            "tabs" | "radio-group" | "disclosure" | "disclosure-header" => {
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "accent".to_string(),
+                    value: LiteralValue::Str("#2563EB".to_string()),
+                });
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "radius".to_string(),
+                    value: LiteralValue::Int(12),
+                });
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: node.id.clone(),
+                    prop: "padding".to_string(),
+                    value: LiteralValue::Int(12),
+                });
+                descriptions.push(format!("{} の配色と余白を整えました", node.id));
+            }
+            "alert" | "tab" | "option" => {}
             _ => {
                 ops.push(RewriteOp::SetNodePropLiteral {
                     node_id: node.id.clone(),
@@ -743,13 +770,14 @@ async fn handle_icon_addition(
 ) -> (String, Option<String>) {
     let mut icon_name = detect_icon_name(norm, lower);
     let target_node = if let Some(explicit) = find_explicit_node_in_prompt(&ctx.root, lower)
-        .filter(|n| matches!(n.kind.as_str(), "button" | "text"))
+        .filter(|n| node_supports_prop(n, "icon"))
     {
         Some(explicit)
     } else if let Some(sel) = &ctx.selection
-        && matches!(sel.node_kind.as_str(), "button" | "text")
+        && let Some(selected_node) = ctx.root.find_by_id(&sel.node_id)
+        && node_supports_prop(selected_node, "icon")
     {
-        ctx.root.find_by_id(&sel.node_id)
+        Some(selected_node)
     } else if icon_name == Some("copy") {
         find_node_by_predicate(&ctx.root, |n| {
             n.kind == "button" && n.id.to_ascii_lowercase().contains("copy")
@@ -830,6 +858,12 @@ fn shadow_next_strength(norm: &str, lower: &str, current: f64) -> f64 {
     }
 }
 
+fn node_supports_prop(node: &RenderNode, prop: &str) -> bool {
+    refinel_core::ast::ViewKind::from_tag(&node.kind)
+        .map(|kind| refinel_core::schema::allowed_props_for_view(kind).contains(&prop))
+        .unwrap_or(true)
+}
+
 #[derive(Clone, Copy)]
 enum PropertyTarget<'a> {
     Screen,
@@ -863,24 +897,23 @@ impl<'a> PropertyTargetPicker<'a> {
         }
     }
 
-    fn pick_unrestricted(
+    fn pick_for_prop(
         &self,
         norm: &str,
         lower: &str,
+        prop: &str,
         screen_allowed: &[&str],
     ) -> Option<&'a RenderNode> {
         match self.target {
             PropertyTarget::Screen => pick_target_node(self.ctx, norm, lower, screen_allowed),
-            PropertyTarget::Node(node) => Some(node),
+            PropertyTarget::Node(node) => node_supports_prop(node, prop).then_some(node),
         }
     }
 
     fn pick_gap(&self, norm: &str, lower: &str) -> Option<&'a RenderNode> {
         match self.target {
             PropertyTarget::Screen => pick_gap_target(self.ctx, norm, lower),
-            PropertyTarget::Node(node) => {
-                matches!(node.kind.as_str(), "vstack" | "hstack").then_some(node)
-            }
+            PropertyTarget::Node(node) => node_supports_prop(node, "gap").then_some(node),
         }
     }
 
@@ -940,7 +973,11 @@ fn collect_property_edits(
 
     // Font detection
     if let Some((font_lit, font_label)) = detect_font(original, norm, lower)
-        && let Some(node) = picker.pick(norm, lower, &["text", "text-field", "button"])
+        && let Some(node) = picker.pick(
+            norm,
+            lower,
+            &["text", "text-field", "button", "tabs", "radio-group", "disclosure"],
+        )
     {
         edits.ops.push(RewriteOp::SetNodePropLiteral {
             node_id: node.id.clone(),
@@ -958,7 +995,11 @@ fn collect_property_edits(
 
     // Weight detection
     if let Some(weight_intent) = detect_weight(norm, lower)
-        && let Some(node) = picker.pick(norm, lower, &["text", "text-field", "button"])
+        && let Some(node) = picker.pick(
+            norm,
+            lower,
+            &["text", "text-field", "button", "tabs", "radio-group", "disclosure"],
+        )
     {
         let current_weight = current_keyword_prop(node, "weight");
         let next_weight = match weight_intent {
@@ -1006,10 +1047,23 @@ fn collect_property_edits(
 
     // Radius detection
     if mentions_radius
-        && let Some(node) = picker.pick_unrestricted(
+        && let Some(node) = picker.pick_for_prop(
             norm,
             lower,
-            &["button", "text-field", "box", "vstack", "hstack", "text"],
+            "radius",
+            &[
+                "button",
+                "text-field",
+                "box",
+                "vstack",
+                "hstack",
+                "text",
+                "sheet",
+                "dialog",
+                "tabs",
+                "radio-group",
+                "disclosure",
+            ],
         )
     {
         let current = current_number_prop(node, "radius").unwrap_or(12.0);
@@ -1045,10 +1099,23 @@ fn collect_property_edits(
 
     // Padding detection
     if mentions_padding
-        && let Some(node) = picker.pick_unrestricted(
+        && let Some(node) = picker.pick_for_prop(
             norm,
             lower,
-            &["vstack", "hstack", "box", "button", "text-field", "text"],
+            "padding",
+            &[
+                "vstack",
+                "hstack",
+                "box",
+                "button",
+                "text-field",
+                "text",
+                "sheet",
+                "dialog",
+                "tabs",
+                "radio-group",
+                "disclosure",
+            ],
         )
     {
         let current = current_number_prop(node, "padding").unwrap_or(16.0);
@@ -1089,10 +1156,21 @@ fn collect_property_edits(
 
     // Margin detection
     if mentions_margin
-        && let Some(node) = picker.pick_unrestricted(
+        && let Some(node) = picker.pick_for_prop(
             norm,
             lower,
-            &["vstack", "hstack", "box", "button", "text-field", "text"],
+            "margin",
+            &[
+                "vstack",
+                "hstack",
+                "box",
+                "button",
+                "text-field",
+                "text",
+                "tabs",
+                "radio-group",
+                "disclosure",
+            ],
         )
     {
         let current = current_number_prop(node, "margin").unwrap_or(0.0);
@@ -1184,10 +1262,22 @@ fn collect_property_edits(
     if mentions_border
         && !mentions_border_color
         && (!border_color_intent || border_width_words)
-        && let Some(node) = picker.pick_unrestricted(
+        && let Some(node) = picker.pick_for_prop(
             norm,
             lower,
-            &["vstack", "hstack", "box", "button", "text", "text-field"],
+            "border",
+            &[
+                "vstack",
+                "hstack",
+                "box",
+                "button",
+                "text",
+                "text-field",
+                "dialog",
+                "tabs",
+                "radio-group",
+                "disclosure",
+            ],
         )
     {
         let current = current_number_prop(node, "border").unwrap_or(0.0);
@@ -1256,7 +1346,11 @@ fn collect_property_edits(
             && !mentions_gap);
 
     if wants_size
-        && let Some(node) = picker.pick(norm, lower, &["text", "text-field", "button"])
+        && let Some(node) = picker.pick(
+            norm,
+            lower,
+            &["text", "text-field", "button", "tabs", "radio-group", "disclosure"],
+        )
     {
         let current = current_number_prop(node, "size").unwrap_or(16.0);
         let explicit = extract_number_near(norm, &["サイズ", "size", "pt", "px"]).or_else(|| {
@@ -1315,11 +1409,30 @@ fn collect_property_edits(
             edits
                 .summary_parts
                 .push(format!(":color/primary {}", hex));
-        } else if let Some(node) = picker.pick_unrestricted(
-            norm,
-            lower,
-            &["text", "text-field", "button", "box", "vstack", "hstack"],
-        ) {
+        } else if let Some(node) = match picker.target {
+            PropertyTarget::Screen => pick_target_node(
+                picker.ctx,
+                norm,
+                lower,
+                &[
+                    "text",
+                    "text-field",
+                    "button",
+                    "box",
+                    "vstack",
+                    "hstack",
+                    "sheet",
+                    "dialog",
+                    "tabs",
+                    "radio-group",
+                    "disclosure",
+                ],
+            ),
+            PropertyTarget::Node(node) => (node_supports_prop(node, "bg")
+                || node_supports_prop(node, "color")
+                || node_supports_prop(node, "border-color"))
+            .then_some(node),
+        } {
             let explicit_bg =
                 norm.contains("背景") || lower.contains("background") || lower.contains(" bg");
             let explicit_fg = norm.contains("文字色")
@@ -1327,16 +1440,22 @@ fn collect_property_edits(
                 || lower.contains("text color");
             let explicit_border =
                 mentions_border_color || (!explicit_bg && !explicit_fg && mentions_border);
-            let prop = if explicit_border {
+            let prop = if explicit_border && node_supports_prop(node, "border-color") {
                 "border-color"
-            } else if explicit_bg {
+            } else if explicit_bg && node_supports_prop(node, "bg") {
                 "bg"
-            } else if explicit_fg {
+            } else if explicit_fg && node_supports_prop(node, "color") {
                 "color"
-            } else if matches!(node.kind.as_str(), "vstack" | "hstack" | "box" | "button") {
+            } else if matches!(
+                node.kind.as_str(),
+                "vstack" | "hstack" | "box" | "button" | "sheet" | "dialog"
+            ) && node_supports_prop(node, "bg")
+            {
                 "bg"
+            } else if node_supports_prop(node, "color") {
+                "color"
             } else {
-                "color"
+                "bg"
             };
             if prop == "border-color"
                 && !edits.ops.iter().any(|op| {
@@ -1386,7 +1505,18 @@ fn collect_shadow_edit(
         && let Some(node) = picker.pick(
             norm,
             lower,
-            &["button", "text-field", "box", "vstack", "hstack", "text"],
+            &[
+                "button",
+                "text-field",
+                "box",
+                "vstack",
+                "hstack",
+                "text",
+                "dialog",
+                "tabs",
+                "radio-group",
+                "disclosure",
+            ],
         )
     {
         let current = current_number_prop(node, "shadow").unwrap_or(0.0);
@@ -2163,5 +2293,76 @@ mod tests {
             Some(TextWrap::Wrap)
         );
         assert_eq!(detect_wrap_intent("角丸を16に", "角丸を16に"), None);
+    }
+
+    #[tokio::test]
+    async fn deterministic_node_assistant_handles_phase2_views_cleanly() {
+        let source = r##"
+(app OfflinePhase2
+  (screen Home
+    (state open_sheet :bool true)
+    (state open_dialog :bool true)
+    (state active_tab :string "a")
+    (state choice :string "One")
+    (state open_disc :bool true)
+    (view
+      (vstack :id "root"
+        (tabs :id "tabs_el" :bind active_tab
+          (tab :id "tab_a" :value "a" :label "A"
+            (text :id "a_txt" :value "A")))
+        (radio-group :id "radio_el" :bind choice :options ["One" "Two"])
+        (disclosure :id "disc_el" :bind open_disc :label "Details"
+          (text :id "disc_txt" :value "Body"))
+        (sheet :id "sheet_el" :bind open_sheet
+          (text :id "sheet_txt" :value "Sheet"))
+        (dialog :id "dialog_el" :bind open_dialog
+          (text :id "dialog_txt" :value "Dialog"))))))
+"##;
+        let session = DevSession::from_source(source.to_string(), None).expect("session");
+        let make_ctx = |session: &Arc<DevSession>| {
+            let s = Arc::clone(session);
+            async move {
+                let source_resp = s.get_source().await;
+                let (snap, _) = s.snapshot().await;
+                AssistantContext {
+                    selection: None,
+                    source_resp,
+                    root: snap.tree,
+                }
+            }
+        };
+
+        // Aesthetic & color & radius edits on tabs, radio-group, disclosure, sheet, dialog succeed
+        for (node_id, prompt) in [
+            ("tabs_el", "かっこよくして"),
+            ("radio_el", "余白を12にして"),
+            ("disc_el", "スターアイコンを付けて"),
+            ("sheet_el", "角丸を20にして"),
+            ("dialog_el", "影を40にして"),
+        ] {
+            let ctx = make_ctx(&session).await;
+            let res = run_deterministic_node_assistant(&session, node_id, prompt, &ctx).await;
+            assert!(res.is_ok(), "edit on {node_id} failed: {res:?}");
+        }
+
+        // tab supports icon, and must NOT receive invalid radius/padding on aesthetic request
+        let ctx = make_ctx(&session).await;
+        let tab_icon = run_deterministic_node_assistant(&session, "tab_a", "星アイコンを付けて", &ctx).await;
+        assert!(tab_icon.is_ok(), "tab icon edit failed: {tab_icon:?}");
+
+        let ctx = make_ctx(&session).await;
+        let tab_radius = run_deterministic_node_assistant(&session, "tab_a", "角丸を16にして", &ctx).await;
+        assert!(
+            tab_radius.is_err(),
+            "tab must not emit invalid radius prop, got: {tab_radius:?}"
+        );
+
+        // sheet must NOT receive invalid border prop
+        let ctx = make_ctx(&session).await;
+        let sheet_border = run_deterministic_node_assistant(&session, "sheet_el", "枠線を2にして", &ctx).await;
+        assert!(
+            sheet_border.is_err(),
+            "sheet must not emit invalid border prop, got: {sheet_border:?}"
+        );
     }
 }

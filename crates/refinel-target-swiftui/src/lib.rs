@@ -9,7 +9,7 @@ use refinel_core::{
     TargetCompiler, TargetId, TextWrap, VIEWPORT_HEIGHT_VAR, VIEWPORT_WIDTH_VAR,
     capability_supported_on, format_decimal, infer_expr_type, parse_aspect_ratio_str,
     screen_actions_or_ticks_use_viewport, screen_uses_viewport, stmt_contains_async_capability,
-    stmt_uses_viewport, verify_app_for_target,
+    stmt_uses_viewport, topo_sort_deriveds, verify_app_for_target,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -103,6 +103,7 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
 
 fn emit_layout_file() -> String {
     r#"import SwiftUI
+import Foundation
 
 private struct RefinelParentSizeKey: EnvironmentKey {
     static let defaultValue: CGSize = .zero
@@ -255,6 +256,336 @@ struct RefinelFlowLayout: Layout {
         }
     }
 }
+
+struct RefinelTabularNumsModifier: ViewModifier {
+    let enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.monospacedDigit()
+        } else {
+            content
+        }
+    }
+}
+
+struct RefinelImageView: View {
+    let src: String
+    let fit: ContentMode?
+
+    var body: some View {
+        if src.hasPrefix("http://") || src.hasPrefix("https://") {
+            AsyncImage(url: URL(string: src)) { phase in
+                if let image = phase.image {
+                    styled(image)
+                } else {
+                    Color.secondary.opacity(0.12)
+                }
+            }
+        } else {
+            styled(Image(Self.assetName(from: src)))
+        }
+    }
+
+    @ViewBuilder
+    private func styled(_ image: Image) -> some View {
+        switch fit {
+        case .fit:
+            image.resizable().scaledToFit()
+        case .fill:
+            image.resizable().scaledToFill()
+        case nil:
+            image.resizable()
+        }
+    }
+
+    private static func assetName(from src: String) -> String {
+        let last = src.split(separator: "/").last.map(String.init) ?? src
+        if let dot = last.lastIndex(of: "."), dot != last.startIndex {
+            return String(last[..<dot])
+        }
+        return last
+    }
+}
+
+enum RefinelDateHelper {
+    static func parseISO(_ raw: String) -> Date? {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt.date(from: raw)
+    }
+
+    static func formatISO(_ date: Date) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt.string(from: date)
+    }
+}
+
+struct RefinelDatePickerView: View {
+    let selection: Binding<Date>
+    let minDate: String?
+    let maxDate: String?
+
+    var body: some View {
+        let minD = minDate.flatMap(RefinelDateHelper.parseISO)
+        let maxD = maxDate.flatMap(RefinelDateHelper.parseISO)
+        if let lo = minD, let hi = maxD, lo <= hi {
+            DatePicker("", selection: selection, in: lo...hi, displayedComponents: .date)
+        } else if let lo = minD {
+            DatePicker("", selection: selection, in: lo..., displayedComponents: .date)
+        } else if let hi = maxD {
+            DatePicker("", selection: selection, in: ...hi, displayedComponents: .date)
+        } else {
+            DatePicker("", selection: selection, displayedComponents: .date)
+        }
+    }
+}
+
+public enum RefinelExternalURL {
+    public static func validated(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            return nil
+        }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            guard let url = URL(string: trimmed),
+                  let host = url.host,
+                  !host.isEmpty else {
+                return nil
+            }
+            return url
+        } else if lower.hasPrefix("mailto:") {
+            let rest = trimmed.dropFirst("mailto:".count)
+            guard !rest.isEmpty, let url = URL(string: trimmed) else { return nil }
+            return url
+        } else if lower.hasPrefix("tel:") {
+            let rest = trimmed.dropFirst("tel:".count)
+            guard !rest.isEmpty, let url = URL(string: trimmed) else { return nil }
+            return url
+        }
+        return nil
+    }
+}
+
+struct RefinelFlexKey: LayoutValueKey {
+    static let defaultValue: CGFloat = 0
+}
+
+struct RefinelFlexStackLayout: Layout {
+    let isHorizontal: Bool
+    let spacing: CGFloat
+    let crossAlignment: Alignment
+
+    init(isHorizontal: Bool, spacing: CGFloat = 0, crossAlignment: Alignment = .center) {
+        self.isHorizontal = isHorizontal
+        self.spacing = spacing
+        self.crossAlignment = crossAlignment
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let totalSpacing = spacing * CGFloat(Swift.max(0, subviews.count - 1))
+        let proposedMain = isHorizontal ? proposal.width : proposal.height
+        let proposedCross = isHorizontal ? proposal.height : proposal.width
+        let crossProposal = proposedCross.flatMap { $0.isFinite ? $0 : nil }
+
+        guard let availMain = proposedMain, availMain.isFinite else {
+            var mainTotal: CGFloat = 0
+            var maxCross: CGFloat = 0
+            let subProp = isHorizontal
+                ? ProposedViewSize(width: nil, height: crossProposal)
+                : ProposedViewSize(width: crossProposal, height: nil)
+            for subview in subviews {
+                let sz = subview.sizeThatFits(subProp)
+                mainTotal += isHorizontal ? sz.width : sz.height
+                maxCross = Swift.max(maxCross, isHorizontal ? sz.height : sz.width)
+            }
+            mainTotal += totalSpacing
+            return isHorizontal
+                ? CGSize(width: mainTotal, height: maxCross)
+                : CGSize(width: maxCross, height: mainTotal)
+        }
+
+        var usedMain: CGFloat = 0
+        var maxCross: CGFloat = 0
+        var totalWeight: CGFloat = 0
+
+        for subview in subviews {
+            let w = subview[RefinelFlexKey.self]
+            if w > 0 {
+                totalWeight += w
+            } else {
+                let rem = Swift.max(0, availMain - totalSpacing - usedMain)
+                let subProp = isHorizontal
+                    ? ProposedViewSize(width: rem, height: crossProposal)
+                    : ProposedViewSize(width: crossProposal, height: rem)
+                let sz = subview.sizeThatFits(subProp)
+                usedMain += isHorizontal ? sz.width : sz.height
+                maxCross = Swift.max(maxCross, isHorizontal ? sz.height : sz.width)
+            }
+        }
+
+        var flexMainTotal: CGFloat = 0
+        if totalWeight > 0 {
+            let remaining = Swift.max(0, availMain - totalSpacing - usedMain)
+            for subview in subviews {
+                let w = subview[RefinelFlexKey.self]
+                if w > 0 {
+                    let share = remaining * (w / totalWeight)
+                    let subProp = isHorizontal
+                        ? ProposedViewSize(width: share, height: crossProposal)
+                        : ProposedViewSize(width: crossProposal, height: share)
+                    let sz = subview.sizeThatFits(subProp)
+                    flexMainTotal += share
+                    maxCross = Swift.max(maxCross, isHorizontal ? sz.height : sz.width)
+                }
+            }
+        }
+
+        let finalMain = usedMain + flexMainTotal + totalSpacing
+        return isHorizontal
+            ? CGSize(width: finalMain, height: maxCross)
+            : CGSize(width: maxCross, height: finalMain)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        let totalSpacing = spacing * CGFloat(Swift.max(0, subviews.count - 1))
+        let availMain = isHorizontal ? bounds.width : bounds.height
+        let availCross = isHorizontal ? bounds.height : bounds.width
+
+        var sizes = Array(repeating: CGSize.zero, count: subviews.count)
+        var usedMain: CGFloat = 0
+        var totalWeight: CGFloat = 0
+
+        for (idx, subview) in subviews.enumerated() {
+            let w = subview[RefinelFlexKey.self]
+            if w > 0 {
+                totalWeight += w
+            } else {
+                let rem = Swift.max(0, availMain - totalSpacing - usedMain)
+                let subProp = isHorizontal
+                    ? ProposedViewSize(width: rem, height: availCross)
+                    : ProposedViewSize(width: availCross, height: rem)
+                let sz = subview.sizeThatFits(subProp)
+                sizes[idx] = sz
+                usedMain += isHorizontal ? sz.width : sz.height
+            }
+        }
+
+        if totalWeight > 0 {
+            let remaining = Swift.max(0, availMain - totalSpacing - usedMain)
+            for (idx, subview) in subviews.enumerated() {
+                let w = subview[RefinelFlexKey.self]
+                if w > 0 {
+                    let share = remaining * (w / totalWeight)
+                    let subProp = isHorizontal
+                        ? ProposedViewSize(width: share, height: availCross)
+                        : ProposedViewSize(width: availCross, height: share)
+                    let sz = subview.sizeThatFits(subProp)
+                    sizes[idx] = isHorizontal
+                        ? CGSize(width: share, height: sz.height)
+                        : CGSize(width: sz.width, height: share)
+                }
+            }
+        }
+
+        var cursor = isHorizontal ? bounds.minX : bounds.minY
+        for (idx, subview) in subviews.enumerated() {
+            let sz = sizes[idx]
+            let mainLen = isHorizontal ? sz.width : sz.height
+            let crossLen = isHorizontal ? sz.height : sz.width
+            if isHorizontal {
+                let crossOffset: CGFloat
+                switch crossAlignment.vertical {
+                case .top:
+                    crossOffset = bounds.minY
+                case .bottom:
+                    crossOffset = bounds.maxY - crossLen
+                default:
+                    crossOffset = bounds.minY + (availCross - crossLen) / 2
+                }
+                subview.place(
+                    at: CGPoint(x: cursor, y: crossOffset),
+                    proposal: ProposedViewSize(width: mainLen, height: crossLen)
+                )
+            } else {
+                let crossOffset: CGFloat
+                switch crossAlignment.horizontal {
+                case .leading:
+                    crossOffset = bounds.minX
+                case .trailing:
+                    crossOffset = bounds.maxX - crossLen
+                default:
+                    crossOffset = bounds.minX + (availCross - crossLen) / 2
+                }
+                subview.place(
+                    at: CGPoint(x: crossOffset, y: cursor),
+                    proposal: ProposedViewSize(width: crossLen, height: mainLen)
+                )
+            }
+            cursor += mainLen + spacing
+        }
+    }
+}
+
+struct RefinelRadialGradientView: View {
+    let stops: [Gradient.Stop]
+
+    var body: some View {
+        GeometryReader { proxy in
+            RadialGradient(
+                stops: stops,
+                center: .center,
+                startRadius: 0,
+                endRadius: Swift.max(0.001, Swift.min(proxy.size.width, proxy.size.height) / 2.0)
+            )
+        }
+    }
+}
+
+struct RefinelBorderSideMask: Shape {
+    let top: Bool
+    let right: Bool
+    let bottom: Bool
+    let left: Bool
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let mid = CGPoint(x: rect.midX, y: rect.midY)
+        if top {
+            path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+            path.addLine(to: mid)
+            path.closeSubpath()
+        }
+        if right {
+            path.move(to: CGPoint(x: rect.maxX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            path.addLine(to: mid)
+            path.closeSubpath()
+        }
+        if bottom {
+            path.move(to: CGPoint(x: rect.maxX, y: rect.maxY))
+            path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+            path.addLine(to: mid)
+            path.closeSubpath()
+        }
+        if left {
+            path.move(to: CGPoint(x: rect.minX, y: rect.maxY))
+            path.addLine(to: CGPoint(x: rect.minX, y: rect.minY))
+            path.addLine(to: mid)
+            path.closeSubpath()
+        }
+        return path
+    }
+}
 "#
     .to_string()
 }
@@ -294,12 +625,23 @@ fn emit_swift_animation_runtime() -> &'static str {
     public let opacity: Double
     public let x: Double
     public let y: Double
+    public let scale: Double
+    public let rotation: Double
 
-    public init(atPercent: Double, opacity: Double, x: Double, y: Double) {
+    public init(
+        atPercent: Double,
+        opacity: Double,
+        x: Double,
+        y: Double,
+        scale: Double = 1.0,
+        rotation: Double = 0.0
+    ) {
         self.atPercent = atPercent
         self.opacity = opacity
         self.x = x
         self.y = y
+        self.scale = scale
+        self.rotation = rotation
     }
 }
 
@@ -359,11 +701,21 @@ public struct RefinelAnimationFrame: Equatable, Sendable {
     public let opacity: Double
     public let x: Double
     public let y: Double
+    public let scale: Double
+    public let rotation: Double
 
-    public init(opacity: Double, x: Double, y: Double) {
+    public init(
+        opacity: Double,
+        x: Double,
+        y: Double,
+        scale: Double = 1.0,
+        rotation: Double = 0.0
+    ) {
         self.opacity = opacity
         self.x = x
         self.y = y
+        self.scale = scale
+        self.rotation = rotation
     }
 }
 
@@ -396,21 +748,25 @@ public struct RefinelAnimationSpec: Equatable, Sendable {
 
     public func frame(atProgress progress: Double) -> RefinelAnimationFrame {
         guard let first = keyframes.first, let last = keyframes.last else {
-            return RefinelAnimationFrame(opacity: 1, x: 0, y: 0)
+            return RefinelAnimationFrame(opacity: 1, x: 0, y: 0, scale: 1, rotation: 0)
         }
         let percent = min(max(progress, 0), 1) * 100
         if percent <= first.atPercent {
             return RefinelAnimationFrame(
                 opacity: min(max(first.opacity, 0), 1),
                 x: first.x,
-                y: first.y
+                y: first.y,
+                scale: min(max(first.scale, 0), 5),
+                rotation: first.rotation
             )
         }
         if percent >= last.atPercent {
             return RefinelAnimationFrame(
                 opacity: min(max(last.opacity, 0), 1),
                 x: last.x,
-                y: last.y
+                y: last.y,
+                scale: min(max(last.scale, 0), 5),
+                rotation: last.rotation
             )
         }
         var index = 0
@@ -425,7 +781,9 @@ public struct RefinelAnimationSpec: Equatable, Sendable {
         return RefinelAnimationFrame(
             opacity: min(max(from.opacity + (to.opacity - from.opacity) * eased, 0), 1),
             x: from.x + (to.x - from.x) * eased,
-            y: from.y + (to.y - from.y) * eased
+            y: from.y + (to.y - from.y) * eased,
+            scale: min(max(from.scale + (to.scale - from.scale) * eased, 0), 5),
+            rotation: from.rotation + (to.rotation - from.rotation) * eased
         )
     }
 
@@ -456,6 +814,8 @@ private struct RefinelAnimationDriver: ViewModifier, Animatable {
     func body(content: Content) -> some View {
         let frame = spec.frame(atProgress: progress)
         content
+            .scaleEffect(frame.scale)
+            .rotationEffect(.degrees(frame.rotation))
             .opacity(frame.opacity)
             .offset(x: frame.x, y: frame.y)
     }
@@ -601,6 +961,31 @@ fn emit_logic_file(app: &App) -> Result<String, CompileError> {
     out.push_str("    public static func strContains(_ s: String, _ sub: String) -> Bool {\n");
     out.push_str("        sub.isEmpty || s.contains(sub)\n");
     out.push_str("    }\n\n");
+    out.push_str("    public static func substring(_ s: String, _ start: Int, _ end: Int) -> String {\n");
+    out.push_str("        let scalars = Array(s.unicodeScalars)\n");
+    out.push_str("        let n = scalars.count\n");
+    out.push_str("        let lo = Swift.min(Swift.max(start, 0), n)\n");
+    out.push_str("        let hi = Swift.min(Swift.max(end, lo), n)\n");
+    out.push_str("        return String(String.UnicodeScalarView(scalars[lo..<hi]))\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func indexOf(_ s: String, _ needle: String) -> Int {\n");
+    out.push_str("        if needle.isEmpty { return 0 }\n");
+    out.push_str("        let hay = Array(s.unicodeScalars)\n");
+    out.push_str("        let pat = Array(needle.unicodeScalars)\n");
+    out.push_str("        if pat.count > hay.count { return -1 }\n");
+    out.push_str("        let limit = hay.count - pat.count\n");
+    out.push_str("        for i in 0...limit {\n");
+    out.push_str("            var matched = true\n");
+    out.push_str("            for j in 0..<pat.count {\n");
+    out.push_str("                if hay[i + j] != pat[j] {\n");
+    out.push_str("                    matched = false\n");
+    out.push_str("                    break\n");
+    out.push_str("                }\n");
+    out.push_str("            }\n");
+    out.push_str("            if matched { return i }\n");
+    out.push_str("        }\n");
+    out.push_str("        return -1\n");
+    out.push_str("    }\n\n");
     out.push_str("    public static func split(_ s: String, _ sep: String) -> [String] {\n");
     out.push_str("        if sep.isEmpty {\n");
     out.push_str("            return [\"\"] + s.map { String($0) } + [\"\"]\n");
@@ -642,6 +1027,35 @@ fn emit_logic_file(app: &App) -> Result<String, CompileError> {
         "    public static func clamp<T: Comparable>(_ value: T, _ low: T, _ high: T) -> T {\n",
     );
     out.push_str("        Swift.min(Swift.max(value, low), high)\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func clampToInt32(_ x: Double) -> Int {\n");
+    out.push_str("        if x.isNaN { return 0 }\n");
+    out.push_str("        if x >= 2_147_483_647.0 { return 2_147_483_647 }\n");
+    out.push_str("        if x <= -2_147_483_648.0 { return -2_147_483_648 }\n");
+    out.push_str("        return Int(x)\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func floor(_ x: Double) -> Int {\n");
+    out.push_str("        clampToInt32(x.rounded(.down))\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func ceil(_ x: Double) -> Int {\n");
+    out.push_str("        clampToInt32(x.rounded(.up))\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func round(_ x: Double) -> Int {\n");
+    out.push_str("        if x.isNaN { return 0 }\n");
+    out.push_str("        if !x.isFinite { return clampToInt32(x) }\n");
+    out.push_str("        let t = x.rounded(.towardZero)\n");
+    out.push_str("        let sign: Double = x < 0.0 ? -1.0 : (x > 0.0 ? 1.0 : 0.0)\n");
+    out.push_str("        let r = Swift.abs(x - t) >= 0.5 ? t + sign : t\n");
+    out.push_str("        return clampToInt32(r)\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func sqrt(_ x: Double) -> Double {\n");
+    out.push_str("        if !x.isFinite || x < 0.0 { return 0.0 }\n");
+    out.push_str("        let r = x.squareRoot()\n");
+    out.push_str("        return r.isFinite ? r : 0.0\n");
+    out.push_str("    }\n\n");
+    out.push_str("    public static func pow(_ base: Double, _ exp: Double) -> Double {\n");
+    out.push_str("        let r = Foundation.pow(base, exp)\n");
+    out.push_str("        return r.isFinite ? r : 0.0\n");
     out.push_str("    }\n\n");
     out.push_str("    public static func optionUnwrapOr<T>(_ opt: T?, _ defaultValue: T) -> T {\n");
     out.push_str("        opt ?? defaultValue\n");
@@ -695,6 +1109,11 @@ fn emit_logic_file(app: &App) -> Result<String, CompileError> {
             shared_store_prefix: None,
             current_view_id_expr: None,
             loop_entries: &[],
+            ancestor_scroll_v: false,
+            ancestor_scroll_h: false,
+            parent_flex_axis: None,
+            in_pure_fn: true,
+            local_names: &[],
         };
         for f in &app.functions {
             emit_pure_fn(&mut out, f, &ctx, "public static ", 1)?;
@@ -890,11 +1309,20 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
 
     let needs_ui_appkit = ordered_caps
         .iter()
-        .any(|c| matches!(*c, "clipboard/copy" | "haptics/impact"));
+        .any(|c| matches!(*c, "clipboard/copy" | "haptics/impact" | "url/open"));
     let needs_local_auth = ordered_caps.contains(&"biometrics/authenticate");
     let mut has_http_get = false;
     let mut has_http_post = false;
     let mut has_http_post_json = false;
+    let mut has_http_put_json = false;
+    let mut has_http_patch_json = false;
+    let mut has_http_delete = false;
+    let mut has_storage_get = false;
+    let mut has_storage_set = false;
+    let mut has_storage_remove = false;
+    let mut has_url_open = false;
+    let mut has_device_uuid = false;
+    let mut has_clock_now_ms = false;
 
     let mut permissions = Vec::new();
     let mut out = String::new();
@@ -997,6 +1425,42 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
                 permissions.push("http/post-json".to_string());
                 has_http_post_json = true;
             }
+            "http/put-json" => {
+                permissions.push("http/put-json".to_string());
+                has_http_put_json = true;
+            }
+            "http/patch-json" => {
+                permissions.push("http/patch-json".to_string());
+                has_http_patch_json = true;
+            }
+            "http/delete" => {
+                permissions.push("http/delete".to_string());
+                has_http_delete = true;
+            }
+            "storage/get" => {
+                permissions.push("storage/get".to_string());
+                has_storage_get = true;
+            }
+            "storage/set" => {
+                permissions.push("storage/set".to_string());
+                has_storage_set = true;
+            }
+            "storage/remove" => {
+                permissions.push("storage/remove".to_string());
+                has_storage_remove = true;
+            }
+            "url/open" => {
+                permissions.push("url/open".to_string());
+                has_url_open = true;
+            }
+            "device/uuid" => {
+                permissions.push("device/uuid".to_string());
+                has_device_uuid = true;
+            }
+            "clock/now-ms" => {
+                permissions.push("clock/now-ms".to_string());
+                has_clock_now_ms = true;
+            }
             other => {
                 return Err(CompileError::Internal(format!(
                     "unsupported capability '{other}' on target 'swiftui'"
@@ -1005,7 +1469,13 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
         }
     }
 
-    if has_http_get || has_http_post || has_http_post_json {
+    if has_http_get
+        || has_http_post
+        || has_http_post_json
+        || has_http_put_json
+        || has_http_patch_json
+        || has_http_delete
+    {
         out.push('\n');
         out.push_str("public enum RefinelHttp {\n");
         out.push_str("    private static func parseURL(_ text: String) -> URL? {\n");
@@ -1086,6 +1556,112 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
             out.push_str("        return await send(request)\n");
             out.push_str("    }\n");
         }
+        if has_http_put_json {
+            out.push('\n');
+            out.push_str("    public static func putJson(_ urlText: String, _ body: String, headers: [HttpHeader] = []) async -> RefinelResult<HttpResponse, HttpError> {\n");
+            out.push_str("        guard let url = parseURL(urlText) else {\n");
+            out.push_str("            return .err(.invalidUrl)\n");
+            out.push_str("        }\n");
+            out.push_str("        var request = URLRequest(url: url)\n");
+            out.push_str("        request.httpMethod = \"PUT\"\n");
+            out.push_str("        request.setValue(\"application/json\", forHTTPHeaderField: \"Content-Type\")\n");
+            out.push_str("        applyHeaders(headers, to: &request)\n");
+            out.push_str("        request.httpBody = Data(body.utf8)\n");
+            out.push_str("        return await send(request)\n");
+            out.push_str("    }\n");
+        }
+        if has_http_patch_json {
+            out.push('\n');
+            out.push_str("    public static func patchJson(_ urlText: String, _ body: String, headers: [HttpHeader] = []) async -> RefinelResult<HttpResponse, HttpError> {\n");
+            out.push_str("        guard let url = parseURL(urlText) else {\n");
+            out.push_str("            return .err(.invalidUrl)\n");
+            out.push_str("        }\n");
+            out.push_str("        var request = URLRequest(url: url)\n");
+            out.push_str("        request.httpMethod = \"PATCH\"\n");
+            out.push_str("        request.setValue(\"application/json\", forHTTPHeaderField: \"Content-Type\")\n");
+            out.push_str("        applyHeaders(headers, to: &request)\n");
+            out.push_str("        request.httpBody = Data(body.utf8)\n");
+            out.push_str("        return await send(request)\n");
+            out.push_str("    }\n");
+        }
+        if has_http_delete {
+            out.push('\n');
+            out.push_str("    public static func delete(_ urlText: String, headers: [HttpHeader] = []) async -> RefinelResult<HttpResponse, HttpError> {\n");
+            out.push_str("        guard let url = parseURL(urlText) else {\n");
+            out.push_str("            return .err(.invalidUrl)\n");
+            out.push_str("        }\n");
+            out.push_str("        var request = URLRequest(url: url)\n");
+            out.push_str("        request.httpMethod = \"DELETE\"\n");
+            out.push_str("        applyHeaders(headers, to: &request)\n");
+            out.push_str("        return await send(request)\n");
+            out.push_str("    }\n");
+        }
+        out.push_str("}\n");
+    }
+
+    if has_storage_get || has_storage_set || has_storage_remove {
+        out.push('\n');
+        out.push_str("public enum RefinelStorage {\n");
+        out.push_str("    private static let keyPrefix = \"refinel.storage.\"\n");
+        if has_storage_get {
+            out.push('\n');
+            out.push_str("    @MainActor\n");
+            out.push_str("    public static func get(_ key: String) async -> Optional<String> {\n");
+            out.push_str("        UserDefaults.standard.string(forKey: keyPrefix + key)\n");
+            out.push_str("    }\n");
+        }
+        if has_storage_set {
+            out.push('\n');
+            out.push_str("    @MainActor\n");
+            out.push_str("    public static func set(_ key: String, _ value: String) async {\n");
+            out.push_str("        UserDefaults.standard.set(value, forKey: keyPrefix + key)\n");
+            out.push_str("    }\n");
+        }
+        if has_storage_remove {
+            out.push('\n');
+            out.push_str("    @MainActor\n");
+            out.push_str("    public static func remove(_ key: String) async {\n");
+            out.push_str("        UserDefaults.standard.removeObject(forKey: keyPrefix + key)\n");
+            out.push_str("    }\n");
+        }
+        out.push_str("}\n");
+    }
+
+    if has_url_open {
+        out.push('\n');
+        out.push_str("public enum RefinelUrl {\n");
+        out.push_str("    @MainActor\n");
+        out.push_str("    @discardableResult\n");
+        out.push_str("    public static func open(_ urlText: String) async -> Bool {\n");
+        out.push_str("        guard let url = RefinelExternalURL.validated(urlText) else {\n");
+        out.push_str("            return false\n");
+        out.push_str("        }\n");
+        out.push_str("        #if os(macOS)\n");
+        out.push_str("        return NSWorkspace.shared.open(url)\n");
+        out.push_str("        #elseif canImport(UIKit)\n");
+        out.push_str("        return await UIApplication.shared.open(url)\n");
+        out.push_str("        #else\n");
+        out.push_str("        return false\n");
+        out.push_str("        #endif\n");
+        out.push_str("    }\n");
+        out.push_str("}\n");
+    }
+
+    if has_device_uuid {
+        out.push('\n');
+        out.push_str("public enum RefinelDevice {\n");
+        out.push_str("    public static func uuid() async -> String {\n");
+        out.push_str("        UUID().uuidString.lowercased()\n");
+        out.push_str("    }\n");
+        out.push_str("}\n");
+    }
+
+    if has_clock_now_ms {
+        out.push('\n');
+        out.push_str("public enum RefinelClock {\n");
+        out.push_str("    public static func nowMs() async -> Double {\n");
+        out.push_str("        (Date().timeIntervalSince1970 * 1000.0).rounded(.towardZero)\n");
+        out.push_str("    }\n");
         out.push_str("}\n");
     }
 
@@ -1094,6 +1670,7 @@ fn emit_capabilities_file(app: &App) -> Result<(String, Vec<String>), CompileErr
 
 fn app_uses_store(app: &App) -> bool {
     !app.states.is_empty()
+        || !app.derived.is_empty()
         || !app.actions.is_empty()
         || app.screens.len() > 1
         || app
@@ -1122,6 +1699,11 @@ fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
         shared_store_prefix: None,
         current_view_id_expr: None,
         loop_entries: &[],
+        ancestor_scroll_v: false,
+        ancestor_scroll_h: false,
+        parent_flex_axis: None,
+        in_pure_fn: false,
+        local_names: &[],
     };
     let mut out = String::new();
     out.push_str("import SwiftUI\nimport Combine\n\n");
@@ -1190,12 +1772,30 @@ fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
     out.push_str("            routeStack.removeLast()\n");
     out.push_str("        }\n");
     out.push_str("    }\n");
+    let mut store_types: HashMap<&str, ValueType> = app
+        .states
+        .iter()
+        .map(|st| (st.name.as_str(), st.ty.clone()))
+        .collect();
+    for d in &app.derived {
+        store_types.insert(d.name.as_str(), d.ty.clone());
+    }
+    if !app.derived.is_empty() {
+        let order = topo_sort_deriveds(&app.derived).map_err(|cycle| {
+            CompileError::Internal(format!("cyclic app derived state: {}", cycle.join(" -> ")))
+        })?;
+        for idx in order {
+            let d = &app.derived[idx];
+            let ident = swift_ident(&d.name);
+            let ty = swift_type(&d.ty);
+            let expr_code = emit_expr_coerced(&d.expr, &store_types, Some(&d.ty), &pure_ctx)?;
+            out.push('\n');
+            let _ = writeln!(out, "    public var {ident}: {ty} {{");
+            let _ = writeln!(out, "        {expr_code}");
+            out.push_str("    }\n");
+        }
+    }
     if !app.actions.is_empty() {
-        let state_types: HashMap<&str, ValueType> = app
-            .states
-            .iter()
-            .map(|st| (st.name.as_str(), st.ty.clone()))
-            .collect();
         let action_ctx = EmitCtx {
             app,
             screen: None,
@@ -1203,13 +1803,18 @@ fn emit_app_store_file(app: &App) -> Result<String, CompileError> {
             shared_store_prefix: None,
             current_view_id_expr: None,
             loop_entries: &[],
+            ancestor_scroll_v: false,
+            ancestor_scroll_h: false,
+            parent_flex_axis: None,
+            in_pure_fn: false,
+            local_names: &[],
         };
         for action in &app.actions {
             out.push('\n');
             emit_action_method_with_visibility(
                 &mut out,
                 action,
-                &state_types,
+                &store_types,
                 &action_ctx,
                 "public",
             )?;
@@ -1320,6 +1925,12 @@ fn emit_app_entry_file(
     Ok(out)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlexAxis {
+    Horizontal,
+    Vertical,
+}
+
 #[derive(Clone, Copy)]
 struct EmitCtx<'a> {
     app: &'a App,
@@ -1328,6 +1939,32 @@ struct EmitCtx<'a> {
     shared_store_prefix: Option<&'static str>,
     current_view_id_expr: Option<&'a str>,
     loop_entries: &'a [String],
+    ancestor_scroll_v: bool,
+    ancestor_scroll_h: bool,
+    parent_flex_axis: Option<FlexAxis>,
+    in_pure_fn: bool,
+    local_names: &'a [&'a str],
+}
+
+fn collect_screen_overlays<'a>(
+    node: &'a ViewNode,
+    sheets: &mut Vec<&'a ViewNode>,
+    dialogs: &mut Vec<&'a ViewNode>,
+) {
+    match node.kind {
+        ViewKind::Sheet => {
+            sheets.push(node);
+            return;
+        }
+        ViewKind::Dialog => {
+            dialogs.push(node);
+            return;
+        }
+        _ => {}
+    }
+    for child in &node.children {
+        collect_screen_overlays(child, sheets, dialogs);
+    }
 }
 
 fn emit_screen_file(
@@ -1340,11 +1977,17 @@ fn emit_screen_file(
     for st in &app.states {
         state_types.insert(st.name.as_str(), st.ty.clone());
     }
+    for d in &app.derived {
+        state_types.insert(d.name.as_str(), d.ty.clone());
+    }
     for param in &screen.params {
         state_types.insert(param.name.as_str(), param.ty.clone());
     }
     for st in &screen.states {
         state_types.insert(st.name.as_str(), st.ty.clone());
+    }
+    for d in &screen.derived {
+        state_types.insert(d.name.as_str(), d.ty.clone());
     }
     state_types
         .entry(VIEWPORT_WIDTH_VAR)
@@ -1367,6 +2010,11 @@ fn emit_screen_file(
         shared_store_prefix: None,
         current_view_id_expr: None,
         loop_entries: &[],
+        ancestor_scroll_v: false,
+        ancestor_scroll_h: false,
+        parent_flex_axis: None,
+        in_pure_fn: false,
+        local_names: &[],
     };
 
     let mut out = String::new();
@@ -1425,8 +2073,18 @@ fn emit_screen_file(
     }
 
     if use_app_store && !app.states.is_empty() {
-        out.push('\n');
+        let mut wrote_header = false;
         for st in &app.states {
+            if screen.states.iter().any(|s| s.name == st.name)
+                || screen.derived.iter().any(|d| d.name == st.name)
+                || screen.params.iter().any(|p| p.name == st.name)
+            {
+                continue;
+            }
+            if !wrote_header {
+                out.push('\n');
+                wrote_header = true;
+            }
             let ident = swift_ident(&st.name);
             let ty = swift_type(&st.ty);
             let _ = writeln!(out, "    private var {ident}: {ty} {{");
@@ -1436,8 +2094,28 @@ fn emit_screen_file(
         }
     }
 
+    if !screen.derived.is_empty() {
+        let order = topo_sort_deriveds(&screen.derived).map_err(|cycle| {
+            CompileError::Internal(format!(
+                "cyclic screen derived state: {}",
+                cycle.join(" -> ")
+            ))
+        })?;
+        for idx in order {
+            let d = &screen.derived[idx];
+            let ident = swift_ident(&d.name);
+            let ty = swift_type(&d.ty);
+            let expr_code = emit_expr_coerced(&d.expr, &state_types, Some(&d.ty), &pure_ctx)?;
+            out.push('\n');
+            let _ = writeln!(out, "    private var {ident}: {ty} {{");
+            let _ = writeln!(out, "        {expr_code}");
+            out.push_str("    }\n");
+        }
+    }
+
     if use_app_store
         || !screen.states.is_empty()
+        || !screen.derived.is_empty()
         || uses_animation_triggers
         || !interaction_targets.is_empty()
     {
@@ -1469,6 +2147,9 @@ fn emit_screen_file(
         for st in &app.states {
             init_env.insert(st.name.as_str(), st.ty.clone());
         }
+        for d in &app.derived {
+            init_env.insert(d.name.as_str(), d.ty.clone());
+        }
         for param in &screen.params {
             init_env.insert(param.name.as_str(), param.ty.clone());
         }
@@ -1479,6 +2160,11 @@ fn emit_screen_file(
             shared_store_prefix: Some("store."),
             current_view_id_expr: None,
             loop_entries: &[],
+            ancestor_scroll_v: false,
+            ancestor_scroll_h: false,
+            parent_flex_axis: None,
+            in_pure_fn: false,
+            local_names: &[],
         };
         for st in &screen.states {
             let ident = swift_ident(&st.name);
@@ -1490,9 +2176,14 @@ fn emit_screen_file(
         out.push_str("    public init() {}\n\n");
     }
 
+    let mut hoisted_sheets = Vec::new();
+    let mut hoisted_dialogs = Vec::new();
+    collect_screen_overlays(&screen.view, &mut hoisted_sheets, &mut hoisted_dialogs);
+
     out.push_str("    public var body: some View {\n");
     let mut loop_counter = 0usize;
     let has_change_hooks = !screen.on_change.is_empty();
+    let has_overlays = !hoisted_sheets.is_empty() || !hoisted_dialogs.is_empty();
     if uses_viewport {
         out.push_str("        GeometryReader { refinelViewportProxy in\n");
         out.push_str(
@@ -1523,9 +2214,34 @@ fn emit_screen_file(
             out.push_str("                refinelViewportHeightState = Double(newSize.height)\n");
             out.push_str("            }\n");
         }
+        for sheet_node in &hoisted_sheets {
+            emit_swift_sheet_modifier(
+                &mut out,
+                &pure_ctx,
+                sheet_node,
+                &hoisted_dialogs,
+                &state_types,
+                &actions_map,
+                3,
+                &mut loop_counter,
+            )?;
+        }
+        if !hoisted_dialogs.is_empty() {
+            let root_guard = swift_no_sheet_open_guard(&pure_ctx, &hoisted_sheets)?;
+            emit_swift_dialog_overlay(
+                &mut out,
+                &pure_ctx,
+                &hoisted_dialogs,
+                root_guard.as_deref(),
+                &state_types,
+                &actions_map,
+                3,
+                &mut loop_counter,
+            )?;
+        }
         out.push_str("        }\n");
     } else {
-        let needs_lifecycle_group = (has_lifecycle_hooks || has_change_hooks)
+        let needs_lifecycle_group = (has_lifecycle_hooks || has_change_hooks || has_overlays)
             && matches!(screen.view.kind, ViewKind::If | ViewKind::For);
         if needs_lifecycle_group {
             out.push_str("        Group {\n");
@@ -1564,11 +2280,42 @@ fn emit_screen_file(
             &pure_ctx,
         )?;
     }
+    if !uses_viewport {
+        for sheet_node in &hoisted_sheets {
+            emit_swift_sheet_modifier(
+                &mut out,
+                &pure_ctx,
+                sheet_node,
+                &hoisted_dialogs,
+                &state_types,
+                &actions_map,
+                2,
+                &mut loop_counter,
+            )?;
+        }
+        if !hoisted_dialogs.is_empty() {
+            let root_guard = swift_no_sheet_open_guard(&pure_ctx, &hoisted_sheets)?;
+            emit_swift_dialog_overlay(
+                &mut out,
+                &pure_ctx,
+                &hoisted_dialogs,
+                root_guard.as_deref(),
+                &state_types,
+                &actions_map,
+                2,
+                &mut loop_counter,
+            )?;
+        }
+    }
     out.push_str("    }\n");
 
+    let pure_fn_ctx = EmitCtx {
+        in_pure_fn: true,
+        ..pure_ctx
+    };
     for f in &screen.functions {
         out.push('\n');
-        emit_pure_fn(&mut out, f, &pure_ctx, "private static ", 1)?;
+        emit_pure_fn(&mut out, f, &pure_fn_ctx, "private static ", 1)?;
     }
 
     let action_ctx = EmitCtx {
@@ -1578,6 +2325,11 @@ fn emit_screen_file(
         shared_store_prefix: None,
         current_view_id_expr: None,
         loop_entries: &[],
+        ancestor_scroll_v: false,
+        ancestor_scroll_h: false,
+        parent_flex_axis: None,
+        in_pure_fn: false,
+        local_names: &[],
     };
     for action in &screen.actions {
         out.push('\n');
@@ -1768,13 +2520,19 @@ fn emit_action_method_with_visibility(
     let method_name = swift_ident(&action.name);
 
     let mut env = state_types.clone();
+    let mut local_names: Vec<&str> = ctx.local_names.to_vec();
     let mut params_swift = Vec::with_capacity(action.params.len());
     for param in &action.params {
         let p_ident = swift_ident(&param.name);
         let p_ty = param.ty.clone().unwrap_or(ValueType::String);
         env.insert(param.name.as_str(), p_ty.clone());
+        local_names.push(param.name.as_str());
         params_swift.push(format!("_ {p_ident}: {}", swift_type(&p_ty)));
     }
+    let body_ctx = EmitCtx {
+        local_names: &local_names,
+        ..*ctx
+    };
 
     if is_async {
         out.push_str("    @MainActor\n");
@@ -1796,7 +2554,7 @@ fn emit_action_method_with_visibility(
         out.push_str("        let refinelViewportHeight = refinelViewportHeightState\n");
         out.push_str("        let _ = (refinelViewportWidth, refinelViewportHeight)\n");
     }
-    emit_stmt(out, &action.body, state_types, &env, ctx, 2)?;
+    emit_stmt(out, &action.body, state_types, &env, &body_ctx, 2)?;
     out.push_str("    }\n");
     Ok(())
 }
@@ -1907,17 +2665,27 @@ fn emit_stmt(
         }
         Stmt::Let { bindings, body, .. } => {
             let mut local_env = env.clone();
+            let mut local_names: Vec<&str> = ctx.local_names.to_vec();
             let _ = writeln!(out, "{pad}do {{");
             for b in bindings {
                 let b_ident = swift_ident(&b.name);
+                let cur_ctx = EmitCtx {
+                    local_names: &local_names,
+                    ..*ctx
+                };
                 let inferred = infer_expr_type(ctx.app, ctx.screen, &b.value, &local_env, None);
-                let val_code = emit_expr(&b.value, &local_env, inferred.as_ref(), true, ctx)?;
+                let val_code = emit_expr(&b.value, &local_env, inferred.as_ref(), true, &cur_ctx)?;
                 let _ = writeln!(out, "{pad}    let {b_ident} = {val_code}");
                 if let Some(ty) = inferred {
                     local_env.insert(b.name.as_str(), ty);
                 }
+                local_names.push(b.name.as_str());
             }
-            emit_stmt(out, body, state_types, &local_env, ctx, indent + 1)?;
+            let body_ctx = EmitCtx {
+                local_names: &local_names,
+                ..*ctx
+            };
+            emit_stmt(out, body, state_types, &local_env, &body_ctx, indent + 1)?;
             let _ = writeln!(out, "{pad}}}");
             Ok(())
         }
@@ -1929,10 +2697,19 @@ fn emit_stmt(
             let _ = writeln!(out, "{pad}switch {scrut_code} {{");
             for arm in arms {
                 let mut arm_env = env.clone();
+                let mut arm_locals: Vec<&str> = ctx.local_names.to_vec();
                 let case_pat =
                     emit_swift_pattern(&arm.pattern, scrut_ty.as_ref(), &mut arm_env, ctx.app);
                 let _ = writeln!(out, "{pad}{case_pat}");
-                emit_stmt(out, &arm.body, state_types, &arm_env, ctx, indent + 1)?;
+                if let Some(bound_name) = swift_pattern_binding_name(&arm.pattern) {
+                    let _ = writeln!(out, "{pad}    _ = {}", swift_ident(bound_name));
+                    arm_locals.push(bound_name);
+                }
+                let arm_ctx = EmitCtx {
+                    local_names: &arm_locals,
+                    ..*ctx
+                };
+                emit_stmt(out, &arm.body, state_types, &arm_env, &arm_ctx, indent + 1)?;
             }
             let _ = writeln!(out, "{pad}}}");
             Ok(())
@@ -1968,13 +2745,20 @@ fn swift_animation_modifier(node: &ViewNode, replay_animations: bool) -> String 
         .timeline()
         .iter()
         .map(|kf| {
-            format!(
-                "RefinelKeyframe(atPercent: {}, opacity: {}, x: {}, y: {})",
+            let mut args = format!(
+                "atPercent: {}, opacity: {}, x: {}, y: {}",
                 format_decimal(kf.at_percent, 3),
                 format_decimal(kf.opacity, 4),
                 format_decimal(kf.x, 3),
                 format_decimal(kf.y, 3),
-            )
+            );
+            if (kf.scale - 1.0).abs() > 1e-4 {
+                let _ = write!(args, ", scale: {}", format_decimal(kf.scale, 4));
+            }
+            if kf.rotate.abs() > 1e-4 {
+                let _ = write!(args, ", rotation: {}", format_decimal(kf.rotate, 3));
+            }
+            format!("RefinelKeyframe({args})")
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -2135,6 +2919,7 @@ fn emit_view_node_inner(
         if !anim_suffix.is_empty() {
             let _ = writeln!(out, "{pad}{anim_suffix}");
         }
+        emit_flex_layout_value(out, ctx, node, env, pad)?;
         Ok(())
     };
 
@@ -2165,6 +2950,37 @@ fn emit_view_node_inner(
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "0".to_string(),
             };
+            let body_children: Vec<&ViewNode> = node
+                .children
+                .iter()
+                .filter(|c| !matches!(c.kind, ViewKind::Alert | ViewKind::Sheet | ViewKind::Dialog))
+                .collect();
+            let alert_children: Vec<&ViewNode> = node
+                .children
+                .iter()
+                .filter(|c| c.kind == ViewKind::Alert)
+                .collect();
+            let has_child_transition = body_children.iter().any(|c| if_transition_spec(c).is_some());
+            let use_lazy = scroll == ScrollAxis::Vertical
+                && !ctx.ancestor_scroll_v
+                && !swift_container_wrap(node)
+                && !has_child_transition
+                && body_children.iter().any(|c| c.kind == ViewKind::For);
+            let use_flex = !use_lazy
+                && !swift_container_wrap(node)
+                && body_children.iter().any(|c| node_or_control_flow_has_flex(c));
+            let child_ctx = EmitCtx {
+                ancestor_scroll_v: ctx.ancestor_scroll_v
+                    || matches!(scroll, ScrollAxis::Vertical | ScrollAxis::Both),
+                ancestor_scroll_h: ctx.ancestor_scroll_h
+                    || matches!(scroll, ScrollAxis::Horizontal | ScrollAxis::Both),
+                parent_flex_axis: if use_flex {
+                    Some(FlexAxis::Vertical)
+                } else {
+                    None
+                },
+                ..*ctx
+            };
             let stack_indent = if scroll != ScrollAxis::None {
                 let axes = swift_scroll_axes(scroll);
                 let _ = writeln!(out, "{pad}ScrollView({axes}) {{");
@@ -2173,15 +2989,24 @@ fn emit_view_node_inner(
                 indent
             };
             let stack_pad = "    ".repeat(stack_indent);
-            let _ = writeln!(
-                out,
-                "{stack_pad}VStack(alignment: {align}, spacing: {spacing}) {{"
-            );
+            if use_flex {
+                let cross_align = swift_alignment(anchor);
+                let _ = writeln!(
+                    out,
+                    "{stack_pad}RefinelFlexStackLayout(isHorizontal: false, spacing: {spacing}, crossAlignment: {cross_align}) {{"
+                );
+            } else {
+                let stack_ctor = if use_lazy { "LazyVStack" } else { "VStack" };
+                let _ = writeln!(
+                    out,
+                    "{stack_pad}{stack_ctor}(alignment: {align}, spacing: {spacing}) {{"
+                );
+            }
             emit_swift_stack_children(
                 out,
-                ctx,
-                &node.children,
-                justify,
+                &child_ctx,
+                &body_children,
+                if use_flex { None } else { justify },
                 env,
                 actions,
                 stack_indent + 1,
@@ -2191,10 +3016,15 @@ fn emit_view_node_inner(
             let _ = writeln!(out, "{stack_pad}}}");
             if scroll != ScrollAxis::None {
                 let _ = writeln!(out, "{pad}}}");
+                emit_swift_on_refresh_modifier(out, ctx, node, env, actions, &pad, indent)?;
             }
-            emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, is_root)?;
+            emit_swift_child_transition_animations(out, &child_ctx, &body_children, env, &pad)?;
+            emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, indent, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
             emit_anim(out, &pad)?;
+            for alert_node in alert_children {
+                emit_swift_alert_modifier(out, ctx, alert_node, env, actions, &pad, indent)?;
+            }
         }
         ViewKind::HStack => {
             let anchor = AlignAnchor::from_keyword_for_kind(
@@ -2209,6 +3039,37 @@ fn emit_view_node_inner(
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "0".to_string(),
             };
+            let body_children: Vec<&ViewNode> = node
+                .children
+                .iter()
+                .filter(|c| !matches!(c.kind, ViewKind::Alert | ViewKind::Sheet | ViewKind::Dialog))
+                .collect();
+            let alert_children: Vec<&ViewNode> = node
+                .children
+                .iter()
+                .filter(|c| c.kind == ViewKind::Alert)
+                .collect();
+            let has_child_transition = body_children.iter().any(|c| if_transition_spec(c).is_some());
+            let use_lazy = scroll == ScrollAxis::Horizontal
+                && !ctx.ancestor_scroll_h
+                && !wrap
+                && !has_child_transition
+                && body_children.iter().any(|c| c.kind == ViewKind::For);
+            let use_flex = !use_lazy
+                && !wrap
+                && body_children.iter().any(|c| node_or_control_flow_has_flex(c));
+            let child_ctx = EmitCtx {
+                ancestor_scroll_v: ctx.ancestor_scroll_v
+                    || matches!(scroll, ScrollAxis::Vertical | ScrollAxis::Both),
+                ancestor_scroll_h: ctx.ancestor_scroll_h
+                    || matches!(scroll, ScrollAxis::Horizontal | ScrollAxis::Both),
+                parent_flex_axis: if use_flex {
+                    Some(FlexAxis::Horizontal)
+                } else {
+                    None
+                },
+                ..*ctx
+            };
             let stack_indent = if scroll != ScrollAxis::None {
                 let axes = swift_scroll_axes(scroll);
                 let _ = writeln!(out, "{pad}ScrollView({axes}) {{");
@@ -2219,17 +3080,24 @@ fn emit_view_node_inner(
             let stack_pad = "    ".repeat(stack_indent);
             if wrap {
                 let _ = writeln!(out, "{stack_pad}RefinelFlowLayout(spacing: {spacing}) {{");
-            } else {
+            } else if use_flex {
+                let cross_align = swift_alignment(anchor);
                 let _ = writeln!(
                     out,
-                    "{stack_pad}HStack(alignment: {align}, spacing: {spacing}) {{"
+                    "{stack_pad}RefinelFlexStackLayout(isHorizontal: true, spacing: {spacing}, crossAlignment: {cross_align}) {{"
+                );
+            } else {
+                let stack_ctor = if use_lazy { "LazyHStack" } else { "HStack" };
+                let _ = writeln!(
+                    out,
+                    "{stack_pad}{stack_ctor}(alignment: {align}, spacing: {spacing}) {{"
                 );
             }
             emit_swift_stack_children(
                 out,
-                ctx,
-                &node.children,
-                if wrap { None } else { justify },
+                &child_ctx,
+                &body_children,
+                if wrap || use_flex { None } else { justify },
                 env,
                 actions,
                 stack_indent + 1,
@@ -2240,9 +3108,13 @@ fn emit_view_node_inner(
             if scroll != ScrollAxis::None {
                 let _ = writeln!(out, "{pad}}}");
             }
-            emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, is_root)?;
+            emit_swift_child_transition_animations(out, &child_ctx, &body_children, env, &pad)?;
+            emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, indent, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
             emit_anim(out, &pad)?;
+            for alert_node in alert_children {
+                emit_swift_alert_modifier(out, ctx, alert_node, env, actions, &pad, indent)?;
+            }
         }
         ViewKind::Box | ViewKind::ZStack => {
             let align = swift_alignment(AlignAnchor::from_keyword_for_kind(
@@ -2250,6 +3122,24 @@ fn emit_view_node_inner(
                 prop_keyword(node, "align"),
             ));
             let scroll = ScrollAxis::from_node(node);
+            let body_children: Vec<&ViewNode> = node
+                .children
+                .iter()
+                .filter(|c| !matches!(c.kind, ViewKind::Alert | ViewKind::Sheet | ViewKind::Dialog))
+                .collect();
+            let alert_children: Vec<&ViewNode> = node
+                .children
+                .iter()
+                .filter(|c| c.kind == ViewKind::Alert)
+                .collect();
+            let child_ctx = EmitCtx {
+                ancestor_scroll_v: ctx.ancestor_scroll_v
+                    || matches!(scroll, ScrollAxis::Vertical | ScrollAxis::Both),
+                ancestor_scroll_h: ctx.ancestor_scroll_h
+                    || matches!(scroll, ScrollAxis::Horizontal | ScrollAxis::Both),
+                parent_flex_axis: None,
+                ..*ctx
+            };
             let stack_indent = if scroll != ScrollAxis::None {
                 let axes = swift_scroll_axes(scroll);
                 let _ = writeln!(out, "{pad}ScrollView({axes}) {{");
@@ -2259,13 +3149,13 @@ fn emit_view_node_inner(
             };
             let stack_pad = "    ".repeat(stack_indent);
             let _ = writeln!(out, "{stack_pad}ZStack(alignment: {align}) {{");
-            if node.children.is_empty() {
+            if body_children.is_empty() {
                 let _ = writeln!(out, "{stack_pad}    EmptyView()");
             } else {
-                for child in &node.children {
+                for child in &body_children {
                     emit_view_node(
                         out,
-                        ctx,
+                        &child_ctx,
                         child,
                         env,
                         actions,
@@ -2279,10 +3169,15 @@ fn emit_view_node_inner(
             let _ = writeln!(out, "{stack_pad}}}");
             if scroll != ScrollAxis::None {
                 let _ = writeln!(out, "{pad}}}");
+                emit_swift_on_refresh_modifier(out, ctx, node, env, actions, &pad, indent)?;
             }
-            emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, is_root)?;
+            emit_swift_child_transition_animations(out, &child_ctx, &body_children, env, &pad)?;
+            emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, indent, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
             emit_anim(out, &pad)?;
+            for alert_node in alert_children {
+                emit_swift_alert_modifier(out, ctx, alert_node, env, actions, &pad, indent)?;
+            }
         }
         ViewKind::Grid => {
             let anchor = AlignAnchor::from_keyword_for_kind(
@@ -2315,6 +3210,24 @@ fn emit_view_node_inner(
                 None => "2".to_string(),
             };
             let scroll = ScrollAxis::from_node(node);
+            let body_children: Vec<&ViewNode> = node
+                .children
+                .iter()
+                .filter(|c| !matches!(c.kind, ViewKind::Alert | ViewKind::Sheet | ViewKind::Dialog))
+                .collect();
+            let alert_children: Vec<&ViewNode> = node
+                .children
+                .iter()
+                .filter(|c| c.kind == ViewKind::Alert)
+                .collect();
+            let child_ctx = EmitCtx {
+                ancestor_scroll_v: ctx.ancestor_scroll_v
+                    || matches!(scroll, ScrollAxis::Vertical | ScrollAxis::Both),
+                ancestor_scroll_h: ctx.ancestor_scroll_h
+                    || matches!(scroll, ScrollAxis::Horizontal | ScrollAxis::Both),
+                parent_flex_axis: None,
+                ..*ctx
+            };
             let stack_indent = if scroll != ScrollAxis::None {
                 let axes = swift_scroll_axes(scroll);
                 let _ = writeln!(out, "{pad}ScrollView({axes}) {{");
@@ -2327,13 +3240,13 @@ fn emit_view_node_inner(
                 out,
                 "{stack_pad}LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: {col_gap}, alignment: {align}), count: {cols_expr}), alignment: {h_align}, spacing: {row_gap}) {{"
             );
-            if node.children.is_empty() {
+            if body_children.is_empty() {
                 let _ = writeln!(out, "{stack_pad}    EmptyView()");
             } else {
-                for child in &node.children {
+                for child in &body_children {
                     emit_view_node(
                         out,
-                        ctx,
+                        &child_ctx,
                         child,
                         env,
                         actions,
@@ -2347,10 +3260,15 @@ fn emit_view_node_inner(
             let _ = writeln!(out, "{stack_pad}}}");
             if scroll != ScrollAxis::None {
                 let _ = writeln!(out, "{pad}}}");
+                emit_swift_on_refresh_modifier(out, ctx, node, env, actions, &pad, indent)?;
             }
-            emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, is_root)?;
+            emit_swift_child_transition_animations(out, &child_ctx, &body_children, env, &pad)?;
+            emit_container_modifiers(out, ctx, node, env, actions, node_id, &pad, indent, is_root)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
             emit_anim(out, &pad)?;
+            for alert_node in alert_children {
+                emit_swift_alert_modifier(out, ctx, alert_node, env, actions, &pad, indent)?;
+            }
         }
         ViewKind::Text => {
             let has_spans = !node.children.is_empty();
@@ -2445,6 +3363,17 @@ fn emit_view_node_inner(
             emit_clip_shape_modifier(out, ctx, node, env, &format!("{pad}    "), false, "0")?;
             emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
             emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), "0")?;
+            emit_swift_gesture_modifiers(
+                out,
+                ctx,
+                node,
+                env,
+                actions,
+                node_id,
+                &format!("{pad}    "),
+                indent + 1,
+                false,
+            )?;
             emit_swift_margin_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
             let _ = writeln!(out, "{pad}    .id({view_id_expr})");
             emit_anim(out, &format!("{pad}    "))?;
@@ -2524,11 +3453,15 @@ fn emit_view_node_inner(
             let inner_pad = format!("{pad}    ");
             let mod_pad = format!("{pad}        ");
             if has_children {
+                let btn_child_ctx = EmitCtx {
+                    parent_flex_axis: None,
+                    ..*ctx
+                };
                 let _ = writeln!(out, "{inner_pad}HStack(spacing: 0) {{");
                 for child in &node.children {
                     emit_view_node(
                         out,
-                        ctx,
+                        &btn_child_ctx,
                         child,
                         env,
                         actions,
@@ -2590,6 +3523,7 @@ fn emit_view_node_inner(
             emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
             let _ = writeln!(out, "{pad}}}");
             let _ = writeln!(out, "{pad}.buttonStyle(.plain)");
+            emit_swift_disabled_modifier(out, ctx, node, env, &pad)?;
             let _ = writeln!(out, "{pad}.id({view_id_expr})");
             emit_anim(out, &pad)?;
         }
@@ -2601,36 +3535,24 @@ fn emit_view_node_inner(
             let bind_prop = node.prop("bind").ok_or_else(|| {
                 CompileError::Internal("text-field node missing :bind".to_string())
             })?;
-            let (state_ident, binding_expr) = match &bind_prop.value {
-                PropValue::StateBind { name } => {
-                    let ident = swift_ident(name);
-                    let binding = if app.find_state(name).is_some() {
-                        format!("$refinelStore.{ident}")
-                    } else {
-                        format!("${ident}")
-                    };
-                    (ident, binding)
-                }
-                _ => {
-                    return Err(CompileError::Internal(
-                        "text-field :bind must be a state binding".to_string(),
-                    ));
-                }
-            };
+            let (_raw, state_ref, binding_expr) =
+                emit_swift_state_bind(ctx, bind_prop, "text-field")?;
             let size = match node.prop("size") {
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "16".to_string(),
             };
             let font_expr = emit_font_expr(node, &size, "regular");
             let fg = emit_stateful_color_prop(ctx, node, "color", env, ".primary")?;
+            let mod_pad = format!("{pad}    ");
 
             let _ = writeln!(
                 out,
                 "{pad}TextField({placeholder_expr}, text: {binding_expr})"
             );
-            let _ = writeln!(out, "{pad}    .textFieldStyle(.plain)");
-            let _ = writeln!(out, "{pad}    .font({font_expr})");
-            let _ = writeln!(out, "{pad}    .foregroundStyle({fg})");
+            let _ = writeln!(out, "{mod_pad}.textFieldStyle(.plain)");
+            let _ = writeln!(out, "{mod_pad}.font({font_expr})");
+            let _ = writeln!(out, "{mod_pad}.foregroundStyle({fg})");
+            emit_swift_typography_modifiers(out, ctx, node, env, &mod_pad, &size)?;
 
             if let Some(align_kw) = prop_keyword(node, "align") {
                 let text_align = match align_kw {
@@ -2638,86 +3560,39 @@ fn emit_view_node_inner(
                     "trailing" | "right" => ".trailing",
                     _ => ".center",
                 };
-                let _ = writeln!(out, "{pad}    .multilineTextAlignment({text_align})");
+                let _ = writeln!(out, "{mod_pad}.multilineTextAlignment({text_align})");
             }
-            if let Some(p) = node.prop("padding") {
-                let p_val = emit_dimension_prop(ctx, &p.value, env)?;
-                let _ = writeln!(out, "{pad}    .padding({p_val})");
-            } else {
-                let _ = writeln!(
-                    out,
-                    "{pad}    .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))"
-                );
-            }
-            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
-            emit_background_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
-            emit_clip_shape_modifier(out, ctx, node, env, &format!("{pad}    "), true, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
-            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), "0")?;
-            if let Some(m) = node.prop("margin") {
-                let m_val = emit_dimension_prop(ctx, &m.value, env)?;
-                let _ = writeln!(out, "{pad}    .padding({m_val})");
-            }
-            let submit_targets = ctx
-                .screen
-                .map(|screen| {
-                    refinel_core::collect_animation_trigger_targets(
-                        &screen.view,
-                        "submit",
-                        node_id,
-                    )
-                })
-                .unwrap_or_default();
-            let submit_action = node.prop("on-submit").and_then(|submit| match &submit.value {
-                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
-                _ => None,
-            });
-            if submit_action.is_some() || !submit_targets.is_empty() {
-                let _ = writeln!(out, "{pad}    .onSubmit {{");
-                if let Some((name, args)) = submit_action {
-                    let action_decl = actions.get(name).copied();
-                    let is_async = action_decl
-                        .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
-                    let method = swift_action_call_target(app, ctx.screen, name);
-                    let mut call_args = Vec::with_capacity(args.len());
-                    for (idx, arg) in args.iter().enumerate() {
-                        let expected = action_decl
-                            .and_then(|a| a.params.get(idx))
-                            .and_then(|p| p.ty.as_ref());
-                        call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
-                    }
-                    let call = format!("{method}({})", call_args.join(", "));
-                    if is_async {
-                        let task_ctor = if swift_shadows_concurrency_task(app) {
-                            "_Concurrency.Task"
-                        } else {
-                            "Task"
-                        };
-                        let _ = writeln!(out, "{pad}        {task_ctor} {{");
-                        let _ = writeln!(out, "{pad}            await {call}");
-                        let _ = writeln!(out, "{pad}        }}");
-                    } else {
-                        let _ = writeln!(out, "{pad}        {call}");
-                    }
-                }
-                for target in &submit_targets {
-                    let _ = writeln!(
-                        out,
-                        "{pad}        __refinelMotionReplay[{}, default: 0] += 1",
-                        swift_string_literal(target)
-                    );
-                }
-                let _ = writeln!(out, "{pad}    }}");
-            }
-            if let Some(change) = node.prop("on-change")
-                && let PropValue::ActionCall { name, args } = &change.value
-            {
-                let _ = writeln!(out, "{pad}    .onChange(of: {state_ident}) {{ _, _ in");
-                emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 2)?;
-                let _ = writeln!(out, "{pad}    }}");
-            }
-            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "))?;
+            emit_swift_ime_action_modifier(out, node, &mod_pad);
+            emit_swift_keyboard_type_modifier(out, node, &mod_pad);
+            emit_swift_disabled_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_swift_padding_modifiers(
+                out,
+                ctx,
+                node,
+                env,
+                &mod_pad,
+                Some("EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)"),
+            )?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, true, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_swift_submit_modifier(out, ctx, node, node_id, actions, env, &mod_pad, indent + 1)?;
+            emit_swift_on_change_modifier(
+                out,
+                ctx,
+                node,
+                node_id,
+                &state_ref,
+                actions,
+                env,
+                &mod_pad,
+                indent + 1,
+            )?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
         }
         ViewKind::TextArea => {
             let placeholder_expr = match node.prop("placeholder") {
@@ -2727,22 +3602,8 @@ fn emit_view_node_inner(
             let bind_prop = node.prop("bind").ok_or_else(|| {
                 CompileError::Internal("text-area node missing :bind".to_string())
             })?;
-            let (state_ident, binding_expr) = match &bind_prop.value {
-                PropValue::StateBind { name } => {
-                    let ident = swift_ident(name);
-                    let binding = if app.find_state(name).is_some() {
-                        format!("$refinelStore.{ident}")
-                    } else {
-                        format!("${ident}")
-                    };
-                    (ident, binding)
-                }
-                _ => {
-                    return Err(CompileError::Internal(
-                        "text-area :bind must be a state binding".to_string(),
-                    ));
-                }
-            };
+            let (_raw, state_ref, binding_expr) =
+                emit_swift_state_bind(ctx, bind_prop, "text-area")?;
             let rows = match node.prop("rows").map(|p| &p.value) {
                 Some(PropValue::Literal(LiteralValue::Int(i))) => *i,
                 _ => 4,
@@ -2754,13 +3615,16 @@ fn emit_view_node_inner(
             let font_expr = emit_font_expr(node, &size, "regular");
             let fg = emit_stateful_color_prop(ctx, node, "color", env, ".primary")?;
             let min_h = rows.max(1) * 22 + 16;
+            let mod_pad = format!("{pad}    ");
             let _ = writeln!(out, "{pad}ZStack(alignment: .topLeading) {{");
             let _ = writeln!(out, "{pad}    TextEditor(text: {binding_expr})");
             let _ = writeln!(out, "{pad}        .scrollContentBackground(.hidden)");
             let _ = writeln!(out, "{pad}        .font({font_expr})");
             let _ = writeln!(out, "{pad}        .foregroundStyle({fg})");
+            emit_swift_typography_modifiers(out, ctx, node, env, &format!("{pad}        "), &size)?;
+            emit_swift_keyboard_type_modifier(out, node, &format!("{pad}        "));
             let _ = writeln!(out, "{pad}        .frame(minHeight: {min_h})");
-            let _ = writeln!(out, "{pad}    if {state_ident}.isEmpty {{");
+            let _ = writeln!(out, "{pad}    if {state_ref}.isEmpty {{");
             let _ = writeln!(out, "{pad}        Text({placeholder_expr})");
             let _ = writeln!(out, "{pad}            .font({font_expr})");
             let _ = writeln!(out, "{pad}            .foregroundStyle({fg}.opacity(0.45))");
@@ -2769,21 +3633,27 @@ fn emit_view_node_inner(
             let _ = writeln!(out, "{pad}            .allowsHitTesting(false)");
             let _ = writeln!(out, "{pad}    }}");
             let _ = writeln!(out, "{pad}}}");
-            let _ = writeln!(out, "{pad}    .padding(8)");
-            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
-            emit_background_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
-            emit_clip_shape_modifier(out, ctx, node, env, &format!("{pad}    "), true, "8")?;
-            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
-            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), "8")?;
-            if let Some(change) = node.prop("on-change")
-                && let PropValue::ActionCall { name, args } = &change.value
-            {
-                let _ = writeln!(out, "{pad}    .onChange(of: {state_ident}) {{ _, _ in");
-                emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 2)?;
-                let _ = writeln!(out, "{pad}    }}");
-            }
-            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "))?;
+            emit_swift_disabled_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, Some("8"))?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, true, "8")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "8")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_swift_on_change_modifier(
+                out,
+                ctx,
+                node,
+                node_id,
+                &state_ref,
+                actions,
+                env,
+                &mod_pad,
+                indent + 1,
+            )?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
         }
         ViewKind::PasswordField => {
             let placeholder_expr = match node.prop("placeholder") {
@@ -2793,55 +3663,71 @@ fn emit_view_node_inner(
             let bind_prop = node.prop("bind").ok_or_else(|| {
                 CompileError::Internal("password-field node missing :bind".to_string())
             })?;
-            let (state_ident, binding_expr) = match &bind_prop.value {
-                PropValue::StateBind { name } => {
-                    let ident = swift_ident(name);
-                    let binding = if app.find_state(name).is_some() {
-                        format!("$refinelStore.{ident}")
-                    } else {
-                        format!("${ident}")
-                    };
-                    (ident, binding)
-                }
-                _ => {
-                    return Err(CompileError::Internal(
-                        "password-field :bind must be a state binding".to_string(),
-                    ));
-                }
-            };
+            let (_raw, state_ref, binding_expr) =
+                emit_swift_state_bind(ctx, bind_prop, "password-field")?;
             let size = match node.prop("size") {
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "16".to_string(),
             };
             let font_expr = emit_font_expr(node, &size, "regular");
             let fg = emit_stateful_color_prop(ctx, node, "color", env, ".primary")?;
+            let mod_pad = format!("{pad}    ");
             let _ = writeln!(
                 out,
                 "{pad}SecureField({placeholder_expr}, text: {binding_expr})"
             );
-            let _ = writeln!(out, "{pad}    .textFieldStyle(.plain)");
-            let _ = writeln!(out, "{pad}    .font({font_expr})");
-            let _ = writeln!(out, "{pad}    .foregroundStyle({fg})");
-            let _ = writeln!(
-                out,
-                "{pad}    .padding(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))"
-            );
-            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
-            emit_background_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
-            emit_clip_shape_modifier(out, ctx, node, env, &format!("{pad}    "), true, "8")?;
-            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
-            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), "8")?;
-            if let Some(change) = node.prop("on-change")
-                && let PropValue::ActionCall { name, args } = &change.value
-            {
-                let _ = writeln!(out, "{pad}    .onChange(of: {state_ident}) {{ _, _ in");
-                emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 2)?;
-                let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{mod_pad}.textFieldStyle(.plain)");
+            let _ = writeln!(out, "{mod_pad}.font({font_expr})");
+            let _ = writeln!(out, "{mod_pad}.foregroundStyle({fg})");
+            emit_swift_typography_modifiers(out, ctx, node, env, &mod_pad, &size)?;
+            if let Some(align_kw) = prop_keyword(node, "align") {
+                let text_align = match align_kw {
+                    "leading" | "left" => ".leading",
+                    "trailing" | "right" => ".trailing",
+                    _ => ".center",
+                };
+                let _ = writeln!(out, "{mod_pad}.multilineTextAlignment({text_align})");
             }
-            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "))?;
+            emit_swift_ime_action_modifier(out, node, &mod_pad);
+            emit_swift_keyboard_type_modifier(out, node, &mod_pad);
+            emit_swift_disabled_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_swift_padding_modifiers(
+                out,
+                ctx,
+                node,
+                env,
+                &mod_pad,
+                Some("EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)"),
+            )?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, true, "8")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "8")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_swift_submit_modifier(out, ctx, node, node_id, actions, env, &mod_pad, indent + 1)?;
+            emit_swift_on_change_modifier(
+                out,
+                ctx,
+                node,
+                node_id,
+                &state_ref,
+                actions,
+                env,
+                &mod_pad,
+                indent + 1,
+            )?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
         }
         ViewKind::Image => {
+            let dynamic_src = if node.states.iter().any(|s| s.prop("src").is_some())
+                || matches!(node.prop("src").map(|p| &p.value), Some(PropValue::Expr { .. }))
+            {
+                Some(emit_stateful_string_prop(ctx, node, "src", env, "\"\"")?)
+            } else {
+                None
+            };
             let src_val = match node.prop("src").map(|p| &p.value) {
                 Some(PropValue::AssetRef { name, .. }) => app
                     .find_asset(name)
@@ -2855,12 +3741,22 @@ fn emit_view_node_inner(
                 Some("fill") => "",
                 _ => ".scaledToFill()",
             };
+            let fit_enum = match prop_keyword(node, "fit") {
+                Some("contain") => ".fit",
+                Some("fill") => "nil",
+                _ => ".fill",
+            };
             let aspect_expr = emit_aspect_ratio_expr(ctx, node, env)?;
             if let Some(ratio) = &aspect_expr {
                 let _ = writeln!(out, "{pad}Color.clear");
                 let _ = writeln!(out, "{pad}    .aspectRatio({ratio}, contentMode: .fit)");
                 let _ = writeln!(out, "{pad}    .overlay(");
-                if src_val.starts_with("http://") || src_val.starts_with("https://") {
+                if let Some(src_expr) = &dynamic_src {
+                    let _ = writeln!(
+                        out,
+                        "{pad}        RefinelImageView(src: {src_expr}, fit: {fit_enum})"
+                    );
+                } else if src_val.starts_with("http://") || src_val.starts_with("https://") {
                     let _ = writeln!(
                         out,
                         "{pad}        AsyncImage(url: URL(string: {})) {{ phase in",
@@ -2885,6 +3781,11 @@ fn emit_view_node_inner(
                     }
                 }
                 let _ = writeln!(out, "{pad}    )");
+            } else if let Some(src_expr) = &dynamic_src {
+                let _ = writeln!(
+                    out,
+                    "{pad}RefinelImageView(src: {src_expr}, fit: {fit_enum})"
+                );
             } else if src_val.starts_with("http://") || src_val.starts_with("https://") {
                 let _ = writeln!(
                     out,
@@ -2910,24 +3811,43 @@ fn emit_view_node_inner(
                     let _ = writeln!(out, "{pad}    {fit_mod}");
                 }
             }
+            let mod_pad = format!("{pad}    ");
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, None)?;
             emit_frame_modifier_inner(
                 out,
                 ctx,
                 node,
                 env,
-                &format!("{pad}    "),
+                &mod_pad,
                 is_root,
                 aspect_expr.is_some(),
             )?;
-            let _ = writeln!(out, "{pad}    .clipped()");
-            emit_background_modifiers(out, ctx, node, env, &format!("{pad}    "))?;
-            emit_clip_shape_modifier(out, ctx, node, env, &format!("{pad}    "), true, "0")?;
-            emit_shadow_modifier(out, ctx, node, env, &format!("{pad}    "))?;
-            emit_border_overlay(out, ctx, node, env, &format!("{pad}    "), "0")?;
-            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "))?;
+            let _ = writeln!(out, "{mod_pad}.clipped()");
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, true, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_gesture_modifiers(
+                out,
+                ctx,
+                node,
+                env,
+                actions,
+                node_id,
+                &mod_pad,
+                indent + 1,
+                false,
+            )?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            if node_has_prop_or_state(node, "alt") && !node_has_prop_or_state(node, "a11y-label") {
+                let alt_expr = emit_stateful_string_prop(ctx, node, "alt", env, "\"\"")?;
+                let _ = writeln!(out, "{mod_pad}.accessibilityLabel({alt_expr})");
+            }
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
         }
         ViewKind::Toggle => {
+            let has_children = !node.children.is_empty();
             let label_expr = match node.prop("label") {
                 Some(p) => emit_string_prop(ctx, &p.value, env)?,
                 None => "\"\"".to_string(),
@@ -2935,42 +3855,74 @@ fn emit_view_node_inner(
             let bind_prop = node.prop("bind").ok_or_else(|| {
                 CompileError::Internal("toggle node missing :bind".to_string())
             })?;
-            let (state_ident, binding_expr) = match &bind_prop.value {
-                PropValue::StateBind { name } => {
-                    let ident = swift_ident(name);
-                    let binding = if app.find_state(name).is_some() {
-                        format!("$refinelStore.{ident}")
-                    } else {
-                        format!("${ident}")
-                    };
-                    (ident, binding)
-                }
-                _ => return Err(CompileError::Internal("toggle :bind must be a state binding".to_string())),
-            };
-            let _ = writeln!(out, "{pad}Toggle({label_expr}, isOn: {binding_expr})");
-            if let Some(accent) = node.prop("accent") {
-                let accent_val = emit_color_prop(app, &accent.value)?;
-                let _ = writeln!(out, "{pad}    .tint({accent_val})");
-            }
-            if let Some(change) = node.prop("on-change")
-                && let PropValue::ActionCall { name, args } = &change.value
-            {
-                let method = swift_action_call_target(app, ctx.screen, name);
-                let mut call_args = Vec::with_capacity(args.len());
-                for arg in args {
-                    call_args.push(emit_expr(arg, env, None, true, ctx)?);
-                }
-                let _ = writeln!(
+            let (_raw, state_ref, binding_expr) =
+                emit_swift_state_bind(ctx, bind_prop, "toggle")?;
+            let mod_pad = format!("{pad}    ");
+            let has_label_style = node.prop("font").is_some()
+                || node.prop("weight").is_some()
+                || node.prop("size").is_some()
+                || node_has_prop_or_state(node, "color");
+            if has_children {
+                let child_ctx = EmitCtx {
+                    parent_flex_axis: None,
+                    ..*ctx
+                };
+                let _ = writeln!(out, "{pad}Toggle(isOn: {binding_expr}) {{");
+                emit_swift_inline_children(
                     out,
-                    "{pad}    .onChange(of: {state_ident}) {{ _, _ in {method}({}) }}",
-                    call_args.join(", ")
-                );
+                    &child_ctx,
+                    &node.children,
+                    env,
+                    actions,
+                    indent + 1,
+                    loop_counter,
+                    loop_entries,
+                )?;
+                let _ = writeln!(out, "{pad}}}");
+            } else if has_label_style {
+                let size = match node.prop("size") {
+                    Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                    None => "16".to_string(),
+                };
+                let font_expr = emit_font_expr(node, &size, "regular");
+                let fg = emit_stateful_color_prop(ctx, node, "color", env, ".primary")?;
+                let _ = writeln!(out, "{pad}Toggle(isOn: {binding_expr}) {{");
+                let _ = writeln!(out, "{pad}    Text({label_expr})");
+                let _ = writeln!(out, "{pad}        .font({font_expr})");
+                let _ = writeln!(out, "{pad}        .foregroundStyle({fg})");
+                let _ = writeln!(out, "{pad}}}");
+            } else {
+                let _ = writeln!(out, "{pad}Toggle({label_expr}, isOn: {binding_expr})");
             }
-            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
-            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "))?;
+            let _ = writeln!(out, "{mod_pad}.toggleStyle(.switch)");
+            if node_has_prop_or_state(node, "accent") {
+                let accent_val = emit_stateful_color_prop(ctx, node, "accent", env, "Color.accentColor")?;
+                let _ = writeln!(out, "{mod_pad}.tint({accent_val})");
+            }
+            emit_swift_disabled_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, None)?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_swift_on_change_modifier(
+                out,
+                ctx,
+                node,
+                node_id,
+                &state_ref,
+                actions,
+                env,
+                &mod_pad,
+                indent + 1,
+            )?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
         }
         ViewKind::Checkbox => {
+            let has_children = !node.children.is_empty();
             let label_expr = match node.prop("label") {
                 Some(p) => emit_string_prop(ctx, &p.value, env)?,
                 None => "\"\"".to_string(),
@@ -2978,164 +3930,512 @@ fn emit_view_node_inner(
             let bind_prop = node.prop("bind").ok_or_else(|| {
                 CompileError::Internal("checkbox node missing :bind".to_string())
             })?;
-            let state_ident = match &bind_prop.value {
-                PropValue::StateBind { name } => swift_ident(name),
-                _ => return Err(CompileError::Internal("checkbox :bind must be a state binding".to_string())),
-            };
-            let accent = match node.prop("accent") {
-                Some(p) => emit_color_prop(app, &p.value)?,
-                None => "Color.accentColor".to_string(),
-            };
+            let (_raw, state_ref, binding_expr) =
+                emit_swift_state_bind(ctx, bind_prop, "checkbox")?;
+            let has_accent = node_has_prop_or_state(node, "accent");
+            let accent = emit_stateful_color_prop(ctx, node, "accent", env, "Color.accentColor")?;
             let fg = emit_stateful_color_prop(ctx, node, "color", env, ".primary")?;
-            let _ = writeln!(out, "{pad}Button(action: {{");
-            let _ = writeln!(out, "{pad}    {state_ident}.toggle()");
-            if let Some(change) = node.prop("on-change")
-                && let PropValue::ActionCall { name, args } = &change.value
-            {
-                let method = swift_action_call_target(app, ctx.screen, name);
-                let mut call_args = Vec::with_capacity(args.len());
-                for arg in args {
-                    call_args.push(emit_expr(arg, env, None, true, ctx)?);
+            let size = match node.prop("size") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "16".to_string(),
+            };
+            let font_expr = emit_font_expr(node, &size, "regular");
+            let mod_pad = format!("{pad}    ");
+            let child_ctx = EmitCtx {
+                parent_flex_axis: None,
+                ..*ctx
+            };
+            let change_targets = ctx
+                .screen
+                .map(|screen| {
+                    refinel_core::collect_animation_trigger_targets(&screen.view, "change", node_id)
+                })
+                .unwrap_or_default();
+            let change_action = node.prop("on-change").and_then(|c| match &c.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            let cb_binding = if change_action.is_some() || !change_targets.is_empty() {
+                let mut b = format!(
+                    "Binding<Bool>(get: {{ {state_ref} }}, set: {{ __new in\n{pad}    if {state_ref} != __new {{\n{pad}        {state_ref} = __new\n"
+                );
+                if let Some((name, args)) = change_action {
+                    emit_swift_single_action_call(&mut b, name, args, actions, env, ctx, indent + 2)?;
                 }
-                let _ = writeln!(out, "{pad}    {method}({})", call_args.join(", "));
+                for target in &change_targets {
+                    let _ = writeln!(
+                        b,
+                        "{pad}        __refinelMotionReplay[{}, default: 0] += 1",
+                        swift_string_literal(target)
+                    );
+                }
+                let _ = write!(b, "{pad}    }}\n{pad}}})");
+                b
+            } else {
+                binding_expr
+            };
+            let group_ctor = if swift_shadows_type(app, "Group") {
+                "SwiftUI.Group"
+            } else {
+                "Group"
+            };
+            let _ = writeln!(out, "{pad}{group_ctor} {{");
+            let _ = writeln!(out, "{pad}    #if os(macOS)");
+            let _ = writeln!(out, "{pad}    Toggle(isOn: {cb_binding}) {{");
+            if has_children {
+                emit_swift_inline_children(
+                    out,
+                    &child_ctx,
+                    &node.children,
+                    env,
+                    actions,
+                    indent + 2,
+                    loop_counter,
+                    loop_entries,
+                )?;
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{pad}        Text({label_expr}).font({font_expr}).foregroundStyle({fg})"
+                );
             }
-            let _ = writeln!(out, "{pad}}}) {{");
-            let _ = writeln!(out, "{pad}    HStack(spacing: 8) {{");
-            let _ = writeln!(
-                out,
-                "{pad}        Image(systemName: {state_ident} ? \"checkmark.square.fill\" : \"square\")"
-            );
-            let _ = writeln!(
-                out,
-                "{pad}            .foregroundStyle({state_ident} ? {accent} : Color.secondary)"
-            );
-            let _ = writeln!(out, "{pad}        Text({label_expr}).foregroundStyle({fg})");
             let _ = writeln!(out, "{pad}    }}");
-            let _ = writeln!(out, "{pad}}}");
+            let _ = writeln!(out, "{pad}    .toggleStyle(.checkbox)");
+            if has_accent {
+                let _ = writeln!(out, "{pad}    .tint({accent})");
+            }
+            let _ = writeln!(out, "{pad}    #else");
+            let _ = writeln!(out, "{pad}    Button(action: {{");
+            let _ = writeln!(out, "{pad}        {state_ref}.toggle()");
+            if let Some((name, args)) = change_action {
+                emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 2)?;
+            }
+            for target in &change_targets {
+                let _ = writeln!(
+                    out,
+                    "{pad}        __refinelMotionReplay[{}, default: 0] += 1",
+                    swift_string_literal(target)
+                );
+            }
+            let _ = writeln!(out, "{pad}    }}) {{");
+            let _ = writeln!(out, "{pad}        HStack(spacing: 8) {{");
+            let _ = writeln!(
+                out,
+                "{pad}            Image(systemName: {state_ref} ? \"checkmark.square.fill\" : \"square\")"
+            );
+            let _ = writeln!(
+                out,
+                "{pad}                .foregroundStyle({state_ref} ? {accent} : Color.secondary)"
+            );
+            if has_children {
+                emit_swift_inline_children(
+                    out,
+                    &child_ctx,
+                    &node.children,
+                    env,
+                    actions,
+                    indent + 3,
+                    loop_counter,
+                    loop_entries,
+                )?;
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{pad}            Text({label_expr}).font({font_expr}).foregroundStyle({fg})"
+                );
+            }
+            let _ = writeln!(out, "{pad}        }}");
+            let _ = writeln!(out, "{pad}    }}");
             let _ = writeln!(out, "{pad}    .buttonStyle(.plain)");
-            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "))?;
+            let _ = writeln!(
+                out,
+                "{pad}    .accessibilityAddTraits({state_ref} ? [.isButton, .isSelected] : .isButton)"
+            );
+            let _ = writeln!(out, "{pad}    #endif");
+            let _ = writeln!(out, "{pad}}}");
+            emit_swift_disabled_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, None)?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
         }
         ViewKind::Slider => {
             let bind_prop = node.prop("bind").ok_or_else(|| {
                 CompileError::Internal("slider node missing :bind".to_string())
             })?;
-            let (raw_state_name, state_ident) = match &bind_prop.value {
-                PropValue::StateBind { name } => (name.as_str(), swift_ident(name)),
-                _ => return Err(CompileError::Internal("slider :bind must be a state binding".to_string())),
-            };
+            let (raw_state_name, state_ref, raw_binding_expr) =
+                emit_swift_state_bind(ctx, bind_prop, "slider")?;
             let is_int = matches!(env.get(raw_state_name), Some(ValueType::Int));
             let min_expr = match node.prop("min") {
-                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
-                None => "0".to_string(),
+                Some(p) => as_swift_double(emit_double_value_swift(ctx, &p.value, env)?),
+                None => "Double(0)".to_string(),
             };
             let max_expr = match node.prop("max") {
-                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
-                None => "100".to_string(),
+                Some(p) => as_swift_double(emit_double_value_swift(ctx, &p.value, env)?),
+                None => "Double(100)".to_string(),
             };
             let binding_expr = if is_int {
                 format!(
-                    "Binding(get: {{ Double({state_ident}) }}, set: {{ {state_ident} = Int($0.rounded()) }})"
+                    "Binding(get: {{ Double({state_ref}) }}, set: {{ {state_ref} = Int($0.rounded()) }})"
                 )
-            } else if app.find_state(raw_state_name).is_some() {
-                format!("$refinelStore.{state_ident}")
             } else {
-                format!("${state_ident}")
+                raw_binding_expr
             };
+            let mod_pad = format!("{pad}    ");
             if let Some(step) = node.prop("step") {
-                let step_expr = emit_dimension_prop(ctx, &step.value, env)?;
+                let step_expr = as_swift_double(emit_double_value_swift(ctx, &step.value, env)?);
                 let _ = writeln!(
                     out,
-                    "{pad}Slider(value: {binding_expr}, in: Double({min_expr})...Double({max_expr}), step: Double({step_expr}))"
+                    "{pad}Slider(value: {binding_expr}, in: {min_expr}...{max_expr}, step: {step_expr})"
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "{pad}Slider(value: {binding_expr}, in: Double({min_expr})...Double({max_expr}))"
+                    "{pad}Slider(value: {binding_expr}, in: {min_expr}...{max_expr})"
                 );
             }
-            if let Some(accent) = node.prop("accent") {
-                let accent_val = emit_color_prop(app, &accent.value)?;
-                let _ = writeln!(out, "{pad}    .tint({accent_val})");
+            if node_has_prop_or_state(node, "accent") {
+                let accent_val = emit_stateful_color_prop(ctx, node, "accent", env, "Color.accentColor")?;
+                let _ = writeln!(out, "{mod_pad}.tint({accent_val})");
             }
-            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
-            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "))?;
+            emit_swift_disabled_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, None)?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_swift_on_change_modifier(
+                out,
+                ctx,
+                node,
+                node_id,
+                &state_ref,
+                actions,
+                env,
+                &mod_pad,
+                indent + 1,
+            )?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
         }
         ViewKind::Select => {
             let bind_prop = node.prop("bind").ok_or_else(|| {
                 CompileError::Internal("select node missing :bind".to_string())
             })?;
-            let binding_expr = match &bind_prop.value {
-                PropValue::StateBind { name } => {
-                    let ident = swift_ident(name);
-                    if app.find_state(name).is_some() {
-                        format!("$refinelStore.{ident}")
-                    } else {
-                        format!("${ident}")
+            let (_raw, state_ref, binding_expr) =
+                emit_swift_state_bind(ctx, bind_prop, "select")?;
+            let opt_nodes = option_children(node);
+            let needs_menu = opt_nodes
+                .iter()
+                .any(|o| !o.children.is_empty() || prop_icon(o).is_some());
+            let placeholder_expr = match node.prop("placeholder") {
+                Some(p) => Some(emit_string_prop(ctx, &p.value, env)?),
+                None => None,
+            };
+            let mod_pad = format!("{pad}    ");
+            let size = match node.prop("size") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "16".to_string(),
+            };
+            let font_expr = emit_font_expr(node, &size, "regular");
+            let fg = emit_stateful_color_prop(ctx, node, "color", env, "Color.primary")?;
+            let change_targets = ctx
+                .screen
+                .map(|screen| {
+                    refinel_core::collect_animation_trigger_targets(&screen.view, "change", node_id)
+                })
+                .unwrap_or_default();
+            let change_action = node.prop("on-change").and_then(|c| match &c.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            let child_ctx = EmitCtx {
+                parent_flex_axis: None,
+                ..*ctx
+            };
+            let mut emitted_via_menu = false;
+            if needs_menu {
+                emitted_via_menu = true;
+                let opt_vals = collect_option_values_and_disabled(&opt_nodes, ctx, env)?;
+                let _ = writeln!(out, "{pad}Menu {{");
+                for (idx, opt) in opt_nodes.iter().enumerate() {
+                    let (val_lit, dis_expr) = &opt_vals[idx];
+                    let _ = writeln!(out, "{pad}    Button(action: {{");
+                    let _ = writeln!(out, "{pad}        if {state_ref} != {val_lit} {{");
+                    let _ = writeln!(out, "{pad}            {state_ref} = {val_lit}");
+                    if let Some((name, args)) = change_action {
+                        emit_swift_single_action_call(
+                            out,
+                            name,
+                            args,
+                            actions,
+                            env,
+                            ctx,
+                            indent + 3,
+                        )?;
+                    }
+                    for target in &change_targets {
+                        let _ = writeln!(
+                            out,
+                            "{pad}            __refinelMotionReplay[{}, default: 0] += 1",
+                            swift_string_literal(target)
+                        );
+                    }
+                    let _ = writeln!(out, "{pad}        }}");
+                    let _ = writeln!(out, "{pad}    }}) {{");
+                    let _ = writeln!(out, "{pad}        HStack(spacing: 6) {{");
+                    emit_swift_option_content(
+                        out,
+                        &child_ctx,
+                        opt,
+                        node,
+                        &size,
+                        &font_expr,
+                        &fg,
+                        env,
+                        actions,
+                        indent + 3,
+                        loop_counter,
+                        loop_entries,
+                    )?;
+                    let _ = writeln!(out, "{pad}            if {state_ref} == {val_lit} {{");
+                    let _ = writeln!(out, "{pad}                Image(systemName: \"checkmark\")");
+                    let _ = writeln!(out, "{pad}            }}");
+                    let _ = writeln!(out, "{pad}        }}");
+                    let _ = writeln!(out, "{pad}    }}");
+                    if let Some(dis) = dis_expr {
+                        let _ = writeln!(out, "{pad}    .disabled({dis})");
                     }
                 }
-                _ => return Err(CompileError::Internal("select :bind must be a state binding".to_string())),
-            };
-            let options_expr = match node.prop("options").map(|p| &p.value) {
-                Some(PropValue::Expr { expr, .. }) => emit_expr(
-                    expr,
-                    env,
-                    Some(&ValueType::List(Box::new(ValueType::String))),
-                    true,
+                let _ = writeln!(out, "{pad}}} label: {{");
+                let _ = writeln!(out, "{pad}    HStack(spacing: 6) {{");
+                let _ = writeln!(out, "{pad}        Text({{ () -> String in");
+                for (idx, opt) in opt_nodes.iter().enumerate() {
+                    let (val_lit, _) = &opt_vals[idx];
+                    let display = emit_option_summary_label(opt, val_lit, ctx, env)?;
+                    let _ = writeln!(
+                        out,
+                        "{pad}            if {state_ref} == {val_lit} {{ return {display} }}"
+                    );
+                }
+                let fallback_label = placeholder_expr
+                    .clone()
+                    .unwrap_or_else(|| state_ref.clone());
+                let _ = writeln!(out, "{pad}            return {fallback_label}");
+                let _ = writeln!(out, "{pad}        }}())");
+                let _ = writeln!(
+                    out,
+                    "{pad}        Image(systemName: \"chevron.up.chevron.down\").font(.system(size: 11))"
+                );
+                let _ = writeln!(out, "{pad}    }}");
+                let _ = writeln!(out, "{pad}}}");
+            } else if !opt_nodes.is_empty() {
+                let opt_vals = collect_option_values_and_disabled(&opt_nodes, ctx, env)?;
+                let sel_binding = emit_guarded_selection_binding(
+                    &state_ref,
+                    &binding_expr,
+                    &opt_vals,
+                    None,
+                    &[],
                     ctx,
-                )?,
-                _ => "[]".to_string(),
-            };
-            let _ = writeln!(out, "{pad}Picker(\"\", selection: {binding_expr}) {{");
-            let _ = writeln!(out, "{pad}    ForEach({options_expr}, id: \\.self) {{ option in");
-            let _ = writeln!(out, "{pad}        Text(option).tag(option)");
-            let _ = writeln!(out, "{pad}    }}");
-            let _ = writeln!(out, "{pad}}}");
-            let _ = writeln!(out, "{pad}    .pickerStyle(.menu)");
-            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
-            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "))?;
+                    actions,
+                    env,
+                    indent,
+                )?;
+                let picker_label = placeholder_expr.as_deref().unwrap_or("\"\"");
+                let _ = writeln!(out, "{pad}Picker({picker_label}, selection: {sel_binding}) {{");
+                if let Some(ph) = &placeholder_expr {
+                    let _ = writeln!(out, "{pad}    if {state_ref}.isEmpty {{");
+                    let _ = writeln!(out, "{pad}        Text({ph}).tag(\"\")");
+                    let _ = writeln!(out, "{pad}    }}");
+                }
+                for (idx, opt) in opt_nodes.iter().enumerate() {
+                    let (val_lit, dis_expr) = &opt_vals[idx];
+                    let display = emit_option_summary_label(opt, val_lit, ctx, env)?;
+                    if let Some(dis) = dis_expr {
+                        let _ = writeln!(
+                            out,
+                            "{pad}    Text({display}).tag({val_lit}).disabled({dis})"
+                        );
+                    } else {
+                        let _ = writeln!(out, "{pad}    Text({display}).tag({val_lit})");
+                    }
+                }
+                let _ = writeln!(out, "{pad}}}");
+                let _ = writeln!(out, "{mod_pad}.pickerStyle(.menu)");
+                let _ = writeln!(out, "{mod_pad}.labelsHidden()");
+            } else {
+                let options_expr = match node.prop("options").map(|p| &p.value) {
+                    Some(PropValue::Expr { expr, .. }) => emit_expr(
+                        expr,
+                        env,
+                        Some(&ValueType::List(Box::new(ValueType::String))),
+                        true,
+                        ctx,
+                    )?,
+                    _ => "[]".to_string(),
+                };
+                let picker_label = placeholder_expr.as_deref().unwrap_or("\"\"");
+                let _ = writeln!(out, "{pad}Picker({picker_label}, selection: {binding_expr}) {{");
+                if let Some(ph) = &placeholder_expr {
+                    let _ = writeln!(out, "{pad}    if {state_ref}.isEmpty {{");
+                    let _ = writeln!(out, "{pad}        Text({ph}).tag(\"\")");
+                    let _ = writeln!(out, "{pad}    }}");
+                }
+                let _ = writeln!(out, "{pad}    ForEach({options_expr}, id: \\.self) {{ option in");
+                let _ = writeln!(out, "{pad}        Text(option).tag(option)");
+                let _ = writeln!(out, "{pad}    }}");
+                let _ = writeln!(out, "{pad}}}");
+                let _ = writeln!(out, "{mod_pad}.pickerStyle(.menu)");
+                let _ = writeln!(out, "{mod_pad}.labelsHidden()");
+            }
+            if node.prop("font").is_some()
+                || node.prop("weight").is_some()
+                || node.prop("size").is_some()
+            {
+                let _ = writeln!(out, "{mod_pad}.font({font_expr})");
+            }
+            if node_has_prop_or_state(node, "color") {
+                let _ = writeln!(out, "{mod_pad}.foregroundStyle({fg})");
+            }
+            if node_has_prop_or_state(node, "accent") {
+                let accent_val = emit_stateful_color_prop(ctx, node, "accent", env, "Color.accentColor")?;
+                let _ = writeln!(out, "{mod_pad}.tint({accent_val})");
+            }
+            emit_swift_disabled_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, None)?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            if !emitted_via_menu {
+                emit_swift_on_change_modifier(
+                    out,
+                    ctx,
+                    node,
+                    node_id,
+                    &state_ref,
+                    actions,
+                    env,
+                    &mod_pad,
+                    indent + 1,
+                )?;
+            }
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
         }
         ViewKind::DatePicker => {
             let bind_prop = node.prop("bind").ok_or_else(|| {
                 CompileError::Internal("date-picker node missing :bind".to_string())
             })?;
-            let state_ident = match &bind_prop.value {
-                PropValue::StateBind { name } => swift_ident(name),
-                _ => return Err(CompileError::Internal("date-picker :bind must be a state binding".to_string())),
+            let (_raw, state_ref, _binding_expr) =
+                emit_swift_state_bind(ctx, bind_prop, "date-picker")?;
+            let min_date = match node.prop("min") {
+                Some(p) => Some(emit_string_prop(ctx, &p.value, env)?),
+                None => None,
             };
-            let _ = writeln!(out, "{pad}DatePicker(\"\", selection: Binding(");
-            let _ = writeln!(out, "{pad}    get: {{");
-            let _ = writeln!(out, "{pad}        let fmt = DateFormatter()");
-            let _ = writeln!(out, "{pad}        fmt.dateFormat = \"yyyy-MM-dd\"");
-            let _ = writeln!(out, "{pad}        return fmt.date(from: {state_ident}) ?? Date()");
-            let _ = writeln!(out, "{pad}    }},");
-            let _ = writeln!(out, "{pad}    set: {{ newDate in");
-            let _ = writeln!(out, "{pad}        let fmt = DateFormatter()");
-            let _ = writeln!(out, "{pad}        fmt.dateFormat = \"yyyy-MM-dd\"");
-            let _ = writeln!(out, "{pad}        {state_ident} = fmt.string(from: newDate)");
-            let _ = writeln!(out, "{pad}    }}");
-            let _ = writeln!(out, "{pad}), displayedComponents: .date)");
-            let _ = writeln!(out, "{pad}    .labelsHidden()");
-            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), is_root)?;
-            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "))?;
+            let max_date = match node.prop("max") {
+                Some(p) => Some(emit_string_prop(ctx, &p.value, env)?),
+                None => None,
+            };
+            let mod_pad = format!("{pad}    ");
+            if min_date.is_some() || max_date.is_some() {
+                let min_arg = min_date.as_deref().unwrap_or("nil");
+                let max_arg = max_date.as_deref().unwrap_or("nil");
+                let _ = writeln!(out, "{pad}RefinelDatePickerView(");
+                let _ = writeln!(out, "{pad}    selection: Binding(");
+                let _ = writeln!(
+                    out,
+                    "{pad}        get: {{ RefinelDateHelper.parseISO({state_ref}) ?? Date() }},"
+                );
+                let _ = writeln!(
+                    out,
+                    "{pad}        set: {{ {state_ref} = RefinelDateHelper.formatISO($0) }}"
+                );
+                let _ = writeln!(out, "{pad}    ),");
+                let _ = writeln!(out, "{pad}    minDate: {min_arg},");
+                let _ = writeln!(out, "{pad}    maxDate: {max_arg}");
+                let _ = writeln!(out, "{pad})");
+            } else {
+                let _ = writeln!(out, "{pad}DatePicker(\"\", selection: Binding(");
+                let _ = writeln!(
+                    out,
+                    "{pad}    get: {{ RefinelDateHelper.parseISO({state_ref}) ?? Date() }},"
+                );
+                let _ = writeln!(
+                    out,
+                    "{pad}    set: {{ {state_ref} = RefinelDateHelper.formatISO($0) }}"
+                );
+                let _ = writeln!(out, "{pad}), displayedComponents: .date)");
+            }
+            let _ = writeln!(out, "{mod_pad}.labelsHidden()");
+            if node_has_prop_or_state(node, "accent") {
+                let accent_val = emit_stateful_color_prop(ctx, node, "accent", env, "Color.accentColor")?;
+                let _ = writeln!(out, "{mod_pad}.tint({accent_val})");
+            }
+            emit_swift_disabled_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, None)?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_swift_on_change_modifier(
+                out,
+                ctx,
+                node,
+                node_id,
+                &state_ref,
+                actions,
+                env,
+                &mod_pad,
+                indent + 1,
+            )?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
         }
         ViewKind::Spinner => {
             let size = match node.prop("size") {
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "24".to_string(),
             };
+            let mod_pad = format!("{pad}    ");
             let _ = writeln!(out, "{pad}ProgressView()");
-            let _ = writeln!(out, "{pad}    .progressViewStyle(.circular)");
-            if let Some(color) = node.prop("color") {
-                let c_val = emit_color_prop(app, &color.value)?;
-                let _ = writeln!(out, "{pad}    .tint({c_val})");
+            let _ = writeln!(out, "{mod_pad}.progressViewStyle(.circular)");
+            if node_has_prop_or_state(node, "color") {
+                let c_val = emit_stateful_color_prop(ctx, node, "color", env, "Color.accentColor")?;
+                let _ = writeln!(out, "{mod_pad}.tint({c_val})");
             }
-            let _ = writeln!(out, "{pad}    .frame(width: {size}, height: {size})");
-            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "))?;
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, None)?;
+            if node.prop("width").is_some()
+                || node.prop("height").is_some()
+                || node.prop("min-width").is_some()
+                || node.prop("max-width").is_some()
+                || node.prop("min-height").is_some()
+                || node.prop("max-height").is_some()
+                || node.prop("flex").is_some()
+            {
+                emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            } else {
+                let _ = writeln!(out, "{mod_pad}.frame(width: {size}, height: {size})");
+            }
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
         }
         ViewKind::Divider => {
             let vertical = prop_keyword(node, "orientation") == Some("vertical");
@@ -3143,54 +4443,102 @@ fn emit_view_node_inner(
                 Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
                 None => "1".to_string(),
             };
-            let color = match node.prop("color") {
-                Some(p) => emit_color_prop(app, &p.value)?,
-                None => "Color.secondary.opacity(0.25)".to_string(),
-            };
+            let color = emit_stateful_color_prop(
+                ctx,
+                node,
+                "color",
+                env,
+                "Color.secondary.opacity(0.25)",
+            )?;
+            let mod_pad = format!("{pad}    ");
             let _ = writeln!(out, "{pad}Rectangle()");
-            let _ = writeln!(out, "{pad}    .fill({color})");
+            let _ = writeln!(out, "{mod_pad}.fill({color})");
             if vertical {
-                let _ = writeln!(out, "{pad}    .frame(width: {thickness})");
+                let _ = writeln!(out, "{mod_pad}.frame(width: {thickness})");
             } else {
-                let _ = writeln!(out, "{pad}    .frame(height: {thickness})");
+                let _ = writeln!(out, "{mod_pad}.frame(height: {thickness})");
             }
-            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
-            emit_anim(out, &format!("{pad}    "))?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
         }
         ViewKind::Spacer => {
             let _ = writeln!(out, "{pad}Spacer(minLength: 0)");
-            emit_frame_modifier(out, ctx, node, env, &format!("{pad}    "), false)?;
-            let _ = writeln!(out, "{pad}    .id({view_id_expr})");
+            let mod_pad = format!("{pad}    ");
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, false)?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            if let Some(flex_prop) = node.prop("flex") {
+                let w = emit_flex_weight_swift(ctx, &flex_prop.value, env)?;
+                let _ = writeln!(out, "{mod_pad}.layoutValue(key: RefinelFlexKey.self, value: {w})");
+            } else if (ctx.parent_flex_axis == Some(FlexAxis::Horizontal)
+                && node.prop("width").is_none())
+                || (ctx.parent_flex_axis == Some(FlexAxis::Vertical)
+                    && node.prop("height").is_none())
+            {
+                let _ = writeln!(out, "{mod_pad}.layoutValue(key: RefinelFlexKey.self, value: 1)");
+            }
         }
         ViewKind::If => {
             let cond = node.condition.as_ref().ok_or_else(|| {
                 CompileError::Internal("if view node missing condition".to_string())
             })?;
             let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), true, ctx)?;
-            let group_ctor = if swift_shadows_type(app, "Group") {
-                "SwiftUI.Group"
+            if let Some((tr_kw, _dur_ms)) = if_transition_spec(node) {
+                let tr_expr = swift_transition_expr(tr_kw);
+                let child = &node.children[0];
+                let child_needs_group = matches!(child.kind, ViewKind::If | ViewKind::For)
+                    || matches!(
+                        child.prop("visible").map(|p| &p.value),
+                        Some(PropValue::Expr { .. })
+                    );
+                let _ = writeln!(out, "{pad}if {cond_code} {{");
+                if child_needs_group {
+                    let group_ctor = if swift_shadows_type(app, "Group") {
+                        "SwiftUI.Group"
+                    } else {
+                        "Group"
+                    };
+                    let _ = writeln!(out, "{pad}    {group_ctor} {{");
+                    emit_view_node(
+                        out,
+                        ctx,
+                        child,
+                        env,
+                        actions,
+                        indent + 2,
+                        is_root,
+                        loop_counter,
+                        loop_entries,
+                    )?;
+                    let _ = writeln!(out, "{pad}    }}");
+                } else {
+                    emit_view_node(
+                        out,
+                        ctx,
+                        child,
+                        env,
+                        actions,
+                        indent + 1,
+                        is_root,
+                        loop_counter,
+                        loop_entries,
+                    )?;
+                }
+                let _ = writeln!(out, "{pad}    .transition({tr_expr})");
+                let _ = writeln!(out, "{pad}}}");
             } else {
-                "Group"
-            };
-            let _ = writeln!(out, "{pad}{group_ctor} {{");
-            let _ = writeln!(out, "{pad}    if {cond_code} {{");
-            emit_view_node(
-                out,
-                ctx,
-                &node.children[0],
-                env,
-                actions,
-                indent + 2,
-                is_root,
-                loop_counter,
-                loop_entries,
-            )?;
-            if let Some(else_node) = node.children.get(1) {
-                let _ = writeln!(out, "{pad}    }} else {{");
+                let group_ctor = if swift_shadows_type(app, "Group") {
+                    "SwiftUI.Group"
+                } else {
+                    "Group"
+                };
+                let _ = writeln!(out, "{pad}{group_ctor} {{");
+                let _ = writeln!(out, "{pad}    if {cond_code} {{");
                 emit_view_node(
                     out,
                     ctx,
-                    else_node,
+                    &node.children[0],
                     env,
                     actions,
                     indent + 2,
@@ -3198,11 +4546,25 @@ fn emit_view_node_inner(
                     loop_counter,
                     loop_entries,
                 )?;
+                if let Some(else_node) = node.children.get(1) {
+                    let _ = writeln!(out, "{pad}    }} else {{");
+                    emit_view_node(
+                        out,
+                        ctx,
+                        else_node,
+                        env,
+                        actions,
+                        indent + 2,
+                        is_root,
+                        loop_counter,
+                        loop_entries,
+                    )?;
+                }
+                let _ = writeln!(out, "{pad}    }}");
+                let _ = writeln!(out, "{pad}}}");
+                let _ = writeln!(out, "{pad}.id({view_id_expr})");
+                emit_anim(out, &pad)?;
             }
-            let _ = writeln!(out, "{pad}    }}");
-            let _ = writeln!(out, "{pad}}}");
-            let _ = writeln!(out, "{pad}.id({view_id_expr})");
-            emit_anim(out, &pad)?;
         }
         ViewKind::For => {
             let for_loop = node.for_loop.as_ref().ok_or_else(|| {
@@ -3223,13 +4585,19 @@ fn emit_view_node_inner(
             if let Some(ty) = &elem_ty {
                 loop_env.insert(for_loop.item_name.as_str(), ty.clone());
             }
+            let mut loop_locals: Vec<&str> = ctx.local_names.to_vec();
+            loop_locals.push(for_loop.item_name.as_str());
+            let loop_ctx = EmitCtx {
+                local_names: &loop_locals,
+                ..*ctx
+            };
 
             let entry_idx = *loop_counter;
             *loop_counter += 1;
             let entry_var = format!("__entry{entry_idx}");
 
             let data_expr = if let Some(key_expr) = &for_loop.key {
-                let key_code = emit_expr(key_expr, &loop_env, None, true, ctx)?;
+                let key_code = emit_expr(key_expr, &loop_env, None, true, &loop_ctx)?;
                 let param_sig = match &elem_ty {
                     Some(t) => format!("({item_ident}: {})", swift_type(t)),
                     None => item_ident.clone(),
@@ -3251,7 +4619,7 @@ fn emit_view_node_inner(
             let _ = writeln!(out, "{pad}    let {item_ident} = {entry_var}.value");
             emit_view_node(
                 out,
-                ctx,
+                &loop_ctx,
                 body,
                 &loop_env,
                 actions,
@@ -3262,8 +4630,1613 @@ fn emit_view_node_inner(
             )?;
             let _ = writeln!(out, "{pad}}}");
         }
+        ViewKind::Progress => {
+            let mod_pad = format!("{pad}    ");
+            if let Some(val_prop) = node.prop("value") {
+                let val_expr = as_swift_double(emit_double_value_swift(ctx, &val_prop.value, env)?);
+                let max_expr = match node.prop("max") {
+                    Some(p) => as_swift_double(emit_double_value_swift(ctx, &p.value, env)?),
+                    None => "Double(1.0)".to_string(),
+                };
+                let _ = writeln!(
+                    out,
+                    "{pad}ProgressView(value: Swift.min(Swift.max({val_expr}, 0.0), Swift.max({max_expr}, 0.0001)), total: Swift.max({max_expr}, 0.0001))"
+                );
+            } else {
+                let _ = writeln!(out, "{pad}ProgressView()");
+            }
+            let _ = writeln!(out, "{mod_pad}.progressViewStyle(.linear)");
+            if node_has_prop_or_state(node, "color") {
+                let c_val = emit_stateful_color_prop(ctx, node, "color", env, "Color.accentColor")?;
+                let _ = writeln!(out, "{mod_pad}.tint({c_val})");
+            }
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, None)?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
+        }
+        ViewKind::Segmented => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("segmented node missing :bind".to_string())
+            })?;
+            let (_raw, state_ref, binding_expr) =
+                emit_swift_state_bind(ctx, bind_prop, "segmented")?;
+            let opt_nodes = option_children(node);
+            // Hybrid HStack whenever any option has primitive children OR both :label and :icon
+            // (UIKit strips icons and AppKit displays only one of text/image in Picker(.segmented)).
+            let needs_hybrid = opt_nodes.iter().any(|o| {
+                !o.children.is_empty() || (o.prop("label").is_some() && prop_icon(o).is_some())
+            });
+            let mod_pad = format!("{pad}    ");
+            let size = match node.prop("size") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "13".to_string(),
+            };
+            let font_expr = emit_font_expr(node, &size, "medium");
+            let fg = emit_stateful_color_prop(ctx, node, "color", env, "Color.primary")?;
+            let has_accent = node_has_prop_or_state(node, "accent");
+            let accent_val = emit_stateful_color_prop(ctx, node, "accent", env, "Color.accentColor")?;
+            let change_targets = ctx
+                .screen
+                .map(|screen| {
+                    refinel_core::collect_animation_trigger_targets(&screen.view, "change", node_id)
+                })
+                .unwrap_or_default();
+            let change_action = node.prop("on-change").and_then(|c| match &c.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            let child_ctx = EmitCtx {
+                parent_flex_axis: None,
+                ..*ctx
+            };
+            let mut emitted_hybrid = false;
+            if needs_hybrid {
+                emitted_hybrid = true;
+                let opt_vals = collect_option_values_and_disabled(&opt_nodes, ctx, env)?;
+                let _ = writeln!(out, "{pad}HStack(spacing: 2) {{");
+                for (idx, opt) in opt_nodes.iter().enumerate() {
+                    let (val_lit, dis_expr) = &opt_vals[idx];
+                    let sel_expr = format!("({state_ref} == {val_lit})");
+                    let _ = writeln!(out, "{pad}    Button(action: {{");
+                    let _ = writeln!(out, "{pad}        if {state_ref} != {val_lit} {{");
+                    let _ = writeln!(out, "{pad}            {state_ref} = {val_lit}");
+                    if let Some((name, args)) = change_action {
+                        emit_swift_single_action_call(
+                            out,
+                            name,
+                            args,
+                            actions,
+                            env,
+                            ctx,
+                            indent + 3,
+                        )?;
+                    }
+                    for target in &change_targets {
+                        let _ = writeln!(
+                            out,
+                            "{pad}            __refinelMotionReplay[{}, default: 0] += 1",
+                            swift_string_literal(target)
+                        );
+                    }
+                    let _ = writeln!(out, "{pad}        }}");
+                    let _ = writeln!(out, "{pad}    }}) {{");
+                    let _ = writeln!(out, "{pad}        HStack(spacing: 4) {{");
+                    emit_swift_option_content(
+                        out,
+                        &child_ctx,
+                        opt,
+                        node,
+                        &size,
+                        &font_expr,
+                        &fg,
+                        env,
+                        actions,
+                        indent + 3,
+                        loop_counter,
+                        loop_entries,
+                    )?;
+                    let _ = writeln!(out, "{pad}        }}");
+                    let _ = writeln!(out, "{pad}        .padding(.horizontal, 10)");
+                    let _ = writeln!(out, "{pad}        .padding(.vertical, 6)");
+                    let _ = writeln!(out, "{pad}        .frame(maxWidth: .infinity)");
+                    if opt.children.is_empty() && has_accent {
+                        let _ = writeln!(
+                            out,
+                            "{pad}        .foregroundStyle({sel_expr} ? Color.white : {fg})"
+                        );
+                    }
+                    let pill_fill = if !opt.children.is_empty() && has_accent {
+                        format!("{sel_expr} ? ({accent_val}).opacity(0.18) : Color.clear")
+                    } else if has_accent {
+                        format!("{sel_expr} ? {accent_val} : Color.clear")
+                    } else {
+                        format!(
+                            "{sel_expr} ? Color.primary.opacity(0.14) : Color.clear"
+                        )
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{pad}        .background({pill_fill}, in: RoundedRectangle(cornerRadius: 6, style: .continuous))"
+                    );
+                    let _ = writeln!(out, "{pad}        .contentShape(Rectangle())");
+                    let _ = writeln!(out, "{pad}    }}");
+                    let _ = writeln!(out, "{pad}    .buttonStyle(.plain)");
+                    if let Some(dis) = dis_expr {
+                        let _ = writeln!(out, "{pad}    .disabled({dis})");
+                    }
+                    let _ = writeln!(
+                        out,
+                        "{pad}    .accessibilityAddTraits({sel_expr} ? [.isButton, .isSelected] : .isButton)"
+                    );
+                }
+                let _ = writeln!(out, "{pad}}}");
+                let _ = writeln!(out, "{mod_pad}.padding(2)");
+                let _ = writeln!(
+                    out,
+                    "{mod_pad}.background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))"
+                );
+            } else if !opt_nodes.is_empty() {
+                let opt_vals = collect_option_values_and_disabled(&opt_nodes, ctx, env)?;
+                let sel_binding = emit_guarded_selection_binding(
+                    &state_ref,
+                    &binding_expr,
+                    &opt_vals,
+                    None,
+                    &[],
+                    ctx,
+                    actions,
+                    env,
+                    indent,
+                )?;
+                let _ = writeln!(out, "{pad}Picker(\"\", selection: {sel_binding}) {{");
+                for (idx, opt) in opt_nodes.iter().enumerate() {
+                    let (val_lit, dis_expr) = &opt_vals[idx];
+                    let item = if let Some(icon_name) = prop_icon(opt) {
+                        swift_icon_expr(icon_name, &size)
+                    } else {
+                        let display = emit_option_summary_label(opt, val_lit, ctx, env)?;
+                        format!("Text({display})")
+                    };
+                    if let Some(dis) = dis_expr {
+                        let _ = writeln!(out, "{pad}    {item}.tag({val_lit}).disabled({dis})");
+                    } else {
+                        let _ = writeln!(out, "{pad}    {item}.tag({val_lit})");
+                    }
+                }
+                let _ = writeln!(out, "{pad}}}");
+                let _ = writeln!(out, "{mod_pad}.pickerStyle(.segmented)");
+                let _ = writeln!(out, "{mod_pad}.labelsHidden()");
+            } else {
+                let options_expr = match node.prop("options").map(|p| &p.value) {
+                    Some(PropValue::Expr { expr, .. }) => emit_expr(
+                        expr,
+                        env,
+                        Some(&ValueType::List(Box::new(ValueType::String))),
+                        true,
+                        ctx,
+                    )?,
+                    _ => "[]".to_string(),
+                };
+                let _ = writeln!(out, "{pad}Picker(\"\", selection: {binding_expr}) {{");
+                let _ = writeln!(out, "{pad}    ForEach({options_expr}, id: \\.self) {{ option in");
+                let _ = writeln!(out, "{pad}        Text(option).tag(option)");
+                let _ = writeln!(out, "{pad}    }}");
+                let _ = writeln!(out, "{pad}}}");
+                let _ = writeln!(out, "{mod_pad}.pickerStyle(.segmented)");
+                let _ = writeln!(out, "{mod_pad}.labelsHidden()");
+            }
+            if !emitted_hybrid && node_has_prop_or_state(node, "color") {
+                let _ = writeln!(out, "{mod_pad}.foregroundStyle({fg})");
+            }
+            if !emitted_hybrid && has_accent {
+                let _ = writeln!(out, "{mod_pad}.tint({accent_val})");
+            }
+            emit_swift_disabled_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, None)?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            if !emitted_hybrid {
+                emit_swift_on_change_modifier(
+                    out,
+                    ctx,
+                    node,
+                    node_id,
+                    &state_ref,
+                    actions,
+                    env,
+                    &mod_pad,
+                    indent + 1,
+                )?;
+            }
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
+        }
+        ViewKind::Stepper => {
+            let has_children = !node.children.is_empty();
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("stepper node missing :bind".to_string())
+            })?;
+            let (raw_state_name, state_ref, binding_expr) =
+                emit_swift_state_bind(ctx, bind_prop, "stepper")?;
+            let is_int = matches!(env.get(raw_state_name), Some(ValueType::Int));
+            let (range_expr, step_expr) = if is_int {
+                let min_v = match node.prop("min").map(|p| &p.value) {
+                    Some(PropValue::Literal(LiteralValue::Int(i))) => i.to_string(),
+                    Some(PropValue::Expr { expr, .. }) => {
+                        emit_expr_coerced(expr, env, Some(&ValueType::Int), ctx)?
+                    }
+                    _ => "0".to_string(),
+                };
+                let max_v = match node.prop("max").map(|p| &p.value) {
+                    Some(PropValue::Literal(LiteralValue::Int(i))) => i.to_string(),
+                    Some(PropValue::Expr { expr, .. }) => {
+                        emit_expr_coerced(expr, env, Some(&ValueType::Int), ctx)?
+                    }
+                    _ => "100".to_string(),
+                };
+                let step_v = match node.prop("step").map(|p| &p.value) {
+                    Some(PropValue::Literal(LiteralValue::Int(i))) => (*i).max(1).to_string(),
+                    Some(PropValue::Expr { expr, .. }) => {
+                        let c = emit_expr_coerced(expr, env, Some(&ValueType::Int), ctx)?;
+                        format!("Swift.max(1, {c})")
+                    }
+                    _ => "1".to_string(),
+                };
+                let range = if matches!(
+                    (
+                        node.prop("min").map(|p| &p.value),
+                        node.prop("max").map(|p| &p.value)
+                    ),
+                    (
+                        None | Some(PropValue::Literal(LiteralValue::Int(_))),
+                        None | Some(PropValue::Literal(LiteralValue::Int(_)))
+                    )
+                ) {
+                    format!("{min_v}...{max_v}")
+                } else {
+                    format!("{min_v}...Swift.max({min_v}, {max_v})")
+                };
+                (range, step_v)
+            } else {
+                let min_v = match node.prop("min") {
+                    Some(p) => as_swift_double(emit_double_value_swift(ctx, &p.value, env)?),
+                    None => "Double(0.0)".to_string(),
+                };
+                let max_v = match node.prop("max") {
+                    Some(p) => as_swift_double(emit_double_value_swift(ctx, &p.value, env)?),
+                    None => "Double(100.0)".to_string(),
+                };
+                let step_v = match node.prop("step") {
+                    Some(p) => {
+                        let s = as_swift_double(emit_double_value_swift(ctx, &p.value, env)?);
+                        if matches!(&p.value, PropValue::Expr { .. }) {
+                            format!("Swift.max(0.0001, {s})")
+                        } else {
+                            s
+                        }
+                    }
+                    None => "Double(1.0)".to_string(),
+                };
+                let range = format!("{min_v}...Swift.max({min_v}, {max_v})");
+                (range, step_v)
+            };
+            let label_display_expr = match node.prop("label").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Str(s))) if !s.is_empty() => {
+                    let mut escaped = String::from("\"");
+                    push_swift_escaped(&mut escaped, s);
+                    let _ = write!(escaped, ": \\({state_ref})\"");
+                    escaped
+                }
+                Some(PropValue::Expr { expr, .. }) => {
+                    let lbl = emit_expr(expr, env, Some(&ValueType::String), true, ctx)?;
+                    format!(
+                        "{{ let __lbl = {lbl}; return __lbl.isEmpty ? \"\\({state_ref})\" : \"\\(__lbl): \\({state_ref})\" }}()"
+                    )
+                }
+                _ => format!("\"\\({state_ref})\""),
+            };
+            let size = match node.prop("size") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "16".to_string(),
+            };
+            let font_expr = emit_font_expr(node, &size, "regular");
+            let fg = emit_stateful_color_prop(ctx, node, "color", env, ".primary")?;
+            let mod_pad = format!("{pad}    ");
+            let _ = writeln!(
+                out,
+                "{pad}Stepper(value: {binding_expr}, in: {range_expr}, step: {step_expr}) {{"
+            );
+            if has_children {
+                let child_ctx = EmitCtx {
+                    parent_flex_axis: None,
+                    ..*ctx
+                };
+                let _ = writeln!(out, "{pad}    HStack(spacing: 8) {{");
+                emit_swift_inline_children(
+                    out,
+                    &child_ctx,
+                    &node.children,
+                    env,
+                    actions,
+                    indent + 2,
+                    loop_counter,
+                    loop_entries,
+                )?;
+                let _ = writeln!(
+                    out,
+                    "{pad}        Text(\"\\({state_ref})\").font({font_expr}).foregroundStyle({fg}).monospacedDigit()"
+                );
+                let _ = writeln!(out, "{pad}    }}");
+            } else {
+                let _ = writeln!(out, "{pad}    Text({label_display_expr})");
+                let _ = writeln!(out, "{pad}        .font({font_expr})");
+                let _ = writeln!(out, "{pad}        .foregroundStyle({fg})");
+            }
+            let _ = writeln!(out, "{pad}}}");
+            if node_has_prop_or_state(node, "accent") {
+                let accent_val = emit_stateful_color_prop(ctx, node, "accent", env, "Color.accentColor")?;
+                let _ = writeln!(out, "{mod_pad}.tint({accent_val})");
+            }
+            emit_swift_disabled_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, None)?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_swift_on_change_modifier(
+                out,
+                ctx,
+                node,
+                node_id,
+                &state_ref,
+                actions,
+                env,
+                &mod_pad,
+                indent + 1,
+            )?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
+        }
+        ViewKind::Alert => {
+            // Direct alert children are hoisted out of their parent container into `.alert(...)`
+            // modifiers so they occupy zero layout space.
+            let _ = writeln!(out, "{pad}EmptyView()");
+        }
+        ViewKind::Sheet
+        | ViewKind::Dialog
+        | ViewKind::Tab
+        | ViewKind::Option
+        | ViewKind::DisclosureHeader => {
+            // Sheet and Dialog are hoisted to screen root with zero layout footprint;
+            // Tab, Option, and DisclosureHeader are rendered by their parent containers.
+            let _ = writeln!(out, "{pad}EmptyView()");
+        }
+        ViewKind::Tabs => {
+            let bind_prop = node
+                .prop("bind")
+                .ok_or_else(|| CompileError::Internal("tabs node missing :bind".to_string()))?;
+            let (_raw, state_ref, _binding_expr) = emit_swift_state_bind(ctx, bind_prop, "tabs")?;
+            let is_bottom = prop_keyword(node, "position") == Some("bottom");
+            let has_accent = node_has_prop_or_state(node, "accent");
+            let accent = emit_stateful_color_prop(ctx, node, "accent", env, "Color.accentColor")?;
+            let tab_children: Vec<&ViewNode> = node
+                .children
+                .iter()
+                .filter(|c| c.kind == ViewKind::Tab)
+                .collect();
+            let change_targets = ctx
+                .screen
+                .map(|screen| {
+                    refinel_core::collect_animation_trigger_targets(&screen.view, "change", node_id)
+                })
+                .unwrap_or_default();
+            let change_action = node.prop("on-change").and_then(|c| match &c.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            let tab_child_ctx = EmitCtx {
+                parent_flex_axis: None,
+                ..*ctx
+            };
+
+            let mut tab_vals: Vec<String> = Vec::with_capacity(tab_children.len());
+            let mut tab_disabled: Vec<Option<String>> = Vec::with_capacity(tab_children.len());
+            let mut tab_static_disabled: Vec<Option<bool>> = Vec::with_capacity(tab_children.len());
+            for tab in &tab_children {
+                let val_str = match tab.prop("value").map(|p| &p.value) {
+                    Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+                    _ => String::new(),
+                };
+                tab_vals.push(swift_string_literal(&val_str));
+                let static_dis = if tab.states.iter().any(|s| s.prop("disabled").is_some()) {
+                    None
+                } else {
+                    match tab.prop("disabled").map(|p| &p.value) {
+                        None => Some(false),
+                        Some(PropValue::Literal(LiteralValue::Bool(b))) => Some(*b),
+                        _ => None,
+                    }
+                };
+                tab_static_disabled.push(static_dis);
+                if node_has_prop_or_state(tab, "disabled") {
+                    tab_disabled.push(Some(emit_stateful_bool_prop(
+                        ctx, tab, "disabled", env, false,
+                    )?));
+                } else {
+                    tab_disabled.push(None);
+                }
+            }
+
+            let active_tab_var = format!("__refinelActiveTab_{}", *loop_counter);
+            let tab_binding_var = format!("__refinelTabBinding_{}", *loop_counter);
+            *loop_counter += 1;
+            let group_ctor = if swift_shadows_type(app, "Group") {
+                "SwiftUI.Group"
+            } else {
+                "Group"
+            };
+            let _ = writeln!(out, "{pad}{group_ctor} {{");
+            if !tab_vals.is_empty() {
+                let _ = writeln!(out, "{pad}    let {active_tab_var}: String = {{");
+                let _ = writeln!(out, "{pad}        let __cur = {state_ref}");
+                let match_cond = tab_vals
+                    .iter()
+                    .map(|v| format!("__cur == {v}"))
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                let _ = writeln!(out, "{pad}        if {match_cond} {{ return __cur }}");
+                let mut emitted_unconditional = false;
+                for (idx, val_lit) in tab_vals.iter().enumerate() {
+                    match tab_static_disabled[idx] {
+                        Some(false) => {
+                            let _ = writeln!(out, "{pad}        return {val_lit}");
+                            emitted_unconditional = true;
+                            break;
+                        }
+                        Some(true) => {}
+                        None => {
+                            if let Some(dis_expr) = &tab_disabled[idx] {
+                                let _ = writeln!(
+                                    out,
+                                    "{pad}        if !({dis_expr}) {{ return {val_lit} }}"
+                                );
+                            }
+                        }
+                    }
+                }
+                if !emitted_unconditional {
+                    let _ = writeln!(out, "{pad}        return {}", tab_vals[0]);
+                }
+                let _ = writeln!(out, "{pad}    }}()");
+
+                // safeTabBinding: M5 unmatched-state fallback + disabled-tab guard.
+                let disabled_guard_terms: Vec<String> = tab_vals
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, val_lit)| match (tab_static_disabled[idx], &tab_disabled[idx]) {
+                        (Some(true), _) => Some(format!("__next == {val_lit}")),
+                        (Some(false), _) => None,
+                        (None, Some(dis_expr)) => Some(format!("(__next == {val_lit} && ({dis_expr}))")),
+                        (None, None) => None,
+                    })
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "{pad}    let {tab_binding_var} = Binding<String>(get: {{ {active_tab_var} }}, set: {{ __next in"
+                );
+                if !disabled_guard_terms.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "{pad}        if {} {{ return }}",
+                        disabled_guard_terms.join(" || ")
+                    );
+                }
+                let _ = writeln!(out, "{pad}        if {state_ref} != __next {{");
+                let _ = writeln!(out, "{pad}            {state_ref} = __next");
+                if let Some((name, args)) = change_action {
+                    emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 3)?;
+                }
+                for target in &change_targets {
+                    let _ = writeln!(
+                        out,
+                        "{pad}            __refinelMotionReplay[{}, default: 0] += 1",
+                        swift_string_literal(target)
+                    );
+                }
+                let _ = writeln!(out, "{pad}        }}");
+                let _ = writeln!(out, "{pad}    }})");
+
+                let emit_native_tab_view = |out: &mut String, loop_counter: &mut usize| -> Result<(), CompileError> {
+                    let _ = writeln!(out, "{pad}    TabView(selection: {tab_binding_var}) {{");
+                    for (idx, tab) in tab_children.iter().enumerate() {
+                        let val_lit = &tab_vals[idx];
+                        let tab_body_children: Vec<&ViewNode> = tab.children.iter().collect();
+                        let tab_has_tr = tab_body_children
+                            .iter()
+                            .any(|c| if_transition_spec(c).is_some());
+                        let wrap_body = tab_body_children.len() != 1
+                            || tab_has_tr
+                            || matches!(
+                                tab_body_children[0].kind,
+                                ViewKind::If | ViewKind::For
+                            );
+                        if wrap_body {
+                            let _ = writeln!(
+                                out,
+                                "{pad}        VStack(alignment: .leading, spacing: 0) {{"
+                            );
+                            for child in &tab_body_children {
+                                emit_view_node(
+                                    out,
+                                    &tab_child_ctx,
+                                    child,
+                                    env,
+                                    actions,
+                                    indent + 3,
+                                    false,
+                                    loop_counter,
+                                    loop_entries,
+                                )?;
+                            }
+                            let _ = writeln!(out, "{pad}        }}");
+                            emit_swift_child_transition_animations(
+                                out,
+                                &tab_child_ctx,
+                                &tab_body_children,
+                                env,
+                                &format!("{pad}        "),
+                            )?;
+                        } else {
+                            emit_view_node(
+                                out,
+                                &tab_child_ctx,
+                                tab_body_children[0],
+                                env,
+                                actions,
+                                indent + 2,
+                                false,
+                                loop_counter,
+                                loop_entries,
+                            )?;
+                        }
+                        let _ = writeln!(out, "{pad}        .tabItem {{");
+                        emit_swift_tab_item_label(out, tab, val_lit, ctx, env, &format!("{pad}            "))?;
+                        let _ = writeln!(out, "{pad}        }}");
+                        let _ = writeln!(out, "{pad}        .tag({val_lit})");
+                    }
+                    let _ = writeln!(out, "{pad}    }}");
+                    if !is_root && node.prop("height").is_none() {
+                        // Prevent nested TabView inside VStack/ScrollView from collapsing to 0 height.
+                        let _ = writeln!(out, "{pad}    .frame(minHeight: 160)");
+                    }
+                    if has_accent {
+                        let _ = writeln!(out, "{pad}    .tint({accent})");
+                    }
+                    Ok(())
+                };
+
+                let emit_segmented_tab_picker = |out: &mut String| -> Result<(), CompileError> {
+                    let _ = writeln!(out, "{pad}    Picker(\"\", selection: {tab_binding_var}) {{");
+                    for (idx, tab) in tab_children.iter().enumerate() {
+                        let val_lit = &tab_vals[idx];
+                        let label_expr = emit_option_summary_label(tab, val_lit, ctx, env)?;
+                        if let Some(dis_expr) = &tab_disabled[idx] {
+                            let _ = writeln!(
+                                out,
+                                "{pad}        Text({label_expr}).tag({val_lit}).disabled({dis_expr})"
+                            );
+                        } else {
+                            let _ = writeln!(out, "{pad}        Text({label_expr}).tag({val_lit})");
+                        }
+                    }
+                    let _ = writeln!(out, "{pad}    }}");
+                    let _ = writeln!(out, "{pad}    .pickerStyle(.segmented)");
+                    let _ = writeln!(out, "{pad}    .labelsHidden()");
+                    if has_accent {
+                        let _ = writeln!(out, "{pad}    .tint({accent})");
+                    }
+                    Ok(())
+                };
+
+                let emit_tab_body = |out: &mut String, loop_counter: &mut usize| -> Result<(), CompileError> {
+                    if is_bottom {
+                        let _ = writeln!(out, "{pad}    ZStack(alignment: .topLeading) {{");
+                    } else {
+                        let _ = writeln!(out, "{pad}    {group_ctor} {{");
+                    }
+                    for (idx, tab) in tab_children.iter().enumerate() {
+                        let val_lit = &tab_vals[idx];
+                        let kw = if idx == 0 { "if" } else { "} else if" };
+                        let _ = writeln!(out, "{pad}        {kw} {active_tab_var} == {val_lit} {{");
+                        let tab_body_children: Vec<&ViewNode> = tab.children.iter().collect();
+                        let tab_has_tr = tab_body_children
+                            .iter()
+                            .any(|c| if_transition_spec(c).is_some());
+                        if tab_body_children.len() == 1 && !tab_has_tr {
+                            emit_view_node(
+                                out,
+                                &tab_child_ctx,
+                                tab_body_children[0],
+                                env,
+                                actions,
+                                indent + 3,
+                                false,
+                                loop_counter,
+                                loop_entries,
+                            )?;
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "{pad}            VStack(alignment: .leading, spacing: 0) {{"
+                            );
+                            for child in &tab_body_children {
+                                emit_view_node(
+                                    out,
+                                    &tab_child_ctx,
+                                    child,
+                                    env,
+                                    actions,
+                                    indent + 4,
+                                    false,
+                                    loop_counter,
+                                    loop_entries,
+                                )?;
+                            }
+                            let _ = writeln!(out, "{pad}            }}");
+                            emit_swift_child_transition_animations(
+                                out,
+                                &tab_child_ctx,
+                                &tab_body_children,
+                                env,
+                                &format!("{pad}            "),
+                            )?;
+                        }
+                    }
+                    let _ = writeln!(out, "{pad}        }}");
+                    let _ = writeln!(out, "{pad}    }}");
+                    if is_bottom {
+                        let _ = writeln!(
+                            out,
+                            "{pad}    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)"
+                        );
+                    }
+                    Ok(())
+                };
+
+                // OS-native edge: macOS uses TabView for :top, iOS uses TabView for :bottom.
+                // Opposite edge uses native Picker(.segmented) + active body.
+                if is_bottom {
+                    let _ = writeln!(out, "{pad}    #if os(iOS)");
+                    emit_native_tab_view(out, loop_counter)?;
+                    let _ = writeln!(out, "{pad}    #else");
+                    let _ = writeln!(out, "{pad}    VStack(alignment: .leading, spacing: 0) {{");
+                    emit_tab_body(out, loop_counter)?;
+                    let _ = writeln!(out, "{pad}        Divider()");
+                    emit_segmented_tab_picker(out)?;
+                    let _ = writeln!(out, "{pad}    }}");
+                    let _ = writeln!(out, "{pad}    #endif");
+                } else {
+                    let _ = writeln!(out, "{pad}    #if os(macOS)");
+                    emit_native_tab_view(out, loop_counter)?;
+                    let _ = writeln!(out, "{pad}    #else");
+                    let _ = writeln!(out, "{pad}    VStack(alignment: .leading, spacing: 0) {{");
+                    emit_segmented_tab_picker(out)?;
+                    emit_tab_body(out, loop_counter)?;
+                    let _ = writeln!(out, "{pad}    }}");
+                    let _ = writeln!(out, "{pad}    #endif");
+                }
+            } else {
+                let _ = writeln!(out, "{pad}    EmptyView()");
+            }
+            let _ = writeln!(out, "{pad}}}");
+            emit_swift_padding_modifiers(out, ctx, node, env, &pad, None)?;
+            emit_frame_modifier(out, ctx, node, env, &pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &pad)?;
+            emit_border_overlay(out, ctx, node, env, &pad, "0")?;
+            emit_swift_layout_direction_modifier(out, ctx, node, env, &pad)?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &pad)?;
+            let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad)?;
+        }
+        ViewKind::RadioGroup => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("radio-group node missing :bind".to_string())
+            })?;
+            let (_raw, state_ref, binding_expr) =
+                emit_swift_state_bind(ctx, bind_prop, "radio-group")?;
+            let opt_nodes = option_children(node);
+            let has_rich_options = opt_nodes.iter().any(|o| !o.children.is_empty());
+            let is_horizontal = prop_keyword(node, "direction") == Some("horizontal");
+            let gap = match node.prop("gap") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "8".to_string(),
+            };
+            let has_accent = node_has_prop_or_state(node, "accent");
+            let accent = emit_stateful_color_prop(ctx, node, "accent", env, "Color.accentColor")?;
+            let fg = emit_stateful_color_prop(ctx, node, "color", env, "Color.primary")?;
+            let size = match node.prop("size") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "16".to_string(),
+            };
+            let font_expr = emit_font_expr(node, &size, "regular");
+            let change_targets = ctx
+                .screen
+                .map(|screen| {
+                    refinel_core::collect_animation_trigger_targets(&screen.view, "change", node_id)
+                })
+                .unwrap_or_default();
+            let change_action = node.prop("on-change").and_then(|c| match &c.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            let foreach_ctor = if swift_shadows_type(app, "ForEach") {
+                "SwiftUI.ForEach"
+            } else {
+                "ForEach"
+            };
+            let group_ctor = if swift_shadows_type(app, "Group") {
+                "SwiftUI.Group"
+            } else {
+                "Group"
+            };
+            let child_ctx = EmitCtx {
+                parent_flex_axis: None,
+                ..*ctx
+            };
+            let stack_open = if is_horizontal {
+                format!("HStack(alignment: .center, spacing: {gap})")
+            } else {
+                format!("VStack(alignment: .leading, spacing: {gap})")
+            };
+
+            if has_rich_options {
+                let opt_vals = collect_option_values_and_disabled(&opt_nodes, ctx, env)?;
+                let _ = writeln!(out, "{pad}{stack_open} {{");
+                for (idx, opt) in opt_nodes.iter().enumerate() {
+                    let (val_lit, dis_expr) = &opt_vals[idx];
+                    let sel_expr = format!("({state_ref} == {val_lit})");
+                    let _ = writeln!(out, "{pad}    Button(action: {{");
+                    let _ = writeln!(out, "{pad}        if {state_ref} != {val_lit} {{");
+                    let _ = writeln!(out, "{pad}            {state_ref} = {val_lit}");
+                    if let Some((name, args)) = change_action {
+                        emit_swift_single_action_call(
+                            out,
+                            name,
+                            args,
+                            actions,
+                            env,
+                            ctx,
+                            indent + 3,
+                        )?;
+                    }
+                    for target in &change_targets {
+                        let _ = writeln!(
+                            out,
+                            "{pad}            __refinelMotionReplay[{}, default: 0] += 1",
+                            swift_string_literal(target)
+                        );
+                    }
+                    let _ = writeln!(out, "{pad}        }}");
+                    let _ = writeln!(out, "{pad}    }}) {{");
+                    let _ = writeln!(out, "{pad}        HStack(spacing: 8) {{");
+                    let _ = writeln!(out, "{pad}            ZStack {{");
+                    let _ = writeln!(
+                        out,
+                        "{pad}                Circle().strokeBorder({sel_expr} ? {accent} : ({fg}).opacity(0.45), lineWidth: 2).frame(width: 20, height: 20)"
+                    );
+                    let _ = writeln!(out, "{pad}                if {sel_expr} {{");
+                    let _ = writeln!(
+                        out,
+                        "{pad}                    Circle().fill({accent}).frame(width: 10, height: 10)"
+                    );
+                    let _ = writeln!(out, "{pad}                }}");
+                    let _ = writeln!(out, "{pad}            }}");
+                    emit_swift_option_content(
+                        out,
+                        &child_ctx,
+                        opt,
+                        node,
+                        &size,
+                        &font_expr,
+                        &fg,
+                        env,
+                        actions,
+                        indent + 3,
+                        loop_counter,
+                        loop_entries,
+                    )?;
+                    let _ = writeln!(out, "{pad}        }}");
+                    let _ = writeln!(out, "{pad}        .contentShape(Rectangle())");
+                    let _ = writeln!(out, "{pad}    }}");
+                    let _ = writeln!(out, "{pad}    .buttonStyle(.plain)");
+                    if let Some(dis) = dis_expr {
+                        let _ = writeln!(out, "{pad}    .disabled({dis})");
+                    }
+                    let _ = writeln!(
+                        out,
+                        "{pad}    .accessibilityAddTraits({sel_expr} ? [.isButton, .isSelected] : .isButton)"
+                    );
+                }
+                let _ = writeln!(out, "{pad}}}");
+            } else if !opt_nodes.is_empty() {
+                let opt_vals = collect_option_values_and_disabled(&opt_nodes, ctx, env)?;
+                let rg_binding = emit_guarded_selection_binding(
+                    &state_ref,
+                    &binding_expr,
+                    &opt_vals,
+                    change_action,
+                    &change_targets,
+                    ctx,
+                    actions,
+                    env,
+                    indent + 1,
+                )?;
+                let _ = writeln!(out, "{pad}{group_ctor} {{");
+                let _ = writeln!(out, "{pad}    #if os(macOS)");
+                let _ = writeln!(out, "{pad}    Picker(\"\", selection: {rg_binding}) {{");
+                for (idx, opt) in opt_nodes.iter().enumerate() {
+                    let (val_lit, dis_expr) = &opt_vals[idx];
+                    let item = emit_swift_picker_item_label(opt, val_lit, &size, ctx, env)?;
+                    if let Some(dis) = dis_expr {
+                        let _ = writeln!(out, "{pad}        {item}.tag({val_lit}).disabled({dis})");
+                    } else {
+                        let _ = writeln!(out, "{pad}        {item}.tag({val_lit})");
+                    }
+                }
+                let _ = writeln!(out, "{pad}    }}");
+                let _ = writeln!(out, "{pad}    .pickerStyle(.radioGroup)");
+                if is_horizontal {
+                    let _ = writeln!(out, "{pad}    .horizontalRadioGroupLayout()");
+                }
+                let _ = writeln!(out, "{pad}    .labelsHidden()");
+                if has_accent {
+                    let _ = writeln!(out, "{pad}    .tint({accent})");
+                }
+                let _ = writeln!(out, "{pad}    #else");
+                let _ = writeln!(out, "{pad}    {stack_open} {{");
+                for (idx, opt) in opt_nodes.iter().enumerate() {
+                    let (val_lit, dis_expr) = &opt_vals[idx];
+                    let sel_expr = format!("({state_ref} == {val_lit})");
+                    let _ = writeln!(out, "{pad}        Button(action: {{");
+                    let _ = writeln!(out, "{pad}            if {state_ref} != {val_lit} {{");
+                    let _ = writeln!(out, "{pad}                {state_ref} = {val_lit}");
+                    if let Some((name, args)) = change_action {
+                        emit_swift_single_action_call(
+                            out,
+                            name,
+                            args,
+                            actions,
+                            env,
+                            ctx,
+                            indent + 4,
+                        )?;
+                    }
+                    for target in &change_targets {
+                        let _ = writeln!(
+                            out,
+                            "{pad}                __refinelMotionReplay[{}, default: 0] += 1",
+                            swift_string_literal(target)
+                        );
+                    }
+                    let _ = writeln!(out, "{pad}            }}");
+                    let _ = writeln!(out, "{pad}        }}) {{");
+                    let _ = writeln!(out, "{pad}            HStack(spacing: 8) {{");
+                    let _ = writeln!(out, "{pad}                ZStack {{");
+                    let _ = writeln!(
+                        out,
+                        "{pad}                    Circle().strokeBorder({sel_expr} ? {accent} : ({fg}).opacity(0.45), lineWidth: 2).frame(width: 20, height: 20)"
+                    );
+                    let _ = writeln!(out, "{pad}                    if {sel_expr} {{");
+                    let _ = writeln!(
+                        out,
+                        "{pad}                        Circle().fill({accent}).frame(width: 10, height: 10)"
+                    );
+                    let _ = writeln!(out, "{pad}                    }}");
+                    let _ = writeln!(out, "{pad}                }}");
+                    emit_swift_option_content(
+                        out,
+                        &child_ctx,
+                        opt,
+                        node,
+                        &size,
+                        &font_expr,
+                        &fg,
+                        env,
+                        actions,
+                        indent + 4,
+                        loop_counter,
+                        loop_entries,
+                    )?;
+                    let _ = writeln!(out, "{pad}            }}");
+                    let _ = writeln!(out, "{pad}            .contentShape(Rectangle())");
+                    let _ = writeln!(out, "{pad}        }}");
+                    let _ = writeln!(out, "{pad}        .buttonStyle(.plain)");
+                    if let Some(dis) = dis_expr {
+                        let _ = writeln!(out, "{pad}        .disabled({dis})");
+                    }
+                    let _ = writeln!(
+                        out,
+                        "{pad}        .accessibilityAddTraits({sel_expr} ? [.isButton, .isSelected] : .isButton)"
+                    );
+                }
+                let _ = writeln!(out, "{pad}    }}");
+                let _ = writeln!(out, "{pad}    #endif");
+                let _ = writeln!(out, "{pad}}}");
+            } else {
+                let options_expr = match node.prop("options").map(|p| &p.value) {
+                    Some(PropValue::Expr { expr, .. }) => emit_expr(
+                        expr,
+                        env,
+                        Some(&ValueType::List(Box::new(ValueType::String))),
+                        true,
+                        ctx,
+                    )?,
+                    _ => "[]".to_string(),
+                };
+                let rg_binding = emit_guarded_selection_binding(
+                    &state_ref,
+                    &binding_expr,
+                    &[],
+                    change_action,
+                    &change_targets,
+                    ctx,
+                    actions,
+                    env,
+                    indent + 1,
+                )?;
+                let _ = writeln!(out, "{pad}{group_ctor} {{");
+                let _ = writeln!(out, "{pad}    #if os(macOS)");
+                let _ = writeln!(out, "{pad}    Picker(\"\", selection: {rg_binding}) {{");
+                let _ = writeln!(
+                    out,
+                    "{pad}        {foreach_ctor}(Array(({options_expr}).enumerated()), id: \\.offset) {{ _, __option in"
+                );
+                let _ = writeln!(out, "{pad}            Text(__option).tag(__option)");
+                let _ = writeln!(out, "{pad}        }}");
+                let _ = writeln!(out, "{pad}    }}");
+                let _ = writeln!(out, "{pad}    .pickerStyle(.radioGroup)");
+                if is_horizontal {
+                    let _ = writeln!(out, "{pad}    .horizontalRadioGroupLayout()");
+                }
+                let _ = writeln!(out, "{pad}    .labelsHidden()");
+                if has_accent {
+                    let _ = writeln!(out, "{pad}    .tint({accent})");
+                }
+                let _ = writeln!(out, "{pad}    #else");
+                let _ = writeln!(out, "{pad}    {stack_open} {{");
+                let _ = writeln!(
+                    out,
+                    "{pad}        {foreach_ctor}(Array(({options_expr}).enumerated()), id: \\.offset) {{ _, __option in"
+                );
+                let _ = writeln!(out, "{pad}            let __selected = ({state_ref} == __option)");
+                let _ = writeln!(out, "{pad}            Button(action: {{");
+                let _ = writeln!(out, "{pad}                if {state_ref} != __option {{");
+                let _ = writeln!(out, "{pad}                    {state_ref} = __option");
+                if let Some((name, args)) = change_action {
+                    emit_swift_single_action_call(
+                        out,
+                        name,
+                        args,
+                        actions,
+                        env,
+                        ctx,
+                        indent + 5,
+                    )?;
+                }
+                for target in &change_targets {
+                    let _ = writeln!(
+                        out,
+                        "{pad}                    __refinelMotionReplay[{}, default: 0] += 1",
+                        swift_string_literal(target)
+                    );
+                }
+                let _ = writeln!(out, "{pad}                }}");
+                let _ = writeln!(out, "{pad}            }}) {{");
+                let _ = writeln!(out, "{pad}                HStack(spacing: 8) {{");
+                let _ = writeln!(out, "{pad}                    ZStack {{");
+                let _ = writeln!(
+                    out,
+                    "{pad}                        Circle().strokeBorder(__selected ? {accent} : ({fg}).opacity(0.45), lineWidth: 2).frame(width: 20, height: 20)"
+                );
+                let _ = writeln!(out, "{pad}                        if __selected {{");
+                let _ = writeln!(
+                    out,
+                    "{pad}                            Circle().fill({accent}).frame(width: 10, height: 10)"
+                );
+                let _ = writeln!(out, "{pad}                        }}");
+                let _ = writeln!(out, "{pad}                    }}");
+                let _ = writeln!(
+                    out,
+                    "{pad}                    Text(__option).font({font_expr}).foregroundStyle({fg})"
+                );
+                let _ = writeln!(out, "{pad}                }}");
+                let _ = writeln!(out, "{pad}                .contentShape(Rectangle())");
+                let _ = writeln!(out, "{pad}            }}");
+                let _ = writeln!(out, "{pad}            .buttonStyle(.plain)");
+                let _ = writeln!(
+                    out,
+                    "{pad}            .accessibilityAddTraits(__selected ? [.isButton, .isSelected] : .isButton)"
+                );
+                let _ = writeln!(out, "{pad}        }}");
+                let _ = writeln!(out, "{pad}    }}");
+                let _ = writeln!(out, "{pad}    #endif");
+                let _ = writeln!(out, "{pad}}}");
+            }
+            emit_swift_disabled_modifier(out, ctx, node, env, &pad)?;
+            emit_swift_padding_modifiers(out, ctx, node, env, &pad, None)?;
+            emit_frame_modifier(out, ctx, node, env, &pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &pad)?;
+            emit_border_overlay(out, ctx, node, env, &pad, "0")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &pad)?;
+            let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad)?;
+        }
+        ViewKind::Disclosure => {
+            let bind_prop = node.prop("bind").ok_or_else(|| {
+                CompileError::Internal("disclosure node missing :bind".to_string())
+            })?;
+            let (_raw, state_ref, binding_expr) =
+                emit_swift_state_bind(ctx, bind_prop, "disclosure")?;
+            let label_expr = match node.prop("label") {
+                Some(p) => emit_string_prop(ctx, &p.value, env)?,
+                None => "\"\"".to_string(),
+            };
+            let gap = match node.prop("gap") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "8".to_string(),
+            };
+            let fg = emit_stateful_color_prop(ctx, node, "color", env, "Color.primary")?;
+            let has_accent = node_has_prop_or_state(node, "accent");
+            let chevron_color = emit_stateful_color_prop(ctx, node, "accent", env, "Color.accentColor")?;
+            let size = match node.prop("size") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "16".to_string(),
+            };
+            let font_expr = emit_font_expr(node, &size, "medium");
+            let change_targets = ctx
+                .screen
+                .map(|screen| {
+                    refinel_core::collect_animation_trigger_targets(&screen.view, "change", node_id)
+                })
+                .unwrap_or_default();
+            let change_action = node.prop("on-change").and_then(|c| match &c.value {
+                PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+                _ => None,
+            });
+            let child_ctx = EmitCtx {
+                parent_flex_axis: None,
+                ..*ctx
+            };
+            let header_node = node
+                .children
+                .iter()
+                .find(|c| c.kind == ViewKind::DisclosureHeader);
+            let body_children: Vec<&ViewNode> = node
+                .children
+                .iter()
+                .filter(|c| c.kind != ViewKind::DisclosureHeader)
+                .collect();
+
+            let disc_binding = if change_action.is_some() || !change_targets.is_empty() {
+                let mut b = format!(
+                    "Binding<Bool>(get: {{ {state_ref} }}, set: {{ __new in\n{pad}    if {state_ref} != __new {{\n{pad}        {state_ref} = __new\n"
+                );
+                if let Some((name, args)) = change_action {
+                    emit_swift_single_action_call(&mut b, name, args, actions, env, ctx, indent + 2)?;
+                }
+                for target in &change_targets {
+                    let _ = writeln!(
+                        b,
+                        "{pad}        __refinelMotionReplay[{}, default: 0] += 1",
+                        swift_string_literal(target)
+                    );
+                }
+                let _ = write!(b, "{pad}    }}\n{pad}}})");
+                b
+            } else {
+                binding_expr
+            };
+
+            let _ = writeln!(out, "{pad}DisclosureGroup(isExpanded: {disc_binding}) {{");
+            let _ = writeln!(out, "{pad}    VStack(alignment: .leading, spacing: {gap}) {{");
+            for child in &body_children {
+                emit_view_node(
+                    out,
+                    &child_ctx,
+                    child,
+                    env,
+                    actions,
+                    indent + 2,
+                    false,
+                    loop_counter,
+                    loop_entries,
+                )?;
+            }
+            let _ = writeln!(out, "{pad}    }}");
+            emit_swift_child_transition_animations(
+                out,
+                &child_ctx,
+                &body_children,
+                env,
+                &format!("{pad}    "),
+            )?;
+            let _ = writeln!(out, "{pad}    .padding(.top, {gap})");
+            let _ = writeln!(out, "{pad}    .frame(maxWidth: .infinity, alignment: .leading)");
+            let _ = writeln!(out, "{pad}}} label: {{");
+            if let Some(hdr) = header_node {
+                let hdr_gap = match hdr.prop("gap") {
+                    Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                    None => "8".to_string(),
+                };
+                let hdr_align = swift_vertical_alignment(
+                    AlignAnchor::from_keyword_for_kind(ViewKind::HStack, prop_keyword(hdr, "align"))
+                        .vertical,
+                );
+                let _ = writeln!(
+                    out,
+                    "{pad}    HStack(alignment: {hdr_align}, spacing: {hdr_gap}) {{"
+                );
+                for child in &hdr.children {
+                    emit_view_node(
+                        out,
+                        &child_ctx,
+                        child,
+                        env,
+                        actions,
+                        indent + 2,
+                        false,
+                        loop_counter,
+                        loop_entries,
+                    )?;
+                }
+                let _ = writeln!(out, "{pad}    }}");
+                if hdr.prop("font").is_some()
+                    || hdr.prop("weight").is_some()
+                    || hdr.prop("size").is_some()
+                {
+                    let h_size = match hdr.prop("size") {
+                        Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                        None => size.clone(),
+                    };
+                    let h_font = emit_font_expr(hdr, &h_size, "medium");
+                    let _ = writeln!(out, "{pad}    .font({h_font})");
+                }
+                if node_has_prop_or_state(hdr, "color") {
+                    let h_fg = emit_stateful_color_prop(ctx, hdr, "color", env, "Color.primary")?;
+                    let _ = writeln!(out, "{pad}    .foregroundStyle({h_fg})");
+                }
+                emit_swift_padding_modifiers(out, ctx, hdr, env, &format!("{pad}    "), None)?;
+                emit_background_modifiers(out, ctx, hdr, env, &format!("{pad}    "))?;
+                emit_clip_shape_modifier(out, ctx, hdr, env, &format!("{pad}    "), false, "0")?;
+                emit_swift_layout_direction_modifier(out, ctx, hdr, env, &format!("{pad}    "))?;
+            } else {
+                let _ = writeln!(out, "{pad}    HStack(spacing: 8) {{");
+                if let Some(icon_name) = prop_icon(node) {
+                    let icon_expr = swift_icon_expr(icon_name, "16");
+                    let _ = writeln!(out, "{pad}        {icon_expr}.foregroundStyle({fg})");
+                }
+                let _ = writeln!(
+                    out,
+                    "{pad}        Text({label_expr}).font({font_expr}).foregroundStyle({fg})"
+                );
+                let _ = writeln!(out, "{pad}    }}");
+            }
+            let _ = writeln!(out, "{pad}}}");
+            if has_accent || header_node.is_some_and(|h| node_has_prop_or_state(h, "accent")) {
+                let tint = if header_node.is_some_and(|h| node_has_prop_or_state(h, "accent")) {
+                    let hdr = header_node.unwrap();
+                    emit_stateful_color_prop(ctx, hdr, "accent", env, "Color.accentColor")?
+                } else {
+                    chevron_color
+                };
+                let _ = writeln!(out, "{pad}.tint({tint})");
+            }
+            emit_swift_disabled_modifier(out, ctx, node, env, &pad)?;
+            emit_swift_padding_modifiers(out, ctx, node, env, &pad, None)?;
+            emit_frame_modifier(out, ctx, node, env, &pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &pad)?;
+            emit_border_overlay(out, ctx, node, env, &pad, "0")?;
+            emit_swift_layout_direction_modifier(out, ctx, node, env, &pad)?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &pad)?;
+            let _ = writeln!(out, "{pad}.id({view_id_expr})");
+            emit_anim(out, &pad)?;
+        }
+        ViewKind::Link => {
+            let has_children = !node.children.is_empty();
+            let url_prop = node.prop("url").ok_or_else(|| {
+                CompileError::Internal("link node missing :url".to_string())
+            })?;
+            let url_expr = emit_string_prop(ctx, &url_prop.value, env)?;
+            let label_prop = node.prop("label");
+            let label_expr = match label_prop {
+                Some(lp) => Some(emit_string_prop(ctx, &lp.value, env)?),
+                None => None,
+            };
+            let size = match node.prop("size") {
+                Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+                None => "16".to_string(),
+            };
+            let font_expr = emit_font_expr(node, &size, "regular");
+            let fg = emit_stateful_color_prop(ctx, node, "color", env, "Color.accentColor")?;
+            let group_ctor = if swift_shadows_type(app, "Group") {
+                "SwiftUI.Group"
+            } else {
+                "Group"
+            };
+            let mod_pad = format!("{pad}    ");
+            let child_ctx = EmitCtx {
+                parent_flex_axis: None,
+                ..*ctx
+            };
+            let emit_link_content =
+                |out: &mut String, inner_pad: &str, loop_counter: &mut usize| -> Result<(), CompileError> {
+                    if has_children {
+                        emit_swift_inline_children(
+                            out,
+                            &child_ctx,
+                            &node.children,
+                            env,
+                            actions,
+                            inner_pad.len() / 4,
+                            loop_counter,
+                            loop_entries,
+                        )?;
+                        return Ok(());
+                    }
+                    let inner_mod_pad = format!("{inner_pad}    ");
+                    if let Some(icon_name) = prop_icon(node) {
+                        let icon_expr = swift_icon_expr(icon_name, &size);
+                        match (&label_prop.map(|p| &p.value), &label_expr) {
+                            (None, _)
+                            | (Some(PropValue::Literal(LiteralValue::Str(_))), Some(_))
+                                if matches!(
+                                    label_prop.map(|p| &p.value),
+                                    None | Some(PropValue::Literal(LiteralValue::Str(_)))
+                                ) && label_prop
+                                    .and_then(|p| match &p.value {
+                                        PropValue::Literal(LiteralValue::Str(s)) => {
+                                            Some(s.is_empty())
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or(true) =>
+                            {
+                                let _ = writeln!(out, "{inner_pad}{icon_expr}");
+                            }
+                            (Some(PropValue::Literal(_)), Some(lbl)) => {
+                                let _ = writeln!(out, "{inner_pad}HStack(spacing: 6) {{");
+                                let _ = writeln!(out, "{inner_mod_pad}{icon_expr}");
+                                let _ = writeln!(out, "{inner_mod_pad}Text({lbl})");
+                                let _ = writeln!(out, "{inner_pad}}}");
+                            }
+                            (_, Some(lbl)) => {
+                                let _ = writeln!(out, "{inner_pad}HStack(spacing: 6) {{");
+                                let _ = writeln!(
+                                    out,
+                                    "{inner_mod_pad}let __refinelLinkLabel = {lbl}"
+                                );
+                                let _ = writeln!(out, "{inner_mod_pad}{icon_expr}");
+                                let _ = writeln!(
+                                    out,
+                                    "{inner_mod_pad}if !__refinelLinkLabel.isEmpty {{"
+                                );
+                                let _ =
+                                    writeln!(out, "{inner_mod_pad}    Text(__refinelLinkLabel)");
+                                let _ = writeln!(out, "{inner_mod_pad}}}");
+                                let _ = writeln!(out, "{inner_pad}}}");
+                            }
+                            _ => {
+                                let _ = writeln!(out, "{inner_pad}{icon_expr}");
+                            }
+                        }
+                    } else if let Some(lbl) = &label_expr {
+                        let _ = writeln!(out, "{inner_pad}Text({lbl})");
+                    } else {
+                        let _ = writeln!(out, "{inner_pad}Text({url_expr})");
+                    }
+                    let _ = writeln!(out, "{inner_mod_pad}.font({font_expr})");
+                    let _ = writeln!(out, "{inner_mod_pad}.foregroundStyle({fg})");
+                    emit_swift_typography_modifiers(out, ctx, node, env, &inner_mod_pad, &size)?;
+                    Ok(())
+                };
+            let _ = writeln!(out, "{pad}{group_ctor} {{");
+            let _ = writeln!(
+                out,
+                "{pad}    if let __url = RefinelExternalURL.validated({url_expr}) {{"
+            );
+            let _ = writeln!(out, "{pad}        Link(destination: __url) {{");
+            emit_link_content(out, &format!("{pad}            "), loop_counter)?;
+            let _ = writeln!(out, "{pad}        }}");
+            let _ = writeln!(out, "{pad}    }} else {{");
+            emit_link_content(out, &format!("{pad}        "), loop_counter)?;
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}}}");
+            emit_swift_disabled_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_swift_padding_modifiers(out, ctx, node, env, &mod_pad, None)?;
+            emit_frame_modifier(out, ctx, node, env, &mod_pad, is_root)?;
+            emit_background_modifiers(out, ctx, node, env, &mod_pad)?;
+            emit_clip_shape_modifier(out, ctx, node, env, &mod_pad, false, "0")?;
+            emit_shadow_modifier(out, ctx, node, env, &mod_pad)?;
+            emit_border_overlay(out, ctx, node, env, &mod_pad, "0")?;
+            emit_swift_margin_modifiers(out, ctx, node, env, &mod_pad)?;
+            let _ = writeln!(out, "{mod_pad}.id({view_id_expr})");
+            emit_anim(out, &mod_pad)?;
+        }
     }
 
+    Ok(())
+}
+
+fn option_children(node: &ViewNode) -> Vec<&ViewNode> {
+    node.children
+        .iter()
+        .filter(|c| c.kind == ViewKind::Option)
+        .collect()
+}
+
+fn collect_option_values_and_disabled(
+    options: &[&ViewNode],
+    ctx: &EmitCtx<'_>,
+    env: &HashMap<&str, ValueType>,
+) -> Result<Vec<(String, Option<String>)>, CompileError> {
+    let mut out = Vec::with_capacity(options.len());
+    for opt in options {
+        let val_str = match opt.prop("value").map(|p| &p.value) {
+            Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+            _ => String::new(),
+        };
+        let dis_expr = if let Some(p) = opt.prop("disabled") {
+            match &p.value {
+                PropValue::Literal(LiteralValue::Bool(false)) => None,
+                PropValue::Literal(LiteralValue::Bool(true)) => Some("true".to_string()),
+                _ => Some(emit_stateful_bool_prop(ctx, opt, "disabled", env, false)?),
+            }
+        } else {
+            None
+        };
+        out.push((swift_string_literal(&val_str), dis_expr));
+    }
+    Ok(out)
+}
+
+fn emit_option_summary_label(
+    opt: &ViewNode,
+    val_lit: &str,
+    ctx: &EmitCtx<'_>,
+    env: &HashMap<&str, ValueType>,
+) -> Result<String, CompileError> {
+    match opt.prop("label") {
+        Some(p) => emit_string_prop(ctx, &p.value, env),
+        None => Ok(val_lit.to_string()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_guarded_selection_binding(
+    state_ref: &str,
+    raw_binding_expr: &str,
+    opt_vals: &[(String, Option<String>)],
+    change_action: Option<(&str, &[Expr])>,
+    change_targets: &[String],
+    ctx: &EmitCtx<'_>,
+    actions: &HashMap<&str, &ActionDecl>,
+    env: &HashMap<&str, ValueType>,
+    indent: usize,
+) -> Result<String, CompileError> {
+    let guard_terms: Vec<String> = opt_vals
+        .iter()
+        .filter_map(|(val_lit, dis)| match dis.as_deref() {
+            None => None,
+            Some("true") => Some(format!("__next == {val_lit}")),
+            Some(expr) => Some(format!("(__next == {val_lit} && ({expr}))")),
+        })
+        .collect();
+    if guard_terms.is_empty() && change_action.is_none() && change_targets.is_empty() {
+        return Ok(raw_binding_expr.to_string());
+    }
+    let pad = "    ".repeat(indent);
+    let mut b = format!("Binding<String>(get: {{ {state_ref} }}, set: {{ __next in\n");
+    if !guard_terms.is_empty() {
+        let _ = writeln!(b, "{pad}    if {} {{ return }}", guard_terms.join(" || "));
+    }
+    let _ = writeln!(b, "{pad}    if {state_ref} != __next {{");
+    let _ = writeln!(b, "{pad}        {state_ref} = __next");
+    if let Some((name, args)) = change_action {
+        emit_swift_single_action_call(&mut b, name, args, actions, env, ctx, indent + 2)?;
+    }
+    for target in change_targets {
+        let _ = writeln!(
+            b,
+            "{pad}        __refinelMotionReplay[{}, default: 0] += 1",
+            swift_string_literal(target)
+        );
+    }
+    let _ = write!(b, "{pad}    }}\n{pad}}})");
+    Ok(b)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_swift_inline_children(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    children: &[ViewNode],
+    env: &HashMap<&str, ValueType>,
+    actions: &HashMap<&str, &ActionDecl>,
+    indent: usize,
+    loop_counter: &mut usize,
+    loop_entries: &[String],
+) -> Result<(), CompileError> {
+    let pad = "    ".repeat(indent);
+    if children.len() == 1 {
+        emit_view_node(
+            out,
+            ctx,
+            &children[0],
+            env,
+            actions,
+            indent,
+            false,
+            loop_counter,
+            loop_entries,
+        )?;
+    } else {
+        let _ = writeln!(out, "{pad}HStack(spacing: 0) {{");
+        for child in children {
+            emit_view_node(
+                out,
+                ctx,
+                child,
+                env,
+                actions,
+                indent + 1,
+                false,
+                loop_counter,
+                loop_entries,
+            )?;
+        }
+        let _ = writeln!(out, "{pad}}}");
+    }
+    Ok(())
+}
+
+fn emit_swift_tab_item_label(
+    out: &mut String,
+    tab: &ViewNode,
+    val_lit: &str,
+    ctx: &EmitCtx<'_>,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    let item = emit_swift_picker_item_label(tab, val_lit, "16", ctx, env)?;
+    let _ = writeln!(out, "{pad}{item}");
+    Ok(())
+}
+
+fn emit_swift_picker_item_label(
+    item: &ViewNode,
+    val_lit: &str,
+    icon_size: &str,
+    ctx: &EmitCtx<'_>,
+    env: &HashMap<&str, ValueType>,
+) -> Result<String, CompileError> {
+    let has_label = item.prop("label").is_some();
+    if let Some(icon_name) = prop_icon(item) {
+        if has_label {
+            let label_expr = emit_option_summary_label(item, val_lit, ctx, env)?;
+            if let Some(sf) = swift_known_sf_symbol(icon_name) {
+                Ok(format!(
+                    "Label({label_expr}, systemImage: {})",
+                    swift_string_literal(sf)
+                ))
+            } else {
+                let icon_expr = swift_icon_expr(icon_name, icon_size);
+                Ok(format!(
+                    "Label {{ Text({label_expr}) }} icon: {{ {icon_expr} }}"
+                ))
+            }
+        } else {
+            Ok(swift_icon_expr(icon_name, icon_size))
+        }
+    } else {
+        let label_expr = emit_option_summary_label(item, val_lit, ctx, env)?;
+        Ok(format!("Text({label_expr})"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_swift_option_content(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    opt: &ViewNode,
+    parent: &ViewNode,
+    parent_size: &str,
+    parent_font: &str,
+    parent_fg: &str,
+    env: &HashMap<&str, ValueType>,
+    actions: &HashMap<&str, &ActionDecl>,
+    indent: usize,
+    loop_counter: &mut usize,
+    loop_entries: &[String],
+) -> Result<(), CompileError> {
+    if !opt.children.is_empty() {
+        return emit_swift_inline_children(
+            out,
+            ctx,
+            &opt.children,
+            env,
+            actions,
+            indent,
+            loop_counter,
+            loop_entries,
+        );
+    }
+    let pad = "    ".repeat(indent);
+    let opt_size = match opt.prop("size") {
+        Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+        None => parent_size.to_string(),
+    };
+    let opt_font = if opt.prop("font").is_some()
+        || opt.prop("weight").is_some()
+        || opt.prop("size").is_some()
+    {
+        let weight_node = if opt.prop("weight").is_some() {
+            opt
+        } else {
+            parent
+        };
+        let default_weight = prop_keyword(weight_node, "weight").unwrap_or("regular");
+        if opt.prop("font").is_some() {
+            emit_font_expr(opt, &opt_size, default_weight)
+        } else {
+            emit_font_expr(parent, &opt_size, default_weight)
+        }
+    } else {
+        parent_font.to_string()
+    };
+    let opt_fg = if node_has_prop_or_state(opt, "color") {
+        emit_stateful_color_prop(ctx, opt, "color", env, "Color.primary")?
+    } else {
+        parent_fg.to_string()
+    };
+    let has_opt_style = opt.prop("font").is_some()
+        || opt.prop("weight").is_some()
+        || opt.prop("size").is_some()
+        || node_has_prop_or_state(opt, "color");
+    if let Some(icon_name) = prop_icon(opt) {
+        let icon_expr = swift_icon_expr(icon_name, &opt_size);
+        let _ = writeln!(out, "{pad}{icon_expr}");
+    }
+    if let Some(lp) = opt.prop("label") {
+        let label_expr = emit_string_prop(ctx, &lp.value, env)?;
+        if has_opt_style {
+            let _ = writeln!(
+                out,
+                "{pad}Text({label_expr}).font({opt_font}).foregroundStyle({opt_fg})"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{pad}Text({label_expr}).font({parent_font}).foregroundStyle({parent_fg})"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -3284,7 +6257,7 @@ fn emit_swift_view_id(node_id: &str, loop_entries: &[String]) -> String {
 fn emit_swift_stack_children(
     out: &mut String,
     ctx: &EmitCtx<'_>,
-    children: &[ViewNode],
+    children: &[&ViewNode],
     justify: Option<MainAxisJustify>,
     env: &HashMap<&str, ValueType>,
     actions: &HashMap<&str, &ActionDecl>,
@@ -3353,6 +6326,872 @@ fn swift_container_wrap(node: &ViewNode) -> bool {
     }
 }
 
+fn emit_swift_state_bind<'a>(
+    ctx: &EmitCtx<'_>,
+    bind_prop: &'a refinel_core::ast::PropEntry,
+    view_name: &str,
+) -> Result<(&'a str, String, String), CompileError> {
+    match &bind_prop.value {
+        PropValue::StateBind { name } => {
+            let ident = swift_ident(name);
+            let is_shared = ctx
+                .screen
+                .is_none_or(|s| s.states.iter().all(|st| st.name != *name))
+                && ctx.app.find_state(name).is_some();
+            let state_ref = if is_shared {
+                format!("refinelStore.{ident}")
+            } else {
+                ident.clone()
+            };
+            let binding_expr = if is_shared {
+                format!("$refinelStore.{ident}")
+            } else {
+                format!("${ident}")
+            };
+            Ok((name.as_str(), state_ref, binding_expr))
+        }
+        _ => Err(CompileError::Internal(format!(
+            "{view_name} :bind must be a state binding"
+        ))),
+    }
+}
+
+fn emit_swift_disabled_modifier(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    if node_has_prop_or_state(node, "disabled") {
+        let disabled_expr = emit_stateful_bool_prop(ctx, node, "disabled", env, false)?;
+        let _ = writeln!(out, "{pad}.disabled({disabled_expr})");
+    }
+    Ok(())
+}
+
+fn emit_swift_ime_action_modifier(out: &mut String, node: &ViewNode, pad: &str) {
+    if let Some(ime_kw) = prop_keyword(node, "ime-action") {
+        let submit_label = match ime_kw {
+            "done" => ".done",
+            "go" => ".go",
+            "next" => ".next",
+            "search" => ".search",
+            "send" => ".send",
+            _ => ".return",
+        };
+        let _ = writeln!(out, "{pad}.submitLabel({submit_label})");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_swift_submit_modifier(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    node_id: &str,
+    actions: &HashMap<&str, &ActionDecl>,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+    indent: usize,
+) -> Result<(), CompileError> {
+    let submit_targets = ctx
+        .screen
+        .map(|screen| {
+            refinel_core::collect_animation_trigger_targets(&screen.view, "submit", node_id)
+        })
+        .unwrap_or_default();
+    let submit_action = node.prop("on-submit").and_then(|submit| match &submit.value {
+        PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+        _ => None,
+    });
+    if submit_action.is_some() || !submit_targets.is_empty() {
+        let _ = writeln!(out, "{pad}.onSubmit {{");
+        if let Some((name, args)) = submit_action {
+            emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 1)?;
+        }
+        for target in &submit_targets {
+            let _ = writeln!(
+                out,
+                "{pad}    __refinelMotionReplay[{}, default: 0] += 1",
+                swift_string_literal(target)
+            );
+        }
+        let _ = writeln!(out, "{pad}}}");
+    }
+    Ok(())
+}
+
+fn node_or_control_flow_has_flex(node: &ViewNode) -> bool {
+    if node.prop("flex").is_some() {
+        return true;
+    }
+    match node.kind {
+        ViewKind::If | ViewKind::For => node.children.iter().any(node_or_control_flow_has_flex),
+        _ => false,
+    }
+}
+
+fn emit_flex_weight_swift(
+    ctx: &EmitCtx<'_>,
+    val: &PropValue,
+    env: &HashMap<&str, ValueType>,
+) -> Result<String, CompileError> {
+    match val {
+        PropValue::Literal(LiteralValue::Int(i)) => Ok(format_number((*i as f64).max(0.001))),
+        PropValue::Literal(LiteralValue::Float(f)) => Ok(format_number(f.max(0.001))),
+        PropValue::Expr { expr, .. } => {
+            let code = emit_expr(expr, env, None, true, ctx)?;
+            Ok(format!("CGFloat(Swift.max(0.001, Double({code})))"))
+        }
+        _ => Ok("1".to_string()),
+    }
+}
+
+fn emit_flex_layout_value(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    if ctx.parent_flex_axis.is_some()
+        && let Some(flex_prop) = node.prop("flex")
+    {
+        let w = emit_flex_weight_swift(ctx, &flex_prop.value, env)?;
+        let _ = writeln!(out, "{pad}.layoutValue(key: RefinelFlexKey.self, value: {w})");
+    }
+    Ok(())
+}
+
+fn if_transition_spec(node: &ViewNode) -> Option<(&str, f64)> {
+    if node.kind != ViewKind::If || node.children.len() != 1 {
+        return None;
+    }
+    let tr = prop_keyword(node, "transition")?;
+    if tr == "none" {
+        return None;
+    }
+    let dur_ms = match node.prop("duration").map(|p| &p.value) {
+        Some(PropValue::Literal(LiteralValue::Int(i))) => (*i as f64).max(1.0),
+        Some(PropValue::Literal(LiteralValue::Float(f))) => f.max(1.0),
+        _ => 250.0,
+    };
+    Some((tr, dur_ms))
+}
+
+fn swift_transition_expr(tr_kw: &str) -> &'static str {
+    match tr_kw {
+        "fade" => ".opacity",
+        "scale" => ".scale(scale: 0.85).combined(with: .opacity)",
+        "slide-up" => ".move(edge: .bottom).combined(with: .opacity)",
+        "slide-down" => ".move(edge: .top).combined(with: .opacity)",
+        "slide-left" => ".move(edge: .trailing).combined(with: .opacity)",
+        "slide-right" => ".move(edge: .leading).combined(with: .opacity)",
+        _ => ".identity",
+    }
+}
+
+fn emit_swift_child_transition_animations(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    children: &[&ViewNode],
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    for child in children {
+        if let Some((_tr, dur_ms)) = if_transition_spec(child)
+            && let Some(cond) = &child.condition
+        {
+            let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), true, ctx)?;
+            let dur_sec = format_decimal((dur_ms / 1000.0) as f32, 4);
+            let _ = writeln!(
+                out,
+                "{pad}.animation(.timingCurve(0.4, 0.0, 0.2, 1.0, duration: {dur_sec}), value: {cond_code})"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn emit_swift_keyboard_type_modifier(out: &mut String, node: &ViewNode, pad: &str) {
+    if let Some(kt_kw) = prop_keyword(node, "keyboard-type") {
+        let ui_kt = match kt_kw {
+            "email" => ".emailAddress",
+            "number" => ".numberPad",
+            "decimal" => ".decimalPad",
+            "phone" => ".phonePad",
+            "url" => ".URL",
+            _ => ".default",
+        };
+        let _ = writeln!(out, "{pad}#if os(iOS)");
+        let _ = writeln!(out, "{pad}.keyboardType({ui_kt})");
+        let _ = writeln!(out, "{pad}#endif");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_swift_on_refresh_modifier(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    actions: &HashMap<&str, &ActionDecl>,
+    pad: &str,
+    indent: usize,
+) -> Result<(), CompileError> {
+    let Some(refresh_prop) = node.prop("on-refresh") else {
+        return Ok(());
+    };
+    let PropValue::ActionCall { name, args } = &refresh_prop.value else {
+        return Ok(());
+    };
+    let action_decl = actions.get(name.as_str()).copied();
+    let is_async =
+        action_decl.is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
+    let method = swift_action_call_target(ctx.app, ctx.screen, name);
+    let mut call_args = Vec::with_capacity(args.len());
+    for (idx, arg) in args.iter().enumerate() {
+        let expected = action_decl
+            .and_then(|a| a.params.get(idx))
+            .and_then(|p| p.ty.as_ref());
+        call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
+    }
+    let call = format!("{method}({})", call_args.join(", "));
+    let inner_pad = "    ".repeat(indent + 1);
+    let _ = writeln!(out, "{pad}.refreshable {{");
+    if is_async {
+        let _ = writeln!(out, "{inner_pad}await {call}");
+    } else {
+        let _ = writeln!(out, "{inner_pad}await MainActor.run {{ {call} }}");
+    }
+    let _ = writeln!(out, "{pad}}}");
+    Ok(())
+}
+
+fn emit_swift_layout_direction_modifier(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    if !node_has_prop_or_state(node, "layout-direction") {
+        return Ok(());
+    }
+    let kw_to_swift = |v: &PropValue| -> Result<String, CompileError> {
+        match v {
+            PropValue::Literal(LiteralValue::Keyword(kw)) if kw == "rtl" => {
+                Ok("LayoutDirection.rightToLeft".to_string())
+            }
+            _ => Ok("LayoutDirection.leftToRight".to_string()),
+        }
+    };
+    let base = match node.prop("layout-direction") {
+        Some(p) => kw_to_swift(&p.value)?,
+        None => "LayoutDirection.leftToRight".to_string(),
+    };
+    let dir_expr = emit_stateful_expr(ctx, node, "layout-direction", env, base, kw_to_swift)?;
+    let _ = writeln!(out, "{pad}.environment(\\.layoutDirection, {dir_expr})");
+    Ok(())
+}
+
+fn swift_no_overlay_open_guard(
+    ctx: &EmitCtx<'_>,
+    nodes: &[&ViewNode],
+    kind_name: &str,
+) -> Result<Option<String>, CompileError> {
+    if nodes.is_empty() {
+        return Ok(None);
+    }
+    let mut refs = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let bind_prop = node
+            .prop("bind")
+            .ok_or_else(|| CompileError::Internal(format!("{kind_name} node missing :bind")))?;
+        let (_raw, state_ref, _) = emit_swift_state_bind(ctx, bind_prop, kind_name)?;
+        if !refs.contains(&state_ref) {
+            refs.push(state_ref);
+        }
+    }
+    Ok(Some(format!("!({})", refs.join(" || "))))
+}
+
+fn swift_no_sheet_open_guard(
+    ctx: &EmitCtx<'_>,
+    sheets: &[&ViewNode],
+) -> Result<Option<String>, CompileError> {
+    swift_no_overlay_open_guard(ctx, sheets, "sheet")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_swift_sheet_modifier(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    hoisted_dialogs: &[&ViewNode],
+    env: &HashMap<&str, ValueType>,
+    actions: &HashMap<&str, &ActionDecl>,
+    indent: usize,
+    loop_counter: &mut usize,
+) -> Result<(), CompileError> {
+    let pad = "    ".repeat(indent);
+    let bind_prop = node
+        .prop("bind")
+        .ok_or_else(|| CompileError::Internal("sheet node missing :bind".to_string()))?;
+    let (_raw, state_ref, _binding_expr) = emit_swift_state_bind(ctx, bind_prop, "sheet")?;
+    let dismiss_action = node.prop("on-dismiss").and_then(|d| match &d.value {
+        PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+        _ => None,
+    });
+    let anchor = AlignAnchor::from_keyword_for_kind(ViewKind::VStack, prop_keyword(node, "align"));
+    let align = swift_horizontal_alignment(anchor.horizontal);
+    let gap = match node.prop("gap") {
+        Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+        None => "0".to_string(),
+    };
+    let radius = emit_stateful_dimension_prop(ctx, node, "radius", env, "16")?;
+    let sheet_id = swift_string_literal(node.id.as_deref().unwrap_or(""));
+    let child_ctx = EmitCtx {
+        parent_flex_axis: None,
+        ..*ctx
+    };
+    let body_children: Vec<&ViewNode> = node.children.iter().collect();
+    let no_dialog_open_guard = swift_no_overlay_open_guard(ctx, hoisted_dialogs, "dialog")?;
+
+    let _ = writeln!(out, "{pad}.background {{");
+    let _ = writeln!(
+        out,
+        "{pad}    Color.clear.allowsHitTesting(false).sheet(isPresented: Binding("
+    );
+    let _ = writeln!(out, "{pad}        get: {{ {state_ref} }},");
+    if let Some((name, args)) = dismiss_action {
+        let _ = writeln!(out, "{pad}        set: {{ __newVal in");
+        let _ = writeln!(out, "{pad}            let __wasOpen = {state_ref}");
+        let _ = writeln!(out, "{pad}            {state_ref} = __newVal");
+        let _ = writeln!(out, "{pad}            if __wasOpen && !__newVal {{");
+        emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 4)?;
+        let _ = writeln!(out, "{pad}            }}");
+        let _ = writeln!(out, "{pad}        }}");
+    } else {
+        let _ = writeln!(out, "{pad}        set: {{ {state_ref} = $0 }}");
+    }
+    let _ = writeln!(out, "{pad}    )) {{");
+    let inner_pad = format!("{pad}        ");
+    let _ = writeln!(
+        out,
+        "{inner_pad}VStack(alignment: {align}, spacing: {gap}) {{"
+    );
+    for child in &body_children {
+        emit_view_node(
+            out,
+            &child_ctx,
+            child,
+            env,
+            actions,
+            indent + 3,
+            false,
+            loop_counter,
+            &[],
+        )?;
+    }
+    let _ = writeln!(out, "{inner_pad}}}");
+    emit_swift_child_transition_animations(out, &child_ctx, &body_children, env, &inner_pad)?;
+    emit_swift_padding_modifiers(out, ctx, node, env, &inner_pad, Some("20"))?;
+    emit_swift_layout_direction_modifier(out, ctx, node, env, &inner_pad)?;
+    let _ = writeln!(out, "{inner_pad}#if os(macOS)");
+    let _ = writeln!(out, "{inner_pad}.background {{");
+    let _ = writeln!(out, "{inner_pad}    Button(\"\") {{");
+    if let Some(guard_expr) = &no_dialog_open_guard {
+        let _ = writeln!(out, "{inner_pad}        if {guard_expr} {{");
+        let _ = writeln!(out, "{inner_pad}            {state_ref} = false");
+        if let Some((name, args)) = dismiss_action {
+            emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 5)?;
+        }
+        let _ = writeln!(out, "{inner_pad}        }}");
+    } else {
+        let _ = writeln!(out, "{inner_pad}        {state_ref} = false");
+        if let Some((name, args)) = dismiss_action {
+            emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 4)?;
+        }
+    }
+    let _ = writeln!(out, "{inner_pad}    }}");
+    let _ = writeln!(out, "{inner_pad}    .keyboardShortcut(.cancelAction)");
+    let _ = writeln!(out, "{inner_pad}    .frame(width: 0, height: 0)");
+    let _ = writeln!(out, "{inner_pad}    .opacity(0)");
+    let _ = writeln!(out, "{inner_pad}    .accessibilityHidden(true)");
+    let _ = writeln!(out, "{inner_pad}}}");
+    let _ = writeln!(out, "{inner_pad}#endif");
+    if !hoisted_dialogs.is_empty() {
+        emit_swift_dialog_overlay(
+            out,
+            ctx,
+            hoisted_dialogs,
+            None,
+            env,
+            actions,
+            indent + 2,
+            loop_counter,
+        )?;
+    }
+    let _ = writeln!(out, "{inner_pad}.presentationCornerRadius({radius})");
+    if node_has_prop_or_state(node, "bg") {
+        let has_radial = bg_has_radial_gradient(node);
+        if has_radial {
+            emit_background_view_builder_modifier(
+                out,
+                ctx,
+                node,
+                env,
+                &inner_pad,
+                "presentationBackground",
+            )?;
+        } else {
+            let bg_expr = emit_bg_shape_style_expr(ctx, node, env)?;
+            let _ = writeln!(out, "{inner_pad}.presentationBackground({bg_expr})");
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "{inner_pad}.presentationBackground(RefinelTokens.dynamicColor(light: \"#FFFFFF\", dark: \"#1C1C1E\"))"
+        );
+    }
+    let _ = writeln!(out, "{inner_pad}#if os(iOS)");
+    let _ = writeln!(out, "{inner_pad}.presentationDetents([.medium, .large])");
+    let _ = writeln!(out, "{inner_pad}.presentationDragIndicator(.hidden)");
+    let _ = writeln!(out, "{inner_pad}#endif");
+    let _ = writeln!(out, "{inner_pad}.id({sheet_id})");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_swift_dialog_overlay(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    dialogs: &[&ViewNode],
+    outer_guard: Option<&str>,
+    env: &HashMap<&str, ValueType>,
+    actions: &HashMap<&str, &ActionDecl>,
+    indent: usize,
+    loop_counter: &mut usize,
+) -> Result<(), CompileError> {
+    let pad = "    ".repeat(indent);
+    let _ = writeln!(out, "{pad}.overlay {{");
+    let inner_indent = if let Some(guard_expr) = outer_guard {
+        let _ = writeln!(out, "{pad}    if {guard_expr} {{");
+        indent + 1
+    } else {
+        indent
+    };
+    let dpad = "    ".repeat(inner_indent);
+    for node in dialogs {
+        let bind_prop = node
+            .prop("bind")
+            .ok_or_else(|| CompileError::Internal("dialog node missing :bind".to_string()))?;
+        let (_raw, state_ref, _binding_expr) = emit_swift_state_bind(ctx, bind_prop, "dialog")?;
+        let dismiss_action = node.prop("on-dismiss").and_then(|d| match &d.value {
+            PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+            _ => None,
+        });
+        let static_dismissible = match node.prop("dismissible").map(|p| &p.value) {
+            None => Some(true),
+            Some(PropValue::Literal(LiteralValue::Bool(b))) => Some(*b),
+            _ => None,
+        };
+        let dynamic_dismissible = if static_dismissible.is_none() {
+            Some(emit_stateful_bool_prop(ctx, node, "dismissible", env, true)?)
+        } else {
+            None
+        };
+        let anchor =
+            AlignAnchor::from_keyword_for_kind(ViewKind::VStack, prop_keyword(node, "align"));
+        let align = swift_horizontal_alignment(anchor.horizontal);
+        let gap = match node.prop("gap") {
+            Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+            None => "0".to_string(),
+        };
+        let max_w = match node.prop("max-width") {
+            Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
+            None => "420".to_string(),
+        };
+        let fixed_w = node
+            .prop("width")
+            .filter(|p| !p.is_fill() && p.percent().is_none())
+            .map(|p| emit_dimension_prop(ctx, &p.value, env))
+            .transpose()?;
+        let dialog_id = swift_string_literal(node.id.as_deref().unwrap_or(""));
+        let child_ctx = EmitCtx {
+            parent_flex_axis: None,
+            ..*ctx
+        };
+        let body_children: Vec<&ViewNode> = node.children.iter().collect();
+
+        let _ = writeln!(out, "{dpad}    if {state_ref} {{");
+        let _ = writeln!(out, "{dpad}        ZStack {{");
+        let _ = writeln!(out, "{dpad}            Color.black.opacity(0.4)");
+        let _ = writeln!(out, "{dpad}                .ignoresSafeArea()");
+        if static_dismissible != Some(false) {
+            let _ = writeln!(out, "{dpad}                .onTapGesture {{");
+            if let Some(d_expr) = &dynamic_dismissible {
+                let _ = writeln!(out, "{dpad}                    if {d_expr} {{");
+                let _ = writeln!(out, "{dpad}                        {state_ref} = false");
+                if let Some((name, args)) = dismiss_action {
+                    emit_swift_single_action_call(
+                        out,
+                        name,
+                        args,
+                        actions,
+                        env,
+                        ctx,
+                        inner_indent + 6,
+                    )?;
+                }
+                let _ = writeln!(out, "{dpad}                    }}");
+            } else {
+                let _ = writeln!(out, "{dpad}                    {state_ref} = false");
+                if let Some((name, args)) = dismiss_action {
+                    emit_swift_single_action_call(
+                        out,
+                        name,
+                        args,
+                        actions,
+                        env,
+                        ctx,
+                        inner_indent + 5,
+                    )?;
+                }
+            }
+            let _ = writeln!(out, "{dpad}                }}");
+        }
+        let card_pad = format!("{dpad}            ");
+        let _ = writeln!(
+            out,
+            "{card_pad}VStack(alignment: {align}, spacing: {gap}) {{"
+        );
+        for child in &body_children {
+            emit_view_node(
+                out,
+                &child_ctx,
+                child,
+                env,
+                actions,
+                inner_indent + 4,
+                false,
+                loop_counter,
+                &[],
+            )?;
+        }
+        let _ = writeln!(out, "{card_pad}}}");
+        emit_swift_child_transition_animations(out, &child_ctx, &body_children, env, &card_pad)?;
+        emit_swift_padding_modifiers(out, ctx, node, env, &card_pad, Some("20"))?;
+        if let Some(w) = &fixed_w {
+            let _ = writeln!(
+                out,
+                "{card_pad}.frame(width: Swift.min(CGFloat({w}), CGFloat({max_w})))"
+            );
+        } else {
+            let _ = writeln!(out, "{card_pad}.frame(maxWidth: CGFloat({max_w}))");
+        }
+        if node_has_prop_or_state(node, "bg") {
+            emit_background_modifiers(out, ctx, node, env, &card_pad)?;
+        } else {
+            let _ = writeln!(
+                out,
+                "{card_pad}.background(RefinelTokens.dynamicColor(light: \"#FFFFFF\", dark: \"#1C1C1E\"))"
+            );
+        }
+        if static_dismissible != Some(false) {
+            let _ = writeln!(out, "{card_pad}#if os(macOS)");
+            let _ = writeln!(out, "{card_pad}.background {{");
+            let _ = writeln!(out, "{card_pad}    Button(\"\") {{");
+            if let Some(d_expr) = &dynamic_dismissible {
+                let _ = writeln!(out, "{card_pad}        if {d_expr} {{");
+                let _ = writeln!(out, "{card_pad}            {state_ref} = false");
+                if let Some((name, args)) = dismiss_action {
+                    emit_swift_single_action_call(
+                        out,
+                        name,
+                        args,
+                        actions,
+                        env,
+                        ctx,
+                        inner_indent + 6,
+                    )?;
+                }
+                let _ = writeln!(out, "{card_pad}        }}");
+            } else {
+                let _ = writeln!(out, "{card_pad}        {state_ref} = false");
+                if let Some((name, args)) = dismiss_action {
+                    emit_swift_single_action_call(
+                        out,
+                        name,
+                        args,
+                        actions,
+                        env,
+                        ctx,
+                        inner_indent + 5,
+                    )?;
+                }
+            }
+            let _ = writeln!(out, "{card_pad}    }}");
+            let _ = writeln!(out, "{card_pad}    .keyboardShortcut(.cancelAction)");
+            let _ = writeln!(out, "{card_pad}    .frame(width: 0, height: 0)");
+            let _ = writeln!(out, "{card_pad}    .opacity(0)");
+            let _ = writeln!(out, "{card_pad}    .accessibilityHidden(true)");
+            let _ = writeln!(out, "{card_pad}}}");
+            let _ = writeln!(out, "{card_pad}#endif");
+        }
+        emit_clip_shape_modifier(out, ctx, node, env, &card_pad, true, "16")?;
+        emit_border_overlay(out, ctx, node, env, &card_pad, "16")?;
+        emit_shadow_modifier(out, ctx, node, env, &card_pad)?;
+        emit_swift_layout_direction_modifier(out, ctx, node, env, &card_pad)?;
+        let _ = writeln!(out, "{card_pad}.padding(.horizontal, 24)");
+        let _ = writeln!(out, "{card_pad}.accessibilityAddTraits(.isModal)");
+        let _ = writeln!(out, "{dpad}        }}");
+        let _ = writeln!(out, "{dpad}        .id({dialog_id})");
+        let _ = writeln!(out, "{dpad}    }}");
+    }
+    if outer_guard.is_some() {
+        let _ = writeln!(out, "{pad}    }}");
+    }
+    let _ = writeln!(out, "{pad}}}");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_swift_on_change_modifier(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    node_id: &str,
+    state_ref: &str,
+    actions: &HashMap<&str, &ActionDecl>,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+    indent: usize,
+) -> Result<(), CompileError> {
+    let change_targets = ctx
+        .screen
+        .map(|screen| {
+            refinel_core::collect_animation_trigger_targets(&screen.view, "change", node_id)
+        })
+        .unwrap_or_default();
+    let change_action = node.prop("on-change").and_then(|c| match &c.value {
+        PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+        _ => None,
+    });
+    let max_len_expr = match node.prop("max-length").map(|p| &p.value) {
+        Some(PropValue::Literal(LiteralValue::Int(i))) => Some((*i).max(0).to_string()),
+        Some(PropValue::Expr { expr, .. }) => {
+            let code = emit_expr_coerced(expr, env, Some(&ValueType::Int), ctx)?;
+            Some(format!("Swift.max(0, {code})"))
+        }
+        _ => None,
+    };
+    let has_side_effects = change_action.is_some() || !change_targets.is_empty();
+    if let Some(max_len) = max_len_expr {
+        if has_side_effects {
+            let _ = writeln!(out, "{pad}.onChange(of: {state_ref}) {{ __old, __val in");
+            let _ = writeln!(out, "{pad}    let __maxLen = {max_len}");
+            let _ = writeln!(
+                out,
+                "{pad}    let __trunc = String(String.UnicodeScalarView(__val.unicodeScalars.prefix(__maxLen)))"
+            );
+            let _ = writeln!(out, "{pad}    if __trunc != __val {{");
+            let _ = writeln!(out, "{pad}        {state_ref} = __trunc");
+            let _ = writeln!(out, "{pad}        if __trunc != __old {{");
+            if let Some((name, args)) = change_action {
+                emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 3)?;
+            }
+            for target in &change_targets {
+                let _ = writeln!(
+                    out,
+                    "{pad}            __refinelMotionReplay[{}, default: 0] += 1",
+                    swift_string_literal(target)
+                );
+            }
+            let _ = writeln!(out, "{pad}        }}");
+            let _ = writeln!(out, "{pad}        return");
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}    if __old.unicodeScalars.count > __maxLen {{");
+            let _ = writeln!(out, "{pad}        return");
+            let _ = writeln!(out, "{pad}    }}");
+            if let Some((name, args)) = change_action {
+                emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 1)?;
+            }
+            for target in &change_targets {
+                let _ = writeln!(
+                    out,
+                    "{pad}    __refinelMotionReplay[{}, default: 0] += 1",
+                    swift_string_literal(target)
+                );
+            }
+            let _ = writeln!(out, "{pad}}}");
+        } else {
+            let _ = writeln!(out, "{pad}.onChange(of: {state_ref}) {{ _, __val in");
+            let _ = writeln!(
+                out,
+                "{pad}    let __trunc = String(String.UnicodeScalarView(__val.unicodeScalars.prefix({max_len})))"
+            );
+            let _ = writeln!(out, "{pad}    if __trunc != __val {{");
+            let _ = writeln!(out, "{pad}        {state_ref} = __trunc");
+            let _ = writeln!(out, "{pad}    }}");
+            let _ = writeln!(out, "{pad}}}");
+        }
+    } else if has_side_effects {
+        let _ = writeln!(out, "{pad}.onChange(of: {state_ref}) {{ _, _ in");
+        if let Some((name, args)) = change_action {
+            emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 1)?;
+        }
+        for target in &change_targets {
+            let _ = writeln!(
+                out,
+                "{pad}    __refinelMotionReplay[{}, default: 0] += 1",
+                swift_string_literal(target)
+            );
+        }
+        let _ = writeln!(out, "{pad}}}");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_swift_alert_modifier(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    actions: &HashMap<&str, &ActionDecl>,
+    pad: &str,
+    indent: usize,
+) -> Result<(), CompileError> {
+    let bind_prop = node
+        .prop("bind")
+        .ok_or_else(|| CompileError::Internal("alert node missing :bind".to_string()))?;
+    let (_raw, state_ref, binding_expr) = emit_swift_state_bind(ctx, bind_prop, "alert")?;
+    let title_prop = node
+        .prop("title")
+        .ok_or_else(|| CompileError::Internal("alert node missing :title".to_string()))?;
+    let title_expr = emit_string_prop(ctx, &title_prop.value, env)?;
+    let confirm_label = match node.prop("confirm-label") {
+        Some(p) => emit_string_prop(ctx, &p.value, env)?,
+        None => "\"OK\"".to_string(),
+    };
+    let cancel_label = match node.prop("cancel-label") {
+        Some(p) => Some(emit_string_prop(ctx, &p.value, env)?),
+        None => None,
+    };
+    let message_expr = match node.prop("message") {
+        Some(p) => Some(emit_string_prop(ctx, &p.value, env)?),
+        None => None,
+    };
+
+    let _ = writeln!(out, "{pad}.alert({title_expr}, isPresented: {binding_expr}) {{");
+    let _ = writeln!(out, "{pad}    Button({confirm_label}) {{");
+    let _ = writeln!(out, "{pad}        {state_ref} = false");
+    if let Some(confirm_prop) = node.prop("on-confirm")
+        && let PropValue::ActionCall { name, args } = &confirm_prop.value
+    {
+        emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 2)?;
+    }
+    let _ = writeln!(out, "{pad}    }}");
+    if let Some(cancel_lbl) = cancel_label {
+        let _ = writeln!(out, "{pad}    Button({cancel_lbl}, role: .cancel) {{");
+        let _ = writeln!(out, "{pad}        {state_ref} = false");
+        if let Some(dismiss_prop) = node.prop("on-dismiss")
+            && let PropValue::ActionCall { name, args } = &dismiss_prop.value
+        {
+            emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 2)?;
+        }
+        let _ = writeln!(out, "{pad}    }}");
+    }
+    if let Some(msg) = message_expr {
+        let _ = writeln!(out, "{pad}}} message: {{");
+        let _ = writeln!(out, "{pad}    Text({msg})");
+        let _ = writeln!(out, "{pad}}}");
+    } else {
+        let _ = writeln!(out, "{pad}}}");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_swift_gesture_modifiers(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    actions: &HashMap<&str, &ActionDecl>,
+    node_id: &str,
+    pad: &str,
+    indent: usize,
+    include_tap: bool,
+) -> Result<(), CompileError> {
+    let double_tap_action = node.prop("on-double-tap").and_then(|p| match &p.value {
+        PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+        _ => None,
+    });
+    let long_press_action = node.prop("on-long-press").and_then(|p| match &p.value {
+        PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+        _ => None,
+    });
+    let tap_targets = if include_tap {
+        ctx.screen
+            .map(|screen| {
+                refinel_core::collect_animation_trigger_targets(&screen.view, "tap", node_id)
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let tap_action = if include_tap {
+        node.prop("on-tap").and_then(|tap| match &tap.value {
+            PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
+            _ => None,
+        })
+    } else {
+        None
+    };
+
+    let has_any = double_tap_action.is_some()
+        || long_press_action.is_some()
+        || tap_action.is_some()
+        || !tap_targets.is_empty();
+    if !has_any {
+        return Ok(());
+    }
+    if include_tap {
+        let _ = writeln!(out, "{pad}.contentShape(Rectangle())");
+    }
+    if let Some((name, args)) = double_tap_action {
+        let _ = writeln!(out, "{pad}.onTapGesture(count: 2) {{");
+        emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 1)?;
+        let _ = writeln!(out, "{pad}}}");
+    }
+    if let Some((name, args)) = long_press_action {
+        let _ = writeln!(out, "{pad}.onLongPressGesture {{");
+        emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 1)?;
+        let _ = writeln!(out, "{pad}}}");
+    }
+    if tap_action.is_some() || !tap_targets.is_empty() {
+        let _ = writeln!(out, "{pad}.onTapGesture {{");
+        if let Some((name, args)) = tap_action {
+            emit_swift_single_action_call(out, name, args, actions, env, ctx, indent + 1)?;
+        }
+        for target in &tap_targets {
+            let _ = writeln!(
+                out,
+                "{pad}    __refinelMotionReplay[{}, default: 0] += 1",
+                swift_string_literal(target)
+            );
+        }
+        let _ = writeln!(out, "{pad}}}");
+    }
+    Ok(())
+}
+
 fn emit_swift_padding_modifiers(
     out: &mut String,
     ctx: &EmitCtx<'_>,
@@ -3361,22 +7200,74 @@ fn emit_swift_padding_modifiers(
     pad: &str,
     default_padding: Option<&str>,
 ) -> Result<(), CompileError> {
-    let px = node.prop("padding-x");
-    let py = node.prop("padding-y");
-    let base = node.prop("padding");
-    if px.is_some() || py.is_some() {
-        let x_val = match px.or(base) {
-            Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
-            None => "0".to_string(),
+    let has_sides = node_has_prop_or_state(node, "padding-top")
+        || node_has_prop_or_state(node, "padding-right")
+        || node_has_prop_or_state(node, "padding-bottom")
+        || node_has_prop_or_state(node, "padding-left");
+    let has_axes =
+        node_has_prop_or_state(node, "padding-x") || node_has_prop_or_state(node, "padding-y");
+    let has_base = node_has_prop_or_state(node, "padding");
+
+    if has_sides {
+        let base_expr = if has_base {
+            emit_stateful_dimension_prop(ctx, node, "padding", env, "0")?
+        } else {
+            "0".to_string()
         };
-        let y_val = match py.or(base) {
-            Some(p) => emit_dimension_prop(ctx, &p.value, env)?,
-            None => "0".to_string(),
+        let x_expr = if node_has_prop_or_state(node, "padding-x") {
+            emit_stateful_dimension_prop(ctx, node, "padding-x", env, &base_expr)?
+        } else {
+            base_expr.clone()
+        };
+        let y_expr = if node_has_prop_or_state(node, "padding-y") {
+            emit_stateful_dimension_prop(ctx, node, "padding-y", env, &base_expr)?
+        } else {
+            base_expr
+        };
+        let top = if node_has_prop_or_state(node, "padding-top") {
+            emit_stateful_dimension_prop(ctx, node, "padding-top", env, &y_expr)?
+        } else {
+            y_expr.clone()
+        };
+        let bottom = if node_has_prop_or_state(node, "padding-bottom") {
+            emit_stateful_dimension_prop(ctx, node, "padding-bottom", env, &y_expr)?
+        } else {
+            y_expr
+        };
+        let leading = if node_has_prop_or_state(node, "padding-left") {
+            emit_stateful_dimension_prop(ctx, node, "padding-left", env, &x_expr)?
+        } else {
+            x_expr.clone()
+        };
+        let trailing = if node_has_prop_or_state(node, "padding-right") {
+            emit_stateful_dimension_prop(ctx, node, "padding-right", env, &x_expr)?
+        } else {
+            x_expr
+        };
+        let _ = writeln!(
+            out,
+            "{pad}.padding(EdgeInsets(top: {top}, leading: {leading}, bottom: {bottom}, trailing: {trailing}))"
+        );
+    } else if has_axes {
+        let base_expr = if has_base {
+            emit_stateful_dimension_prop(ctx, node, "padding", env, "0")?
+        } else {
+            "0".to_string()
+        };
+        let x_val = if node_has_prop_or_state(node, "padding-x") {
+            emit_stateful_dimension_prop(ctx, node, "padding-x", env, &base_expr)?
+        } else {
+            base_expr.clone()
+        };
+        let y_val = if node_has_prop_or_state(node, "padding-y") {
+            emit_stateful_dimension_prop(ctx, node, "padding-y", env, &base_expr)?
+        } else {
+            base_expr
         };
         let _ = writeln!(out, "{pad}.padding(.horizontal, {x_val})");
         let _ = writeln!(out, "{pad}.padding(.vertical, {y_val})");
-    } else if let Some(p) = base {
-        let p_val = emit_dimension_prop(ctx, &p.value, env)?;
+    } else if has_base {
+        let p_val = emit_stateful_dimension_prop(ctx, node, "padding", env, "0")?;
         let _ = writeln!(out, "{pad}.padding({p_val})");
     } else if let Some(default_pad) = default_padding {
         let _ = writeln!(out, "{pad}.padding({default_pad})");
@@ -3391,20 +7282,76 @@ fn emit_swift_margin_modifiers(
     env: &HashMap<&str, ValueType>,
     pad: &str,
 ) -> Result<(), CompileError> {
-    let mx = node.prop("margin-x");
-    let my = node.prop("margin-y");
-    let base = node.prop("margin");
-    if mx.is_some() || my.is_some() {
-        if let Some(p) = mx.or(base) {
-            let v = emit_dimension_prop(ctx, &p.value, env)?;
+    let has_sides = node_has_prop_or_state(node, "margin-top")
+        || node_has_prop_or_state(node, "margin-right")
+        || node_has_prop_or_state(node, "margin-bottom")
+        || node_has_prop_or_state(node, "margin-left");
+    let has_axes =
+        node_has_prop_or_state(node, "margin-x") || node_has_prop_or_state(node, "margin-y");
+    let has_base = node_has_prop_or_state(node, "margin");
+
+    if has_sides {
+        let base_expr = if has_base {
+            emit_stateful_dimension_prop(ctx, node, "margin", env, "0")?
+        } else {
+            "0".to_string()
+        };
+        let x_expr = if node_has_prop_or_state(node, "margin-x") {
+            emit_stateful_dimension_prop(ctx, node, "margin-x", env, &base_expr)?
+        } else {
+            base_expr.clone()
+        };
+        let y_expr = if node_has_prop_or_state(node, "margin-y") {
+            emit_stateful_dimension_prop(ctx, node, "margin-y", env, &base_expr)?
+        } else {
+            base_expr
+        };
+        let top = if node_has_prop_or_state(node, "margin-top") {
+            emit_stateful_dimension_prop(ctx, node, "margin-top", env, &y_expr)?
+        } else {
+            y_expr.clone()
+        };
+        let bottom = if node_has_prop_or_state(node, "margin-bottom") {
+            emit_stateful_dimension_prop(ctx, node, "margin-bottom", env, &y_expr)?
+        } else {
+            y_expr
+        };
+        let leading = if node_has_prop_or_state(node, "margin-left") {
+            emit_stateful_dimension_prop(ctx, node, "margin-left", env, &x_expr)?
+        } else {
+            x_expr.clone()
+        };
+        let trailing = if node_has_prop_or_state(node, "margin-right") {
+            emit_stateful_dimension_prop(ctx, node, "margin-right", env, &x_expr)?
+        } else {
+            x_expr
+        };
+        let _ = writeln!(
+            out,
+            "{pad}.padding(EdgeInsets(top: {top}, leading: {leading}, bottom: {bottom}, trailing: {trailing}))"
+        );
+    } else if has_axes {
+        let base_expr = if has_base {
+            Some(emit_stateful_dimension_prop(ctx, node, "margin", env, "0")?)
+        } else {
+            None
+        };
+        if node_has_prop_or_state(node, "margin-x") {
+            let fallback = base_expr.as_deref().unwrap_or("0");
+            let v = emit_stateful_dimension_prop(ctx, node, "margin-x", env, fallback)?;
+            let _ = writeln!(out, "{pad}.padding(.horizontal, {v})");
+        } else if let Some(v) = &base_expr {
             let _ = writeln!(out, "{pad}.padding(.horizontal, {v})");
         }
-        if let Some(p) = my.or(base) {
-            let v = emit_dimension_prop(ctx, &p.value, env)?;
+        if node_has_prop_or_state(node, "margin-y") {
+            let fallback = base_expr.as_deref().unwrap_or("0");
+            let v = emit_stateful_dimension_prop(ctx, node, "margin-y", env, fallback)?;
+            let _ = writeln!(out, "{pad}.padding(.vertical, {v})");
+        } else if let Some(v) = &base_expr {
             let _ = writeln!(out, "{pad}.padding(.vertical, {v})");
         }
-    } else if let Some(m) = base {
-        let m_val = emit_dimension_prop(ctx, &m.value, env)?;
+    } else if has_base {
+        let m_val = emit_stateful_dimension_prop(ctx, node, "margin", env, "0")?;
         let _ = writeln!(out, "{pad}.padding({m_val})");
     }
     Ok(())
@@ -3419,6 +7366,7 @@ fn emit_container_modifiers(
     actions: &HashMap<&str, &ActionDecl>,
     node_id: &str,
     pad: &str,
+    indent: usize,
     is_root: bool,
 ) -> Result<(), CompileError> {
     if container_needs_parent_size(node) {
@@ -3447,52 +7395,8 @@ fn emit_container_modifiers(
     emit_clip_shape_modifier(out, ctx, node, env, pad, false, "0")?;
     emit_shadow_modifier(out, ctx, node, env, pad)?;
     emit_border_overlay(out, ctx, node, env, pad, "0")?;
-    let tap_targets = ctx
-        .screen
-        .map(|screen| refinel_core::collect_animation_trigger_targets(&screen.view, "tap", node_id))
-        .unwrap_or_default();
-    let tap_action = node.prop("on-tap").and_then(|tap| match &tap.value {
-        PropValue::ActionCall { name, args } => Some((name.as_str(), args.as_slice())),
-        _ => None,
-    });
-    if tap_action.is_some() || !tap_targets.is_empty() {
-        let _ = writeln!(out, "{pad}.contentShape(Rectangle())");
-        let _ = writeln!(out, "{pad}.onTapGesture {{");
-        if let Some((name, args)) = tap_action {
-            let action_decl = actions.get(name).copied();
-            let is_async = action_decl
-                .is_some_and(|a| a.is_async() || stmt_contains_async_capability(&a.body));
-            let method = swift_action_call_target(ctx.app, ctx.screen, name);
-            let mut call_args = Vec::with_capacity(args.len());
-            for (idx, arg) in args.iter().enumerate() {
-                let expected = action_decl
-                    .and_then(|a| a.params.get(idx))
-                    .and_then(|p| p.ty.as_ref());
-                call_args.push(emit_expr_coerced(arg, env, expected, ctx)?);
-            }
-            let call = format!("{method}({})", call_args.join(", "));
-            if is_async {
-                let task_ctor = if swift_shadows_concurrency_task(ctx.app) {
-                    "_Concurrency.Task"
-                } else {
-                    "Task"
-                };
-                let _ = writeln!(out, "{pad}    {task_ctor} {{");
-                let _ = writeln!(out, "{pad}        await {call}");
-                let _ = writeln!(out, "{pad}    }}");
-            } else {
-                let _ = writeln!(out, "{pad}    {call}");
-            }
-        }
-        for target in &tap_targets {
-            let _ = writeln!(
-                out,
-                "{pad}    __refinelMotionReplay[{}, default: 0] += 1",
-                swift_string_literal(target)
-            );
-        }
-        let _ = writeln!(out, "{pad}}}");
-    }
+    emit_swift_layout_direction_modifier(out, ctx, node, env, pad)?;
+    emit_swift_gesture_modifiers(out, ctx, node, env, actions, node_id, pad, indent, true)?;
     emit_swift_margin_modifiers(out, ctx, node, env, pad)?;
 
     Ok(())
@@ -3658,6 +7562,14 @@ fn emit_scale_value_swift(
     }
 }
 
+fn as_swift_double(expr: String) -> String {
+    if expr.starts_with("Double(") && expr.ends_with(')') {
+        expr
+    } else {
+        format!("Double({expr})")
+    }
+}
+
 fn emit_double_value_swift(
     ctx: &EmitCtx<'_>,
     val: &PropValue,
@@ -3710,6 +7622,128 @@ fn emit_linear_gradient_swift(
     ))
 }
 
+fn emit_radial_gradient_swift(
+    app: &App,
+    grad: &refinel_core::RadialGradient,
+) -> Result<String, CompileError> {
+    let positions = grad.resolved_positions();
+    let mut stops = Vec::with_capacity(grad.stops.len());
+    for (stop, pos) in grad.stops.iter().zip(positions) {
+        let color_expr = match &stop.color {
+            refinel_core::GradientColor::Hex(hex) => {
+                format!("RefinelTokens.hexColor({})", swift_string_literal(hex))
+            }
+            refinel_core::GradientColor::Token { name, .. } => {
+                if app.tokens.find_color(name).is_none() {
+                    return Err(CompileError::Internal(format!(
+                        "unknown color token ':color/{name}'"
+                    )));
+                }
+                format!("RefinelTokens.{}", token_ident(TokenCategory::Color, name))
+            }
+        };
+        stops.push(format!(
+            "Gradient.Stop(color: {color_expr}, location: {})",
+            format_number(pos)
+        ));
+    }
+    Ok(format!(
+        "RefinelRadialGradientView(stops: [{}])",
+        stops.join(", ")
+    ))
+}
+
+fn bg_has_radial_gradient(node: &ViewNode) -> bool {
+    matches!(
+        node.prop("bg").map(|p| &p.value),
+        Some(PropValue::RadialGradient(_))
+    ) || node.states.iter().any(|s| {
+        matches!(
+            s.prop("bg").map(|p| &p.value),
+            Some(PropValue::RadialGradient(_))
+        )
+    })
+}
+
+fn emit_bg_view_swift(app: &App, val: &PropValue) -> Result<String, CompileError> {
+    match val {
+        PropValue::RadialGradient(grad) => emit_radial_gradient_swift(app, grad),
+        PropValue::LinearGradient(grad) => emit_linear_gradient_swift(app, grad),
+        _ => emit_color_prop(app, val),
+    }
+}
+
+fn emit_bg_shape_style_expr(
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+) -> Result<String, CompileError> {
+    let has_gradient = matches!(
+        node.prop("bg").map(|p| &p.value),
+        Some(PropValue::LinearGradient(_))
+    ) || node.states.iter().any(|s| {
+        matches!(
+            s.prop("bg").map(|p| &p.value),
+            Some(PropValue::LinearGradient(_))
+        )
+    });
+    let has_state_bg = node.states.iter().any(|s| s.prop("bg").is_some());
+    let wrap_any = has_gradient && has_state_bg;
+    let base = match node.prop("bg") {
+        Some(bg) => emit_bg_fill_swift(ctx.app, &bg.value, wrap_any)?,
+        None => {
+            if wrap_any {
+                "AnyShapeStyle(Color.clear)".to_string()
+            } else {
+                "Color.clear".to_string()
+            }
+        }
+    };
+    emit_stateful_expr(ctx, node, "bg", env, base, |v| {
+        emit_bg_fill_swift(ctx.app, v, wrap_any)
+    })
+}
+
+fn emit_background_view_builder_modifier(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+    modifier_name: &str,
+) -> Result<(), CompileError> {
+    let state_bgs: Vec<(&Expr, &PropValue)> = node
+        .states
+        .iter()
+        .filter_map(|s| s.prop("bg").map(|p| (&s.condition, &p.value)))
+        .collect();
+    if state_bgs.is_empty() {
+        let view_expr = match node.prop("bg") {
+            Some(bg) => emit_bg_view_swift(ctx.app, &bg.value)?,
+            None => "Color.clear".to_string(),
+        };
+        let _ = writeln!(out, "{pad}.{modifier_name} {{ {view_expr} }}");
+        return Ok(());
+    }
+    let _ = writeln!(out, "{pad}.{modifier_name} {{");
+    for (idx, (cond, val)) in state_bgs.iter().rev().enumerate() {
+        let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), false, ctx)?;
+        let view_expr = emit_bg_view_swift(ctx.app, val)?;
+        let kw = if idx == 0 { "if" } else { "} else if" };
+        let _ = writeln!(out, "{pad}    {kw} {cond_code} {{");
+        let _ = writeln!(out, "{pad}        {view_expr}");
+    }
+    let base_expr = match node.prop("bg") {
+        Some(bg) => emit_bg_view_swift(ctx.app, &bg.value)?,
+        None => "Color.clear".to_string(),
+    };
+    let _ = writeln!(out, "{pad}    }} else {{");
+    let _ = writeln!(out, "{pad}        {base_expr}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    Ok(())
+}
+
 fn emit_bg_fill_swift(app: &App, val: &PropValue, wrap_any: bool) -> Result<String, CompileError> {
     let expr = match val {
         PropValue::LinearGradient(grad) => emit_linear_gradient_swift(app, grad)?,
@@ -3760,30 +7794,10 @@ fn emit_background_modifiers(
     if !node_has_prop_or_state(node, "bg") {
         return Ok(());
     }
-    let has_gradient = matches!(
-        node.prop("bg").map(|p| &p.value),
-        Some(PropValue::LinearGradient(_))
-    ) || node.states.iter().any(|s| {
-        matches!(
-            s.prop("bg").map(|p| &p.value),
-            Some(PropValue::LinearGradient(_))
-        )
-    });
-    let has_state_bg = node.states.iter().any(|s| s.prop("bg").is_some());
-    let wrap_any = has_gradient && has_state_bg;
-    let base = match node.prop("bg") {
-        Some(bg) => emit_bg_fill_swift(ctx.app, &bg.value, wrap_any)?,
-        None => {
-            if wrap_any {
-                "AnyShapeStyle(Color.clear)".to_string()
-            } else {
-                "Color.clear".to_string()
-            }
-        }
-    };
-    let bg_expr = emit_stateful_expr(ctx, node, "bg", env, base, |v| {
-        emit_bg_fill_swift(ctx.app, v, wrap_any)
-    })?;
+    if bg_has_radial_gradient(node) {
+        return emit_background_view_builder_modifier(out, ctx, node, env, pad, "background");
+    }
+    let bg_expr = emit_bg_shape_style_expr(ctx, node, env)?;
     let _ = writeln!(out, "{pad}.background({bg_expr})");
     Ok(())
 }
@@ -3867,6 +7881,18 @@ fn emit_clip_shape_modifier(
     Ok(())
 }
 
+fn emit_stroke_style_swift(style_kw: &str, width_expr: &str) -> String {
+    match style_kw {
+        "dashed" => format!(
+            "StrokeStyle(lineWidth: {width_expr}, lineCap: .butt, dash: [Swift.max(CGFloat({width_expr}) * 4, 6), Swift.max(CGFloat({width_expr}) * 3, 4)])"
+        ),
+        "dotted" => format!(
+            "StrokeStyle(lineWidth: {width_expr}, lineCap: .round, dash: [0.01, Swift.max(CGFloat({width_expr}) * 2.5, 4)])"
+        ),
+        _ => format!("StrokeStyle(lineWidth: {width_expr})"),
+    }
+}
+
 fn emit_border_overlay(
     out: &mut String,
     ctx: &EmitCtx<'_>,
@@ -3887,14 +7913,25 @@ fn emit_border_overlay(
     if !has_uniform && !has_per_side {
         return Ok(());
     }
-    let color = emit_stateful_color_prop(ctx, node, "border-color", env, ".primary")?;
+    let border_style_kw = prop_keyword(node, "border-style").unwrap_or("solid");
+    let is_styled = matches!(border_style_kw, "dashed" | "dotted");
+    let default_color = if is_styled { "Color.primary" } else { ".primary" };
+    let color = emit_stateful_color_prop(ctx, node, "border-color", env, default_color)?;
     if !has_per_side {
         let width = emit_stateful_dimension_prop(ctx, node, "border", env, "0")?;
         let shape = emit_corner_shape_swift(ctx, node, env, default_radius)?;
-        let _ = writeln!(
-            out,
-            "{pad}.overlay({shape}.strokeBorder({color}, lineWidth: {width}))"
-        );
+        if is_styled {
+            let stroke_style = emit_stroke_style_swift(border_style_kw, &width);
+            let _ = writeln!(
+                out,
+                "{pad}.overlay({shape}.strokeBorder({color}, style: {stroke_style}))"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{pad}.overlay({shape}.strokeBorder({color}, lineWidth: {width}))"
+            );
+        }
         return Ok(());
     }
     let base_w = if has_uniform {
@@ -3913,28 +7950,92 @@ fn emit_border_overlay(
     let right_w = side_expr("border-right")?;
     let bottom_w = side_expr("border-bottom")?;
     let left_w = side_expr("border-left")?;
+    if !is_styled {
+        let has_any_radius = node_has_prop_or_state(node, "radius") || node_has_uneven_radius(node);
+        if has_any_radius {
+            let shape = emit_corner_shape_swift(ctx, node, env, default_radius)?;
+            // Group non-zero sides sharing the same width expression so rounded
+            // partial borders (e.g. decomposed circular spinners) follow the curve.
+            let mut groups: Vec<(String, [bool; 4])> = Vec::new();
+            for (idx, w) in [&top_w, &right_w, &bottom_w, &left_w].into_iter().enumerate() {
+                if w == "0" {
+                    continue;
+                }
+                if let Some((_, flags)) = groups.iter_mut().find(|(gw, _)| gw == w) {
+                    flags[idx] = true;
+                } else {
+                    let mut flags = [false; 4];
+                    flags[idx] = true;
+                    groups.push((w.clone(), flags));
+                }
+            }
+            for (w, [t, r, b, l]) in groups {
+                if t && r && b && l {
+                    let _ = writeln!(
+                        out,
+                        "{pad}.overlay({shape}.strokeBorder({color}, lineWidth: {w}))"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{pad}.overlay({shape}.strokeBorder({color}, lineWidth: {w}).mask(RefinelBorderSideMask(top: {t}, right: {r}, bottom: {b}, left: {l})).allowsHitTesting(false))"
+                    );
+                }
+            }
+            return Ok(());
+        }
+        if top_w != "0" {
+            let _ = writeln!(
+                out,
+                "{pad}.overlay(alignment: .top) {{ Rectangle().fill({color}).frame(height: {top_w}) }}"
+            );
+        }
+        if bottom_w != "0" {
+            let _ = writeln!(
+                out,
+                "{pad}.overlay(alignment: .bottom) {{ Rectangle().fill({color}).frame(height: {bottom_w}) }}"
+            );
+        }
+        if left_w != "0" {
+            let _ = writeln!(
+                out,
+                "{pad}.overlay(alignment: .leading) {{ Rectangle().fill({color}).frame(width: {left_w}) }}"
+            );
+        }
+        if right_w != "0" {
+            let _ = writeln!(
+                out,
+                "{pad}.overlay(alignment: .trailing) {{ Rectangle().fill({color}).frame(width: {right_w}) }}"
+            );
+        }
+        return Ok(());
+    }
     if top_w != "0" {
+        let st = emit_stroke_style_swift(border_style_kw, &top_w);
         let _ = writeln!(
             out,
-            "{pad}.overlay(alignment: .top) {{ Rectangle().fill({color}).frame(height: {top_w}) }}"
+            "{pad}.overlay(alignment: .top) {{ Canvas {{ __c, __s in var __p = Path(); __p.move(to: CGPoint(x: 0, y: __s.height / 2)); __p.addLine(to: CGPoint(x: __s.width, y: __s.height / 2)); __c.stroke(__p, with: .color({color}), style: {st}) }}.frame(height: {top_w}).allowsHitTesting(false) }}"
         );
     }
     if bottom_w != "0" {
+        let st = emit_stroke_style_swift(border_style_kw, &bottom_w);
         let _ = writeln!(
             out,
-            "{pad}.overlay(alignment: .bottom) {{ Rectangle().fill({color}).frame(height: {bottom_w}) }}"
+            "{pad}.overlay(alignment: .bottom) {{ Canvas {{ __c, __s in var __p = Path(); __p.move(to: CGPoint(x: 0, y: __s.height / 2)); __p.addLine(to: CGPoint(x: __s.width, y: __s.height / 2)); __c.stroke(__p, with: .color({color}), style: {st}) }}.frame(height: {bottom_w}).allowsHitTesting(false) }}"
         );
     }
     if left_w != "0" {
+        let st = emit_stroke_style_swift(border_style_kw, &left_w);
         let _ = writeln!(
             out,
-            "{pad}.overlay(alignment: .leading) {{ Rectangle().fill({color}).frame(width: {left_w}) }}"
+            "{pad}.overlay(alignment: .leading) {{ Canvas {{ __c, __s in var __p = Path(); __p.move(to: CGPoint(x: __s.width / 2, y: 0)); __p.addLine(to: CGPoint(x: __s.width / 2, y: __s.height)); __c.stroke(__p, with: .color({color}), style: {st}) }}.frame(width: {left_w}).allowsHitTesting(false) }}"
         );
     }
     if right_w != "0" {
+        let st = emit_stroke_style_swift(border_style_kw, &right_w);
         let _ = writeln!(
             out,
-            "{pad}.overlay(alignment: .trailing) {{ Rectangle().fill({color}).frame(width: {right_w}) }}"
+            "{pad}.overlay(alignment: .trailing) {{ Canvas {{ __c, __s in var __p = Path(); __p.move(to: CGPoint(x: __s.width / 2, y: 0)); __p.addLine(to: CGPoint(x: __s.width / 2, y: __s.height)); __c.stroke(__p, with: .color({color}), style: {st}) }}.frame(width: {right_w}).allowsHitTesting(false) }}"
         );
     }
     Ok(())
@@ -3980,6 +8081,46 @@ fn emit_visual_effects_modifiers(
             emit_double_value_swift(ctx, v, env)
         })?;
         let _ = writeln!(out, "{pad}.rotationEffect(.degrees({rot}))");
+    }
+    if node_has_prop_or_state(node, "z-index") {
+        let base = match node.prop("z-index") {
+            Some(p) => emit_double_value_swift(ctx, &p.value, env)?,
+            None => "0.0".to_string(),
+        };
+        let z = emit_stateful_expr(ctx, node, "z-index", env, base, |v| {
+            emit_double_value_swift(ctx, v, env)
+        })?;
+        let _ = writeln!(out, "{pad}.zIndex({z})");
+    }
+    emit_swift_a11y_modifiers(out, ctx, node, env, pad)?;
+    Ok(())
+}
+
+fn emit_swift_a11y_modifiers(
+    out: &mut String,
+    ctx: &EmitCtx<'_>,
+    node: &ViewNode,
+    env: &HashMap<&str, ValueType>,
+    pad: &str,
+) -> Result<(), CompileError> {
+    if node_has_prop_or_state(node, "a11y-label") {
+        let label = emit_stateful_string_prop(ctx, node, "a11y-label", env, "\"\"")?;
+        let _ = writeln!(out, "{pad}.accessibilityLabel({label})");
+    }
+    if node_has_prop_or_state(node, "a11y-hidden") {
+        let hidden = emit_stateful_bool_prop(ctx, node, "a11y-hidden", env, false)?;
+        let _ = writeln!(out, "{pad}.accessibilityHidden({hidden})");
+    }
+    if let Some(role_kw) = prop_keyword(node, "a11y-role") {
+        let trait_expr = match role_kw {
+            "header" => Some(".isHeader"),
+            "button" => Some(".isButton"),
+            "image" => Some(".isImage"),
+            _ => None,
+        };
+        if let Some(tr) = trait_expr {
+            let _ = writeln!(out, "{pad}.accessibilityAddTraits({tr})");
+        }
     }
     Ok(())
 }
@@ -4029,6 +8170,30 @@ fn emit_swift_typography_modifiers(
         let st = emit_stateful_bool_prop(ctx, node, "strikethrough", env, false)?;
         let _ = writeln!(out, "{pad}.strikethrough({st})");
     }
+    if node_has_prop_or_state(node, "italic") {
+        let it = emit_stateful_bool_prop(ctx, node, "italic", env, false)?;
+        let _ = writeln!(out, "{pad}.italic({it})");
+    }
+    if node_has_prop_or_state(node, "tabular-nums") {
+        let static_val = if node.states.iter().any(|s| s.prop("tabular-nums").is_some()) {
+            None
+        } else {
+            match node.prop("tabular-nums").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Bool(b))) => Some(*b),
+                _ => None,
+            }
+        };
+        match static_val {
+            Some(true) => {
+                let _ = writeln!(out, "{pad}.monospacedDigit()");
+            }
+            Some(false) => {}
+            None => {
+                let tn = emit_stateful_bool_prop(ctx, node, "tabular-nums", env, false)?;
+                let _ = writeln!(out, "{pad}.modifier(RefinelTabularNumsModifier(enabled: {tn}))");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -4045,7 +8210,21 @@ fn emit_swift_span_append(
         ViewKind::Span => {
             let text_expr = emit_stateful_string_prop(ctx, child, "value", env, "\"\"")?;
             buf.push_str("do { ");
-            let _ = write!(buf, "var __seg = AttributedString({text_expr}); ");
+            let span_has_italic = node_has_prop_or_state(child, "italic");
+            let span_has_tabular = node_has_prop_or_state(child, "tabular-nums");
+            let mutates_seg = child.prop("font").is_some()
+                || child.prop("weight").is_some()
+                || child.prop("size").is_some()
+                || span_has_italic
+                || span_has_tabular
+                || node_has_prop_or_state(child, "color")
+                || node_has_prop_or_state(child, "opacity")
+                || node_has_prop_or_state(child, "bg")
+                || node_has_prop_or_state(child, "letter-spacing")
+                || node_has_prop_or_state(child, "underline")
+                || node_has_prop_or_state(child, "strikethrough");
+            let seg_kw = if mutates_seg { "var" } else { "let" };
+            let _ = write!(buf, "{seg_kw} __seg = AttributedString({text_expr}); ");
             let span_size = if node_has_prop_or_state(child, "size") {
                 emit_stateful_dimension_prop(ctx, child, "size", env, parent_size)?
             } else {
@@ -4054,6 +8233,8 @@ fn emit_swift_span_append(
             if child.prop("font").is_some()
                 || child.prop("weight").is_some()
                 || child.prop("size").is_some()
+                || span_has_italic
+                || span_has_tabular
             {
                 let mut merged = child.clone();
                 if merged.prop("font").is_none()
@@ -4067,7 +8248,20 @@ fn emit_swift_span_append(
                     merged.props.push(pw.clone());
                 }
                 let f_expr = emit_font_expr(&merged, &span_size, "regular");
-                let _ = write!(buf, "__seg.font = {f_expr}; ");
+                if span_has_italic || span_has_tabular {
+                    let _ = write!(buf, "var __segFont: Font = {f_expr}; ");
+                    if span_has_italic {
+                        let it = emit_stateful_bool_prop(ctx, child, "italic", env, false)?;
+                        let _ = write!(buf, "if {it} {{ __segFont = __segFont.italic() }}; ");
+                    }
+                    if span_has_tabular {
+                        let tn = emit_stateful_bool_prop(ctx, child, "tabular-nums", env, false)?;
+                        let _ = write!(buf, "if {tn} {{ __segFont = __segFont.monospacedDigit() }}; ");
+                    }
+                    buf.push_str("__seg.font = __segFont; ");
+                } else {
+                    let _ = write!(buf, "__seg.font = {f_expr}; ");
+                }
             }
             if node_has_prop_or_state(child, "color") || node_has_prop_or_state(child, "opacity") {
                 let mut col = if node_has_prop_or_state(child, "color") {
@@ -4176,6 +8370,52 @@ fn emit_shadow_modifier(
     env: &HashMap<&str, ValueType>,
     pad: &str,
 ) -> Result<(), CompileError> {
+    let has_structured = node_has_prop_or_state(node, "shadow-color")
+        || node_has_prop_or_state(node, "shadow-x")
+        || node_has_prop_or_state(node, "shadow-y")
+        || node_has_prop_or_state(node, "shadow-blur");
+    if has_structured {
+        let color_expr = if node_has_prop_or_state(node, "shadow-color") {
+            emit_stateful_color_prop(ctx, node, "shadow-color", env, "Color.black.opacity(0.2)")?
+        } else if let Some(prop) = node.prop("shadow") {
+            let alpha_expr = match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) => {
+                    format_number(refinel_core::shadow_alpha(*i as f64))
+                }
+                PropValue::Literal(LiteralValue::Float(f)) => {
+                    format_number(refinel_core::shadow_alpha(*f))
+                }
+                PropValue::Expr { expr, .. } => {
+                    let code = emit_expr(expr, env, None, true, ctx)?;
+                    format!("Swift.min(Swift.max(Double({code}) / 100.0, 0.0), 1.0)")
+                }
+                _ => "0.2".to_string(),
+            };
+            format!("Color.black.opacity({alpha_expr})")
+        } else {
+            "Color.black.opacity(0.2)".to_string()
+        };
+        let x_expr = emit_stateful_dimension_prop(ctx, node, "shadow-x", env, "0")?;
+        let default_y = format_number(refinel_core::SHADOW_OFFSET_Y);
+        let y_expr = emit_stateful_dimension_prop(ctx, node, "shadow-y", env, &default_y)?;
+        let default_blur = format_number(refinel_core::SHADOW_BLUR_RADIUS);
+        let blur_raw = emit_stateful_dimension_prop(ctx, node, "shadow-blur", env, &default_blur)?;
+        let blur_expr = if node
+            .prop("shadow-blur")
+            .is_some_and(|p| matches!(p.value, PropValue::Expr { .. }))
+            || node.states.iter().any(|s| s.prop("shadow-blur").is_some())
+        {
+            format!("Swift.max(0, CGFloat({blur_raw}))")
+        } else {
+            blur_raw
+        };
+        let _ = writeln!(
+            out,
+            "{pad}.shadow(color: {color_expr}, radius: {blur_expr}, x: {x_expr}, y: {y_expr})"
+        );
+        return Ok(());
+    }
+
     let Some(prop) = node.prop("shadow") else {
         return Ok(());
     };
@@ -4294,9 +8534,14 @@ fn emit_frame_modifier_inner(
 
     let width_percent = node.prop("width").and_then(|p| p.percent());
     let height_percent = node.prop("height").and_then(|p| p.percent());
-    let width_fill = node.prop("width").is_some_and(|p| p.is_fill())
+    let flex_fill_w =
+        ctx.parent_flex_axis == Some(FlexAxis::Horizontal) && node.prop("flex").is_some();
+    let flex_fill_h =
+        ctx.parent_flex_axis == Some(FlexAxis::Vertical) && node.prop("flex").is_some();
+    let width_fill = flex_fill_w
+        || node.prop("width").is_some_and(|p| p.is_fill())
         || (node.kind == ViewKind::Grid && node.prop("width").is_none());
-    let height_fill = node.prop("height").is_some_and(|p| p.is_fill());
+    let height_fill = flex_fill_h || node.prop("height").is_some_and(|p| p.is_fill());
     let width = if width_fill || width_percent.is_some() {
         None
     } else {
@@ -4537,6 +8782,20 @@ fn emit_string_prop(
     }
 }
 
+fn swift_pattern_binding_name(pattern: &Pattern) -> Option<&str> {
+    match pattern {
+        Pattern::Binding(name, _) => Some(name.as_str()),
+        Pattern::Some { inner, .. }
+        | Pattern::Ok { inner, .. }
+        | Pattern::Err { inner, .. } => inner.binding_name(),
+        Pattern::EnumVariant {
+            payload: Some(inner),
+            ..
+        } => inner.binding_name(),
+        _ => None,
+    }
+}
+
 fn emit_swift_pattern<'a>(
     pattern: &'a Pattern,
     scrut_ty: Option<&ValueType>,
@@ -4651,13 +8910,24 @@ fn emit_expr(
                 return Ok("refinelViewportHeight".to_string());
             }
             let ident = swift_ident(name);
-            if let Some(prefix) = ctx.shared_store_prefix
-                && ctx.app.find_state(name).is_some()
-            {
-                Ok(format!("{prefix}{ident}"))
-            } else {
-                Ok(ident)
+            let is_locally_shadowed = ctx.in_pure_fn
+                || ctx.local_names.contains(&name.as_str())
+                || ctx.screen.is_some_and(|s| {
+                    s.states.iter().any(|st| st.name == *name)
+                        || s.derived.iter().any(|d| d.name == *name)
+                        || s.params.iter().any(|p| p.name == *name)
+                });
+            if !is_locally_shadowed {
+                if let Some(prefix) = ctx.shared_store_prefix
+                    && (ctx.app.find_state(name).is_some() || ctx.app.find_derived(name).is_some())
+                {
+                    return Ok(format!("{prefix}{ident}"));
+                }
+                if ctx.screen.is_some() && ctx.app.find_derived(name).is_some() {
+                    return Ok(format!("refinelStore.{ident}"));
+                }
             }
+            Ok(ident)
         }
         Expr::ListLiteral { items, elem_ty, .. } => {
             let resolved_elem = elem_ty.as_ref().or_else(|| match expected {
@@ -4812,19 +9082,29 @@ fn emit_expr(
         }
         Expr::Let { bindings, body, .. } => {
             let mut local_env = env.clone();
+            let mut local_names: Vec<&str> = ctx.local_names.to_vec();
             let mut stmts = Vec::with_capacity(bindings.len() + 1);
             for b in bindings {
+                let cur_ctx = EmitCtx {
+                    local_names: &local_names,
+                    ..*ctx
+                };
                 let b_ty = infer_expr_type(ctx.app, ctx.screen, &b.value, &local_env, None);
-                let b_code = emit_expr(&b.value, &local_env, b_ty.as_ref(), true, ctx)?;
+                let b_code = emit_expr(&b.value, &local_env, b_ty.as_ref(), true, &cur_ctx)?;
                 stmts.push(format!("let {} = {b_code}", swift_ident(&b.name)));
                 if let Some(ty) = b_ty {
                     local_env.insert(b.name.as_str(), ty);
                 }
+                local_names.push(b.name.as_str());
             }
+            let body_ctx = EmitCtx {
+                local_names: &local_names,
+                ..*ctx
+            };
             let ret_ty = expected
                 .cloned()
                 .or_else(|| infer_expr_type(ctx.app, ctx.screen, body, &local_env, None));
-            let body_code = emit_expr_coerced(body, &local_env, ret_ty.as_ref(), ctx)?;
+            let body_code = emit_expr_coerced(body, &local_env, ret_ty.as_ref(), &body_ctx)?;
             stmts.push(format!("return {body_code}"));
             let ret_ann = ret_ty
                 .as_ref()
@@ -4847,10 +9127,21 @@ fn emit_expr(
             let mut cases = Vec::with_capacity(arms.len());
             for arm in arms {
                 let mut arm_env = env.clone();
+                let mut arm_locals: Vec<&str> = ctx.local_names.to_vec();
                 let pat =
                     emit_swift_pattern(&arm.pattern, scrut_ty.as_ref(), &mut arm_env, ctx.app);
-                let body_code = emit_expr_coerced(&arm.body, &arm_env, ret_ty.as_ref(), ctx)?;
-                cases.push(format!("{pat} return {body_code}"));
+                let suppress = swift_pattern_binding_name(&arm.pattern)
+                    .map(|name| {
+                        arm_locals.push(name);
+                        format!("_ = {}; ", swift_ident(name))
+                    })
+                    .unwrap_or_default();
+                let arm_ctx = EmitCtx {
+                    local_names: &arm_locals,
+                    ..*ctx
+                };
+                let body_code = emit_expr_coerced(&arm.body, &arm_env, ret_ty.as_ref(), &arm_ctx)?;
+                cases.push(format!("{pat} {suppress}return {body_code}"));
             }
             Ok(format!(
                 "{{{ret_ann} switch {scrut_code} {{ {} }} }}()",
@@ -4920,7 +9211,12 @@ fn emit_expr(
                     }
                     other => {
                         let inner = emit_expr(other, env, None, true, ctx)?;
-                        let _ = write!(out, "\\({inner})");
+                        let other_ty = infer_expr_type(ctx.app, ctx.screen, other, env, None);
+                        if matches!(other_ty, Some(ValueType::Bool)) {
+                            let _ = write!(out, "\\(String({inner}))");
+                        } else {
+                            let _ = write!(out, "\\({inner})");
+                        }
                     }
                 }
             }
@@ -5100,6 +9396,175 @@ fn emit_expr(
                     call
                 })
             }
+            "http/put-json" => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(CompileError::Internal(
+                        "http/put-json expects a URL, a JSON body, and optional headers"
+                            .to_string(),
+                    ));
+                }
+                let (Some(url), Some(body)) = (args.first(), args.get(1)) else {
+                    return Err(CompileError::Internal(
+                        "http/put-json requires 2 arguments".to_string(),
+                    ));
+                };
+                let url_code = emit_expr(url, env, Some(&ValueType::String), true, ctx)?;
+                let body_code = emit_expr(body, env, Some(&ValueType::String), true, ctx)?;
+                let call = if let Some(headers) = args.get(2) {
+                    let headers_code = emit_expr(
+                        headers,
+                        env,
+                        Some(&ValueType::List(Box::new(ValueType::Named(
+                            "HttpHeader".to_string(),
+                        )))),
+                        true,
+                        ctx,
+                    )?;
+                    format!(
+                        "RefinelHttp.putJson({url_code}, {body_code}, headers: {headers_code})"
+                    )
+                } else {
+                    format!("RefinelHttp.putJson({url_code}, {body_code})")
+                };
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
+            "http/patch-json" => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(CompileError::Internal(
+                        "http/patch-json expects a URL, a JSON body, and optional headers"
+                            .to_string(),
+                    ));
+                }
+                let (Some(url), Some(body)) = (args.first(), args.get(1)) else {
+                    return Err(CompileError::Internal(
+                        "http/patch-json requires 2 arguments".to_string(),
+                    ));
+                };
+                let url_code = emit_expr(url, env, Some(&ValueType::String), true, ctx)?;
+                let body_code = emit_expr(body, env, Some(&ValueType::String), true, ctx)?;
+                let call = if let Some(headers) = args.get(2) {
+                    let headers_code = emit_expr(
+                        headers,
+                        env,
+                        Some(&ValueType::List(Box::new(ValueType::Named(
+                            "HttpHeader".to_string(),
+                        )))),
+                        true,
+                        ctx,
+                    )?;
+                    format!(
+                        "RefinelHttp.patchJson({url_code}, {body_code}, headers: {headers_code})"
+                    )
+                } else {
+                    format!("RefinelHttp.patchJson({url_code}, {body_code})")
+                };
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
+            "http/delete" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(CompileError::Internal(
+                        "http/delete expects a URL and optional headers".to_string(),
+                    ));
+                }
+                let arg0 = args.first().ok_or_else(|| {
+                    CompileError::Internal("http/delete requires 1 argument".to_string())
+                })?;
+                let url_code = emit_expr(arg0, env, Some(&ValueType::String), true, ctx)?;
+                let call = if let Some(headers) = args.get(1) {
+                    let headers_code = emit_expr(
+                        headers,
+                        env,
+                        Some(&ValueType::List(Box::new(ValueType::Named(
+                            "HttpHeader".to_string(),
+                        )))),
+                        true,
+                        ctx,
+                    )?;
+                    format!("RefinelHttp.delete({url_code}, headers: {headers_code})")
+                } else {
+                    format!("RefinelHttp.delete({url_code})")
+                };
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
+            "storage/get" => {
+                let arg0 = args.first().ok_or_else(|| {
+                    CompileError::Internal("storage/get requires 1 argument".to_string())
+                })?;
+                let key_code = emit_expr(arg0, env, Some(&ValueType::String), true, ctx)?;
+                let call = format!("RefinelStorage.get({key_code})");
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
+            "storage/set" => {
+                let (Some(key), Some(val)) = (args.first(), args.get(1)) else {
+                    return Err(CompileError::Internal(
+                        "storage/set requires 2 arguments".to_string(),
+                    ));
+                };
+                let key_code = emit_expr(key, env, Some(&ValueType::String), true, ctx)?;
+                let val_code = emit_expr(val, env, Some(&ValueType::String), true, ctx)?;
+                let call = format!("RefinelStorage.set({key_code}, {val_code})");
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
+            "storage/remove" => {
+                let arg0 = args.first().ok_or_else(|| {
+                    CompileError::Internal("storage/remove requires 1 argument".to_string())
+                })?;
+                let key_code = emit_expr(arg0, env, Some(&ValueType::String), true, ctx)?;
+                let call = format!("RefinelStorage.remove({key_code})");
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
+            "url/open" => {
+                let arg0 = args.first().ok_or_else(|| {
+                    CompileError::Internal("url/open requires 1 argument".to_string())
+                })?;
+                let url_code = emit_expr(arg0, env, Some(&ValueType::String), true, ctx)?;
+                let call = format!("RefinelUrl.open({url_code})");
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
+            "device/uuid" => {
+                let call = "RefinelDevice.uuid()".to_string();
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
+            "clock/now-ms" => {
+                let call = "RefinelClock.nowMs()".to_string();
+                Ok(if ctx.auto_await {
+                    format!("await {call}")
+                } else {
+                    call
+                })
+            }
             other => Err(CompileError::Internal(format!(
                 "unsupported capability '{other}' on target 'swiftui'"
             ))),
@@ -5156,7 +9621,13 @@ fn emit_swift_unary_cb(
             if let Some(t) = &eff_ty {
                 body_env.insert(p.name.as_str(), t.clone());
             }
-            let body_code = emit_expr_coerced(body, &body_env, expected_ret, &pure_ctx)?;
+            let mut body_locals: Vec<&str> = ctx.local_names.to_vec();
+            body_locals.push(p.name.as_str());
+            let body_ctx = EmitCtx {
+                local_names: &body_locals,
+                ..pure_ctx
+            };
+            let body_code = emit_expr_coerced(body, &body_env, expected_ret, &body_ctx)?;
             let p_ident = swift_ident(&p.name);
             let p_sig = match eff_ty {
                 Some(t) => format!("({p_ident}: {})", swift_type(&t)),
@@ -5204,7 +9675,14 @@ fn emit_swift_binary_cb(
             if let Some(t) = &t2 {
                 body_env.insert(p2.name.as_str(), t.clone());
             }
-            let body_code = emit_expr_coerced(body, &body_env, expected_ret, &pure_ctx)?;
+            let mut body_locals: Vec<&str> = ctx.local_names.to_vec();
+            body_locals.push(p1.name.as_str());
+            body_locals.push(p2.name.as_str());
+            let body_ctx = EmitCtx {
+                local_names: &body_locals,
+                ..pure_ctx
+            };
+            let body_code = emit_expr_coerced(body, &body_env, expected_ret, &body_ctx)?;
             Ok(format!(
                 "{{ {}, {} in {body_code} }}",
                 swift_ident(&p1.name),
@@ -5266,6 +9744,27 @@ fn emit_builtin_swift(
             let lo = emit_expr_coerced(&args[1], env, target.as_ref(), ctx)?;
             let hi = emit_expr_coerced(&args[2], env, target.as_ref(), ctx)?;
             Ok(format!("RefinelRuntime.clamp({x}, {lo}, {hi})"))
+        }
+        "floor" => {
+            let a = emit_expr_coerced(&args[0], env, Some(&ValueType::Float), ctx)?;
+            Ok(format!("RefinelRuntime.floor({a})"))
+        }
+        "ceil" => {
+            let a = emit_expr_coerced(&args[0], env, Some(&ValueType::Float), ctx)?;
+            Ok(format!("RefinelRuntime.ceil({a})"))
+        }
+        "round" => {
+            let a = emit_expr_coerced(&args[0], env, Some(&ValueType::Float), ctx)?;
+            Ok(format!("RefinelRuntime.round({a})"))
+        }
+        "sqrt" => {
+            let a = emit_expr_coerced(&args[0], env, Some(&ValueType::Float), ctx)?;
+            Ok(format!("RefinelRuntime.sqrt({a})"))
+        }
+        "pow" => {
+            let base = emit_expr_coerced(&args[0], env, Some(&ValueType::Float), ctx)?;
+            let exp = emit_expr_coerced(&args[1], env, Some(&ValueType::Float), ctx)?;
+            Ok(format!("RefinelRuntime.pow({base}, {exp})"))
         }
         "to-float" => {
             let a = emit_expr(&args[0], env, None, true, ctx)?;
@@ -5341,8 +9840,24 @@ fn emit_builtin_swift(
             Ok(format!("RefinelRuntime.parseFloat({s})"))
         }
         "len" => {
-            let a = emit_expr(&args[0], env, None, false, ctx)?;
-            Ok(format!("{a}.count"))
+            let arg_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
+            let a = emit_expr(&args[0], env, arg_ty.as_ref(), false, ctx)?;
+            if arg_ty == Some(ValueType::String) {
+                Ok(format!("({a}).unicodeScalars.count"))
+            } else {
+                Ok(format!("{a}.count"))
+            }
+        }
+        "substring" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), true, ctx)?;
+            let start = emit_expr(&args[1], env, Some(&ValueType::Int), true, ctx)?;
+            let end = emit_expr(&args[2], env, Some(&ValueType::Int), true, ctx)?;
+            Ok(format!("RefinelRuntime.substring({s}, {start}, {end})"))
+        }
+        "index-of" => {
+            let s = emit_expr(&args[0], env, Some(&ValueType::String), true, ctx)?;
+            let needle = emit_expr(&args[1], env, Some(&ValueType::String), true, ctx)?;
+            Ok(format!("RefinelRuntime.indexOf({s}, {needle})"))
         }
         "empty?" => {
             let a = emit_expr(&args[0], env, None, false, ctx)?;
@@ -5599,7 +10114,20 @@ fn emit_builtin_swift(
 fn capability_is_async(capability: &str) -> bool {
     matches!(
         capability,
-        "clipboard/copy" | "biometrics/authenticate" | "http/get" | "http/post" | "http/post-json"
+        "clipboard/copy"
+            | "biometrics/authenticate"
+            | "http/get"
+            | "http/post"
+            | "http/post-json"
+            | "http/put-json"
+            | "http/patch-json"
+            | "http/delete"
+            | "storage/get"
+            | "storage/set"
+            | "storage/remove"
+            | "url/open"
+            | "device/uuid"
+            | "clock/now-ms"
     )
 }
 

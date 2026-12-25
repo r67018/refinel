@@ -1,4 +1,4 @@
-use refinel_core::{CompileError, TargetCompiler, TargetId, parse_app};
+use refinel_core::{CompileError, RewriteOp, TargetCompiler, TargetId, apply_rewrites, parse_app};
 use refinel_target_compose::{ComposeCompiler, compile_compose};
 
 const TASKS_EXAMPLE_RFL: &str = include_str!("../../../examples/tasks.rfl");
@@ -750,8 +750,9 @@ fn compiles_animations_to_unified_keyframe_helper_and_checks_structure() {
     assert!(runtime.contains("alpha = frame.opacity"));
     assert!(runtime.contains("translationX = frame.x"));
     assert!(runtime.contains("translationY = frame.y"));
-    assert!(!runtime.contains("scaleX"));
-    assert!(!runtime.contains("scaleY"));
+    assert!(runtime.contains("scaleX = frame.scale"));
+    assert!(runtime.contains("scaleY = frame.scale"));
+    assert!(runtime.contains("rotationZ = frame.rotation"));
     assert!(!runtime.contains("animateFloatAsState"));
     assert!(!runtime.contains("infiniteRepeatable"));
     assert!(!runtime.contains("RepeatMode"));
@@ -1396,4 +1397,1078 @@ fn compile_compose_grid_constraints_aspect_ratio_and_viewport() {
     assert!(screen.contains(".widthIn(min = 180.dp, max = 280.dp)"));
     assert!(screen.contains(".refinelPercentConstraints(maxHeightFraction = 0.9f)"));
     assert!(screen.contains(".aspectRatio("));
+}
+
+#[test]
+fn compile_compose_image_assets_network_and_internet_permission() {
+    // 1. Local asset only -> RefinelImage.kt emitted, NO INTERNET permission
+    let local_src = r##"
+(app LocalImgApp
+  (assets
+    (image :hero "assets/hero.png"))
+  (screen Home
+    (view
+      (vstack :id "root"
+        (image :id "hero_img" :src :asset/hero :alt "Hero banner" :fit :contain :width 200 :height 120)))))
+"##;
+    let local_app = parse_app(local_src).expect("parse local img");
+    let local_bundle = compile_compose(&local_app).expect("compile local img");
+    assert!(local_bundle.files.contains_key("RefinelImage.kt"));
+    assert!(!local_bundle
+        .permissions
+        .iter()
+        .any(|p| p == "android.permission.INTERNET"));
+    let img_helper = &local_bundle.files["RefinelImage.kt"];
+    assert!(img_helper.contains("BitmapFactory.decodeStream"));
+    assert!(img_helper.contains("asImageBitmap()"));
+    assert!(img_helper.contains("context.assets.open("));
+    assert!(img_helper.contains("getIdentifier("));
+    assert!(img_helper.contains("HttpURLConnection"));
+    let local_screen = &local_bundle.files["HomeScreen.kt"];
+    assert!(local_screen.contains("RefinelImage("));
+    assert!(local_screen.contains("src = \"assets/hero.png\""));
+    assert!(local_screen.contains("alt = \"Hero banner\""));
+    assert!(local_screen.contains("contentScale = ContentScale.Fit"));
+    assert!(!local_screen.contains("androidx.compose.material"));
+
+    // 2. Literal https:// -> emits android.permission.INTERNET
+    let remote_src = r##"
+(app RemoteImgApp
+  (screen Home
+    (view
+      (vstack :id "root"
+        (image :id "net_img" :src "https://example.com/pic.png" :alt "Remote" :fit :fill)))))
+"##;
+    let remote_app = parse_app(remote_src).expect("parse remote img");
+    let remote_bundle = compile_compose(&remote_app).expect("compile remote img");
+    assert!(remote_bundle
+        .permissions
+        .contains(&"android.permission.INTERNET".to_string()));
+    assert!(remote_bundle.files["HomeScreen.kt"].contains("ContentScale.FillBounds"));
+
+    // 3. Dynamic :src expr -> emits android.permission.INTERNET deduplicated
+    let dyn_src = r##"
+(app DynImgApp
+  (screen Home
+    (state pic-url :string "assets/a.png")
+    (view
+      (vstack :id "root"
+        (image :id "dyn1" :src pic-url :alt "Dynamic 1" :fit :cover)
+        (image :id "dyn2" :src "https://example.com/b.png" :alt "Dynamic 2")))))
+"##;
+    let dyn_app = parse_app(dyn_src).expect("parse dyn img");
+    let dyn_bundle = compile_compose(&dyn_app).expect("compile dyn img");
+    assert_eq!(
+        dyn_bundle
+            .permissions
+            .iter()
+            .filter(|p| p.as_str() == "android.permission.INTERNET")
+            .count(),
+        1
+    );
+    assert!(dyn_bundle.files["HomeScreen.kt"].contains("src = picUrl"));
+    assert!(dyn_bundle.files["HomeScreen.kt"].contains("ContentScale.Crop"));
+
+    // 4. Bare app without Image omits RefinelImage.kt
+    let bare_app = parse_app(COUNTER_RFL).expect("parse counter");
+    let bare_bundle = compile_compose(&bare_app).expect("compile counter");
+    assert!(!bare_bundle.files.contains_key("RefinelImage.kt"));
+}
+
+#[test]
+fn compile_compose_date_picker_dialog_with_bounds_and_optin() {
+    let src = r##"
+(app DatePickerComposeApp
+  (tokens
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :ink :light "#0F172A" :dark "#F8FAFC"))
+  (state shared-date :string "2026-05-01")
+  (screen Home
+    (state locked :bool false)
+    (state log :string "")
+    (action picked [] (set! log shared-date))
+    (view
+      (vstack :id "root"
+        (date-picker :id "due" :bind shared-date :min "2026-01-01" :max "2026-12-31"
+                     :placeholder "Pick date" :disabled locked :accent :color/accent
+                     :color :color/ink :on-change (call picked))))))
+"##;
+    let app = parse_app(src).expect("parse date-picker");
+    let bundle = compile_compose(&app).expect("compile date-picker");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("@OptIn(ExperimentalMaterial3Api::class)"));
+    assert!(screen.contains("import androidx.compose.material3.DatePicker"));
+    assert!(screen.contains("import androidx.compose.material3.DatePickerDialog"));
+    assert!(screen.contains("import androidx.compose.material3.SelectableDates"));
+    assert!(screen.contains("import androidx.compose.material3.rememberDatePickerState"));
+    assert!(screen.contains("import java.time.LocalDate"));
+    assert!(screen.contains("import java.time.Instant"));
+    assert!(screen.contains("import java.time.ZoneOffset"));
+    assert!(screen.contains("var sharedDate by __refinelStore.sharedDateState"));
+    assert!(screen.contains("object : SelectableDates"));
+    assert!(screen.contains("isSelectableDate(utcTimeMillis: Long)"));
+    assert!(screen.contains("LocalDate.parse(\"2026-01-01\")"));
+    assert!(screen.contains("LocalDate.parse(\"2026-12-31\")"));
+    assert!(screen.contains("picked()"));
+    assert!(screen.contains("enabled = !(locked)"));
+    // Granular Material3 imports: unused controls must NOT be imported
+    assert!(!screen.contains("import androidx.compose.material3.Switch"));
+    assert!(!screen.contains("import androidx.compose.material3.Checkbox"));
+    assert!(!screen.contains("import androidx.compose.material3.Slider"));
+}
+
+#[test]
+fn compile_compose_lazy_lists_bundle_safe_keys_and_nested_scroll_fallback() {
+    let src = r##"
+(app LazyComposeApp
+  (record Item (id :int) (name :string))
+  (screen Home
+    (state items (list Item) [(Item :id 1 :name "One") (Item :id 2 :name "Two")])
+    (state tags (list :string) ["a" "b"])
+    (state alert-open :bool false)
+    (action on-ok [] (set! alert-open false))
+    (view
+      (vstack :id "outer_lazy" :scroll :vertical :gap 8
+        (text :id "header" :value "Title" :width :fill)
+        (for :id "item_rows" [item items] :key (. item id)
+          (vstack :id "nested_scroll" :scroll :vertical :height 80
+            (for :id "inner_tags" [t tags]
+              (text :id "inner_tag" :value t))))
+        (for :id "unkeyed_tags" [t tags]
+          (text :id "unkeyed_row" :value t :width :fill))
+        (hstack :id "horiz_lazy" :scroll :horizontal :gap 6
+          (for :id "horiz_items" [t tags]
+            (text :id "horiz_chip" :value t)))
+        (vstack :id "both_scroll" :scroll :both :height 60
+          (for :id "both_items" [t tags]
+            (text :id "both_row" :value t)))
+        (alert :id "confirm_dlg" :bind alert-open :title "Confirm"
+               :confirm-label "Yes" :cancel-label "No"
+               :on-confirm (call on-ok))))))
+"##;
+    let app = parse_app(src).expect("parse lazy");
+    let bundle = compile_compose(&app).expect("compile lazy");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("import androidx.compose.foundation.lazy.LazyColumn"));
+    assert!(screen.contains("import androidx.compose.foundation.lazy.LazyRow"));
+    assert!(screen.contains("import androidx.compose.foundation.lazy.items"));
+    assert!(screen.contains("import androidx.compose.foundation.lazy.itemsIndexed"));
+    assert!(screen.contains("LazyColumn("));
+    assert!(screen.contains("LazyRow("));
+    // Bundle-safe String keys (never kotlin.Pair)
+    assert!(screen.contains("item(key = \"s:header\") {"));
+    assert!(screen.contains("key = { item -> \"f:item_rows:${item.id}\" }"));
+    assert!(screen.contains("key = { __idx, _ -> \"f:unkeyed_tags:$__idx\" }"));
+    assert!(screen.contains("key = { __idx, _ -> \"f:horiz_items:$__idx\" }"));
+    assert!(!screen.contains("Pair("));
+    // LazyColumn strips .verticalScroll on itself, while nested_scroll falls back to eager Column
+    let lazy_col_start = screen.find("LazyColumn(").expect("LazyColumn");
+    let lazy_col_header = &screen[lazy_col_start..lazy_col_start + 220];
+    assert!(
+        !lazy_col_header.contains(".verticalScroll("),
+        "LazyColumn must strip .verticalScroll:\n{lazy_col_header}"
+    );
+    // Direct child of LazyColumn with :width :fill must NOT emit .weight(1f) (not in LazyItemScope)
+    assert!(screen.contains(".fillMaxWidth().testTag(\"header\")"));
+    // Nested same-axis scrolling vstack inside LazyColumn falls back to eager Column
+    assert!(screen.contains("Column("));
+    assert!(screen.contains("(tags).forEachIndexed"));
+    // Alert must be hoisted OUTSIDE LazyColumn (never inside item { ... })
+    assert!(!screen.contains("item(key = \"s:confirm_dlg\")"));
+    let alert_pos = screen.find("AlertDialog(").expect("AlertDialog");
+    let last_lazy_item = screen
+        .rfind("item(key = \"s:both_scroll\")")
+        .expect("both_scroll item");
+    assert!(
+        alert_pos > last_lazy_item,
+        "AlertDialog must be hoisted after LazyColumn body"
+    );
+}
+
+#[test]
+fn compile_compose_five_new_views_and_alert_single_callback_contract() {
+    let src = r##"
+(app NewViewsComposeApp
+  (tokens
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :ink :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (state tab :string "Day")
+    (state qty :int 2)
+    (state rate :float 1.5)
+    (state show-confirm :bool false)
+    (state show-info :bool false)
+    (state log :string "")
+    (action on-tab [] (set! log tab))
+    (action on-qty [] (set! log (str qty)))
+    (action confirm-act [] (set! log "confirmed"))
+    (action dismiss-act [] (set! log "dismissed"))
+    (view
+      (vstack :id "root" :gap 12
+        (progress :id "prog" :value 3 :max 10 :color :color/accent)
+        (segmented :id "seg" :bind tab :options ["Day" "Week" "Month"]
+                   :accent :color/accent :on-change (call on-tab))
+        (stepper :id "qty_step" :bind qty :label "Qty" :min 0 :max 10 :step 2
+                 :accent :color/accent :on-change (call on-qty))
+        (stepper :id "rate_step" :bind rate :min 0.0 :max 5.0 :step 0.5)
+        (link :id "docs_link" :url "https://example.com/docs" :label "Docs"
+              :icon :icon/info :color :color/accent :italic true :underline true)
+        (alert :id "confirm_alert" :bind show-confirm :title "Delete?" :message "Cannot undo"
+               :confirm-label "Delete" :cancel-label "Cancel"
+               :on-confirm (call confirm-act) :on-dismiss (call dismiss-act))
+        (alert :id "info_alert" :bind show-info :title "Notice"
+               :on-confirm (call confirm-act))))))
+"##;
+    let app = parse_app(src).expect("parse 5 views");
+    let bundle = compile_compose(&app).expect("compile 5 views");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    // No ExperimentalMaterial3Api OptIn needed (segmented is stable in Material3 1.3.1!)
+    assert!(!screen.contains("ExperimentalMaterial3Api"));
+
+    // Progress
+    assert!(screen.contains("import androidx.compose.material3.LinearProgressIndicator"));
+    assert!(screen.contains("LinearProgressIndicator("));
+    assert!(screen.contains("color = RefinelTokens.colorAccent"));
+
+    // Segmented
+    assert!(screen.contains("import androidx.compose.material3.SingleChoiceSegmentedButtonRow"));
+    assert!(screen.contains("import androidx.compose.material3.SegmentedButton"));
+    assert!(screen.contains("SingleChoiceSegmentedButtonRow("));
+    assert!(screen.contains("SegmentedButton("));
+    assert!(screen.contains("onTab()"));
+
+    // Stepper (int & float)
+    assert!(screen.contains("qty.toString()"));
+    assert!(screen.contains("rate.toString()"));
+    assert!(screen.contains("onQty()"));
+
+    // Link
+    assert!(screen.contains("import androidx.compose.ui.platform.LocalUriHandler"));
+    assert!(screen.contains("val __uriHandler = LocalUriHandler.current"));
+    assert!(screen.contains("refinelIsAllowedExternalUrl(__url)"));
+    assert!(screen.contains("__uriHandler.openUri(__url)"));
+    assert!(screen.contains("fontStyle = FontStyle.Italic"));
+    assert!(screen.contains("TextDecoration.Underline"));
+
+    // Alert: hoisted outside Column, single-callback contract, DialogProperties
+    assert!(screen.contains("import androidx.compose.material3.AlertDialog"));
+    assert!(screen.contains("import androidx.compose.ui.window.DialogProperties"));
+    // Confirm alert has cancel -> dismissOnBackPress = true, dismissOnClickOutside = false
+    assert!(screen.contains(
+        "properties = DialogProperties(dismissOnBackPress = true, dismissOnClickOutside = false)"
+    ));
+    assert!(screen.contains("onDismissRequest = { showConfirm = false; dismissAct() }"));
+    assert!(screen.contains("TextButton(onClick = { showConfirm = false; confirmAct() })"));
+    assert!(screen.contains("TextButton(onClick = { showConfirm = false; dismissAct() })"));
+    // Info alert has no cancel -> dismissOnBackPress = false, dismissOnClickOutside = false, empty onDismissRequest
+    assert!(screen.contains(
+        "properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)"
+    ));
+    assert!(screen.contains("onDismissRequest = {},"));
+    // AlertDialog emitted AFTER root Column closing brace
+    let link_pos = screen.find("docs_link").expect("docs_link");
+    let alert_pos = screen.find("AlertDialog(").expect("AlertDialog");
+    assert!(alert_pos > link_pos);
+}
+
+#[test]
+fn compile_compose_controls_parity_layout_gestures_ime_a11y_and_scale_rotate_anim() {
+    let src = r##"
+(app ParityComposeApp
+  (tokens
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :ink :light "#0F172A" :dark "#F8FAFC"))
+  (state shared-flag :bool true)
+  (screen Home
+    (state checked :bool false)
+    (state level :float 5.0)
+    (state choice :string "")
+    (state query :string "")
+    (state secret :string "")
+    (state bio :string "")
+    (state disabled-flag :bool true)
+    (action on-act [] (set! checked (not checked)))
+    (view
+      (vstack :id "root" :padding-top 12 :padding-right 8 :padding-bottom 16 :padding-left 4
+              :margin-top 6 :margin-bottom 10 :z-index 2
+              :a11y-label "Main container" :a11y-role :header
+        (text :id "num_txt" :value "12345" :italic true :tabular-nums true
+              :on-long-press (call on-act) :on-double-tap (call on-act)
+              :animate :scale-in
+              :a11y-hidden true)
+        (box :id "rot_box"
+             :animate :custom :keyframes "0% opacity=0 scale=0.8 rotate=-15; 100% opacity=100 scale=1.0 rotate=0"
+             :a11y-hidden disabled-flag :a11y-role :image)
+        (button :id "dis_btn" :label "Submit" :disabled disabled-flag :italic true :tabular-nums true
+                :on-tap (call on-act) :a11y-role :button)
+        (toggle :id "tog" :label "Enable" :bind shared-flag :disabled disabled-flag
+                :accent :color/accent :on-change (call on-act))
+        (checkbox :id "chk" :label "Agree" :bind checked :disabled disabled-flag
+                  :accent :color/accent :on-change (call on-act))
+        (slider :id "sld" :bind level :min 0 :max 10 :step 0.5 :disabled disabled-flag
+                :accent :color/accent :on-change (call on-act))
+        (select :id "sel" :bind choice :options ["Alpha" "Beta"] :placeholder "Choose..."
+                :disabled disabled-flag :accent :color/accent :on-change (call on-act))
+        (text-field :id "q_field" :bind query :disabled disabled-flag
+                    :ime-action :search :on-submit (call on-act) :italic true :tabular-nums true)
+        (password-field :id "pw_field" :bind secret :disabled disabled-flag
+                        :ime-action :next :on-submit (call on-act))
+        (text-area :id "bio_field" :bind bio :disabled disabled-flag :rows 3)
+        (spinner :id "spin" :size 28 :color :color/accent)
+        (divider :id "div" :thickness 2 :margin-top 4 :margin-bottom 4)))))
+"##;
+    let app = parse_app(src).expect("parse parity");
+    let bundle = compile_compose(&app).expect("compile parity");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    // 4-sided padding & margin
+    assert!(screen.contains(".padding(start = 4.dp, top = 12.dp, end = 8.dp, bottom = 16.dp)"));
+    assert!(screen.contains(".padding(start = 0.dp, top = 6.dp, end = 0.dp, bottom = 10.dp)"));
+    // z-index
+    assert!(screen.contains("import androidx.compose.ui.zIndex"));
+    assert!(screen.contains(".zIndex(2f)"));
+    // italic & tabular-nums
+    assert!(screen.contains("import androidx.compose.ui.text.font.FontStyle"));
+    assert!(screen.contains("fontStyle = FontStyle.Italic"));
+    assert!(screen.contains("fontFeatureSettings = \"tnum\""));
+    // combinedClickable + ExperimentalFoundationApi OptIn
+    assert!(screen.contains("@OptIn(ExperimentalFoundationApi::class)"));
+    assert!(screen.contains("import androidx.compose.foundation.ExperimentalFoundationApi"));
+    assert!(screen.contains("import androidx.compose.foundation.combinedClickable"));
+    assert!(screen.contains(
+        ".combinedClickable(onClick = {}, onDoubleClick = { onAct() }, onLongClick = { onAct() })"
+    ));
+    // ime-action
+    assert!(screen.contains("keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search)"));
+    assert!(screen.contains("keyboardActions = KeyboardActions(onSearch = { onAct() })"));
+    assert!(screen.contains("keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next)"));
+    assert!(screen.contains("keyboardActions = KeyboardActions(onNext = { onAct() })"));
+    // scale-in & rotate keyframes
+    assert!(screen.contains("RefinelKeyframe(0f, 0f, 0f, 0f, 0.92f, 0f)"));
+    assert!(screen.contains("RefinelKeyframe(0f, 0f, 0f, 0f, 0.8f, -15f)"));
+    // disabled + control parity
+    assert!(screen.contains(".clickable(enabled = !(disabledFlag)) { onAct() }"));
+    assert!(screen.contains("SwitchDefaults.colors(checkedTrackColor = RefinelTokens.colorAccent)"));
+    assert!(screen.contains("CheckboxDefaults.colors(checkedColor = RefinelTokens.colorAccent)"));
+    assert!(screen.contains("SliderDefaults.colors(thumbColor = RefinelTokens.colorAccent, activeTrackColor = RefinelTokens.colorAccent)"));
+    assert!(screen.contains("steps = __sSteps"));
+    assert!(screen.contains("enabled = !(disabledFlag)"));
+    assert!(screen.contains(".size(28.dp)"));
+    // a11y
+    assert!(screen.contains("import androidx.compose.ui.semantics.semantics"));
+    assert!(screen.contains("import androidx.compose.ui.semantics.contentDescription"));
+    assert!(screen.contains("import androidx.compose.ui.semantics.heading"));
+    assert!(screen.contains("import androidx.compose.ui.semantics.Role"));
+    assert!(screen.contains("import androidx.compose.ui.semantics.clearAndSetSemantics"));
+    assert!(screen.contains(".semantics { this.contentDescription = \"Main container\"; this.heading() }"));
+    assert!(screen.contains(".clearAndSetSemantics {}"));
+    assert!(screen.contains(
+        ".then(if (disabledFlag) Modifier.clearAndSetSemantics {} else Modifier)"
+    ));
+    assert!(screen.contains(".semantics { this.role = Role.Image }"));
+    assert!(screen.contains(".semantics { this.role = Role.Button }"));
+}
+
+#[test]
+fn compile_compose_a11y_role_qualifies_receiver_when_state_named_role() {
+    let src = r##"
+(app RoleShadowApp
+  (screen Home
+    (state role :string "Verifier")
+    (state content-description :string "desc")
+    (action noop [] (set! role "Done"))
+    (view
+      (vstack :id "root" :a11y-label content-description :a11y-role :header
+        (button :id "act_btn" :label role :on-tap (call noop) :a11y-role :button)
+        (box :id "img_box" :a11y-role :image)))))
+"##;
+    let app = parse_app(src).expect("parse role shadow app");
+    let bundle = compile_compose(&app).expect("compile role shadow app");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("var role by remember { mutableStateOf<String>(\"Verifier\") }"));
+    assert!(screen.contains(".semantics { this.contentDescription = contentDescription; this.heading() }"));
+    assert!(screen.contains(".semantics { this.role = Role.Button }"));
+    assert!(screen.contains(".semantics { this.role = Role.Image }"));
+}
+
+#[test]
+fn compile_compose_math_builtins_and_seven_new_capabilities() {
+    let src = r##"
+(app MathAndCapsComposeApp
+  (capabilities
+    (use http/put-json)
+    (use http/patch-json)
+    (use http/delete)
+    (use storage/get)
+    (use storage/set)
+    (use storage/remove)
+    (use url/open))
+  (screen Home
+    (state x :float 2.5)
+    (state res-str :string "")
+    (state opened :bool false)
+    (action run-all []
+      (do
+        (await (storage/set "k" (str (floor x) "," (ceil x) "," (round x) "," (sqrt x) "," (pow x 2))))
+        (match (storage/get "k")
+          (case (some v) (set! res-str v))
+          (case none (set! res-str "none")))
+        (await (storage/remove "k"))
+        (set! opened (url/open "https://example.com"))
+        (match (http/put-json "https://example.com/1" "{\"a\":1}")
+          (case (ok r) (set! res-str (. r body)))
+          (case (err e) (set! res-str "err")))
+        (match (http/patch-json "https://example.com/1" "{\"a\":2}")
+          (case (ok r) (set! res-str (. r body)))
+          (case (err e) (set! res-str "err")))
+        (match (http/delete "https://example.com/1")
+          (case (ok r) (set! res-str (. r body)))
+          (case (err e) (set! res-str "err")))))
+    (view
+      (vstack :id "root"
+        (text :id "out" :value (str res-str " " opened))
+        (button :id "go" :label "Run" :on-tap (call run-all))))))
+"##;
+    let app = parse_app(src).expect("parse math & caps");
+    let bundle = compile_compose(&app).expect("compile math & caps");
+
+    assert_eq!(
+        bundle.permissions,
+        vec![
+            "http/put-json",
+            "http/patch-json",
+            "http/delete",
+            "storage/get",
+            "storage/set",
+            "storage/remove",
+            "url/open",
+        ]
+    );
+
+    let logic = &bundle.files["RefinelLogic.kt"];
+    assert!(logic.contains("fun clampToInt32(x: Double): Int"));
+    assert!(logic.contains("fun floor(x: Double): Int = clampToInt32(kotlin.math.floor(x))"));
+    assert!(logic.contains("fun ceil(x: Double): Int = clampToInt32(kotlin.math.ceil(x))"));
+    assert!(logic.contains("val t = kotlin.math.truncate(x)"));
+    assert!(logic.contains("kotlin.math.abs(x - t) >= 0.5"));
+    assert!(logic.contains("kotlin.math.sign(x)"));
+    assert!(!logic.contains("Math.round"));
+    assert!(logic.contains("fun sqrt(x: Double): Double"));
+    assert!(logic.contains("fun pow(base: Double, exp: Double): Double"));
+
+    let caps = &bundle.files["RefinelCapabilities.kt"];
+    assert!(caps.contains("object RefinelHttp"));
+    assert!(caps.contains("suspend fun putJson("));
+    assert!(caps.contains("suspend fun patchJson("));
+    assert!(caps.contains("suspend fun delete("));
+    assert!(caps.contains("object RefinelStorage"));
+    assert!(caps.contains("getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)"));
+    assert!(caps.contains("object RefinelUrl"));
+    assert!(caps.contains("Intent(Intent.ACTION_VIEW, Uri.parse(trimmed))"));
+    assert!(caps.contains("refinelIsAllowedExternalUrl(trimmed)"));
+
+    let screen = &bundle.files["HomeScreen.kt"];
+    assert!(screen.contains("RefinelRuntime.floor(x)"));
+    assert!(screen.contains("RefinelRuntime.ceil(x)"));
+    assert!(screen.contains("RefinelRuntime.round(x)"));
+    assert!(screen.contains("RefinelRuntime.sqrt(x)"));
+    assert!(screen.contains("RefinelRuntime.pow(x, 2.0)"));
+    assert!(screen.contains("RefinelStorage.set(context, \"k\","));
+    assert!(screen.contains("RefinelStorage.get(context, \"k\")"));
+    assert!(screen.contains("RefinelStorage.remove(context, \"k\")"));
+    assert!(screen.contains("RefinelUrl.open(context, \"https://example.com\")"));
+    assert!(screen.contains("RefinelHttp.putJson("));
+    assert!(screen.contains("RefinelHttp.patchJson("));
+    assert!(screen.contains("RefinelHttp.delete("));
+}
+
+#[test]
+fn compile_compose_all_repo_examples_succeed() {
+    let examples: &[(&str, &str)] = &[
+        ("counter.rfl", include_str!("../../../examples/counter.rfl")),
+        ("tasks.rfl", include_str!("../../../examples/tasks.rfl")),
+        ("notes.rfl", include_str!("../../../examples/notes.rfl")),
+        (
+            "components.rfl",
+            include_str!("../../../examples/components.rfl"),
+        ),
+        (
+            "components_showcase.rfl",
+            include_str!("../../../examples/components_showcase.rfl"),
+        ),
+        ("runner.rfl", include_str!("../../../examples/runner.rfl")),
+    ];
+    for (name, src) in examples {
+        let app = parse_app(src).unwrap_or_else(|e| panic!("parse {name} failed: {e}"));
+        let bundle = compile_compose(&app).unwrap_or_else(|e| panic!("compile {name} failed: {e}"));
+        assert!(
+            !bundle.files.is_empty(),
+            "{name} should emit Kotlin files"
+        );
+    }
+}
+
+#[test]
+fn compile_compose_phase2_sheet_and_dialog_hoisting_order_and_b5_modifier() {
+    let src = r##"
+(app OverlaysComposeApp
+  (screen Home
+    (state show-sheet :bool false)
+    (state show-dialog :bool false)
+    (state show-fixed-dialog :bool false)
+    (state dismiss-count :int 0)
+    (action on-closed [] (set! dismiss-count (+ dismiss-count 1)))
+    (view
+      (vstack :id "root" :gap 12
+        (dialog :id "early_dlg" :bind show-dialog :on-dismiss (call on-closed)
+                :border 2 :border-color "#CBD5E1" :border-style :dashed
+                :shadow-color "#1E293B" :shadow-x 0 :shadow-y 6 :shadow-blur 16
+                :layout-direction :rtl
+          (text :id "dlg_title" :value "Confirm"))
+        (dialog :id "fixed_dlg" :bind show-fixed-dialog :width 300 :max-width 360 :dismissible false
+          (text :id "fixed_title" :value "Fixed width"))
+        (sheet :id "main_sheet" :bind show-sheet :on-dismiss (call on-closed) :radius 20 :gap 8
+          (text :id "sheet_title" :value "Bottom Sheet"))
+        (button :id "open_btn" :label "Open" :on-tap (call on-closed))))))
+"##;
+    let app = parse_app(src).expect("parse overlays");
+    let bundle = compile_compose(&app).expect("compile overlays");
+    let tokens = &bundle.files["RefinelTokens.kt"];
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    // Adaptive #FFFFFF / #1C1C1E surface helper reuses dynamicColor (isSystemInDarkTheme)
+    assert!(tokens.contains("val defaultSurface: Color"));
+    assert!(tokens.contains("dynamicColor(light = \"#FFFFFF\", dark = \"#1C1C1E\")"));
+
+    // Sheet requires ExperimentalMaterial3Api OptIn + dragHandle = null + neutral default containerColor
+    assert!(screen.contains("@OptIn(ExperimentalMaterial3Api::class)"));
+    assert!(screen.contains("import androidx.compose.material3.ModalBottomSheet"));
+    assert!(screen.contains("import androidx.compose.material3.rememberModalBottomSheetState"));
+    assert!(screen.contains("dragHandle = null,"));
+    assert!(screen.contains("containerColor = RefinelTokens.defaultSurface,"));
+    assert!(screen.contains("onDismissRequest = { showSheet = false; onClosed() },"));
+
+    // Dialog uses DialogProperties(usePlatformDefaultWidth = false) and exact B5 modifier order
+    assert!(screen.contains("import androidx.compose.ui.window.Dialog"));
+    assert!(screen.contains("import androidx.compose.ui.window.DialogProperties"));
+    assert!(screen.contains("usePlatformDefaultWidth = false,"));
+    assert!(screen.contains("Modifier.padding(horizontal = 24.dp).fillMaxWidth().widthIn(max = 420.dp).refinelDropShadow("));
+    assert!(screen.contains("Modifier.padding(horizontal = 24.dp).width(minOf(300.dp, 360.dp)).clip(RoundedCornerShape(16.dp)).background(RefinelTokens.defaultSurface).padding(20.dp)"));
+    assert!(screen.contains("dismissOnBackPress = false,"));
+    assert!(screen.contains("dismissOnClickOutside = false,"));
+
+    // Strict screen-root hoisting & z-order: root content -> sheet -> dialog (even though dialog appeared earlier in DSL)
+    let open_btn_pos = screen.find("\"open_btn\"").expect("open_btn in root");
+    let sheet_pos = screen.find("ModalBottomSheet(").expect("ModalBottomSheet hoisted");
+    let dialog_pos = screen.find("Dialog(").expect("Dialog hoisted");
+    assert!(open_btn_pos < sheet_pos, "sheet must be hoisted after root content");
+    assert!(sheet_pos < dialog_pos, "dialog must be emitted after sheet for sheet < dialog z-order");
+}
+
+#[test]
+fn compile_compose_bare_and_disclosure_zero_material_and_zero_optin() {
+    let src = r##"
+(app ZeroMaterialPhase2App
+  (screen Home
+    (state expanded :bool false)
+    (state expanded_hdr :bool true)
+    (state show-dlg :bool false)
+    (state show-banner :bool true)
+    (state email :string "")
+    (state bio :string "")
+    (state secret :string "")
+    (action noop [] (set! expanded expanded))
+    (view
+      (vstack :id "root" :gap 12
+        (dialog :id "info_dlg" :bind show-dlg
+          (text :id "dlg_t" :value "Dialog without Material3"))
+        (disclosure :id "disc" :bind expanded :label "Details" :icon :icon/info :on-change (call noop)
+          (text :id "disc_body" :value "Expanded content"))
+        (disclosure :id "disc_hdr" :bind expanded_hdr :gap 6
+          (disclosure-header :id "disc_hdr_row" :gap 8 :padding 6 :bg "#EFF6FF" :radius 8 :accent "#2563EB"
+            (text :id "disc_hdr_title" :value "Billing FAQ" :weight :semibold)
+            (text :id "disc_hdr_badge" :value "3" :size 11 :color "#2563EB"))
+          (text :id "disc_hdr_body" :value "Invoices are sent monthly."))
+        (box :id "rad_card"
+             :width 240 :height 120
+             :bg (radial-gradient "#FF6B6B" "#4ECDC4")
+             :border 2 :border-color "#334155" :border-style :dotted :radius 12
+             :shadow-color "#0F172A" :shadow-x 2 :shadow-y 6 :shadow-blur 14
+          (text :id "rad_txt" :value "Radial"))
+        (text-field :id "email_in" :bind email :keyboard-type :email :ime-action :next :max-length 5 :on-change (call noop))
+        (text-area :id "bio_in" :bind bio :keyboard-type :url :max-length 20)
+        (password-field :id "pw_in" :bind secret :max-length 8)
+        (if :id "fade_if" :transition :fade :duration 300 show-banner
+          (text :id "fade_txt" :value "Banner"))))))
+"##;
+    let app = parse_app(src).expect("parse zero-material disclosure app");
+    let bundle = compile_compose(&app).expect("compile zero-material disclosure app");
+    let screen = &bundle.files["HomeScreen.kt"];
+    let layout = &bundle.files["RefinelLayout.kt"];
+
+    // ZERO Material3 imports & ZERO @OptIn even with disclosure + disclosure-header!
+    assert!(
+        !screen.contains("androidx.compose.material"),
+        "screen using only bare + disclosure features must emit ZERO material imports:\n{screen}"
+    );
+    assert!(
+        !screen.contains("@OptIn"),
+        "screen using only bare + disclosure features must emit ZERO @OptIn:\n{screen}"
+    );
+    assert!(!layout.contains("androidx.compose.material"));
+
+    // Foundation disclosure (RefinelChevronIcon + AnimatedVisibility + disclosure-header)
+    assert!(screen.contains("RefinelChevronIcon(expanded = expanded,"));
+    assert!(screen.contains("RefinelChevronIcon(expanded = expandedHdr,"));
+    assert!(screen.contains("\"Billing FAQ\""));
+    assert!(screen.contains("expandVertically(tween(220, easing = CubicBezierEasing(0.4f, 0f, 0.2f, 1f)))"));
+
+    // Radial gradient (M8)
+    assert!(screen.contains("Brush.radialGradient(colorStops = arrayOf("));
+
+    // Dotted inset border with .toPx() and PathEffect.dashPathEffect
+    assert!(screen.contains("PathEffect.dashPathEffect(floatArrayOf(0.01f, maxOf(__w * 2.5f, 4.dp.toPx())), 0f)"));
+    assert!(screen.contains("translate(__half, __half)"));
+
+    // Structured shadow suppresses legacy .shadow( and uses minSdk-26 refinelDropShadow
+    assert!(screen.contains(".refinelDropShadow("));
+    assert!(!screen.contains("import androidx.compose.ui.draw.shadow"));
+    assert!(layout.contains("Build.VERSION.SDK_INT >= Build.VERSION_CODES.P"));
+    assert!(layout.contains("BlurMaskFilter("));
+
+    // KeyboardType merged with ImeAction + Unicode-scalar max-length guarded by if (__trunc != state)
+    assert!(screen.contains("keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next)"));
+    assert!(screen.contains("keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)"));
+    assert!(screen.contains("val __trunc = refinelTruncateScalars(__next, 5); if (__trunc != email) { email = __trunc; noop() }"));
+    assert!(screen.contains("val __trunc = refinelTruncateScalars(__next, 20); if (__trunc != bio) { bio = __trunc }"));
+    assert!(screen.contains("val __trunc = refinelTruncateScalars(__next, 8); if (__trunc != secret) { secret = __trunc }"));
+}
+
+#[test]
+fn compile_compose_native_material3_tabs_and_radio_group() {
+    let src = r##"
+(app NativeMaterial3TabsAndRadioApp
+  (screen Home
+    (state tab-val :string "")
+    (state bottom-tab :string "home")
+    (state radio-val :string "A")
+    (action noop [] (set! tab-val tab-val))
+    (view
+      (vstack :id "root" :gap 12
+        (tabs :id "top_tabs" :bind tab-val :position :top :on-change (call noop)
+          (tab :id "t1" :value "one" :label "One" :icon :icon/star :disabled true
+            (text :id "t1_body" :value "Body 1"))
+          (tab :id "t2" :value "two" :label "Two" :icon :icon/settings :weight :bold :size 15 :color "#111827" :accent "#2563EB"
+            (text :id "t2_body" :value "Body 2")))
+        (tabs :id "bot_tabs" :bind bottom-tab :position :bottom :height 200 :accent "#7C3AED"
+          (tab :id "b1" :value "home" :label "Home" :icon :icon/home
+            (text :id "b1_body" :value "Home"))
+          (tab :id "b2" :value "profile" :label "Profile" :icon :icon/user
+            (text :id "b2_body" :value "Profile")))
+        (radio-group :id "rg_v" :bind radio-val :options ["A" "B" "A"] :direction :vertical :gap 10 :accent "#059669" :on-change (call noop))
+        (radio-group :id "rg_h" :bind radio-val :options ["X" "Y"] :direction :horizontal)))))
+"##;
+    let app = parse_app(src).expect("parse native material3 tabs/radio app");
+    let bundle = compile_compose(&app).expect("compile native material3 tabs/radio app");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    // Zero @OptIn (all Material3 1.3.1 APIs used here are stable!)
+    assert!(!screen.contains("@OptIn"), "tabs/radio-group must emit ZERO @OptIn:\n{screen}");
+
+    // Granular Material3 imports
+    assert!(screen.contains("import androidx.compose.material3.Tab\n"));
+    assert!(screen.contains("import androidx.compose.material3.TabRow\n"));
+    assert!(screen.contains("import androidx.compose.material3.TabRowDefaults\n"));
+    assert!(screen.contains("import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset\n"));
+    assert!(screen.contains("import androidx.compose.material3.NavigationBar\n"));
+    assert!(screen.contains("import androidx.compose.material3.NavigationBarItem\n"));
+    assert!(screen.contains("import androidx.compose.material3.NavigationBarItemDefaults\n"));
+    assert!(screen.contains("import androidx.compose.material3.RadioButton\n"));
+    assert!(screen.contains("import androidx.compose.material3.RadioButtonDefaults\n"));
+    assert!(screen.contains("import androidx.compose.foundation.selection.selectable\n"));
+    assert!(screen.contains("import androidx.compose.foundation.selection.selectableGroup\n"));
+    assert!(screen.contains("import androidx.compose.ui.semantics.Role\n"));
+
+    // Native Material3 TabRow + Tab + M5 fallback + per-tab overrides
+    assert!(screen.contains("TabRow("));
+    assert!(screen.contains("TabRowDefaults.SecondaryIndicator("));
+    assert!(screen.contains("Modifier.tabIndicatorOffset("));
+    assert!(screen.contains("fontSize = 15.sp, fontWeight = FontWeight.Bold"));
+    assert!(screen.contains(".indexOfFirst { !it }.let { if (it >= 0) it else 0 }).coerceIn(0,"));
+    assert!(screen.contains("RefinelVectorIcon("));
+
+    // Native Material3 NavigationBar + NavigationBarItem
+    assert!(screen.contains("NavigationBar {"));
+    assert!(screen.contains("NavigationBarItem("));
+    assert!(screen.contains("NavigationBarItemDefaults.colors("));
+
+    // Native Material3 RadioButton + selectableGroup + selectable Role.RadioButton
+    assert!(screen.contains(".selectableGroup()"));
+    assert!(screen.contains("Modifier.selectable(selected = __rgSelected, enabled = !("));
+    assert!(screen.contains("role = Role.RadioButton"));
+    assert!(screen.contains("RadioButton(selected = __rgSelected, onClick = null,"));
+    assert!(screen.contains("RadioButtonDefaults.colors(selectedColor ="));
+
+    // Verify granular import isolation on single-widget screens
+    let top_only = r##"
+(app TopTabsOnly
+  (screen Home
+    (state t :string "a")
+    (view
+      (tabs :id "tabs" :bind t :position :top
+        (tab :id "ta" :value "a" :label "A" (text :id "a1" :value "A"))
+        (tab :id "tb" :value "b" :label "B" (text :id "b1" :value "B"))))))
+"##;
+    let top_screen = &compile_compose(&parse_app(top_only).unwrap()).unwrap().files["HomeScreen.kt"];
+    assert!(top_screen.contains("import androidx.compose.material3.TabRow\n"));
+    assert!(!top_screen.contains("TabRowDefaults"));
+    assert!(!top_screen.contains("NavigationBar"));
+    assert!(!top_screen.contains("RadioButton"));
+
+    let bot_only = r##"
+(app BotTabsOnly
+  (screen Home
+    (state t :string "a")
+    (view
+      (tabs :id "tabs" :bind t :position :bottom
+        (tab :id "ta" :value "a" :label "A" (text :id "a1" :value "A"))
+        (tab :id "tb" :value "b" :label "B" (text :id "b1" :value "B"))))))
+"##;
+    let bot_screen = &compile_compose(&parse_app(bot_only).unwrap()).unwrap().files["HomeScreen.kt"];
+    assert!(bot_screen.contains("import androidx.compose.material3.NavigationBar\n"));
+    assert!(!bot_screen.contains("NavigationBarItemDefaults"));
+    assert!(!bot_screen.contains("TabRow"));
+    assert!(!bot_screen.contains("RadioButton"));
+
+    let radio_only = r##"
+(app RadioOnly
+  (screen Home
+    (state r :string "a")
+    (view
+      (radio-group :id "rg" :bind r :options ["a" "b"]))))
+"##;
+    let radio_screen = &compile_compose(&parse_app(radio_only).unwrap()).unwrap().files["HomeScreen.kt"];
+    assert!(radio_screen.contains("import androidx.compose.material3.RadioButton\n"));
+    assert!(!radio_screen.contains("RadioButtonDefaults"));
+    assert!(!radio_screen.contains("TabRow"));
+    assert!(!radio_screen.contains("NavigationBar"));
+}
+
+#[test]
+fn compile_compose_hybrid_option_children_and_rich_primitive_labels() {
+    let src = r##"
+(app HybridRichControlsApp
+  (screen Home
+    (state seg :string "free")
+    (state plan :string "pro")
+    (state tier :string "std")
+    (state alerts :bool true)
+    (state tos :bool false)
+    (state qty :int 2)
+    (state faq_open :bool false)
+    (view
+      (vstack :id "root" :gap 12
+        (segmented :id "seg_ctrl" :bind seg
+          (option :id "seg_free" :value "free" :label "Free" :icon :icon/circle)
+          (option :id "seg_pro" :value "pro" :accent "#2563EB"
+            (hstack :id "seg_pro_row" :gap 4 :align :center
+              (text :id "seg_pro_t" :value "Pro" :weight :bold)
+              (text :id "seg_pro_b" :value "NEW" :size 10 :color "#2563EB"))))
+        (radio-group :id "rg_rich" :bind plan :direction :vertical
+          (option :id "rg_free" :value "free" :label "Free" :icon :icon/circle)
+          (option :id "rg_pro" :value "pro" :accent "#059669"
+            (hstack :id "rg_pro_row" :gap 6 :align :center
+              (text :id "rg_pro_name" :value "Pro Plan" :weight :bold)
+              (text :id "rg_pro_price" :value "$9/mo" :size 12 :color "#6B7280"))))
+        (select :id "sel_rich" :bind tier :placeholder "Pick tier"
+          (option :id "sel_std" :value "std" :label "Standard" :icon :icon/star)
+          (option :id "sel_ent" :value "ent" :disabled true
+            (text :id "sel_ent_t" :value "Enterprise" :weight :semibold)))
+        (toggle :id "alerts" :bind alerts
+          (hstack :id "alerts_lbl" :gap 6 :align :center
+            (text :id "alerts_t" :value "Push alerts" :weight :medium)
+            (text :id "alerts_b" :value "Beta" :size 10 :color "#2563EB")))
+        (checkbox :id "tos" :bind tos
+          (text :id "tos_t" :value "I accept the terms" :size 14))
+        (stepper :id "qty" :bind qty :min 0 :max 10 :step 1
+          (text :id "qty_t" :value "Guests" :weight :semibold))
+        (link :id "docs" :url "https://example.com"
+          (hstack :id "docs_row" :gap 4 :align :center
+            (text :id "docs_t" :value "Read docs" :color "#2563EB")
+            (text :id "docs_arrow" :value "->" :color "#2563EB")))
+        (disclosure :id "faq" :bind faq_open
+          (disclosure-header :id "faq_hdr" :gap 6
+            (text :id "faq_title" :value "FAQ" :weight :bold))
+          (text :id "faq_body" :value "Answer"))))))
+"##;
+    let app = parse_app(src).expect("parse hybrid rich controls");
+    let bundle = compile_compose(&app).expect("compile hybrid rich controls");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    assert!(screen.contains("SingleChoiceSegmentedButtonRow("));
+    assert!(screen.contains("SegmentedButtonDefaults.colors(activeContainerColor = RefinelTokens.hexColor(\"#2563EB\"))"));
+    assert!(screen.contains("\"seg_pro_row\""));
+    assert!(screen.contains("RadioButtonDefaults.colors(selectedColor = RefinelTokens.hexColor(\"#059669\"))"));
+    assert!(screen.contains("\"rg_pro_row\""));
+    assert!(screen.contains("leadingIcon = { RefinelVectorIcon("));
+    assert!(screen.contains("enabled = !((false) || (true))"));
+    assert!(screen.contains("\"alerts_lbl\""));
+    assert!(screen.contains("\"tos_t\""));
+    assert!(screen.contains("\"qty_t\""));
+    assert!(screen.contains("\"docs_row\""));
+    assert!(screen.contains("\"faq_hdr\""));
+    assert!(screen.contains("LocalUriHandler"));
+}
+
+#[test]
+fn compile_compose_all_ten_decomposed_widgets() {
+    let mut src = r##"
+(app AllTenDecomposedApp
+  (screen Home
+    (state tog :bool false)
+    (state chk :bool true)
+    (state pct :float 50.0)
+    (state seg :string "a")
+    (state qty :int 2)
+    (state rg :string "x")
+    (state open_d :bool false)
+    (state tab_v :string "t1")
+    (view
+      (vstack :id "root" :gap 8
+        (toggle :id "w_toggle" :bind tog :label "Alerts")
+        (checkbox :id "w_checkbox" :bind chk :label "Accept")
+        (progress :id "w_progress_fill" :value pct :max 100.0 :width :fill)
+        (progress :id "w_progress_fixed" :value pct :max 100.0 :width 200)
+        (spinner :id "w_spinner" :size 24 :color "#2563EB")
+        (segmented :id "w_segmented" :bind seg :options ["a" "b"])
+        (stepper :id "w_stepper" :bind qty :min 0 :max 10 :step 1 :label "Qty")
+        (radio-group :id "w_radio" :bind rg :options ["x" "y"])
+        (disclosure :id "w_disclosure" :bind open_d :label "More"
+          (text :id "w_disc_body" :value "Details"))
+        (tabs :id "w_tabs" :bind tab_v :position :top
+          (tab :id "wt1" :value "t1" :label "One" (text :id "wt1_b" :value "1"))
+          (tab :id "wt2" :value "t2" :label "Two" (text :id "wt2_b" :value "2")))
+        (link :id "w_link" :url "https://example.com" :label "Docs")))))
+"##.to_string();
+
+    for node_id in [
+        "w_toggle",
+        "w_checkbox",
+        "w_progress_fill",
+        "w_progress_fixed",
+        "w_spinner",
+        "w_segmented",
+        "w_stepper",
+        "w_radio",
+        "w_disclosure",
+        "w_tabs",
+        "w_link",
+    ] {
+        src = apply_rewrites(&src, &[RewriteOp::DecomposeNode { node_id: node_id.to_string() }])
+            .unwrap_or_else(|e| panic!("decompose {node_id} failed: {e}"));
+    }
+
+    let app = parse_app(&src).expect("parse fully decomposed app");
+    let bundle = compile_compose(&app).expect("compile fully decomposed app");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    // All 10 widgets decomposed -> ZERO Material3 imports!
+    assert!(
+        !screen.contains("androidx.compose.material"),
+        "decomposed screen must emit ZERO material imports:\n{screen}"
+    );
+    // Decomposed spinner uses smooth drawArc for circular partial borders
+    assert!(screen.contains("drawArc("), "decomposed spinner must draw smooth arcs:\n{screen}");
+    assert!(screen.contains("StrokeCap.Round"));
+    // Decomposed progress :fill uses clamped positive weight() inside Row
+    assert!(screen.contains(".weight("), "decomposed progress :fill must use weight():\n{screen}");
+    assert!(screen.contains(".coerceAtLeast(0.001f)"));
+}
+
+#[test]
+fn compile_compose_phase2_flex_rtl_pull_refresh_and_spacer_guard() {
+    let src = r##"
+(app LayoutAndRefreshApp
+  (capabilities
+    (use clock/now-ms))
+  (screen Home
+    (state last-sync :float 0.0)
+    (action do-refresh [] (set! last-sync (clock/now-ms)))
+    (view
+      (vstack :id "root" :gap 8
+        (hstack :id "split_row" :gap 8 :width :fill
+          (vstack :id "rtl_flex_col" :flex 1 :layout-direction :rtl :bg "#EFF6FF"
+            (text :id "rtl_lbl" :value "RTL Flex 1"))
+          (box :id "flex2_box" :flex 2 :bg "#F0FDF4"
+            (text :id "f2_lbl" :value "Flex 2"))
+          (spacer :id "fixed_sp" :width 16)
+          (spacer :id "auto_sp"))
+        (vstack :id "feed" :flex 1 :scroll :vertical :on-refresh (call do-refresh) :layout-direction :rtl
+          (text :id "feed_item" :value (str last-sync)))))))
+"##;
+    let app = parse_app(src).expect("parse layout & refresh");
+    let bundle = compile_compose(&app).expect("compile layout & refresh");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    // PullToRefreshBox requires ExperimentalMaterial3Api OptIn + PullToRefreshBox import
+    assert!(screen.contains("@OptIn(ExperimentalMaterial3Api::class)"));
+    assert!(screen.contains("import androidx.compose.material3.pulltorefresh.PullToRefreshBox"));
+    assert!(screen.contains("import androidx.compose.runtime.CompositionLocalProvider"));
+    assert!(screen.contains("import androidx.compose.ui.platform.LocalLayoutDirection"));
+    assert!(screen.contains("import androidx.compose.ui.unit.LayoutDirection"));
+
+    // M13: CompositionLocalProvider wraps flex container directly WITHOUT Box wrapper!
+    let rtl_idx = screen
+        .find("CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {\n")
+        .expect("CompositionLocalProvider for rtl_flex_col");
+    let after_rtl = &screen[rtl_idx..];
+    let next_line = after_rtl.lines().nth(1).unwrap_or("").trim();
+    assert_eq!(
+        next_line, "Column(",
+        "CompositionLocalProvider must wrap Column directly without a Box wrapper"
+    );
+    assert!(screen.contains("modifier = Modifier.weight(1f, fill = true)"));
+    assert!(screen.contains("Modifier.weight(2f, fill = true)"));
+
+    // m9: PullToRefreshBox receives .weight(1f, fill = true) on its OUTER modifier, not inside its BoxScope!
+    assert!(screen.contains("PullToRefreshBox("));
+    assert!(screen.contains("modifier = Modifier.weight(1f, fill = true),"));
+    assert!(screen.contains("try { doRefresh() } finally {"));
+
+    // Explicit-sized Spacer skips implicit .weight(1f); unsized Spacer gets .weight(1f)
+    assert!(screen.contains("Spacer(modifier = Modifier.width(16.dp))"));
+    assert!(screen.contains("Spacer(modifier = Modifier.weight(1f))"));
+}
+
+#[test]
+fn compile_compose_phase2_transitions_b4_fully_qualified_in_zstack_and_box() {
+    let src = r##"
+(app TransitionsB4App
+  (screen Home
+    (state show-a :bool true)
+    (state show-b :bool true)
+    (state show-c :bool true)
+    (view
+      (vstack :id "root" :gap 8
+        (if :id "direct_if" :transition :slide-down :duration 200 show-a
+          (text :id "direct_txt" :value "Direct in VStack"))
+        (zstack :id "zs"
+          (if :id "zstack_if" :transition :slide-left :duration 250 show-b
+            (text :id "zstack_txt" :value "Inside ZStack")))
+        (box :id "bx"
+          (if :id "box_if" :transition :scale :duration 180 show-c
+            (text :id "box_txt" :value "Inside Box")))))))
+"##;
+    let app = parse_app(src).expect("parse transitions B4");
+    let bundle = compile_compose(&app).expect("compile transitions B4");
+    let screen = &bundle.files["HomeScreen.kt"];
+
+    // Direct child of Column uses unqualified AnimatedVisibility (not prefixed with androidx.compose.animation.)
+    assert!(screen.contains("\n            AnimatedVisibility(\n                visible = showA,"));
+    assert!(!screen.contains("androidx.compose.animation.AnimatedVisibility(\n                visible = showA,"));
+    // Nested inside ZStack and Box MUST use fully-qualified androidx.compose.animation.AnimatedVisibility (B4)
+    assert!(screen.contains("androidx.compose.animation.AnimatedVisibility(\n                    visible = showB,"));
+    assert!(screen.contains("androidx.compose.animation.AnimatedVisibility(\n                    visible = showC,"));
+    // RTL-aware horizontal slide + CubicBezierEasing(0.4f, 0f, 0.2f, 1f)
+    assert!(screen.contains("val __isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl"));
+    assert!(screen.contains("initialOffsetX = { if (__isRtl) -it else it }"));
+    assert!(screen.contains("CubicBezierEasing(0.4f, 0f, 0.2f, 1f)"));
+}
+
+#[test]
+fn compile_compose_phase2_derived_topo_order_b1_b3_and_unicode_strings_and_caps() {
+    let src = r##"
+(app DerivedStringsCapsApp
+  (capabilities
+    (use device/uuid)
+    (use clock/now-ms))
+  (fn double-it [n :int] :int (* n 2))
+  (state base :int 5)
+  (derived app-sum :int (+ app-doubled 1))
+  (derived app-doubled :int (double-it base))
+  (screen Home
+    (state sample :string "a😀b")
+    (state last-id :string "")
+    (state last-ts :float 0.0)
+    (derived summary :string (str "sum=" local-total " sub=" (substring sample 1 2) " idx=" (index-of sample "b") " len=" (len sample)))
+    (derived local-total :int (+ app-sum 10))
+    (action refresh-meta []
+      (do
+        (set! last-id (device/uuid))
+        (set! last-ts (clock/now-ms))))
+    (on-change local-total (call refresh-meta))
+    (view
+      (vstack :id "root" :gap 8
+        (text :id "out" :value (str summary " id=" last-id " ts=" last-ts))
+        (button :id "go" :label "Refresh" :on-tap (call refresh-meta))))))
+"##;
+    let app = parse_app(src).expect("parse derived + strings + caps");
+    let bundle = compile_compose(&app).expect("compile derived + strings + caps");
+    let store = &bundle.files["RefinelAppStore.kt"];
+    let screen = &bundle.files["HomeScreen.kt"];
+    let logic = &bundle.files["RefinelLogic.kt"];
+    let caps = &bundle.files["RefinelCapabilities.kt"];
+
+    // B3: RefinelAppStore emits private var accessors even though app.actions is empty,
+    // and emits app deriveds in topo order (appDoubled BEFORE appSum), qualifying RefinelLogic.doubleIt!
+    assert!(store.contains("private var base: Int"));
+    let app_doubled_pos = store
+        .find("val appDoubled: Int\n        get() = RefinelLogic.doubleIt(base)")
+        .expect("appDoubled on store");
+    let app_sum_pos = store
+        .find("val appSum: Int\n        get() = appDoubled + 1")
+        .expect("appSum on store");
+    assert!(app_doubled_pos < app_sum_pos, "app deriveds must be topo-sorted");
+
+    // B1: Screen local derived functions emitted in strict topo order (localTotal BEFORE summary)
+    // AFTER state declarations and BEFORE actions & effects!
+    let state_pos = screen.find("var lastTs by remember").expect("screen state decl");
+    let local_total_pos = screen
+        .find("fun __derived_localTotal(): Int = __refinelStore.appSum + 10")
+        .expect("screen localTotal derived");
+    let summary_pos = screen
+        .find("fun __derived_summary(): String =")
+        .expect("screen summary derived");
+    let action_pos = screen.find("suspend fun refreshMeta()").expect("screen action");
+    let effect_pos = screen.find("LaunchedEffect(__derived_localTotal())").expect("on-change effect");
+    assert!(state_pos < local_total_pos, "deriveds must appear after state declarations");
+    assert!(local_total_pos < summary_pos, "screen deriveds must be topo-sorted (B1)");
+    assert!(summary_pos < action_pos, "deriveds must appear before screen actions (B1)");
+    assert!(action_pos < effect_pos, "effects must appear after deriveds and actions");
+    assert!(screen.contains("__derived_summary()"));
+
+    // Unicode-scalar string runtime helpers in RefinelLogic.kt
+    assert!(logic.contains("fun strLen(s: String): Int = s.codePointCount(0, s.length)"));
+    assert!(logic.contains("fun substring(s: String, start: Int, end: Int): String"));
+    assert!(logic.contains("s.offsetByCodePoints(0, lo)"));
+    assert!(logic.contains("fun indexOf(s: String, needle: String): Int"));
+    assert!(logic.contains("s.codePointCount(0, utf16Idx)"));
+
+    // New capabilities: device/uuid & clock/now-ms
+    assert_eq!(bundle.permissions, vec!["device/uuid", "clock/now-ms"]);
+    assert!(caps.contains("java.util.UUID.randomUUID().toString().lowercase(java.util.Locale.ROOT)"));
+    assert!(caps.contains("System.currentTimeMillis().toDouble()"));
+    assert!(screen.contains("RefinelDevice.uuid()"));
+    assert!(screen.contains("RefinelClock.nowMs()"));
+}
+
+#[test]
+fn compile_compose_bare_counter_emits_zero_material_imports() {
+    let src = include_str!("../../../examples/counter.rfl");
+    let app = parse_app(src).expect("parse counter");
+    let bundle = compile_compose(&app).expect("compile counter");
+    for (filename, content) in &bundle.files {
+        assert!(
+            !content.contains("androidx.compose.material"),
+            "bare counter file {filename} must emit ZERO material imports"
+        );
+        assert!(
+            !content.contains("@OptIn"),
+            "bare counter file {filename} must emit ZERO @OptIn"
+        );
+    }
 }

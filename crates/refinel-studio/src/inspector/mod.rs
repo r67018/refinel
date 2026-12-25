@@ -10,6 +10,12 @@ pub use motion_editor::{
     motion_custom_conversion_ops, motion_preset_selection_ops, motion_trigger_selection_ops,
 };
 use motion_editor::*;
+pub use prop_editors::{
+    MARGIN_EDGE_PROPS, PADDING_EDGE_PROPS, STRUCTURED_SHADOW_PROPS, border_style_ops,
+    gradient_angle_ops, gradient_mode_switch_ops, gradient_replace_stop_color_ops,
+    gradient_reverse_stops_ops, has_active_shadow, is_per_side_spacing, layout_direction_ops,
+    resolve_spacing_side_values, spacing_mode_switch_ops, text_bool_toggle_ops,
+};
 use prop_editors::*;
 pub use responsive::{
     BreakpointOp, ResponsiveNumericRule, VIEWPORT_MAX_BP, VIEWPORT_MIN_BP, ViewportCondition,
@@ -20,8 +26,9 @@ pub use responsive::{
 use responsive::*;
 pub use specs::{
     InspectorInputSpec, PropertySlot, category_prop_slots, category_prop_slots_for_node,
-    collect_inspector_input_specs, flatten_nodes, format_number, next_new_color_token,
-    next_new_number_token, node_kind_display_name, sanitize_token_name_input,
+    category_prop_slots_with_context, collect_inspector_input_specs, flatten_nodes, format_number,
+    next_new_color_token, next_new_number_token, node_kind_display_name, parent_is_flex_stack,
+    parent_kind_for_node, sanitize_token_name_input,
 };
 use specs::*;
 use style_theme::*;
@@ -60,10 +67,19 @@ pub enum KeyframeChannel {
     Opacity,
     X,
     Y,
+    Scale,
+    Rotate,
 }
 
 impl KeyframeChannel {
-    pub const ALL: [Self; 4] = [Self::Time, Self::Opacity, Self::X, Self::Y];
+    pub const ALL: [Self; 6] = [
+        Self::Time,
+        Self::Opacity,
+        Self::X,
+        Self::Y,
+        Self::Scale,
+        Self::Rotate,
+    ];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -71,6 +87,8 @@ impl KeyframeChannel {
             Self::Opacity => "opacity",
             Self::X => "x",
             Self::Y => "y",
+            Self::Scale => "scale",
+            Self::Rotate => "rotate",
         }
     }
 
@@ -80,6 +98,8 @@ impl KeyframeChannel {
             "opacity" => Some(Self::Opacity),
             "x" => Some(Self::X),
             "y" => Some(Self::Y),
+            "scale" => Some(Self::Scale),
+            "rotate" => Some(Self::Rotate),
             _ => None,
         }
     }
@@ -88,6 +108,8 @@ impl KeyframeChannel {
         match self {
             Self::Time | Self::Opacity => "%",
             Self::X | Self::Y => "pt",
+            Self::Scale => "×",
+            Self::Rotate => "°",
         }
     }
 
@@ -95,6 +117,8 @@ impl KeyframeChannel {
         match self {
             Self::Time | Self::Opacity => (0.0, 100.0),
             Self::X | Self::Y => (-200.0, 200.0),
+            Self::Scale => (0.1, 3.0),
+            Self::Rotate => (-180.0, 180.0),
         }
     }
 
@@ -104,6 +128,15 @@ impl KeyframeChannel {
             Self::Opacity => keyframe.opacity as f64 * 100.0,
             Self::X => keyframe.x as f64,
             Self::Y => keyframe.y as f64,
+            Self::Scale => keyframe.scale as f64,
+            Self::Rotate => keyframe.rotate as f64,
+        }
+    }
+
+    pub fn format_value(self, value: f64) -> String {
+        match self {
+            Self::Scale => refinel_core::animation::format_decimal(value as f32, 2),
+            _ => format_number(value),
         }
     }
 }
@@ -174,6 +207,17 @@ pub fn update_keyframe_channel(
             keyframes[index].y = clamped as f32;
             clamped
         }
+        KeyframeChannel::Scale => {
+            let clamped = ((raw * 100.0).round() / 100.0)
+                .clamp(0.0, refinel_core::animation::MAX_SCALE as f64);
+            keyframes[index].scale = clamped as f32;
+            clamped
+        }
+        KeyframeChannel::Rotate => {
+            let clamped = raw.round().clamp(-360.0, 360.0);
+            keyframes[index].rotate = clamped as f32;
+            clamped
+        }
     }
 }
 
@@ -211,11 +255,16 @@ pub fn insert_keyframe_at_midpoint(
         .clamp(0.0, 100.0);
     let x = (a.x + (b.x - a.x) * frac).round();
     let y = (a.y + (b.y - a.y) * frac).round();
-    let inserted = AnimationKeyframe::new(
+    let scale = (((a.scale + (b.scale - a.scale) * frac) * 100.0).round() / 100.0)
+        .clamp(0.0, refinel_core::animation::MAX_SCALE);
+    let rotate = (a.rotate + (b.rotate - a.rotate) * frac).round();
+    let inserted = AnimationKeyframe::with_transform(
         mid,
         opacity_pct / 100.0,
         x,
         y,
+        scale,
+        rotate,
     );
     let mut out = keyframes.to_vec();
     out.insert(insert_idx, inserted);
@@ -302,10 +351,16 @@ impl InspectorCategory {
     pub fn for_kind(kind: &str) -> &'static [Self] {
         match kind {
             "text" | "button" | "text-field" | "text-area" | "password-field" | "toggle"
-            | "checkbox" | "select" | "date-picker" => &Self::ALL,
+            | "checkbox" | "select" | "date-picker" | "stepper" | "link" | "tabs"
+            | "radio-group" | "disclosure" => &Self::ALL,
             "span" => &[Self::Text, Self::Appearance],
+            "sheet" | "dialog" => &[Self::Appearance, Self::Layout],
+            "tab" | "option" => &[Self::Text, Self::Appearance],
+            "disclosure-header" => &[Self::Text, Self::Appearance, Self::Layout],
             "vstack" | "hstack" | "zstack" | "box" | "grid" | "image" | "slider" | "spinner"
-            | "divider" => &[Self::Appearance, Self::Layout, Self::Motion],
+            | "divider" | "progress" | "segmented" => {
+                &[Self::Appearance, Self::Layout, Self::Motion]
+            }
             _ => &[],
         }
     }
@@ -321,18 +376,22 @@ impl InspectorCategory {
 
     pub fn for_prop(kind: &str, prop_name: &str) -> Self {
         match prop_name {
-            "color" | "bg" | "border-color" | "accent" | "radius" | "radius-top"
-            | "radius-bottom" | "radius-top-left" | "radius-top-right" | "radius-bottom-right"
-            | "radius-bottom-left" | "shadow" | "border" | "border-top" | "border-right"
-            | "border-bottom" | "border-left" | "opacity" | "scale" | "rotate"
-            | "backdrop-blur" | "blur" | "src" | "alt" | "fit" | "orientation" | "thickness"
-            | "min" | "max" | "step" | "disabled" => Self::Appearance,
+            "color" | "bg" | "border-color" | "border-style" | "accent" | "radius"
+            | "radius-top" | "radius-bottom" | "radius-top-left" | "radius-top-right"
+            | "radius-bottom-right" | "radius-bottom-left" | "shadow" | "shadow-color"
+            | "shadow-x" | "shadow-y" | "shadow-blur" | "border" | "border-top"
+            | "border-right" | "border-bottom" | "border-left" | "opacity" | "scale"
+            | "rotate" | "backdrop-blur" | "blur" | "src" | "alt" | "fit" | "orientation"
+            | "thickness" | "min" | "max" | "step" | "disabled" => Self::Appearance,
             "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
-            | "aspect-ratio" | "columns" | "column-gap" | "row-gap" | "padding" | "padding-x"
-            | "padding-y" | "margin" | "margin-x" | "margin-y" | "gap" | "justify" | "scroll"
-            | "offset-x" | "offset-y" | "clip" | "rows" | "visible" | "direction" => Self::Layout,
+            | "aspect-ratio" | "flex" | "layout-direction" | "columns" | "column-gap"
+            | "row-gap" | "padding" | "padding-x" | "padding-y" | "padding-top"
+            | "padding-right" | "padding-bottom" | "padding-left" | "margin" | "margin-x"
+            | "margin-y" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
+            | "z-index" | "gap" | "justify" | "scroll" | "offset-x" | "offset-y" | "clip"
+            | "rows" | "visible" | "direction" => Self::Layout,
             "animate" | "animate-on" | "duration" | "delay" | "loop" | "easing"
-            | "keyframes" => Self::Motion,
+            | "keyframes" | "transition" => Self::Motion,
             "align" => {
                 if matches!(
                     kind,
@@ -343,9 +402,10 @@ impl InspectorCategory {
                     Self::Layout
                 }
             }
-            "value" | "label" | "placeholder" | "font" | "weight" | "size" | "icon" | "bind"
-            | "on-tap" | "on-submit" | "line-height" | "letter-spacing" | "max-lines"
-            | "underline" | "strikethrough" => Self::Text,
+            "icon" => Self::Text,
+            "value" | "label" | "placeholder" | "font" | "weight" | "size" | "italic"
+            | "tabular-nums" | "bind" | "on-tap" | "on-submit" | "line-height"
+            | "letter-spacing" | "max-lines" | "underline" | "strikethrough" => Self::Text,
             _ => Self::for_kind(kind).first().copied().unwrap_or(Self::Text),
         }
     }
@@ -1092,7 +1152,10 @@ pub fn render_inspector(
         callbacks,
     ));
 
-    if !matches!(node.kind.as_str(), "if" | "for") {
+    if !matches!(
+        node.kind.as_str(),
+        "if" | "for" | "alert" | "tab" | "option" | "disclosure-header"
+    ) {
         root = root.child(render_node_state_bar(
             node,
             selected_state.as_deref(),
@@ -1159,7 +1222,7 @@ pub fn render_inspector(
             sname,
             "style",
         );
-        if style_active && !matches!(node.kind.as_str(), "if" | "for") {
+        if style_active && !matches!(node.kind.as_str(), "if" | "for" | "alert") {
             cards_inner = cards_inner.child(render_style_picker_card(
                 snode,
                 &base_edit_id,
@@ -1247,7 +1310,10 @@ pub fn render_inspector(
         .props
         .iter()
         .any(|prop| prop.name == "style" && matches!(prop.value, ResolvedPropValue::String { .. }));
-    if !matches!(node.kind.as_str(), "if" | "for")
+    if !matches!(
+        node.kind.as_str(),
+        "if" | "for" | "alert" | "tab" | "option" | "disclosure-header"
+    )
         && (!snapshot.tokens.styles.is_empty() || has_style_binding)
     {
         root = root.child(
@@ -1335,12 +1401,31 @@ pub fn render_inspector(
         ));
     } else {
         let is_root = !client.is_component_tab_active() && client.is_root_node(&node.id);
-        let slots = category_prop_slots_for_node(&base_edit_node, active_category, is_root);
+        let in_flex_stack = !is_root && parent_is_flex_stack(&snapshot.tree, &node.id);
+        let slots =
+            category_prop_slots_with_context(&base_edit_node, active_category, is_root, in_flex_stack);
         let has_unified_size = active_category == InspectorCategory::Layout
             && !is_root
-            && !matches!(node.kind.as_str(), "if" | "for");
+            && !matches!(
+                node.kind.as_str(),
+                "if" | "for" | "alert" | "sheet" | "dialog" | "tab" | "option" | "disclosure-header"
+            );
         let has_container_layout = active_category == InspectorCategory::Layout
             && matches!(node.kind.as_str(), "vstack" | "hstack" | "grid");
+
+        let italic_slot = slots.iter().find(|s| s.name == "italic");
+        let tabular_slot = slots.iter().find(|s| s.name == "tabular-nums");
+        let combine_text_toggles = active_category == InspectorCategory::Text
+            && italic_slot.is_some()
+            && tabular_slot.is_some()
+            && !matches!(
+                italic_slot.and_then(|s| s.prop.as_ref()).map(|p| &p.provenance),
+                Some(PropProvenance::Expression { .. })
+            )
+            && !matches!(
+                tabular_slot.and_then(|s| s.prop.as_ref()).map(|p| &p.provenance),
+                Some(PropProvenance::Expression { .. })
+            );
 
         let rendered_slots: Vec<&PropertySlot> = slots
             .iter()
@@ -1351,6 +1436,9 @@ pub fn render_inspector(
                     return false;
                 }
                 if has_container_layout && node.kind == "grid" && slot.name == "columns" {
+                    return false;
+                }
+                if combine_text_toggles && slot.name == "tabular-nums" {
                     return false;
                 }
                 true
@@ -1368,6 +1456,27 @@ pub fn render_inspector(
             }));
         } else {
             for slot in rendered_slots {
+                if combine_text_toggles && slot.name == "italic" {
+                    let focused = matches!(
+                        client.selected_property.as_deref(),
+                        Some("italic") | Some("tabular-nums")
+                    );
+                    if let (Some(it_slot), Some(tab_slot)) = (italic_slot, tabular_slot) {
+                        cards_inner = cards_inner.child(render_text_style_card(
+                            &base_edit_node,
+                            it_slot,
+                            tab_slot,
+                            client,
+                            theme,
+                            preview_is_dark,
+                            card_outer_w,
+                            card_inner_w,
+                            focused,
+                            callbacks,
+                        ));
+                    }
+                    continue;
+                }
                 let focused = client.selected_property.as_deref() == Some(slot.name.as_str());
                 cards_inner = cards_inner.child(render_property_card(
                     &base_edit_node,
@@ -2750,7 +2859,10 @@ pub fn state_override_slots(
     state_name: &str,
     is_root: bool,
 ) -> Vec<PropertySlot> {
-    if state_node.kind == "if" || state_node.kind == "for" {
+    if matches!(
+        state_node.kind.as_str(),
+        "if" | "for" | "alert" | "tab" | "option" | "disclosure-header"
+    ) {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -2761,7 +2873,7 @@ pub fn state_override_slots(
         InspectorCategory::Layout,
     ] {
         for &name in standard_category_props(&state_node.kind, category) {
-            if is_root && matches!(name, "width" | "height" | "aspect-ratio") {
+            if is_root && matches!(name, "width" | "height" | "aspect-ratio" | "z-index") {
                 continue;
             }
             if state_prop_is_active(
@@ -2779,12 +2891,65 @@ pub fn state_override_slots(
                 });
             }
         }
+        if category == InspectorCategory::Appearance {
+            let std_app = standard_category_props(&state_node.kind, InspectorCategory::Appearance);
+            if std_app.contains(&"border")
+                && state_prop_is_active(
+                    state_overridden_props,
+                    armed_state_overrides,
+                    base_edit_id,
+                    state_name,
+                    "border-style",
+                )
+                && seen.insert("border-style".to_string())
+            {
+                let prop = state_node
+                    .props
+                    .iter()
+                    .find(|p| p.name == "border-style")
+                    .cloned();
+                out.push(PropertySlot {
+                    name: "border-style".to_string(),
+                    prop,
+                });
+            }
+            if std_app.contains(&"shadow") {
+                for name in STRUCTURED_SHADOW_PROPS {
+                    if state_prop_is_active(
+                        state_overridden_props,
+                        armed_state_overrides,
+                        base_edit_id,
+                        state_name,
+                        name,
+                    ) && seen.insert(name.to_string())
+                    {
+                        let prop = state_node.props.iter().find(|p| p.name == name).cloned();
+                        out.push(PropertySlot {
+                            name: name.to_string(),
+                            prop,
+                        });
+                    }
+                }
+            }
+        }
         if category == InspectorCategory::Layout {
             let extra_layout: &[&str] = match state_node.kind.as_str() {
                 "grid" => &[
                     "visible",
                     "column-gap",
                     "row-gap",
+                    "padding-x",
+                    "padding-y",
+                    "padding-top",
+                    "padding-right",
+                    "padding-bottom",
+                    "padding-left",
+                    "margin-x",
+                    "margin-y",
+                    "margin-top",
+                    "margin-right",
+                    "margin-bottom",
+                    "margin-left",
                     "min-width",
                     "max-width",
                     "min-height",
@@ -2794,6 +2959,32 @@ pub fn state_override_slots(
                 "vstack" | "hstack" => &[
                     "visible",
                     "direction",
+                    "padding-x",
+                    "padding-y",
+                    "padding-top",
+                    "padding-right",
+                    "padding-bottom",
+                    "padding-left",
+                    "margin-x",
+                    "margin-y",
+                    "margin-top",
+                    "margin-right",
+                    "margin-bottom",
+                    "margin-left",
+                    "min-width",
+                    "max-width",
+                    "min-height",
+                    "max-height",
+                    "aspect-ratio",
+                ],
+                "divider" => &[
+                    "visible",
+                    "margin-x",
+                    "margin-y",
+                    "margin-top",
+                    "margin-right",
+                    "margin-bottom",
+                    "margin-left",
                     "min-width",
                     "max-width",
                     "min-height",
@@ -2802,6 +2993,18 @@ pub fn state_override_slots(
                 ],
                 _ => &[
                     "visible",
+                    "padding-x",
+                    "padding-y",
+                    "padding-top",
+                    "padding-right",
+                    "padding-bottom",
+                    "padding-left",
+                    "margin-x",
+                    "margin-y",
+                    "margin-top",
+                    "margin-right",
+                    "margin-bottom",
+                    "margin-left",
                     "min-width",
                     "max-width",
                     "min-height",
@@ -2819,6 +3022,7 @@ pub fn state_override_slots(
                             | "min-height"
                             | "max-height"
                             | "aspect-ratio"
+                            | "z-index"
                     )
                 {
                     continue;
@@ -2841,17 +3045,20 @@ pub fn state_override_slots(
         }
     }
     for p in &state_node.props {
-        if matches!(
-            p.name.as_str(),
-            "bind" | "on-tap" | "on-submit" | "style" | "animate-on"
-        ) {
+        if is_excluded_from_fallback_slots(&state_node.kind, &p.name) {
             continue;
         }
         if is_root
             && matches!(
                 p.name.as_str(),
-                "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
-                | "aspect-ratio"
+                "width"
+                    | "height"
+                    | "min-width"
+                    | "max-width"
+                    | "min-height"
+                    | "max-height"
+                    | "aspect-ratio"
+                    | "z-index"
             )
         {
             continue;
@@ -2883,7 +3090,10 @@ pub fn available_state_override_groups(
     is_root: bool,
     has_styles: bool,
 ) -> Vec<(&'static str, Vec<&'static str>)> {
-    if base_node.kind == "if" || base_node.kind == "for" {
+    if matches!(
+        base_node.kind.as_str(),
+        "if" | "for" | "alert" | "tab" | "option" | "disclosure-header"
+    ) {
         return Vec::new();
     }
     let is_expression_prop = |prop_name: &str| {
@@ -2913,7 +3123,7 @@ pub fn available_state_override_groups(
             names.push("style");
         }
         for &name in standard_category_props(&base_node.kind, category) {
-            if is_root && matches!(name, "width" | "height" | "aspect-ratio") {
+            if is_root && matches!(name, "width" | "height" | "aspect-ratio" | "z-index") {
                 continue;
             }
             if is_expression_prop(name) {
@@ -2929,12 +3139,50 @@ pub fn available_state_override_groups(
                 names.push(name);
             }
         }
+        if category == InspectorCategory::Appearance {
+            let std_app = standard_category_props(&base_node.kind, InspectorCategory::Appearance);
+            if std_app.contains(&"border")
+                && !is_expression_prop("border-style")
+                && !state_prop_is_active(
+                    state_overridden_props,
+                    armed_state_overrides,
+                    base_edit_id,
+                    state_name,
+                    "border-style",
+                )
+            {
+                names.push("border-style");
+            }
+            if std_app.contains(&"shadow") {
+                for name in STRUCTURED_SHADOW_PROPS {
+                    if !is_expression_prop(name)
+                        && !state_prop_is_active(
+                            state_overridden_props,
+                            armed_state_overrides,
+                            base_edit_id,
+                            state_name,
+                            name,
+                        )
+                    {
+                        names.push(name);
+                    }
+                }
+            }
+        }
         if category == InspectorCategory::Layout {
             let extra_layout: &[&str] = match base_node.kind.as_str() {
                 "grid" => &[
                     "visible",
                     "column-gap",
                     "row-gap",
+                    "padding-top",
+                    "padding-right",
+                    "padding-bottom",
+                    "padding-left",
+                    "margin-top",
+                    "margin-right",
+                    "margin-bottom",
+                    "margin-left",
                     "min-width",
                     "max-width",
                     "min-height",
@@ -2944,6 +3192,26 @@ pub fn available_state_override_groups(
                 "vstack" | "hstack" => &[
                     "visible",
                     "direction",
+                    "padding-top",
+                    "padding-right",
+                    "padding-bottom",
+                    "padding-left",
+                    "margin-top",
+                    "margin-right",
+                    "margin-bottom",
+                    "margin-left",
+                    "min-width",
+                    "max-width",
+                    "min-height",
+                    "max-height",
+                    "aspect-ratio",
+                ],
+                "divider" => &[
+                    "visible",
+                    "margin-top",
+                    "margin-right",
+                    "margin-bottom",
+                    "margin-left",
                     "min-width",
                     "max-width",
                     "min-height",
@@ -2952,6 +3220,14 @@ pub fn available_state_override_groups(
                 ],
                 _ => &[
                     "visible",
+                    "padding-top",
+                    "padding-right",
+                    "padding-bottom",
+                    "padding-left",
+                    "margin-top",
+                    "margin-right",
+                    "margin-bottom",
+                    "margin-left",
                     "min-width",
                     "max-width",
                     "min-height",
@@ -2969,6 +3245,7 @@ pub fn available_state_override_groups(
                             | "min-height"
                             | "max-height"
                             | "aspect-ratio"
+                            | "z-index"
                     )
                 {
                     continue;
@@ -3755,8 +4032,58 @@ fn render_property_card(
             .any(|p| matches!(p.name.as_str(), "column-gap" | "row-gap"))
             || live_override_value(client, node, "column-gap").is_some()
             || live_override_value(client, node, "row-gap").is_some());
-    let is_local_set = (slot.prop.is_some() && !inherited_style) || is_grid_split_gap;
-    let is_set_or_live = slot.prop.is_some() || has_live_override || is_grid_split_gap;
+    let is_spacing_card =
+        selected_state.is_none() && matches!(slot.name.as_str(), "padding" | "margin");
+    let is_per_side_spacing_active =
+        is_spacing_card && is_per_side_spacing(client, node, &slot.name);
+    let spacing_local_props: Vec<String> = if is_spacing_card {
+        spacing_family_props(&slot.name)
+            .into_iter()
+            .filter(|name| {
+                node.props
+                    .iter()
+                    .any(|p| p.name == *name && !prop_is_inherited_style(p))
+            })
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let is_border_card = selected_state.is_none() && slot.name == "border";
+    let border_style_local = is_border_card
+        && node
+            .props
+            .iter()
+            .any(|p| p.name == "border-style" && !prop_is_inherited_style(p));
+    let border_style_any = is_border_card
+        && (node.props.iter().any(|p| p.name == "border-style")
+            || live_override_value(client, node, "border-style").is_some());
+    let is_shadow_card = selected_state.is_none() && slot.name == "shadow";
+    let shadow_sub_local_props: Vec<String> = if is_shadow_card {
+        STRUCTURED_SHADOW_PROPS
+            .into_iter()
+            .filter(|name| {
+                node.props
+                    .iter()
+                    .any(|p| p.name == *name && !prop_is_inherited_style(p))
+            })
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let shadow_expanded = is_shadow_card && has_active_shadow(client, node);
+    let is_local_set = (slot.prop.is_some() && !inherited_style)
+        || is_grid_split_gap
+        || !spacing_local_props.is_empty()
+        || border_style_local
+        || !shadow_sub_local_props.is_empty();
+    let is_set_or_live = slot.prop.is_some()
+        || has_live_override
+        || is_grid_split_gap
+        || is_per_side_spacing_active
+        || border_style_any
+        || shadow_expanded;
     let title_highlighted = selected_state.is_some() || is_set_or_live;
     let effective = effective_slot_value(client, node, slot, preview_is_dark);
 
@@ -3810,6 +4137,10 @@ fn render_property_card(
             let has_gap_prop = slot.prop.is_some() && !inherited_style;
             let has_col_gap = node.props.iter().any(|p| p.name == "column-gap");
             let has_row_gap = node.props.iter().any(|p| p.name == "row-gap");
+            let remove_spacing_props = spacing_local_props.clone();
+            let remove_border_style = border_style_local;
+            let has_main_prop = slot.prop.is_some() && !inherited_style;
+            let remove_shadow_sub_props = shadow_sub_local_props.clone();
             header = header.child(widgets::icon_circle_button(
                 format!("del:{}:{}", node.id, slot.name),
                 Icon::RotateCcw,
@@ -3838,6 +4169,32 @@ fn render_property_card(
                                 prop: "row-gap".to_string(),
                             });
                         }
+                    } else if !remove_spacing_props.is_empty() {
+                        for prop in &remove_spacing_props {
+                            ops.push(RewriteOp::RemoveNodeProp {
+                                node_id: nid.clone(),
+                                prop: prop.clone(),
+                            });
+                        }
+                    } else if remove_border_style || !remove_shadow_sub_props.is_empty() {
+                        if has_main_prop {
+                            ops.push(RewriteOp::RemoveNodeProp {
+                                node_id: nid.clone(),
+                                prop: pname.clone(),
+                            });
+                        }
+                        if remove_border_style {
+                            ops.push(RewriteOp::RemoveNodeProp {
+                                node_id: nid.clone(),
+                                prop: "border-style".to_string(),
+                            });
+                        }
+                        for prop in &remove_shadow_sub_props {
+                            ops.push(RewriteOp::RemoveNodeProp {
+                                node_id: nid.clone(),
+                                prop: prop.clone(),
+                            });
+                        }
                     } else {
                         ops.push(RewriteOp::RemoveNodeProp {
                             node_id: nid.clone(),
@@ -3862,6 +4219,25 @@ fn render_property_card(
             )
         {
             render_grid_gap_editor(
+                node,
+                slot,
+                tokens,
+                client,
+                theme,
+                preview_is_dark,
+                fonts,
+                motion,
+                card_inner_w,
+                inputs,
+                callbacks,
+            )
+        } else if is_spacing_card
+            && (!matches!(
+                slot.prop.as_ref().map(|p| &p.provenance),
+                Some(PropProvenance::Expression { .. })
+            ) || is_per_side_spacing_active)
+        {
+            render_spacing_edges_editor(
                 node,
                 slot,
                 tokens,
@@ -3986,7 +4362,34 @@ fn render_property_card(
                 }
             }
         };
-        card.child(body)
+        card = card.child(body);
+        if is_border_card {
+            card = card.child(render_border_style_section(
+                node,
+                client,
+                theme,
+                preview_is_dark,
+                fonts,
+                motion,
+                card_inner_w,
+                callbacks,
+            ));
+        }
+        if shadow_expanded {
+            card = card.child(render_structured_shadow_controls(
+                node,
+                tokens,
+                client,
+                ui_state,
+                theme,
+                preview_is_dark,
+                fonts,
+                card_inner_w,
+                inputs,
+                callbacks,
+            ));
+        }
+        card
     })
 }
 

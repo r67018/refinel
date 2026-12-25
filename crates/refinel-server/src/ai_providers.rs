@@ -197,11 +197,11 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
                 None => "対象スコープ: 画面全体。別役割の画面が必要なら2〜4画面程度に積極的に分割して遷移を繋ぐ。".to_string(),
             };
             format!(
-                "Refinel StudioのUI編集AI。日本語で簡潔に、括弧や内部記法・ツール名を書かず見た目だけ伝える。\n\
-                 画面情報は同梱済み。確認用の get_document・verify は不要、即編集。出力依頼のみ compile。\n\
-                 共通ナビや反復カード・行など再利用UIは積極的に upsert_component で分離し、単発の小要素は細分化しない。共通遷移・データは upsert(action/state) を shared:true に。改名は rename、削除は remove。状態別は states で英語標準ID。\n\
-                 {screen_scope}単機能や軽微修正は1画面のまま。単発は update_node、複数は apply_edits、比較のみ propose_variants。1回で整えて即適用。\n\
-                 {language_summary}\n"
+                "Refinel StudioのUI編集AI。日本語で簡潔に、括弧・内部記法・ツール名なし。\n\
+                 画面情報は同梱済。get_document・verify 不要、即編集。出力依頼のみ compile。\n\
+                 再利用UIは積極的に upsert_component で分離し、単発の小要素は細分化しない。共有は upsert(action/state/derived) で shared:true。改名は rename、削除は remove。状態別は states。\n\
+                 {screen_scope}単機能や軽微修正は1画面のまま。単発 update_node、複数 apply_edits、比較 propose_variants、分解 decompose_node。\n\
+                 {language_summary} option/disclosure-header・ラベル子要素可。\n"
             )
         }
         AiEditScope::Node { node_id } => format!(
@@ -217,10 +217,10 @@ pub fn build_system_prompt(ctx: &PromptContext<'_>, cli_tool_protocol: bool) -> 
             AiEditScope::Screen => {
                 prompt.push_str(
                     "\nツール呼び出しは <refinel_tool>{\"name\":\"ツール名\",\"arguments\":{...}}</refinel_tool>。複数同時可。\n\
-                     ツール: get_document {screen?,node_id?,summary?}, get_language_reference {topic?}, update_node {node_id,state?,when?,upsert_state?,remove_state?,props?|prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node,ops?}, apply_edits {edits:[{op,...}]}, propose_variants {variants:[{title,screen}]}, list_assets {}, list_components {}, get_component {name}, upsert_component {name,file?,params?,view,import?}, remove_component {name,file?}, verify {target?}, compile {target?,output_dir?}\n\
-                     apply_edits の op: update_node, insert_node, replace_node, replace_screen, upsert_component, remove_component, set_capabilities, upsert (target: token/style/asset/record/enum/function/state/action/tick/on_appear/on_disappear/on_change), rename (target: app/screen/node/style/token/state/action/function/record/enum), remove (target: screen/node または upsert と同 target)。各 edit は {\"op\":\"名前\",...引数}。props は一括指定、null で削除。\n\
-                     コンポーネントは params を view で参照し子要素位置に kind \"slot\"。共有 state と shared:true の action も直接参照・呼出可。画面は kind にコンポーネント名を指定。\n\
-                     値はリテラル、\":keyword/:token\"、{\"action\":\"名前\",\"args\":[...]}、{\"bind\":\"状態\"}、式 {\"kind\":...}。ノード {id,kind,props,states?,children?,condition?,for?}、状態 {name,when,props?}、画面 {name,view,states?,functions?,actions?,ticks?,on_appear?,on_disappear?,on_change?}。最後はツールタグなしで日本語の短い完了報告だけを返す。\n",
+                     ツール: get_document {screen?,node_id?,summary?}, get_language_reference {topic?}, update_node {node_id,state?,when?,upsert_state?,remove_state?,props?|prop,value|token_ref|icon_ref|remove|toggle_stack_axis|move_node,ops?}, decompose_node {node_id,screen?}, apply_edits {edits:[{op,...}]}, propose_variants {variants:[{title,screen}]}, list_assets {}, list_components {}, get_component {name}, upsert_component {name,file?,params?,view,import?}, remove_component {name,file?}, verify {target?}, compile {target?,output_dir?}\n\
+                     apply_edits op: update_node, decompose_node, insert_node, replace_node, replace_screen, upsert_component, remove_component, set_capabilities, upsert (token/style/asset/record/enum/function/state/derived/action/tick/on_appear/on_disappear/on_change), rename (app/screen/node/style/token/state/derived/action/function/record/enum), remove (screen/node|upsert種別)。各editは{\"op\":\"名前\",...}。props一括可、nullで削除。\n\
+                     コンポーネントは params 参照、子位置に kind \"slot\"。共有 state と shared:true action を直接呼出可。画面は kind にコンポーネント名。\n\
+                     値はリテラル、\":kw/:tok\"、{\"action\":\"名\",\"args\":[...]}、{\"bind\":\"状態\"}、式 {\"kind\":...}。ノード {id,kind,props,states?,children?,condition?,for?}、状態 {name,when,props?}、画面 {name,view,states?,derived?,functions?,actions?,ticks?,on_appear?,on_disappear?,on_change?}。最後はタグなしで短い完了報告。\n",
                 );
             }
             AiEditScope::Node { node_id } => {
@@ -3489,10 +3489,32 @@ mod tests {
             false,
         );
         assert!(
-            screen.chars().count() < 850,
+            screen.chars().count() < 950,
             "screen prompt too long: {}",
             screen.chars().count()
         );
+        for kind in [
+            "progress",
+            "segmented",
+            "stepper",
+            "alert",
+            "link",
+            "sheet",
+            "dialog",
+            "tabs",
+            "tab",
+            "radio-group",
+            "option",
+            "disclosure",
+            "disclosure-header",
+        ] {
+            assert!(
+                screen.contains(kind),
+                "screen prompt missing view kind '{kind}'"
+            );
+        }
+        assert!(screen.contains("decompose_node"));
+        assert!(screen.contains("derived"));
         assert!(screen.contains("get_document"));
         assert!(screen.contains("upsert_component"));
         assert!(screen.contains("upsert"));
@@ -3521,8 +3543,9 @@ mod tests {
         assert!(screen_cli.contains("list_assets"));
         assert!(screen_cli.contains("on_appear/on_disappear/on_change"));
         assert!(
-            screen_cli.chars().count() < 2200,
-            "CLI screen prompt too long"
+            screen_cli.chars().count() < 2350,
+            "CLI screen prompt too long: {}",
+            screen_cli.chars().count()
         );
 
         let node_scope = AiEditScope::Node {

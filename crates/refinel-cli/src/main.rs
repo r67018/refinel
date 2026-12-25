@@ -401,32 +401,58 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
                 println!("wrote {}", full_path.display());
             }
 
-            if let Some(root) = file.parent() {
-                for asset in &resolved.app.assets {
-                    if asset.path.starts_with("http://") || asset.path.starts_with("https://") {
-                        continue;
-                    }
-                    let rel_path = Path::new(&asset.path);
-                    if rel_path.is_absolute()
-                        || rel_path
-                            .components()
-                            .any(|c| matches!(c, Component::ParentDir))
-                    {
-                        continue;
-                    }
-                    let src = root.join(rel_path);
-                    if src.is_file() {
-                        let dst = out.join(rel_path);
-                        if let Some(parent) = dst.parent() {
-                            std::fs::create_dir_all(parent).map_err(|e| {
-                                format!("failed to create '{}': {e}", parent.display())
-                            })?;
-                        }
-                        std::fs::copy(&src, &dst).map_err(|e| {
-                            format!("failed to copy asset '{}': {e}", src.display())
+            let root = file
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut asset_rel_paths = std::collections::BTreeSet::new();
+            for asset in &resolved.app.assets {
+                if !asset.path.starts_with("http://") && !asset.path.starts_with("https://") {
+                    asset_rel_paths.insert(asset.path.clone());
+                }
+            }
+            fn collect_direct_image_srcs(
+                node: &refinel_core::ast::ViewNode,
+                out: &mut std::collections::BTreeSet<String>,
+            ) {
+                if node.kind == refinel_core::ast::ViewKind::Image
+                    && let Some(prop) = node.prop("src")
+                    && let refinel_core::ast::PropValue::Literal(
+                        refinel_core::ast::LiteralValue::Str(s),
+                    ) = &prop.value
+                    && !s.starts_with("http://")
+                    && !s.starts_with("https://")
+                    && !s.starts_with('/')
+                {
+                    out.insert(s.clone());
+                }
+                for child in &node.children {
+                    collect_direct_image_srcs(child, out);
+                }
+            }
+            for screen in &resolved.app.screens {
+                collect_direct_image_srcs(&screen.view, &mut asset_rel_paths);
+            }
+            for rel in asset_rel_paths {
+                let rel_path = Path::new(&rel);
+                if rel_path.is_absolute()
+                    || rel_path
+                        .components()
+                        .any(|c| matches!(c, Component::ParentDir))
+                {
+                    continue;
+                }
+                let src = root.join(rel_path);
+                if src.is_file() {
+                    let dst = out.join(rel_path);
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            format!("failed to create '{}': {e}", parent.display())
                         })?;
-                        println!("copied {}", dst.display());
                     }
+                    std::fs::copy(&src, &dst)
+                        .map_err(|e| format!("failed to copy asset '{}': {e}", src.display()))?;
+                    println!("copied {}", dst.display());
                 }
             }
 

@@ -147,7 +147,7 @@ class RefinelAnimationTest {
                 assertEquals("cubic-bezier(0.33, 1, 0.68, 1)", unwrapped.timingFunction())
             }
         }
-        assertEquals(9, RefinelAnimationPreset.ALL.size)
+        assertEquals(10, RefinelAnimationPreset.ALL.size)
         assertEquals(listOf(RefinelAnimationLoop.ONCE, RefinelAnimationLoop.INFINITE, RefinelAnimationLoop.ALTERNATE), RefinelAnimationLoop.ALL)
         assertEquals(
             listOf(
@@ -308,7 +308,9 @@ class RefinelAnimationTest {
             "0% y=-600; 100% y=0",
             "0% opacity=0; ; 100% opacity=100",
             "0% opacity=0; 101% opacity=100",
-            "0% rotate=10; 100%",
+            "0% skew=10; 100%",
+            "0% scale=6; 100%",
+            "0% scale=-0.5; 100%",
             "0% opacity=0 opacity=100; 100%",
             "0% opacity=0; 100% opacity=abc",
             "0% y; 100%",

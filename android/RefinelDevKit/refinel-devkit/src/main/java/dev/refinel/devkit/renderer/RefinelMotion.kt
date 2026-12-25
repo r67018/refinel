@@ -65,5 +65,8 @@ private fun Modifier.animatedMotion(
         alpha = frame.opacity.toFloat().coerceIn(0f, 1f)
         translationX = frame.translateX.dp.toPx()
         translationY = frame.translateY.dp.toPx()
+        scaleX = frame.scale.toFloat()
+        scaleY = frame.scale.toFloat()
+        rotationZ = frame.rotationDeg.toFloat()
     }
 }

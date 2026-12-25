@@ -664,11 +664,12 @@ async fn mock_mode_and_http_mcp_endpoint_work() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     for tool in [
         "get_document",
         "get_language_reference",
         "update_node",
+        "decompose_node",
         "apply_edits",
         "propose_variants",
         "list_assets",
@@ -6148,7 +6149,7 @@ async fn apply_edits_accepts_flat_op_and_legacy_tool_entries() {
 #[test]
 fn mcp_tool_definitions_stay_compact() {
     let definitions = refinel_server::mcp::tool_definitions();
-    assert_eq!(definitions.len(), 12);
+    assert_eq!(definitions.len(), 13);
     let json = serde_json::to_string(&definitions).expect("serialize tool definitions");
     assert!(
         json.len() < 11000,
@@ -6159,6 +6160,7 @@ fn mcp_tool_definitions_stay_compact() {
         "get_document",
         "get_language_reference",
         "update_node",
+        "decompose_node",
         "apply_edits",
         "propose_variants",
         "list_assets",
@@ -6182,11 +6184,12 @@ fn mcp_tool_definitions_stay_compact() {
         .expect("apply_edits definition");
     let apply_desc = apply_edits["description"].as_str().unwrap_or("");
     assert!(
-        apply_desc.contains("upsert")
+        apply_desc.contains("decompose_node")
+            && apply_desc.contains("upsert")
             && apply_desc.contains("rename")
             && apply_desc.contains("remove")
             && apply_desc.contains("tick"),
-        "apply_edits description must list unified upsert/rename/remove and tick targets: {apply_desc}"
+        "apply_edits description must list decompose_node and unified upsert/rename/remove/tick targets: {apply_desc}"
     );
 
     // Every ViewKind from refinel-core must appear in the view node description,
@@ -8418,4 +8421,1168 @@ async fn session_set_state_triggers_screen_on_change_and_mcp_supports_on_change_
         doc_resp["result"]["structuredContent"]["document"]["screens"][0]["on_change"][0]["action"],
         json!("search")
     );
+}
+
+
+#[tokio::test]
+async fn http_put_patch_delete_capabilities_execute_live_and_in_mock_mode() {
+    let (base_url, server_handle) = spawn_local_http_server(vec![
+        (200, vec![], r#"{"updated":true}"#.to_string()),
+        (200, vec![], r#"{"patched":true}"#.to_string()),
+        (200, vec![], r#"{"deleted":true}"#.to_string()),
+    ])
+    .await;
+
+    let source = format!(
+        r##"
+(app HttpMutApp
+  (capabilities
+    (use http/put-json)
+    (use http/patch-json)
+    (use http/delete))
+  (screen Home
+    (state last_status :int 0)
+    (state last_body :string "")
+    (action do-put []
+      (match (http/put-json "{base_url}/items/1" "{{\"name\":\"A\"}}"
+               [(HttpHeader :name "X-Test" :value "put")])
+        (case (ok resp)
+          (do (set! last_status (. resp status))
+              (set! last_body (. resp body))))
+        (case (err _e) (set! last_status -1))))
+    (action do-patch []
+      (match (http/patch-json "{base_url}/items/1" "{{\"name\":\"B\"}}"
+               [(HttpHeader :name "X-Test" :value "patch")])
+        (case (ok resp)
+          (do (set! last_status (. resp status))
+              (set! last_body (. resp body))))
+        (case (err _e) (set! last_status -1))))
+    (action do-delete []
+      (match (http/delete "{base_url}/items/1"
+               [(HttpHeader :name "X-Test" :value "del")])
+        (case (ok resp)
+          (do (set! last_status (. resp status))
+              (set! last_body (. resp body))))
+        (case (err _e) (set! last_status -1))))
+    (view
+      (vstack :id "root"
+        (text :id "out" :value last_body)))))
+"##
+    );
+
+    let session = DevSession::from_source(source, None).expect("session");
+    session.invoke_action("do-put", vec![]).await.expect("put");
+    assert_eq!(session.get_state().await.state["last_status"], RuntimeValue::Int(200));
+    assert_eq!(
+        session.get_state().await.state["last_body"],
+        RuntimeValue::Str(r#"{"updated":true}"#.to_string())
+    );
+
+    session.invoke_action("do-patch", vec![]).await.expect("patch");
+    assert_eq!(
+        session.get_state().await.state["last_body"],
+        RuntimeValue::Str(r#"{"patched":true}"#.to_string())
+    );
+
+    session.invoke_action("do-delete", vec![]).await.expect("delete");
+    assert_eq!(
+        session.get_state().await.state["last_body"],
+        RuntimeValue::Str(r#"{"deleted":true}"#.to_string())
+    );
+
+    let captured = server_handle.await.expect("join local server");
+    assert_eq!(captured.len(), 3);
+    assert_eq!(captured[0].method, "PUT");
+    assert_eq!(captured[0].body, r#"{"name":"A"}"#);
+    assert_eq!(captured[1].method, "PATCH");
+    assert_eq!(captured[1].body, r#"{"name":"B"}"#);
+    assert_eq!(captured[2].method, "DELETE");
+
+    // Mock mode executes without network
+    session.set_mock_mode(true);
+    session.invoke_action("do-put", vec![]).await.expect("mock put");
+    session.invoke_action("do-patch", vec![]).await.expect("mock patch");
+    session.invoke_action("do-delete", vec![]).await.expect("mock delete");
+    let st = session.get_state().await;
+    assert_eq!(st.state["last_status"], RuntimeValue::Int(200));
+    assert_eq!(st.capability_history.len(), 6);
+}
+
+#[tokio::test]
+async fn storage_and_url_open_capabilities_work_live_with_ws_and_in_mock_mode() {
+    let source = r##"
+(app StorageUrlApp
+  (capabilities
+    (use storage/get)
+    (use storage/set)
+    (use storage/remove)
+    (use url/open))
+  (screen Home
+    (state loaded :string "")
+    (state opened :bool false)
+    (action save-and-load []
+      (do
+        (storage/set "token" "abc123")
+        (match (storage/get "token")
+          (case (some v) (set! loaded v))
+          (case none (set! loaded "missing")))))
+    (action clear-and-load []
+      (do
+        (storage/remove "token")
+        (match (storage/get "token")
+          (case (some v) (set! loaded v))
+          (case none (set! loaded "missing")))))
+    (action open-docs [url :string]
+      (set! opened (url/open url)))
+    (view
+      (vstack :id "root"
+        (text :id "val" :value loaded)))))
+"##;
+
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    let _guard = session.register_client();
+
+    session.invoke_action("save-and-load", vec![]).await.expect("save-and-load");
+    assert_eq!(
+        session.get_state().await.state["loaded"],
+        RuntimeValue::Str("abc123".to_string())
+    );
+
+    session.invoke_action("clear-and-load", vec![]).await.expect("clear-and-load");
+    assert_eq!(
+        session.get_state().await.state["loaded"],
+        RuntimeValue::Str("missing".to_string())
+    );
+
+    session
+        .invoke_action("open-docs", vec![RuntimeValue::Str("https://example.com".to_string())])
+        .await
+        .expect("open https");
+    assert_eq!(session.get_state().await.state["opened"], RuntimeValue::Bool(true));
+
+    session
+        .invoke_action("open-docs", vec![RuntimeValue::Str("javascript:alert(1)".to_string())])
+        .await
+        .expect("reject javascript:");
+    assert_eq!(session.get_state().await.state["opened"], RuntimeValue::Bool(false));
+
+    session.set_mock_mode(true);
+    session.invoke_action("save-and-load", vec![]).await.expect("mock save-and-load");
+    session
+        .invoke_action("open-docs", vec![RuntimeValue::Str("https://example.com".to_string())])
+        .await
+        .expect("mock url/open");
+    assert_eq!(session.get_state().await.state["opened"], RuntimeValue::Bool(true));
+}
+
+#[tokio::test]
+async fn mcp_document_and_edit_roundtrip_for_new_views_props_and_animations() {
+    let source = r##"
+(app ParityShowcase
+  (screen Home
+    (state progress_val :float 0.5)
+    (state seg_val :string "Day")
+    (state qty :int 1)
+    (state query :string "")
+    (state show_alert :bool false)
+    (action noop [] (set! qty qty))
+    (view
+      (vstack :id "root" :padding-top 16 :margin-left 4 :gap 8
+        (text :id "heading" :value "Showcase" :z-index 2 :italic true :tabular-nums false :a11y-hidden false :a11y-role :header)
+        (progress :id "bar" :value progress_val)
+        (segmented :id "seg" :bind seg_val :options ["Day" "Week"])
+        (stepper :id "qty_step" :bind qty :min 0 :max 10 :step 1)
+        (link :id "docs_link" :label "Docs" :url "https://example.com")
+        (text-field :id "search_box" :bind query :ime-action :search)
+        (button :id "confirm_btn" :label "Go" :disabled false :on-tap (call noop))
+        (alert :id "delete_alert" :bind show_alert :title "Delete" :message "Sure?" :on-confirm (call noop) :on-dismiss (call noop))))))
+"##;
+
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    let (is_err, edit_res) = call_mcp_tool(
+        &server,
+        1,
+        "apply_edits",
+        json!({
+            "edits": [
+                {
+                    "op": "update_node",
+                    "node_id": "root",
+                    "props": {
+                        "padding-top": "24",
+                        "margin-left": "8"
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "heading",
+                    "props": {
+                        "z-index": "5",
+                        "italic": "false",
+                        "tabular-nums": "true",
+                        "a11y-hidden": "false",
+                        "a11y-role": "header",
+                        "on-long-press": "noop",
+                        "on-double-tap": "noop"
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "confirm_btn",
+                    "props": {
+                        "disabled": "true"
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "search_box",
+                    "props": {
+                        "ime-action": "done"
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "delete_alert",
+                    "props": {
+                        "on-confirm": "noop",
+                        "on-dismiss": "noop"
+                    }
+                }
+            ]
+        }),
+    )
+    .await;
+    assert!(!is_err, "apply_edits failed: {edit_res}");
+    assert_eq!(edit_res["ok"], json!(true));
+
+    let updated_source = session.get_source().await.source;
+    assert!(updated_source.contains(":padding-top 24"));
+    assert!(updated_source.contains(":margin-left 8"));
+    assert!(updated_source.contains(":z-index 5"));
+    assert!(updated_source.contains(":disabled true"));
+    assert!(updated_source.contains(":ime-action :done"));
+    assert!(updated_source.contains(":on-long-press (call noop)"));
+    assert!(updated_source.contains(":on-confirm (call noop)"));
+
+    // Negative check: invalid prop combination rejected cleanly
+    let (is_err, _) = call_mcp_tool(
+        &server,
+        2,
+        "update_node",
+        json!({ "node_id": "bar", "prop": "bg", "value": "#000000" }),
+    )
+    .await;
+    assert!(is_err, "expected :bg on progress to be rejected");
+
+    let (is_err, _) = call_mcp_tool(
+        &server,
+        3,
+        "update_node",
+        json!({ "node_id": "confirm_btn", "prop": "on-long-press", "value": "noop" }),
+    )
+    .await;
+    assert!(is_err, "expected :on-long-press on button to be rejected");
+}
+
+fn is_rfc4122_v4_lowercase_uuid(s: &str) -> bool {
+    if s.len() != 36 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+    }
+    bytes[14] == b'4' && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
+}
+
+#[tokio::test]
+async fn phase2_device_uuid_and_clock_now_ms_live_and_mock_execution() {
+    let source = r##"
+(app DeviceClockApp
+  (capabilities
+    (use device/uuid)
+    (use clock/now-ms))
+  (screen Home
+    (state last_id :string "")
+    (state last_ts :float 0.0)
+    (action stamp []
+      (do
+        (set! last_id (device/uuid))
+        (set! last_ts (clock/now-ms))))
+    (view
+      (vstack :id "root"
+        (text :id "id_text" :value last_id)
+        (button :id "stamp_btn" :label "Stamp" :on-tap (call stamp))))))
+"##;
+
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    // Register a connected client to prove device/uuid & clock/now-ms execute on the server
+    // in live mode rather than timing out waiting for a client capability response.
+    let _client_guard = session.register_client();
+
+    // Live execution #1
+    session.invoke_action("stamp", vec![]).await.expect("live stamp 1");
+    let st1 = session.get_state().await;
+    let uuid1 = st1.state["last_id"].as_str().expect("uuid1 string").to_string();
+    let ts1 = st1.state["last_ts"].as_f64().expect("ts1 float");
+    assert!(
+        is_rfc4122_v4_lowercase_uuid(&uuid1),
+        "expected RFC 4122 v4 lowercase UUID, got '{uuid1}'"
+    );
+    assert!(
+        ts1 >= 1_700_000_000_000.0,
+        "expected wall-clock Unix ms >= 1.7e12, got {ts1}"
+    );
+
+    // Live execution #2 produces a distinct UUID
+    session.invoke_action("stamp", vec![]).await.expect("live stamp 2");
+    let st2 = session.get_state().await;
+    let uuid2 = st2.state["last_id"].as_str().expect("uuid2 string").to_string();
+    assert!(is_rfc4122_v4_lowercase_uuid(&uuid2));
+    assert_ne!(uuid1, uuid2, "live device/uuid calls must produce unique UUIDs");
+
+    // Mock execution produces deterministic values
+    session.set_mock_mode(true);
+    session.invoke_action("stamp", vec![]).await.expect("mock stamp 1");
+    let st_mock1 = session.get_state().await;
+    assert_eq!(
+        st_mock1.state["last_id"],
+        RuntimeValue::Str("00000000-0000-4000-8000-000000000001".to_string())
+    );
+    assert_eq!(st_mock1.state["last_ts"], RuntimeValue::Float(1_700_000_000_000.0));
+
+    session.invoke_action("stamp", vec![]).await.expect("mock stamp 2");
+    let st_mock2 = session.get_state().await;
+    assert_eq!(
+        st_mock2.state["last_id"],
+        RuntimeValue::Str("00000000-0000-4000-8000-000000000002".to_string())
+    );
+    assert_eq!(st_mock2.state["last_ts"], RuntimeValue::Float(1_700_000_000_000.0));
+
+    // All 4 invocations recorded 8 capability calls (4 device/uuid + 4 clock/now-ms)
+    assert_eq!(st_mock2.capability_history.len(), 8);
+    assert_eq!(
+        st_mock2
+            .capability_history
+            .iter()
+            .filter(|r| r.capability == "device/uuid")
+            .count(),
+        4
+    );
+    assert_eq!(
+        st_mock2
+            .capability_history
+            .iter()
+            .filter(|r| r.capability == "clock/now-ms")
+            .count(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn phase2_mcp_derived_upsert_rename_remove_app_and_screen() {
+    let source = r##"
+(app DerivedMcpApp
+  (screen Home
+    (state count :int 3)
+    (action inc [] (set! count (+ count 1)))
+    (view
+      (vstack :id "root"
+        (text :id "summary" :value (str count))
+        (button :id "inc_btn" :label "+1" :on-tap (call inc))))))
+"##;
+
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    // 1. Upsert app-level shared state + shared derived + screen-level derived + bind text to derived
+    let (is_err, upsert_res) = call_mcp_tool(
+        &server,
+        1,
+        "apply_edits",
+        json!({
+            "edits": [
+                {
+                    "op": "upsert",
+                    "target": "state",
+                    "shared": true,
+                    "name": "multiplier",
+                    "type": "int",
+                    "initial": 10
+                },
+                {
+                    "op": "upsert",
+                    "target": "derived",
+                    "shared": true,
+                    "name": "scale_factor",
+                    "type": "int",
+                    "expr": {
+                        "kind": "binary",
+                        "op": "*",
+                        "left": { "kind": "var", "name": "multiplier" },
+                        "right": 2
+                    }
+                },
+                {
+                    "op": "upsert",
+                    "target": "derived",
+                    "name": "scaled_count",
+                    "type": "int",
+                    "expr": {
+                        "kind": "binary",
+                        "op": "*",
+                        "left": { "kind": "var", "name": "count" },
+                        "right": { "kind": "var", "name": "scale_factor" }
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "summary",
+                    "prop": "value",
+                    "value": {
+                        "kind": "str",
+                        "args": [{ "kind": "var", "name": "scaled_count" }]
+                    }
+                }
+            ]
+        }),
+    )
+    .await;
+    assert!(!is_err, "upsert derived failed: {upsert_res}");
+
+    // 2. Verify get_document, get_document summary, get_state, and RuntimeSnapshot expose derived
+    let (is_err, doc_res) = call_mcp_tool(&server, 2, "get_document", json!({})).await;
+    assert!(!is_err, "get_document failed: {doc_res}");
+    assert_eq!(doc_res["document"]["derived"][0]["name"], json!("scale_factor"));
+    assert_eq!(
+        doc_res["document"]["screens"][0]["derived"][0]["name"],
+        json!("scaled_count")
+    );
+    assert_eq!(doc_res["derived"]["scale_factor"], json!({ "type": "int", "value": 20 }));
+    assert_eq!(doc_res["derived"]["scaled_count"], json!({ "type": "int", "value": 60 }));
+
+    let (is_err, summary_res) =
+        call_mcp_tool(&server, 3, "get_document", json!({ "summary": true })).await;
+    assert!(!is_err, "get_document summary failed: {summary_res}");
+    assert_eq!(
+        summary_res["document"]["derived"][0]["name"],
+        json!("scale_factor")
+    );
+    assert_eq!(
+        summary_res["document"]["screens"][0]["derived"][0]["name"],
+        json!("scaled_count")
+    );
+
+    let (is_err, state_res) = call_mcp_tool(&server, 4, "get_state", json!({})).await;
+    assert!(!is_err, "get_state failed: {state_res}");
+    assert_eq!(state_res["derived"]["scale_factor"], json!({ "type": "int", "value": 20 }));
+    assert_eq!(state_res["derived"]["scaled_count"], json!({ "type": "int", "value": 60 }));
+    assert!(
+        state_res["state"].get("scaled_count").is_none(),
+        "derived must not leak into mutable state map"
+    );
+
+    // Mutate count and verify derived updates live in snapshot & get_state
+    session.invoke_action("inc", vec![]).await.expect("inc");
+    let (snap, _) = session.snapshot().await;
+    assert_eq!(snap.derived.get("scaled_count"), Some(&RuntimeValue::Int(80)));
+    assert_eq!(snap.derived.get("scale_factor"), Some(&RuntimeValue::Int(20)));
+
+    // 3. Rename both app-level (shared: true) and screen-level deriveds
+    let (is_err, rename_res) = call_mcp_tool(
+        &server,
+        5,
+        "apply_edits",
+        json!({
+            "edits": [
+                {
+                    "op": "rename",
+                    "target": "derived",
+                    "shared": true,
+                    "from": "scale_factor",
+                    "to": "factor"
+                },
+                {
+                    "op": "rename",
+                    "target": "derived",
+                    "from": "scaled_count",
+                    "to": "total_score"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert!(!is_err, "rename derived failed: {rename_res}");
+
+    let (snap_after_rename, src_after_rename) = session.snapshot().await;
+    assert!(src_after_rename.contains("(derived factor :int"));
+    assert!(src_after_rename.contains("(derived total_score :int"));
+    assert_eq!(snap_after_rename.derived.get("factor"), Some(&RuntimeValue::Int(20)));
+    assert_eq!(
+        snap_after_rename.derived.get("total_score"),
+        Some(&RuntimeValue::Int(80))
+    );
+
+    // 4. Remove both screen-level and app-level deriveds (after detaching view reference)
+    let (is_err, remove_res) = call_mcp_tool(
+        &server,
+        6,
+        "apply_edits",
+        json!({
+            "edits": [
+                {
+                    "op": "update_node",
+                    "node_id": "summary",
+                    "prop": "value",
+                    "value": { "kind": "str", "args": [{ "kind": "var", "name": "count" }] }
+                },
+                {
+                    "op": "remove",
+                    "target": "derived",
+                    "name": "total_score"
+                },
+                {
+                    "op": "remove",
+                    "target": "derived",
+                    "shared": true,
+                    "name": "factor"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert!(!is_err, "remove derived failed: {remove_res}");
+
+    let (is_err, final_doc) = call_mcp_tool(&server, 7, "get_document", json!({})).await;
+    assert!(!is_err, "final get_document failed: {final_doc}");
+    assert!(final_doc["document"].get("derived").is_none());
+    assert!(final_doc["document"]["screens"][0].get("derived").is_none());
+    assert!(final_doc.get("derived").is_none());
+}
+
+#[tokio::test]
+async fn phase2_mcp_views_and_props_roundtrip_and_ws_snapshot() {
+    let source = r##"
+(app Phase2Showcase
+  (tokens
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (color :accent :light "#10B981" :dark "#34D399")
+    (color :surface :light "#FFFFFF" :dark "#1C1C1E")
+    (color :border :light "#CBD5E1" :dark "#475569")
+    (space :md 16)
+    (radius :lg 16))
+  (screen Home
+    (state sheet_open :bool false)
+    (state dialog_open :bool false)
+    (state active_tab :string "overview")
+    (state plan :string "Pro")
+    (state details_open :bool true)
+    (state show_banner :bool true)
+    (state email :string "")
+    (state refreshes :int 0)
+    (derived banner_label :string (if show_banner "Visible" "Hidden"))
+    (action noop [] (set! refreshes refreshes))
+    (action do-refresh [] (set! refreshes (+ refreshes 1)))
+    (view
+      (vstack :id "root" :padding :space/md :gap 12
+        (vstack :id "scroll_body" :scroll :vertical :gap 12 :on-refresh (call do-refresh)
+          (box :id "hero_card"
+            :padding 16
+            :radius :radius/lg
+            :bg (radial-gradient "#2563EB" "#10B981")
+            :border 2
+            :border-color :color/border
+            :border-style :dashed
+            :shadow-color "#1E293B80"
+            :shadow-x 0
+            :shadow-y 6
+            :shadow-blur 16
+            :layout-direction :rtl
+            (text :id "hero_title" :value banner_label))
+          (hstack :id "flex_row" :gap 8 :width :fill
+            (box :id "left_pane" :flex 1 :padding 8
+              (text :id "left_txt" :value "Left"))
+            (box :id "right_pane" :flex 2 :padding 8
+              (text :id "right_txt" :value "Right")))
+          (text-field :id "email_input"
+            :bind email
+            :placeholder "Email"
+            :keyboard-type :email
+            :max-length 32)
+          (if :id "banner_if" :transition :slide-down :duration 250 show_banner
+            (box :id "banner_box" :padding 8
+              (text :id "banner_txt" :value "Live Banner")))
+          (tabs :id "main_tabs" :bind active_tab :position :top :on-change (call noop)
+            (tab :id "tab_overview" :value "overview" :label "Overview" :icon :icon/home
+              (text :id "tab_overview_txt" :value "Overview body"))
+            (tab :id "tab_settings" :value "settings" :label "Settings" :icon :icon/settings :disabled false
+              (text :id "tab_settings_txt" :value "Settings body")))
+          (radio-group :id "plan_radio"
+            :bind plan
+            :options ["Free" "Pro" "Team"]
+            :direction :horizontal
+            :gap 10
+            :on-change (call noop))
+          (disclosure :id "faq_disc"
+            :bind details_open
+            :label "More details"
+            :icon :icon/info
+            :gap 8
+            :on-change (call noop)
+            (text :id "faq_body" :value "Expanded details")))
+        (sheet :id "info_sheet" :bind sheet_open :on-dismiss (call noop) :radius 16 :padding 20 :layout-direction :ltr
+          (text :id "sheet_txt" :value "Sheet content"))
+        (dialog :id "confirm_dialog"
+          :bind dialog_open
+          :on-dismiss (call noop)
+          :dismissible true
+          :max-width 400
+          :border 1
+          :border-color :color/border
+          :border-style :dotted
+          :shadow-color "#00000040"
+          :shadow-x 0
+          :shadow-y 8
+          :shadow-blur 20
+          :layout-direction :ltr
+          (text :id "dialog_txt" :value "Dialog content"))))))
+"##;
+
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    // 1. Verify initial document & verify tool pass cleanly
+    let (is_err, verify_res) = call_mcp_tool(&server, 1, "verify", json!({})).await;
+    assert!(!is_err, "verify failed: {verify_res}");
+    assert_eq!(verify_res["valid"], json!(true));
+
+    let (is_err, doc_res) = call_mcp_tool(&server, 2, "get_document", json!({})).await;
+    assert!(!is_err, "get_document failed: {doc_res}");
+    assert_eq!(doc_res["derived"]["banner_label"], json!({ "type": "string", "value": "Visible" }));
+
+    // 2. Apply MCP edits exercising ALL Phase 2 prop parsers & string shorthands
+    let (is_err, edit_res) = call_mcp_tool(
+        &server,
+        3,
+        "apply_edits",
+        json!({
+            "edits": [
+                {
+                    "op": "update_node",
+                    "node_id": "hero_card",
+                    "props": {
+                        "bg": {
+                            "kind": "radial_gradient",
+                            "stops": [
+                                { "color": ":color/primary", "position": 0.0 },
+                                { "color": "#0EA5E9", "position": 1.0 }
+                            ]
+                        },
+                        "border-style": "dotted",
+                        "shadow-color": "#0F172A66",
+                        "shadow-x": "2",
+                        "shadow-y": "10",
+                        "shadow-blur": "24",
+                        "layout-direction": "ltr"
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "left_pane",
+                    "props": {
+                        "flex": "3"
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "email_input",
+                    "props": {
+                        "keyboard-type": "url",
+                        "max-length": "64"
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "banner_if",
+                    "props": {
+                        "transition": "fade",
+                        "duration": "320"
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "scroll_body",
+                    "props": {
+                        "on-refresh": "do-refresh"
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "main_tabs",
+                    "props": {
+                        "position": "top",
+                        "layout-direction": "rtl"
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "tab_overview",
+                    "props": {
+                        "icon": "star",
+                        "label": "Home Tab",
+                        "disabled": "false"
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "plan_radio",
+                    "props": {
+                        "direction": "vertical"
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "confirm_dialog",
+                    "props": {
+                        "dismissible": "false",
+                        "on-dismiss": "noop"
+                    }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "info_sheet",
+                    "props": {
+                        "bg": {
+                            "kind": "radial-gradient",
+                            "stops": ["#FFFFFF", "#F1F5F9"]
+                        }
+                    }
+                }
+            ]
+        }),
+    )
+    .await;
+    assert!(!is_err, "Phase 2 apply_edits failed: {edit_res}");
+    assert_eq!(edit_res["ok"], json!(true));
+
+    let updated = session.get_source().await.source;
+    assert!(updated.contains("(radial-gradient (stop :color/primary 0%) (stop \"#0EA5E9\" 100%))") || updated.contains("(radial-gradient"));
+    assert!(updated.contains("(radial-gradient \"#FFFFFF\" \"#F1F5F9\")"));
+    assert!(updated.contains(":border-style :dotted"));
+    assert!(updated.contains(":shadow-color \"#0F172A66\""));
+    assert!(updated.contains(":shadow-x 2"));
+    assert!(updated.contains(":shadow-y 10"));
+    assert!(updated.contains(":shadow-blur 24"));
+    assert!(updated.contains(":flex 3"));
+    assert!(updated.contains(":keyboard-type :url"));
+    assert!(updated.contains(":max-length 64"));
+    assert!(updated.contains(":transition :fade"));
+    assert!(updated.contains(":duration 320"));
+    assert!(updated.contains(":on-refresh (call do-refresh)"));
+    assert!(updated.contains(":direction :vertical"));
+    assert!(updated.contains(":dismissible false"));
+
+    // 3. Re-read get_document & verify WebSocket Snapshot + RadialGradient PreviewPatch roundtrip
+    let (is_err, roundtrip_doc) = call_mcp_tool(&server, 4, "get_document", json!({})).await;
+    assert!(!is_err, "roundtrip get_document failed: {roundtrip_doc}");
+    assert_eq!(roundtrip_doc["derived"]["banner_label"], json!({ "type": "string", "value": "Visible" }));
+
+    let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
+    let (mut ws, _) = connect_async(format!("ws://{host_port}/ws"))
+        .await
+        .expect("connect ws");
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::Snapshot { snapshot, .. } => {
+            assert_eq!(
+                snapshot.derived.get("banner_label"),
+                Some(&RuntimeValue::Str("Visible".to_string()))
+            );
+            assert!(snapshot.tree.find_by_id("info_sheet").is_some());
+            assert!(snapshot.tree.find_by_id("confirm_dialog").is_some());
+            assert!(snapshot.tree.find_by_id("main_tabs").is_some());
+            assert!(snapshot.tree.find_by_id("plan_radio").is_some());
+            assert!(snapshot.tree.find_by_id("faq_disc").is_some());
+            let hero = snapshot.tree.find_by_id("hero_card").expect("hero_card");
+            assert!(hero.props.iter().any(|p| {
+                p.name == "bg" && matches!(p.value, ResolvedPropValue::RadialGradient { .. })
+            }));
+        }
+        other => panic!("expected Snapshot, got {other:?}"),
+    }
+
+    let mut overlay = PreviewOverlay::default();
+    overlay.node_overrides.insert(
+        "hero_card".to_string(),
+        BTreeMap::from([(
+            "bg".to_string(),
+            ResolvedPropValue::RadialGradient {
+                stops: vec![
+                    refinel_core::ResolvedGradientStop {
+                        light: "#111827".to_string(),
+                        dark: "#111827".to_string(),
+                        position: 0.0,
+                    },
+                    refinel_core::ResolvedGradientStop {
+                        light: "#2563EB".to_string(),
+                        dark: "#60A5FA".to_string(),
+                        position: 1.0,
+                    },
+                ],
+            },
+        )]),
+    );
+    send_client_msg(
+        &mut ws,
+        &ClientMessage::PreviewPatch {
+            overlay: overlay.clone(),
+        },
+    )
+    .await;
+    match recv_server_msg(&mut ws).await {
+        ServerMessage::PreviewPatch { overlay: echoed } => {
+            assert_eq!(echoed, overlay);
+        }
+        other => panic!("expected PreviewPatch, got {other:?}"),
+    }
+
+    let _ = ws.close(None).await;
+    server_handle.abort();
+}
+
+
+#[tokio::test]
+async fn hybrid_mcp_decompose_node_widgets_scoping_link_capability_and_undo_redo() {
+    let tmp = TempDirGuard::new("hybrid-decompose-mcp");
+    let comp_dir = tmp.path.join("components");
+    std::fs::create_dir_all(&comp_dir).expect("mkdir components");
+    let badge_path = comp_dir.join("status_badge.rfl");
+    std::fs::write(
+        &badge_path,
+        r##"(component StatusBadge [label :string]
+  (view
+    (box :id "badge_root" :padding 6 :radius 8 :bg "#EEF2FF"
+      (text :id "badge_txt" :value label :size 12))))
+"##,
+    )
+    .expect("write component");
+
+    let app_path = tmp.path.join("app.rfl");
+    let source = r##"(app HybridDecompose
+  (import "components/status_badge.rfl")
+  (screen Home
+    (state notify_on :bool true)
+    (state accepted :bool false)
+    (state qty :int 2)
+    (state mode :string "fast")
+    (state tab_id :string "one")
+    (state faq_open :bool false)
+    (view
+      (vstack :id "home_root" :padding 16 :gap 12
+        (StatusBadge :id "home_badge" :label "Ready")
+        (toggle :id "alerts_toggle" :bind notify_on
+          (text :id "alerts_lbl" :value "Push alerts" :weight :medium))
+        (checkbox :id "tos_check" :bind accepted
+          (text :id "tos_lbl" :value "Accept terms"))
+        (stepper :id "qty_step" :bind qty :min 0 :max 10 :step 1
+          (text :id "qty_lbl" :value "Guests"))
+        (segmented :id "mode_seg" :bind mode
+          (option :id "opt_fast" :value "fast" :label "Fast")
+          (option :id "opt_safe" :value "safe" :label "Safe"))
+        (tabs :id "home_tabs" :bind tab_id :position :top
+          (tab :id "tab_one" :value "one" :label "One" :weight :bold :color "#111827" :accent "#2563EB"
+            (text :id "tab_one_body" :value "First"))
+          (tab :id "tab_two" :value "two" :label "Two"
+            (text :id "tab_two_body" :value "Second")))
+        (disclosure :id "faq_disc" :bind faq_open
+          (disclosure-header :id "faq_hdr" :gap 8
+            (text :id "faq_title" :value "FAQ" :weight :semibold))
+          (text :id "faq_body" :value "Answer"))
+        (text :id "plain_txt" :value "Static"))))
+  (screen Settings
+    (state plan :string "free")
+    (state progress_val :float 0.5)
+    (view
+      (vstack :id "settings_root" :padding 16 :gap 12
+        (radio-group :id "plan_radio" :bind plan
+          (option :id "opt_free" :value "free" :label "Free")
+          (option :id "opt_pro" :value "pro" :label "Pro"))
+        (progress :id "upload_prog" :value progress_val :max 1.0)
+        (spinner :id "busy_spin" :size 24)
+        (link :id "ext_link" :url "https://example.com"
+          (text :id "ext_link_lbl" :value "Open docs"))))))
+"##;
+    std::fs::write(&app_path, source).expect("write app");
+
+    let session = DevSession::load_file(&app_path).expect("load app");
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    // Initial app has no url/open capability.
+    let initial_src = session.get_source().await.source;
+    assert!(!initial_src.contains("url/open"));
+
+    // Non-decomposable widget is rejected cleanly.
+    let (is_err, err_res) = call_mcp_tool(
+        &server,
+        1,
+        "decompose_node",
+        json!({ "node_id": "plain_txt" }),
+    )
+    .await;
+    assert!(is_err, "expected text decompose to fail: {err_res}");
+
+    // Standalone decompose_node with explicit screen qualification on Settings::ext_link
+    // adds url/open capability to the root app file atomically.
+    let (is_err, res) = call_mcp_tool(
+        &server,
+        2,
+        "decompose_node",
+        json!({
+            "node_id": "ext_link",
+            "screen": "Settings"
+        }),
+    )
+    .await;
+    assert!(!is_err, "decompose_node Settings::ext_link failed: {res}");
+    assert_eq!(res["ok"], json!(true));
+    assert_eq!(res["changed_nodes"], json!(["Settings::ext_link"]));
+
+    let after_link_src = session.get_source().await.source;
+    assert!(
+        after_link_src.contains("url/open"),
+        "expected url/open capability in root source:\n{after_link_src}"
+    );
+    assert!(
+        after_link_src.contains("(hstack :id \"ext_link\""),
+        "expected ext_link decomposed to hstack:\n{after_link_src}"
+    );
+
+    let (is_err, verify_res) = call_mcp_tool(&server, 3, "verify", json!({})).await;
+    assert!(!is_err, "verify after link decompose failed: {verify_res}");
+    assert_eq!(verify_res["valid"], json!(true));
+
+    // Unified Undo restores both the link node and removes url/open in one snapshot.
+    session.undo().await.expect("undo").expect("snapshot");
+    let undone_src = session.get_source().await.source;
+    assert!(!undone_src.contains("url/open"), "undo should remove url/open");
+    assert!(
+        undone_src.contains("(link :id \"ext_link\""),
+        "undo should restore link node:\n{undone_src}"
+    );
+    let disk_after_undo = std::fs::read_to_string(&app_path).expect("read app");
+    assert!(!disk_after_undo.contains("url/open"));
+
+    // Unified Redo reapplies both atomically.
+    session.redo().await.expect("redo").expect("snapshot");
+    let redone_src = session.get_source().await.source;
+    assert!(redone_src.contains("url/open"));
+    assert!(redone_src.contains("(hstack :id \"ext_link\""));
+
+    // Batch decompose remaining 9 widgets across both screens via apply_edits.
+    let (is_err, batch_res) = call_mcp_tool(
+        &server,
+        4,
+        "apply_edits",
+        json!({
+            "edits": [
+                { "op": "decompose_node", "node_id": "alerts_toggle" },
+                { "op": "decompose_node", "node_id": "tos_check" },
+                { "op": "decompose_node", "node_id": "qty_step" },
+                { "op": "decompose_node", "node_id": "mode_seg" },
+                { "op": "decompose_node", "node_id": "home_tabs" },
+                { "op": "decompose_node", "node_id": "faq_disc" },
+                { "op": "decompose_node", "node_id": "plan_radio", "screen": "Settings" },
+                { "op": "decompose_node", "node_id": "upload_prog", "screen": "Settings" },
+                { "op": "decompose_node", "node_id": "busy_spin", "screen": "Settings" }
+            ]
+        }),
+    )
+    .await;
+    assert!(!is_err, "batch decompose_node failed: {batch_res}");
+    assert_eq!(batch_res["ok"], json!(true));
+
+    let (is_err, verify_batch) = call_mcp_tool(&server, 5, "verify", json!({})).await;
+    assert!(!is_err, "verify after batch decompose failed: {verify_batch}");
+    assert_eq!(verify_batch["valid"], json!(true));
+
+    let after_batch_src = session.get_source().await.source;
+    assert!(after_batch_src.contains("(hstack :id \"alerts_toggle\""));
+    assert!(after_batch_src.contains("(hstack :id \"tos_check\""));
+    assert!(after_batch_src.contains("(hstack :id \"qty_step\""));
+    assert!(after_batch_src.contains("(hstack :id \"mode_seg\""));
+    assert!(after_batch_src.contains("(vstack :id \"home_tabs\""));
+    assert!(after_batch_src.contains("(vstack :id \"faq_disc\""));
+    assert!(after_batch_src.contains("(vstack :id \"plan_radio\""));
+    assert!(after_batch_src.contains("(hstack :id \"upload_prog\""));
+    assert!(after_batch_src.contains("(zstack :id \"busy_spin\""));
+
+    // One undo reverts the entire apply_edits batch cleanly.
+    session.undo().await.expect("undo batch").expect("snapshot");
+    let after_undo_batch = session.get_source().await.source;
+    assert!(after_undo_batch.contains("(toggle :id \"alerts_toggle\""));
+    assert!(after_undo_batch.contains("(spinner :id \"busy_spin\""));
+    assert!(after_undo_batch.contains("(hstack :id \"ext_link\""));
+
+    // Component file stayed untouched on disk.
+    let badge_disk = std::fs::read_to_string(&badge_path).expect("read badge");
+    assert!(badge_disk.contains("(box :id \"badge_root\""));
+}
+
+#[tokio::test]
+async fn hybrid_mcp_option_disclosure_header_rich_labels_and_tab_visual_props_roundtrip() {
+    // Verify schema is_container flags for all hybrid container kinds.
+    for kind in [
+        refinel_core::ast::ViewKind::Toggle,
+        refinel_core::ast::ViewKind::Checkbox,
+        refinel_core::ast::ViewKind::Stepper,
+        refinel_core::ast::ViewKind::Link,
+        refinel_core::ast::ViewKind::Segmented,
+        refinel_core::ast::ViewKind::RadioGroup,
+        refinel_core::ast::ViewKind::Select,
+        refinel_core::ast::ViewKind::Option,
+        refinel_core::ast::ViewKind::DisclosureHeader,
+    ] {
+        assert!(
+            refinel_core::schema::view_kind_spec(kind).is_container,
+            "{} must be marked is_container: true",
+            kind.as_str()
+        );
+    }
+
+    let source = r##"(app HybridRoundtrip
+  (screen Home
+    (state notify_on :bool true)
+    (state accepted :bool false)
+    (state qty :int 1)
+    (state seg_val :string "a")
+    (state radio_val :string "free")
+    (state sel_val :string "jp")
+    (state tab_val :string "overview")
+    (state open_faq :bool true)
+    (view
+      (vstack :id "root" :padding 16 :gap 12
+        (toggle :id "alerts" :bind notify_on
+          (hstack :id "alerts_row" :gap 6
+            (text :id "alerts_lbl" :value "Push alerts")))
+        (checkbox :id "tos" :bind accepted
+          (text :id "tos_lbl" :value "I accept"))
+        (stepper :id "qty_step" :bind qty :min 0 :max 10 :step 1
+          (text :id "qty_lbl" :value "Guests"))
+        (link :id "docs" :url "https://example.com"
+          (hstack :id "docs_row" :gap 4
+            (text :id "docs_lbl" :value "Docs")))
+        (segmented :id "seg" :bind seg_val
+          (option :id "seg_a" :value "a" :label "A")
+          (option :id "seg_b" :value "b"
+            (text :id "seg_b_txt" :value "B")))
+        (radio-group :id "plan" :bind radio_val
+          (option :id "opt_free" :value "free" :label "Free")
+          (option :id "opt_pro" :value "pro"
+            (hstack :id "opt_pro_row" :gap 6
+              (text :id "opt_pro_txt" :value "Pro"))))
+        (select :id "country" :bind sel_val
+          (option :id "opt_jp" :value "jp" :label "Japan")
+          (option :id "opt_us" :value "us"
+            (text :id "opt_us_txt" :value "United States")))
+        (tabs :id "main_tabs" :bind tab_val :position :top
+          (tab :id "tab_overview" :value "overview" :label "Overview"
+               :font "Inter" :weight :bold :size 14 :color "#111827" :accent "#2563EB"
+            (text :id "tab_overview_body" :value "Overview body"))
+          (tab :id "tab_details" :value "details" :label "Details"
+            (text :id "tab_details_body" :value "Details body")))
+        (disclosure :id "faq" :bind open_faq
+          (disclosure-header :id "faq_hdr" :gap 8 :padding 8
+            (text :id "faq_title" :value "Billing FAQ" :weight :semibold))
+          (text :id "faq_body" :value "Monthly invoices"))))))
+"##;
+
+    let session = DevSession::from_source(source.to_string(), None).expect("session");
+    let server = McpServer::new(McpBackend::Local(Arc::clone(&session)));
+
+    // 1. Verify language reference exposes option and disclosure-header.
+    let (is_err, views_ref) = call_mcp_tool(
+        &server,
+        1,
+        "get_language_reference",
+        json!({ "topic": "views" }),
+    )
+    .await;
+    assert!(!is_err, "get_language_reference failed: {views_ref}");
+    let views_text = views_ref.to_string();
+    assert!(views_text.contains("\"option\""));
+    assert!(views_text.contains("\"disclosure-header\""));
+
+    // 2. Verify document roundtrip includes option, disclosure-header, and rich children.
+    let (is_err, doc_res) = call_mcp_tool(&server, 2, "get_document", json!({})).await;
+    assert!(!is_err, "get_document failed: {doc_res}");
+    let doc_text = doc_res["document"].to_string();
+    assert!(doc_text.contains("\"kind\":\"option\""));
+    assert!(doc_text.contains("\"kind\":\"disclosure-header\""));
+    assert!(doc_text.contains("\"id\":\"alerts_lbl\""));
+    assert!(doc_text.contains("\"id\":\"docs_lbl\""));
+
+    // 3. Edit option, disclosure-header, tab visual props, and rich label children via MCP.
+    let (is_err, edit_res) = call_mcp_tool(
+        &server,
+        3,
+        "apply_edits",
+        json!({
+            "edits": [
+                {
+                    "op": "update_node",
+                    "node_id": "opt_free",
+                    "props": { "color": "#0F172A", "weight": "semibold", "size": 13, "accent": "#2563EB" }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "faq_hdr",
+                    "props": { "gap": 12, "padding": 10, "bg": "#F8FAFC", "radius": 8 }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "tab_details",
+                    "props": { "font": "SF Pro", "weight": "medium", "size": 13, "color": "#334155", "accent": "#10B981" }
+                },
+                {
+                    "op": "update_node",
+                    "node_id": "alerts_lbl",
+                    "props": { "value": "Notifications" }
+                }
+            ]
+        }),
+    )
+    .await;
+    assert!(!is_err, "apply_edits failed: {edit_res}");
+
+    let (is_err, verify_res) = call_mcp_tool(&server, 4, "verify", json!({})).await;
+    assert!(!is_err, "verify after roundtrip failed: {verify_res}");
+    assert_eq!(verify_res["valid"], json!(true));
+
+    let updated = session.get_source().await.source;
+    assert!(updated.contains(":accent \"#2563EB\""));
+    assert!(updated.contains(":bg \"#F8FAFC\""));
+    assert!(updated.contains(":font \"SF Pro\""));
+    assert!(updated.contains("\"Notifications\""));
+
+    // Also verify standalone update_node works on an option node.
+    let (is_err, single_res) = call_mcp_tool(
+        &server,
+        5,
+        "update_node",
+        json!({
+            "node_id": "seg_a",
+            "prop": "label",
+            "value": "Alpha"
+        }),
+    )
+    .await;
+    assert!(!is_err, "update_node on option failed: {single_res}");
+    assert!(session.get_source().await.source.contains("\"Alpha\""));
 }

@@ -3,9 +3,9 @@ use crate::session::{BatchEdit, DEFAULT_DRAG_LOCK_TIMEOUT, DevSession};
 use refinel_core::{RemoveTarget, RenameTarget, RewriteOp, UpsertTarget};
 use refinel_core::ast::{LiteralValue, TokenCategory};
 use refinel_core::document::{
-    ActionSpec, ComponentParamSpec, ComponentSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec,
-    NodeStateSpec, PropValueSpec, RecordSpec, ScreenChangeHookSpec, ScreenHookSpec, ScreenSpec,
-    StateSpec, StyleSpec, TickSpec,
+    ActionSpec, ComponentParamSpec, ComponentSpec, DerivedSpec, EnumSpec, ExprSpec, FnSpec,
+    NodeSpec, NodeStateSpec, PropValueSpec, RecordSpec, ScreenChangeHookSpec, ScreenHookSpec,
+    ScreenSpec, StateSpec, StyleSpec, TickSpec,
 };
 use refinel_core::components::parse_component_param_kind;
 use refinel_core::printer::render_screen_document;
@@ -208,7 +208,7 @@ fn node_schema() -> Value {
     let view_kinds = all_view_kind_tags();
     json!({
         "type": "object",
-        "description": format!("View node {{id,kind,props?,states?,condition?,for?,children?}}. kind: built-in ({}), imported component, or slot. states: [{{name,when,props?}}] overrides appearance/label. Non-root nodes hug content by default; use width ':fill' for full-width rows/cards. Default align: :top-leading (vstack/box/zstack/grid), :leading (hstack/text). Use grid (:columns, :gap, :column-gap, :row-gap) for equal-width multi-column layouts, min-width/max-width/min-height/max-height & aspect-ratio (e.g. \"16:9\") for sizing constraints, and viewport-width/viewport-height (:float) for responsive branching. Use spacer or justify ':space-between', padding-x/padding-y, scroll, wrap, on-tap on containers, or children inside button. if: condition+1 or 2 children; for: {{item,items,key?}}+1 child.", view_kinds.join(", ")),
+        "description": format!("View node {{id,kind,props?,states?,condition?,for?,children?}}. kind: built-in ({}), component, or slot. states: [{{name,when,props?}}]. Non-root nodes hug content; use width ':fill' for full width. Default align: :top-leading (vstack/box/zstack/grid), :leading (hstack/text). Supports grid, min/max sizing, aspect-ratio, viewport-width/height, spacer, :flex, justify, scroll, wrap, on-tap, button children. if: condition+1-2 children (single-branch supports :transition, :duration); for: {{item,items,key?}}+1 child.", view_kinds.join(", ")),
         "properties": {
             "id": { "type": "string" },
             "kind": { "type": "string" },
@@ -225,11 +225,12 @@ fn node_schema() -> Value {
 fn screen_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Screen {name,params?,states?,functions?,actions?,ticks?,on_appear?,on_disappear?,on_change?,view}. Params [{name,type}] (entry screen has none); state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}; on_appear/on_disappear [{action,args?}]; on_change [{watch,action,args?}]. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
+        "description": "Screen {name,params?,states?,derived?,functions?,actions?,ticks?,on_appear?,on_disappear?,on_change?,view}. Params [{name,type}] (entry screen has none); state {name,type,initial}; derived {name,type,expr}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}; on_appear/on_disappear [{action,args?}]; on_change [{watch,action,args?}]. Types: int, float, bool, string, unit, type name, {list:T}, {option:T}, {result:{ok:T,err:E}}.",
         "properties": {
             "name": { "type": "string" },
             "params": { "type": "array", "items": { "type": "object" } },
             "states": { "type": "array", "items": { "type": "object" } },
+            "derived": { "type": "array", "items": { "type": "object" } },
             "functions": { "type": "array", "items": { "type": "object" } },
             "actions": { "type": "array", "items": { "type": "object" } },
             "ticks": { "type": "array", "items": { "type": "object" } },
@@ -337,8 +338,21 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "decompose_node",
+            "description": "Atomically decompose a native widget into pure primitive nodes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string" },
+                    "screen": { "type": "string" },
+                    "expected_revision": expected_revision_schema()
+                },
+                "required": ["node_id"]
+            }
+        }),
+        json!({
             "name": "apply_edits",
-            "description": "Apply 1-50 document and component edits atomically in order in one commit. Proactively split distinct app flows into ~2-4 connected screens and reusable UI blocks via upsert_component in one commit; don't over-split simple screens. Each edit is flat {\"op\":\"<edit>\",...fields} or legacy {\"tool\":\"<edit>\",\"arguments\":{...}}. Ops: update_node, insert_node, replace_node, replace_screen, upsert_component, remove_component, set_capabilities, upsert (target: token|style|asset|record|enum|function|state|action|tick|on_appear|on_disappear|on_change; pass shared:true for app-wide state/action), rename (target: app|screen|node|style|token|state|action|function|record|enum; auto-updates references), remove (target: screen|node|style|token|asset|state|action|function|record|enum|tick|on_appear|on_disappear|on_change). Node {id,kind,props?,condition?,for?,children?}; screen {name,params?,view,states?,functions?,actions?,ticks?,on_appear?,on_disappear?,on_change?}; replace_screen {op:\"replace_screen\",screen_name:\"Name\",screen:{name:\"Name\",view,...}}; state {name,type,initial}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}; on_appear/on_disappear {action,args?}; on_change {watch,action,args?}. Action statements use kind set, await, animate, navigate ({kind:\"navigate\",screen:\"Name\",args?:[]}), replace ({kind:\"replace\",screen:\"Name\",args?:[]}), back ({kind:\"back\"}), do, if, let, match, expr.",
+            "description": "Apply 1-50 edits atomically in one commit. Split distinct flows into ~2-4 screens and reusable UI via upsert_component; keep simple screens intact. Edit: flat {\"op\":\"<edit>\",...} or legacy {\"tool\",\"arguments\"}. Ops: update_node, decompose_node, insert_node, replace_node, replace_screen, upsert_component, remove_component, set_capabilities, upsert (target: token|style|asset|record|enum|function|state|derived|action|tick|on_appear|on_disappear|on_change; shared:true for app-wide state/derived/action), rename (target: app|screen|node|style|token|state|derived|action|function|record|enum; shared:true for app-wide; updates refs), remove (screen|node or upsert targets). Node {id,kind,props?,condition?,for?,children?}; screen {name,params?,view,states?,derived?,functions?,actions?,ticks?,on_appear?,on_disappear?,on_change?}; state {name,type,initial}; derived {name,type,expr}; function {name,params,return_type,body}; action {name,params?,body}; tick {every_ms?|once_ms?,when?,key?,action,args?}; on_appear/on_disappear {action,args?}; on_change {watch,action,args?}. Action stmts: set, await, animate, navigate, replace, back, do, if, let, match, expr.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -406,7 +420,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "upsert_component",
-            "description": "Create/replace a component in a separate .rfl file and import it (batchable in apply_edits). Proactively extract shared chrome (nav/tab bars, sidebars, headers) and repeated/reusable UI blocks (cards, rows, tiles, badges) instead of duplicating nodes; keep granularity moderate and skip trivial one-off elements. Can directly read shared states and call shared actions (upsert action, shared:true). Use prop names for params and kind 'slot' for children. Params: {name, type?, default?}; types string, int, float, bool, color, space, radius, action, or record name.",
+            "description": "Create/replace a component in a .rfl file and import it (batchable in apply_edits). Extract shared chrome and repeated UI blocks; skip trivial one-off elements. Can access shared states/derived/actions. Use prop names for params and kind 'slot' for children. Params: {name, type?, default?}; types: string, int, float, bool, color, space, radius, action, or record name.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -500,6 +514,10 @@ pub(crate) async fn execute_local_tool_with_undo_group(
                 value["selected_node_id"] = json!(selection.node_id);
             }
             value["state"] = serde_json::to_value(&state.state).map_err(|e| e.to_string())?;
+            if !state.derived.is_empty() {
+                value["derived"] =
+                    serde_json::to_value(&state.derived).map_err(|e| e.to_string())?;
+            }
             let screen = optional_string_arg(&arguments, "screen")?;
             let node_id = optional_string_arg(&arguments, "node_id")?;
             if screen.is_some() || node_id.is_some() {
@@ -944,6 +962,7 @@ pub(crate) fn is_edit_tool(name: &str) -> bool {
     matches!(
         name,
         "update_node"
+            | "decompose_node"
             | "insert_node"
             | "replace_node"
             | "replace_screen"
@@ -967,6 +986,8 @@ pub(crate) fn is_edit_tool(name: &str) -> bool {
             | "remove_function"
             | "upsert_state"
             | "remove_state"
+            | "upsert_derived"
+            | "remove_derived"
             | "upsert_action"
             | "remove_action"
             | "upsert_tick"
@@ -1026,12 +1047,13 @@ fn parse_rename_target(raw: &str) -> Result<RenameTarget, String> {
         "style" => Ok(RenameTarget::Style),
         "token" => Ok(RenameTarget::Token),
         "state" => Ok(RenameTarget::State),
+        "derived" => Ok(RenameTarget::Derived),
         "action" => Ok(RenameTarget::Action),
         "function" => Ok(RenameTarget::Function),
         "record" => Ok(RenameTarget::Record),
         "enum" => Ok(RenameTarget::Enum),
         other => Err(format!(
-            "unknown rename target '{other}' (expected app, screen, node, style, token, state, action, function, record, or enum)"
+            "unknown rename target '{other}' (expected app, screen, node, style, token, state, derived, action, function, record, or enum)"
         )),
     }
 }
@@ -1044,6 +1066,7 @@ fn parse_remove_target(raw: &str) -> Result<RemoveTarget, String> {
         "token" => Ok(RemoveTarget::Token),
         "asset" => Ok(RemoveTarget::Asset),
         "state" => Ok(RemoveTarget::State),
+        "derived" => Ok(RemoveTarget::Derived),
         "action" => Ok(RemoveTarget::Action),
         "function" => Ok(RemoveTarget::Function),
         "record" => Ok(RemoveTarget::Record),
@@ -1053,7 +1076,7 @@ fn parse_remove_target(raw: &str) -> Result<RemoveTarget, String> {
         "on_disappear" | "on-disappear" => Ok(RemoveTarget::OnDisappear),
         "on_change" | "on-change" => Ok(RemoveTarget::OnChange),
         other => Err(format!(
-            "unknown remove target '{other}' (expected screen, node, style, token, asset, state, action, function, record, enum, tick, on_appear, on_disappear, or on_change)"
+            "unknown remove target '{other}' (expected screen, node, style, token, asset, state, derived, action, function, record, enum, tick, on_appear, on_disappear, or on_change)"
         )),
     }
 }
@@ -1141,6 +1164,10 @@ async fn parse_edit_tool_ops_with_screen(
     };
     match name {
         "update_node" => apply_node_screen(parse_update_node_ops(arguments)?),
+        "decompose_node" => {
+            let node_id = require_string_arg(arguments, "node_id")?;
+            apply_node_screen(vec![RewriteOp::DecomposeNode { node_id }])
+        }
         "insert_node" => {
             let parent_id = arguments
                 .get("parent_id")
@@ -1313,6 +1340,24 @@ async fn parse_edit_tool_ops_with_screen(
                         state,
                     }
                 }
+                "derived" => {
+                    let shared = is_shared_flag(arguments);
+                    let screen_name = if shared {
+                        None
+                    } else {
+                        Some(
+                            optional_screen_name(arguments)?
+                                .unwrap_or_else(|| active_screen.to_string()),
+                        )
+                    };
+                    let derived: DerivedSpec = serde_json::from_value(arguments.clone())
+                        .map_err(|e| format!("invalid derived: {e}"))?;
+                    UpsertTarget::Derived {
+                        screen_name,
+                        shared,
+                        derived,
+                    }
+                }
                 "action" => {
                     let shared = is_shared_flag(arguments);
                     let screen_name = if shared {
@@ -1369,7 +1414,7 @@ async fn parse_edit_tool_ops_with_screen(
                 }
                 other => {
                     return Err(format!(
-                        "unknown upsert target '{other}' (expected token, style, asset, record, enum, function, state, action, tick, on_appear, on_disappear, or on_change)"
+                        "unknown upsert target '{other}' (expected token, style, asset, record, enum, function, state, derived, action, tick, on_appear, on_disappear, or on_change)"
                     ));
                 }
             };
@@ -1388,14 +1433,19 @@ async fn parse_edit_tool_ops_with_screen(
                 .or_else(|_| require_string_arg(arguments, "new_id"))
                 .map_err(|_| "'to' must be a non-empty string".to_string())?;
             let category = optional_token_category(arguments)?;
+            let shared = is_shared_flag(arguments);
             let screen_name = match target {
                 RenameTarget::Screen => Some(
                     from.clone()
                         .or(explicit_screen)
                         .unwrap_or_else(|| active_screen.to_string()),
                 ),
-                RenameTarget::State | RenameTarget::Action => {
-                    Some(explicit_screen.unwrap_or_else(|| active_screen.to_string()))
+                RenameTarget::State | RenameTarget::Derived | RenameTarget::Action => {
+                    if shared {
+                        None
+                    } else {
+                        Some(explicit_screen.unwrap_or_else(|| active_screen.to_string()))
+                    }
                 }
                 RenameTarget::Node | RenameTarget::Function => explicit_screen,
                 RenameTarget::App
@@ -1425,7 +1475,7 @@ async fn parse_edit_tool_ops_with_screen(
             let category = optional_token_category(arguments)?;
             let shared = is_shared_flag(arguments);
             let screen_name = match target {
-                RemoveTarget::State | RemoveTarget::Action => {
+                RemoveTarget::State | RemoveTarget::Derived | RemoveTarget::Action => {
                     if shared {
                         None
                     } else {
@@ -1630,6 +1680,45 @@ async fn parse_edit_tool_ops_with_screen(
             let name = require_string_arg(arguments, "name")?;
             Ok(vec![RewriteOp::Remove {
                 target: RemoveTarget::State,
+                name,
+                screen_name,
+                category: None,
+                shared,
+            }])
+        }
+        "upsert_derived" => {
+            let shared = is_shared_flag(arguments);
+            let screen_name = if shared {
+                None
+            } else {
+                Some(
+                    optional_screen_name(arguments)?
+                        .unwrap_or_else(|| active_screen.to_string()),
+                )
+            };
+            let derived: DerivedSpec = serde_json::from_value(arguments.clone())
+                .map_err(|e| format!("invalid derived: {e}"))?;
+            Ok(vec![RewriteOp::Upsert {
+                spec: UpsertTarget::Derived {
+                    screen_name,
+                    shared,
+                    derived,
+                },
+            }])
+        }
+        "remove_derived" => {
+            let shared = is_shared_flag(arguments);
+            let screen_name = if shared {
+                None
+            } else {
+                Some(
+                    optional_screen_name(arguments)?
+                        .unwrap_or_else(|| active_screen.to_string()),
+                )
+            };
+            let name = require_string_arg(arguments, "name")?;
+            Ok(vec![RewriteOp::Remove {
+                target: RemoveTarget::Derived,
                 name,
                 screen_name,
                 category: None,
@@ -1890,7 +1979,8 @@ fn changed_nodes_for_ops(ops: &[RewriteOp]) -> Vec<String> {
             | RewriteOp::UpsertNodeState { node_id, .. }
             | RewriteOp::RemoveNodeState { node_id, .. }
             | RewriteOp::ToggleStackAxis { node_id }
-            | RewriteOp::SetContainerLayout { node_id, .. } => push_unique_node(&mut nodes, node_id),
+            | RewriteOp::SetContainerLayout { node_id, .. }
+            | RewriteOp::DecomposeNode { node_id } => push_unique_node(&mut nodes, node_id),
             RewriteOp::MoveNode {
                 node_id,
                 target_parent_id,
@@ -2027,6 +2117,24 @@ fn summarize_document_value(document: &Value) -> Value {
             Value::Array(functions.iter().map(summarize_function).collect()),
         );
     }
+    if let Some(derived) = document.get("derived").and_then(Value::as_array)
+        && !derived.is_empty()
+    {
+        let entries: Vec<Value> = derived
+            .iter()
+            .map(|item| {
+                let mut entry = serde_json::Map::new();
+                if let Some(name) = item.get("name") {
+                    entry.insert("name".to_string(), name.clone());
+                }
+                if let Some(ty) = item.get("type") {
+                    entry.insert("type".to_string(), ty.clone());
+                }
+                Value::Object(entry)
+            })
+            .collect();
+        out.insert("derived".to_string(), Value::Array(entries));
+    }
     if let Some(screens) = document.get("screens").and_then(Value::as_array) {
         out.insert(
             "screens".to_string(),
@@ -2076,6 +2184,24 @@ fn summarize_screen(screen: &Value) -> Value {
             })
             .collect();
         out.insert("states".to_string(), Value::Array(states));
+    }
+    if let Some(derived) = screen.get("derived").and_then(Value::as_array)
+        && !derived.is_empty()
+    {
+        let entries: Vec<Value> = derived
+            .iter()
+            .map(|item| {
+                let mut entry = serde_json::Map::new();
+                if let Some(name) = item.get("name") {
+                    entry.insert("name".to_string(), name.clone());
+                }
+                if let Some(ty) = item.get("type") {
+                    entry.insert("type".to_string(), ty.clone());
+                }
+                Value::Object(entry)
+            })
+            .collect();
+        out.insert("derived".to_string(), Value::Array(entries));
     }
     if let Some(functions) = screen.get("functions").and_then(Value::as_array)
         && !functions.is_empty()
@@ -2636,7 +2762,20 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                 value: lit,
             });
         }
-        let value: PropValueSpec = serde_json::from_value(val.clone())
+        let normalized = match obj.get("kind").and_then(Value::as_str) {
+            Some("radial-gradient") => {
+                let mut map = obj.clone();
+                map.insert("kind".to_string(), Value::String("radial_gradient".to_string()));
+                Value::Object(map)
+            }
+            Some("linear-gradient") => {
+                let mut map = obj.clone();
+                map.insert("kind".to_string(), Value::String("linear_gradient".to_string()));
+                Value::Object(map)
+            }
+            _ => val.clone(),
+        };
+        let value: PropValueSpec = serde_json::from_value(normalized)
             .map_err(|e| format!("invalid property value: {e}"))?;
         return Ok(RewriteOp::SetNodePropValue {
             node_id,
@@ -2687,7 +2826,17 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     value: PropValueSpec::StateBind(s.trim().to_string()),
                 });
             }
-            if matches!(prop.as_str(), "on-tap" | "on-submit" | "on-change") {
+            if matches!(
+                prop.as_str(),
+                "on-tap"
+                    | "on-submit"
+                    | "on-change"
+                    | "on-long-press"
+                    | "on-double-tap"
+                    | "on-confirm"
+                    | "on-dismiss"
+                    | "on-refresh"
+            ) {
                 return Ok(RewriteOp::SetNodePropValue {
                     node_id,
                     prop,
@@ -2724,7 +2873,25 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     prop,
                     value: LiteralValue::Keyword(kw.to_string()),
                 })
-            } else if matches!(prop.as_str(), "weight" | "align" | "wrap" | "fit" | "orientation")
+            } else if matches!(
+                prop.as_str(),
+                "weight"
+                    | "align"
+                    | "justify"
+                    | "scroll"
+                    | "wrap"
+                    | "fit"
+                    | "orientation"
+                    | "direction"
+                    | "ime-action"
+                    | "a11y-role"
+                    | "animate"
+                    | "border-style"
+                    | "keyboard-type"
+                    | "transition"
+                    | "layout-direction"
+                    | "position"
+            )
                 || (matches!(prop.as_str(), "width" | "height") && s.eq_ignore_ascii_case("fill"))
                 || (prop == "font"
                     && matches!(
@@ -2745,7 +2912,19 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     prop,
                     value: num_lit,
                 })
-            } else if prop == "clip"
+            } else if matches!(
+                prop.as_str(),
+                "clip"
+                    | "disabled"
+                    | "dismissible"
+                    | "open"
+                    | "italic"
+                    | "tabular-nums"
+                    | "a11y-hidden"
+                    | "underline"
+                    | "strikethrough"
+                    | "visible"
+            )
                 && let Some(b) = parse_bool_literal_string(s)
             {
                 Ok(RewriteOp::SetNodePropLiteral {
@@ -2769,14 +2948,29 @@ fn is_numeric_prop(prop: &str) -> bool {
     matches!(
         prop,
         "columns"
+            | "flex"
             | "size"
             | "radius"
+            | "radius-top"
+            | "radius-bottom"
+            | "radius-top-left"
+            | "radius-top-right"
+            | "radius-bottom-right"
+            | "radius-bottom-left"
             | "padding"
             | "padding-x"
             | "padding-y"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
             | "margin"
             | "margin-x"
             | "margin-y"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
             | "gap"
             | "column-gap"
             | "row-gap"
@@ -2787,7 +2981,27 @@ fn is_numeric_prop(prop: &str) -> bool {
             | "min-height"
             | "max-height"
             | "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
             | "shadow"
+            | "shadow-x"
+            | "shadow-y"
+            | "shadow-blur"
+            | "opacity"
+            | "scale"
+            | "rotate"
+            | "z-index"
+            | "backdrop-blur"
+            | "blur"
+            | "line-height"
+            | "letter-spacing"
+            | "max-lines"
+            | "max-length"
+            | "min"
+            | "max"
+            | "step"
             | "offset-x"
             | "offset-y"
             | "duration"

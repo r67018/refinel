@@ -1,9 +1,9 @@
 use clap::ValueEnum;
 use refinel_core::ast::{App, LiteralValue, TokenCategory, parse_app};
 use refinel_core::document::{
-    ActionSpec, DocumentSpec, EnumSpec, ExprSpec, FnSpec, ForSpec, NodeSpec, NodeStateSpec,
-    ParamSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec, StmtSpec, StyleSpec, TickSpec,
-    TokensSpec, TypeSpec,
+    ActionSpec, DerivedSpec, DocumentSpec, EnumSpec, ExprSpec, FnSpec, ForSpec, GradientStopSpec,
+    NodeSpec, NodeStateSpec, ParamSpec, PropValueSpec, RecordSpec, ScreenSpec, StateSpec, StmtSpec,
+    StyleSpec, TickSpec, TokensSpec, TypeSpec,
 };
 use refinel_core::printer::{render_document, render_expr, render_stmt};
 use refinel_core::sexpr::{format_number, parse_sexprs};
@@ -177,6 +177,14 @@ pub struct HybridStateSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HybridDerivedSpec {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: TypeSpec,
+    pub expr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HybridForSpec {
     pub item: String,
     pub items: String,
@@ -230,6 +238,8 @@ pub struct HybridScreenSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<HybridStateSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived: Vec<HybridDerivedSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<HybridFnSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<HybridActionSpec>,
@@ -254,6 +264,8 @@ pub struct HybridDocumentSpec {
     pub enums: Vec<EnumSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<HybridFnSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived: Vec<HybridDerivedSpec>,
     pub screens: Vec<HybridScreenSpec>,
 }
 
@@ -343,7 +355,61 @@ fn prop_spec_to_hybrid_json(prop: &PropValueSpec) -> Result<Value, String> {
             map.insert("linear_gradient".to_string(), Value::Array(stop_vals));
             Ok(Value::Object(map))
         }
+        PropValueSpec::RadialGradient { stops } => {
+            let mut map = Map::new();
+            let stop_vals: Vec<Value> = stops
+                .iter()
+                .map(|s| {
+                    let mut sm = Map::new();
+                    let col_str = match &s.color {
+                        refinel_core::ast::GradientColor::Hex(hex) => hex.clone(),
+                        refinel_core::ast::GradientColor::Token { name, .. } => {
+                            format!(":color/{name}")
+                        }
+                    };
+                    sm.insert("color".to_string(), Value::String(col_str));
+                    if let Some(pos) = s.position {
+                        sm.insert("position".to_string(), Value::from(pos));
+                    }
+                    Value::Object(sm)
+                })
+                .collect();
+            map.insert("radial_gradient".to_string(), Value::Array(stop_vals));
+            Ok(Value::Object(map))
+        }
     }
+}
+
+fn parse_hybrid_gradient_stops(items: &[Value]) -> Result<Vec<GradientStopSpec>, String> {
+    let mut stops = Vec::with_capacity(items.len());
+    for item in items {
+        let (color_str, position) = match item {
+            Value::String(s) => (s.as_str(), None),
+            Value::Object(sm) => {
+                let c = sm
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "gradient stop requires string 'color'".to_string())?;
+                let p = sm.get("position").and_then(Value::as_f64);
+                (c, p)
+            }
+            _ => {
+                return Err(
+                    "gradient stop must be a color string or {color, position} object".to_string(),
+                );
+            }
+        };
+        let color = if let Some(rest) = color_str.strip_prefix(":color/") {
+            refinel_core::ast::GradientColor::Token {
+                name: rest.to_string(),
+                raw: color_str.to_string(),
+            }
+        } else {
+            refinel_core::ast::GradientColor::Hex(color_str.to_string())
+        };
+        stops.push(GradientStopSpec { color, position });
+    }
+    Ok(stops)
 }
 
 fn hybrid_json_to_prop_spec(value: &Value) -> Result<PropValueSpec, String> {
@@ -392,6 +458,21 @@ fn hybrid_json_to_prop_spec(value: &Value) -> Result<PropValueSpec, String> {
                     "'expr' property wrapper must contain a DSL string".to_string()
                 })?;
                 return Ok(PropValueSpec::Expr(parse_dsl_expr_str(s)?));
+            }
+            if let Some(stops_val) = map.get("linear_gradient").and_then(Value::as_array) {
+                let angle = map.get("angle").and_then(Value::as_f64).unwrap_or(180.0);
+                let stops = parse_hybrid_gradient_stops(stops_val)?;
+                return Ok(PropValueSpec::LinearGradient { angle, stops });
+            }
+            if let Some(stops_val) = map.get("radial_gradient").and_then(Value::as_array) {
+                let stops = parse_hybrid_gradient_stops(stops_val)?;
+                return Ok(PropValueSpec::RadialGradient { stops });
+            }
+            if matches!(
+                map.get("kind").and_then(Value::as_str),
+                Some("linear_gradient" | "radial_gradient")
+            ) {
+                return PropValueSpec::from_json_value(value);
             }
             if map.get("kind").and_then(Value::as_str) == Some("string") {
                 let s = map
@@ -539,6 +620,18 @@ impl HybridDocumentSpec {
             })
             .collect::<Result<Vec<_>, String>>()?;
 
+        let app_derived = doc
+            .derived
+            .iter()
+            .map(|d| {
+                Ok(HybridDerivedSpec {
+                    name: d.name.clone(),
+                    ty: d.ty.clone(),
+                    expr: render_expr(&d.expr)?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
         let mut screens = Vec::with_capacity(doc.screens.len());
         for s in &doc.screens {
             let states = s
@@ -549,6 +642,17 @@ impl HybridDocumentSpec {
                         name: st.name.clone(),
                         ty: st.ty.clone(),
                         initial: Value::String(render_expr(&st.initial)?),
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let derived = s
+                .derived
+                .iter()
+                .map(|d| {
+                    Ok(HybridDerivedSpec {
+                        name: d.name.clone(),
+                        ty: d.ty.clone(),
+                        expr: render_expr(&d.expr)?,
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
@@ -602,6 +706,7 @@ impl HybridDocumentSpec {
             screens.push(HybridScreenSpec {
                 name: s.name.clone(),
                 states,
+                derived,
                 functions: s_fns,
                 actions,
                 ticks,
@@ -617,6 +722,7 @@ impl HybridDocumentSpec {
             records: doc.records.clone(),
             enums: doc.enums.clone(),
             functions,
+            derived: app_derived,
             screens,
         })
     }
@@ -634,6 +740,17 @@ impl HybridDocumentSpec {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        let app_derived = self
+            .derived
+            .iter()
+            .map(|d| {
+                Ok(DerivedSpec {
+                    name: d.name.clone(),
+                    ty: d.ty.clone(),
+                    expr: parse_dsl_expr_str(&d.expr)?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
 
         let mut screens = Vec::with_capacity(self.screens.len());
         for s in &self.screens {
@@ -645,6 +762,17 @@ impl HybridDocumentSpec {
                         name: st.name.clone(),
                         ty: st.ty.clone(),
                         initial: parse_hybrid_initial(&st.initial)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let derived = s
+                .derived
+                .iter()
+                .map(|d| {
+                    Ok(DerivedSpec {
+                        name: d.name.clone(),
+                        ty: d.ty.clone(),
+                        expr: parse_dsl_expr_str(&d.expr)?,
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
@@ -699,6 +827,7 @@ impl HybridDocumentSpec {
                 name: s.name.clone(),
                 params: Vec::new(),
                 states,
+                derived,
                 functions: s_fns,
                 actions,
                 ticks,
@@ -721,6 +850,7 @@ impl HybridDocumentSpec {
             enums: self.enums.clone(),
             functions,
             states: Vec::new(),
+            derived: app_derived,
             actions: Vec::new(),
             screens,
         })

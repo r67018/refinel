@@ -170,6 +170,87 @@ static CAPABILITY_REGISTRY: LazyLock<Vec<CapabilitySignature>> = LazyLock::new(|
             is_async: true,
             supported_targets: ALL_TARGETS,
         },
+        CapabilitySignature {
+            name: "http/put-json",
+            params: &[ValueType::String, ValueType::String],
+            optional_params: vec![http_headers()],
+            ret: ValueType::Result {
+                ok: Box::new(ValueType::Named("HttpResponse".to_string())),
+                err: Box::new(ValueType::Named("HttpError".to_string())),
+            },
+            is_async: true,
+            supported_targets: ALL_TARGETS,
+        },
+        CapabilitySignature {
+            name: "http/patch-json",
+            params: &[ValueType::String, ValueType::String],
+            optional_params: vec![http_headers()],
+            ret: ValueType::Result {
+                ok: Box::new(ValueType::Named("HttpResponse".to_string())),
+                err: Box::new(ValueType::Named("HttpError".to_string())),
+            },
+            is_async: true,
+            supported_targets: ALL_TARGETS,
+        },
+        CapabilitySignature {
+            name: "http/delete",
+            params: &[ValueType::String],
+            optional_params: vec![http_headers()],
+            ret: ValueType::Result {
+                ok: Box::new(ValueType::Named("HttpResponse".to_string())),
+                err: Box::new(ValueType::Named("HttpError".to_string())),
+            },
+            is_async: true,
+            supported_targets: ALL_TARGETS,
+        },
+        CapabilitySignature {
+            name: "storage/get",
+            params: &[ValueType::String],
+            optional_params: Vec::new(),
+            ret: ValueType::Option(Box::new(ValueType::String)),
+            is_async: true,
+            supported_targets: ALL_TARGETS,
+        },
+        CapabilitySignature {
+            name: "storage/set",
+            params: &[ValueType::String, ValueType::String],
+            optional_params: Vec::new(),
+            ret: ValueType::Unit,
+            is_async: true,
+            supported_targets: ALL_TARGETS,
+        },
+        CapabilitySignature {
+            name: "storage/remove",
+            params: &[ValueType::String],
+            optional_params: Vec::new(),
+            ret: ValueType::Unit,
+            is_async: true,
+            supported_targets: ALL_TARGETS,
+        },
+        CapabilitySignature {
+            name: "url/open",
+            params: &[ValueType::String],
+            optional_params: Vec::new(),
+            ret: ValueType::Bool,
+            is_async: true,
+            supported_targets: ALL_TARGETS,
+        },
+        CapabilitySignature {
+            name: "device/uuid",
+            params: &[],
+            optional_params: Vec::new(),
+            ret: ValueType::String,
+            is_async: true,
+            supported_targets: ALL_TARGETS,
+        },
+        CapabilitySignature {
+            name: "clock/now-ms",
+            params: &[],
+            optional_params: Vec::new(),
+            ret: ValueType::Float,
+            is_async: true,
+            supported_targets: ALL_TARGETS,
+        },
     ]
 });
 
@@ -180,6 +261,15 @@ const KNOWN_CAPABILITIES: &[&str] = &[
     "http/get",
     "http/post",
     "http/post-json",
+    "http/put-json",
+    "http/patch-json",
+    "http/delete",
+    "storage/get",
+    "storage/set",
+    "storage/remove",
+    "url/open",
+    "device/uuid",
+    "clock/now-ms",
 ];
 
 const RESERVED_FORMS: &[&str] = &[
@@ -193,6 +283,7 @@ const RESERVED_FORMS: &[&str] = &[
     "fn",
     "screen",
     "state",
+    "derived",
     "action",
     "on-tick",
     "on-appear",
@@ -288,6 +379,7 @@ pub fn verify_app_for_target(source: &str, app: &App, target: Option<TargetId>) 
         enums_by_name: HashMap::new(),
         app_fns: HashMap::new(),
         app_states: HashMap::new(),
+        app_derived: HashMap::new(),
         app_actions: HashMap::new(),
         screens_by_name: HashMap::new(),
     };
@@ -331,6 +423,9 @@ fn component_check_app(app: &App, comp: &ComponentDecl) -> App {
     synthetic
         .states
         .retain(|st| !value_param_names.contains(st.name.as_str()));
+    synthetic
+        .derived
+        .retain(|d| !value_param_names.contains(d.name.as_str()));
     synthetic.actions = app
         .actions
         .iter()
@@ -380,6 +475,7 @@ fn component_check_app(app: &App, comp: &ComponentDecl) -> App {
         name_span: comp.name_span,
         params: Vec::new(),
         states,
+        derived: Vec::new(),
         functions: Vec::new(),
         actions,
         ticks: Vec::new(),
@@ -468,6 +564,11 @@ pub fn infer_expr_type(
             .iter()
             .map(|s| (s.name.as_str(), s.ty.clone()))
             .collect(),
+        app_derived: app
+            .derived
+            .iter()
+            .map(|d| (d.name.as_str(), d.ty.clone()))
+            .collect(),
         app_actions: app.actions.iter().map(|a| (a.name.as_str(), a)).collect(),
         screens_by_name: app.screens.iter().map(|s| (s.name.as_str(), s)).collect(),
     };
@@ -478,6 +579,18 @@ pub fn infer_expr_type(
         .iter()
         .map(|(k, v)| (*k, InferredType::Known(v.clone())))
         .collect();
+    for d in &app.derived {
+        inf_env
+            .entry(d.name.as_str())
+            .or_insert_with(|| InferredType::Known(d.ty.clone()));
+    }
+    if let Some(scr) = screen {
+        for d in &scr.derived {
+            inf_env
+                .entry(d.name.as_str())
+                .or_insert_with(|| InferredType::Known(d.ty.clone()));
+        }
+    }
     inf_env
         .entry(VIEWPORT_WIDTH_VAR)
         .or_insert(InferredType::Known(ValueType::Float));
@@ -769,6 +882,7 @@ struct Verifier<'a> {
     enums_by_name: HashMap<&'a str, &'a EnumDecl>,
     app_fns: HashMap<&'a str, &'a FnDecl>,
     app_states: HashMap<&'a str, ValueType>,
+    app_derived: HashMap<&'a str, ValueType>,
     app_actions: HashMap<&'a str, &'a ActionDecl>,
     screens_by_name: HashMap<&'a str, &'a Screen>,
 }
@@ -818,6 +932,7 @@ impl<'a> Verifier<'a> {
         self.verify_types();
         self.verify_app_functions();
         self.verify_app_states();
+        self.verify_app_derived();
         self.register_screens();
         self.verify_app_actions();
         self.verify_components();
@@ -1220,7 +1335,7 @@ impl<'a> Verifier<'a> {
             return;
         }
         match prop.name.as_str() {
-            "color" | "bg" | "border-color" | "accent" => match &prop.value {
+            "color" | "bg" | "border-color" | "accent" | "shadow-color" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -1258,11 +1373,74 @@ impl<'a> Verifier<'a> {
                 PropValue::LinearGradient(grad) if prop.name == "bg" => {
                     self.verify_linear_gradient(grad);
                 }
+                PropValue::RadialGradient(grad) if prop.name == "bg" => {
+                    self.verify_radial_gradient(grad);
+                }
                 _ => self.error(
                     "invalid_style_value",
                     format!(
                         "property ':{}' in style ':style/{}' must be a color token or hex string",
                         prop.name, style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "flex" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f > 0.0 => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':flex' in style ':style/{}' must be a positive finite number",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "border-style" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::BORDER_STYLE_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':border-style' in style ':style/{}' must be :solid, :dashed, or :dotted",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "layout-direction" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::LAYOUT_DIRECTION_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':layout-direction' in style ':style/{}' must be :ltr or :rtl",
+                        style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "shadow-x" | "shadow-y" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(_)) => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':{}' in style ':style/{}' must be a finite number",
+                        prop.name, style.name
+                    ),
+                    prop.value_span,
+                ),
+            },
+            "shadow-blur" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i >= 0 => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f >= 0.0 => {}
+                _ => self.error(
+                    "invalid_style_value",
+                    format!(
+                        "property ':shadow-blur' in style ':style/{}' must be a non-negative finite number",
+                        style.name
                     ),
                     prop.value_span,
                 ),
@@ -1298,9 +1476,17 @@ impl<'a> Verifier<'a> {
             | "padding"
             | "padding-x"
             | "padding-y"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
             | "margin"
             | "margin-x"
             | "margin-y"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
             | "width"
             | "height"
             | "min-width"
@@ -1489,7 +1675,7 @@ impl<'a> Verifier<'a> {
                     prop.value_span,
                 ),
             },
-            "rotate" | "letter-spacing" => match &prop.value {
+            "rotate" | "z-index" | "letter-spacing" => match &prop.value {
                 PropValue::Literal(LiteralValue::Int(_)) => {}
                 PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => {}
                 _ => self.error(
@@ -1541,7 +1727,7 @@ impl<'a> Verifier<'a> {
                     prop.value_span,
                 ),
             },
-            "underline" | "strikethrough" => match &prop.value {
+            "underline" | "strikethrough" | "italic" | "tabular-nums" => match &prop.value {
                 PropValue::Literal(LiteralValue::Bool(_)) => {}
                 _ => self.error(
                     "invalid_style_value",
@@ -1880,8 +2066,11 @@ impl<'a> Verifier<'a> {
         let empty_screen_fns: HashMap<&'a str, &'a FnDecl> = HashMap::new();
         self.check_fn_call_graph(&self.app.functions, &empty_screen_fns);
 
-        let app_state_names: HashSet<&'a str> =
+        let mut app_state_names: HashSet<&'a str> =
             self.app.states.iter().map(|st| st.name.as_str()).collect();
+        for d in &self.app.derived {
+            app_state_names.insert(d.name.as_str());
+        }
         let forbidden = (!app_state_names.is_empty()).then_some(&app_state_names);
         for f in &self.app.functions {
             self.verify_fn_body(f, &empty_screen_fns, forbidden);
@@ -1940,6 +2129,116 @@ impl<'a> Verifier<'a> {
                 &st.ty,
                 st.init.span(),
                 &format!("shared state '{}' initializer", st.name),
+            );
+        }
+    }
+
+    fn verify_app_derived(&mut self) {
+        let empty_screen_fns: HashMap<&'a str, &'a FnDecl> = HashMap::new();
+        let pure_ctx = CheckCtx {
+            screen_fns: &empty_screen_fns,
+            allow_capabilities: false,
+            allow_interaction_queries: false,
+            enclosing_fn: None,
+            forbidden_states: None,
+        };
+        for d in &self.app.derived {
+            if is_viewport_var(&d.name) {
+                self.error(
+                    "reserved_state_name",
+                    format!(
+                        "derived state name '{}' is reserved for the built-in viewport variable",
+                        d.name
+                    ),
+                    d.name_span,
+                );
+            }
+            if d.ty == ValueType::Unit {
+                self.error(
+                    "invalid_state_type",
+                    format!("derived state '{}' cannot have type :unit", d.name),
+                    d.span,
+                );
+            } else {
+                self.verify_value_type(
+                    &d.ty,
+                    d.span,
+                    false,
+                    &format!("derived state '{}'", d.name),
+                );
+            }
+            if self.app_states.contains_key(d.name.as_str()) {
+                self.error(
+                    "duplicate_state",
+                    format!("derived state '{}' duplicates a shared state", d.name),
+                    d.name_span,
+                );
+            } else if self.app_fns.contains_key(d.name.as_str()) {
+                self.error(
+                    "duplicate_state",
+                    format!("derived state '{}' duplicates a pure function", d.name),
+                    d.name_span,
+                );
+            } else if self
+                .app_derived
+                .insert(d.name.as_str(), d.ty.clone())
+                .is_some()
+            {
+                self.error(
+                    "duplicate_derived",
+                    format!("duplicate shared derived state '{}'", d.name),
+                    d.name_span,
+                );
+            }
+            if crate::ast::expr_uses_viewport(&d.expr) {
+                self.error(
+                    "derived_viewport_var",
+                    format!(
+                        "derived state '{}' cannot reference viewport-width/viewport-height; use responsive (when ...) or (if ...) in views instead",
+                        d.name
+                    ),
+                    d.expr.span(),
+                );
+            }
+        }
+
+        if let Err(cycle) = crate::ast::topo_sort_deriveds(&self.app.derived) {
+            let span = self
+                .app
+                .derived
+                .iter()
+                .find(|d| cycle.first().is_some_and(|c| c == &d.name))
+                .map_or(self.app.span, |d| d.span);
+            self.error(
+                "derived_cycle",
+                format!(
+                    "derived state dependency cycle detected: {}",
+                    cycle.join(" -> ")
+                ),
+                span,
+            );
+        }
+
+        let mut env: HashMap<&'a str, InferredType> = self
+            .app_states
+            .iter()
+            .map(|(k, v)| (*k, InferredType::Known(v.clone())))
+            .collect();
+        for (k, v) in &self.app_derived {
+            env.insert(*k, InferredType::Known(v.clone()));
+        }
+        env.entry(VIEWPORT_WIDTH_VAR)
+            .or_insert(InferredType::Known(ValueType::Float));
+        env.entry(VIEWPORT_HEIGHT_VAR)
+            .or_insert(InferredType::Known(ValueType::Float));
+
+        for d in &self.app.derived {
+            let actual_ty = self.check_expr(&d.expr, &env, &pure_ctx, Some(&d.ty));
+            self.expect_assignable(
+                &actual_ty,
+                &d.ty,
+                d.expr.span(),
+                &format!("derived state '{}'", d.name),
             );
         }
     }
@@ -2125,11 +2424,13 @@ impl<'a> Verifier<'a> {
                         param.name_span,
                     );
                 }
-                if self.app_states.contains_key(param.name.as_str()) {
+                if self.app_states.contains_key(param.name.as_str())
+                    || self.app_derived.contains_key(param.name.as_str())
+                {
                     self.error(
                         "duplicate_state",
                         format!(
-                            "parameter '{}' in screen '{}' duplicates an app shared state",
+                            "parameter '{}' in screen '{}' duplicates an app shared state or derived",
                             param.name, screen.name
                         ),
                         param.name_span,
@@ -2164,10 +2465,14 @@ impl<'a> Verifier<'a> {
         let empty_param_names: HashSet<&'a str> = HashSet::new();
         let empty_animation_targets: HashMap<&'a str, bool> = HashMap::new();
         let state_types = self.app_states.clone();
+        let app_derived_names: HashSet<&'a str> = self.app_derived.keys().copied().collect();
         let mut base_env: HashMap<&'a str, InferredType> = state_types
             .iter()
             .map(|(k, v)| (*k, InferredType::Known(v.clone())))
             .collect();
+        for (k, v) in &self.app_derived {
+            base_env.insert(*k, InferredType::Known(v.clone()));
+        }
         base_env
             .entry(VIEWPORT_WIDTH_VAR)
             .or_insert(InferredType::Known(ValueType::Float));
@@ -2214,6 +2519,7 @@ impl<'a> Verifier<'a> {
                 &action.body,
                 &state_types,
                 &empty_param_names,
+                &app_derived_names,
                 &action_env,
                 &action_ctx,
                 &empty_animation_targets,
@@ -2262,11 +2568,17 @@ impl<'a> Verifier<'a> {
         for st in &self.app.states {
             state_names_set.insert(st.name.as_str());
         }
+        for d in &self.app.derived {
+            state_names_set.insert(d.name.as_str());
+        }
         for param in &screen.params {
             state_names_set.insert(param.name.as_str());
         }
         for st in &screen.states {
             state_names_set.insert(st.name.as_str());
+        }
+        for d in &screen.derived {
+            state_names_set.insert(d.name.as_str());
         }
         state_names_set.insert(VIEWPORT_WIDTH_VAR);
         state_names_set.insert(VIEWPORT_HEIGHT_VAR);
@@ -2285,6 +2597,9 @@ impl<'a> Verifier<'a> {
             .iter()
             .map(|(k, v)| (*k, InferredType::Known(v.clone())))
             .collect();
+        for (k, v) in &self.app_derived {
+            init_env.insert(*k, InferredType::Known(v.clone()));
+        }
         for param in &screen.params {
             screen_param_names.insert(param.name.as_str());
             init_env.insert(param.name.as_str(), InferredType::Known(param.ty.clone()));
@@ -2318,11 +2633,13 @@ impl<'a> Verifier<'a> {
                     &format!("state '{}' in screen '{}'", st.name, screen.name),
                 );
             }
-            if self.app_states.contains_key(st.name.as_str()) {
+            if self.app_states.contains_key(st.name.as_str())
+                || self.app_derived.contains_key(st.name.as_str())
+            {
                 self.error(
                     "duplicate_state",
                     format!(
-                        "state '{}' in screen '{}' duplicates an app shared state",
+                        "state '{}' in screen '{}' duplicates an app shared state or derived",
                         st.name, screen.name
                     ),
                     st.name_span,
@@ -2354,6 +2671,147 @@ impl<'a> Verifier<'a> {
                 &format!("state '{}' initializer", st.name),
             );
         }
+
+        // 3b. Validate screen-level derived declarations
+        let mut screen_derived_types: HashMap<&'a str, ValueType> = HashMap::new();
+        for d in &screen.derived {
+            if is_viewport_var(&d.name) {
+                self.error(
+                    "reserved_state_name",
+                    format!(
+                        "derived state name '{}' is reserved for the built-in viewport variable",
+                        d.name
+                    ),
+                    d.name_span,
+                );
+            }
+            if d.ty == ValueType::Unit {
+                self.error(
+                    "invalid_state_type",
+                    format!("derived state '{}' cannot have type :unit", d.name),
+                    d.span,
+                );
+            } else {
+                self.verify_value_type(
+                    &d.ty,
+                    d.span,
+                    false,
+                    &format!("derived state '{}' in screen '{}'", d.name, screen.name),
+                );
+            }
+            if self.app_states.contains_key(d.name.as_str())
+                || self.app_derived.contains_key(d.name.as_str())
+            {
+                self.error(
+                    "duplicate_derived",
+                    format!(
+                        "derived state '{}' in screen '{}' duplicates an app shared state or derived",
+                        d.name, screen.name
+                    ),
+                    d.name_span,
+                );
+            } else if screen_param_names.contains(d.name.as_str()) {
+                self.error(
+                    "duplicate_derived",
+                    format!(
+                        "derived state '{}' in screen '{}' duplicates a screen parameter",
+                        d.name, screen.name
+                    ),
+                    d.name_span,
+                );
+            } else if state_types.contains_key(d.name.as_str()) {
+                self.error(
+                    "duplicate_derived",
+                    format!(
+                        "derived state '{}' in screen '{}' duplicates a screen state",
+                        d.name, screen.name
+                    ),
+                    d.name_span,
+                );
+            } else if screen_fns.contains_key(d.name.as_str())
+                || self.app_fns.contains_key(d.name.as_str())
+            {
+                self.error(
+                    "duplicate_derived",
+                    format!(
+                        "derived state '{}' in screen '{}' duplicates a pure function",
+                        d.name, screen.name
+                    ),
+                    d.name_span,
+                );
+            } else if screen_derived_types
+                .insert(d.name.as_str(), d.ty.clone())
+                .is_some()
+            {
+                self.error(
+                    "duplicate_derived",
+                    format!(
+                        "duplicate derived state '{}' in screen '{}'",
+                        d.name, screen.name
+                    ),
+                    d.name_span,
+                );
+            }
+            if crate::ast::expr_uses_viewport(&d.expr) {
+                self.error(
+                    "derived_viewport_var",
+                    format!(
+                        "derived state '{}' cannot reference viewport-width/viewport-height; use responsive (when ...) or (if ...) in views instead",
+                        d.name
+                    ),
+                    d.expr.span(),
+                );
+            }
+        }
+
+        if let Err(cycle) = crate::ast::topo_sort_deriveds(&screen.derived) {
+            let span = screen
+                .derived
+                .iter()
+                .find(|d| cycle.first().is_some_and(|c| c == &d.name))
+                .map_or(screen.span, |d| d.span);
+            self.error(
+                "derived_cycle",
+                format!(
+                    "derived state dependency cycle in screen '{}': {}",
+                    screen.name,
+                    cycle.join(" -> ")
+                ),
+                span,
+            );
+        }
+
+        let mut derived_check_env: HashMap<&'a str, InferredType> = state_types
+            .iter()
+            .map(|(k, v)| (*k, InferredType::Known(v.clone())))
+            .collect();
+        for (k, v) in &self.app_derived {
+            derived_check_env.insert(*k, InferredType::Known(v.clone()));
+        }
+        for param in &screen.params {
+            derived_check_env.insert(param.name.as_str(), InferredType::Known(param.ty.clone()));
+        }
+        for (k, v) in &screen_derived_types {
+            derived_check_env.insert(*k, InferredType::Known(v.clone()));
+        }
+        derived_check_env
+            .entry(VIEWPORT_WIDTH_VAR)
+            .or_insert(InferredType::Known(ValueType::Float));
+        derived_check_env
+            .entry(VIEWPORT_HEIGHT_VAR)
+            .or_insert(InferredType::Known(ValueType::Float));
+        for d in &screen.derived {
+            let actual_ty = self.check_expr(&d.expr, &derived_check_env, &pure_ctx, Some(&d.ty));
+            self.expect_assignable(
+                &actual_ty,
+                &d.ty,
+                d.expr.span(),
+                &format!("derived state '{}'", d.name),
+            );
+        }
+
+        let mut derived_names: HashSet<&'a str> = self.app_derived.keys().copied().collect();
+        derived_names.extend(screen_derived_types.keys().copied());
 
         // 4. Collect action declarations & check uniqueness (include app-level shared actions)
         let mut actions_by_name: HashMap<&'a str, &'a ActionDecl> = self.app_actions.clone();
@@ -2387,6 +2845,12 @@ impl<'a> Verifier<'a> {
             .iter()
             .map(|(k, v)| (*k, InferredType::Known(v.clone())))
             .collect();
+        for (k, v) in &self.app_derived {
+            base_env.insert(*k, InferredType::Known(v.clone()));
+        }
+        for (k, v) in &screen_derived_types {
+            base_env.insert(*k, InferredType::Known(v.clone()));
+        }
         for param in &screen.params {
             base_env.insert(param.name.as_str(), InferredType::Known(param.ty.clone()));
         }
@@ -2438,6 +2902,7 @@ impl<'a> Verifier<'a> {
                 &action.body,
                 &state_types,
                 &screen_param_names,
+                &derived_names,
                 &action_env,
                 &action_ctx,
                 &animation_targets,
@@ -2622,6 +3087,7 @@ impl<'a> Verifier<'a> {
         self.verify_view_node(
             &screen.view,
             &state_types,
+            &derived_names,
             &base_env,
             &actions_by_name,
             &view_ctx,
@@ -2630,6 +3096,13 @@ impl<'a> Verifier<'a> {
         self.verify_animation_triggers(&screen.view);
         self.verify_interaction_query_targets(&screen.view, &seen_ids);
         self.verify_span_placement(&screen.view, false);
+        self.verify_alert_placement(&screen.view, None);
+        self.verify_overlay_placement(&screen.view, None, false);
+        self.verify_tab_placement(&screen.view, None);
+        self.verify_option_placement(&screen.view, None);
+        self.verify_disclosure_header_placement(&screen.view, None);
+        self.verify_if_transition_placement(&screen.view, None);
+        self.verify_flex_and_scroll_rules(&screen.view, None, false, false);
     }
 
     fn verify_interaction_query_targets(
@@ -2770,6 +3243,469 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    fn verify_alert_placement(&mut self, node: &'a ViewNode, parent_kind: Option<ViewKind>) {
+        if node.kind == ViewKind::Alert {
+            let valid_parent = matches!(
+                parent_kind,
+                Some(
+                    ViewKind::VStack
+                        | ViewKind::HStack
+                        | ViewKind::ZStack
+                        | ViewKind::Box
+                        | ViewKind::Grid
+                )
+            );
+            if !valid_parent {
+                let reason = match parent_kind {
+                    None => "cannot be used as a screen or component root",
+                    Some(ViewKind::If) => "cannot be a direct child of 'if'",
+                    Some(ViewKind::For) => "cannot be a direct child of 'for'",
+                    Some(_) => "must be a direct child of a layout container (vstack, hstack, zstack, box, or grid)",
+                };
+                self.error(
+                    "invalid_alert_parent",
+                    format!(
+                        "'alert' node {reason}; place it directly inside a layout container (vstack, hstack, zstack, box, or grid)"
+                    ),
+                    node.span,
+                );
+            }
+        }
+        for child in &node.children {
+            self.verify_alert_placement(child, Some(node.kind));
+        }
+    }
+
+    fn verify_overlay_placement(
+        &mut self,
+        node: &'a ViewNode,
+        parent_kind: Option<ViewKind>,
+        inside_forbidden_ancestor: bool,
+    ) {
+        if matches!(node.kind, ViewKind::Sheet | ViewKind::Dialog) {
+            let valid_parent = matches!(
+                parent_kind,
+                Some(
+                    ViewKind::VStack
+                        | ViewKind::HStack
+                        | ViewKind::ZStack
+                        | ViewKind::Box
+                        | ViewKind::Grid
+                )
+            );
+            if !valid_parent {
+                let reason = match parent_kind {
+                    None => "cannot be used as a screen or component root",
+                    Some(k) => match k {
+                        ViewKind::If => "cannot be placed inside 'if'",
+                        ViewKind::For => "cannot be placed inside 'for'",
+                        ViewKind::Tab => "cannot be placed inside 'tab'",
+                        ViewKind::Disclosure => "cannot be placed inside 'disclosure'",
+                        ViewKind::Sheet => "cannot be placed inside 'sheet'",
+                        ViewKind::Dialog => "cannot be placed inside 'dialog'",
+                        _ => "must be a direct child of a layout container (vstack, hstack, zstack, box, or grid)",
+                    },
+                };
+                self.error(
+                    "invalid_overlay_parent",
+                    format!(
+                        "'{}' node {reason}; place it directly inside a layout container (vstack, hstack, zstack, box, or grid)",
+                        node.kind.as_str()
+                    ),
+                    node.span,
+                );
+            } else if inside_forbidden_ancestor {
+                self.error(
+                    "invalid_overlay_ancestor",
+                    format!(
+                        "'{}' node cannot be placed anywhere inside if, for, tab, disclosure, sheet, or dialog; hoist it to a top-level layout container",
+                        node.kind.as_str()
+                    ),
+                    node.span,
+                );
+            }
+        }
+        let next_forbidden = inside_forbidden_ancestor
+            || matches!(
+                node.kind,
+                ViewKind::If
+                    | ViewKind::For
+                    | ViewKind::Tab
+                    | ViewKind::Option
+                    | ViewKind::Disclosure
+                    | ViewKind::DisclosureHeader
+                    | ViewKind::Toggle
+                    | ViewKind::Checkbox
+                    | ViewKind::Stepper
+                    | ViewKind::Link
+                    | ViewKind::Sheet
+                    | ViewKind::Dialog
+            );
+        for child in &node.children {
+            self.verify_overlay_placement(child, Some(node.kind), next_forbidden);
+        }
+    }
+
+    fn verify_tab_placement(&mut self, node: &'a ViewNode, parent_kind: Option<ViewKind>) {
+        if node.kind == ViewKind::Tab && parent_kind != Some(ViewKind::Tabs) {
+            self.error(
+                "invalid_tab_parent",
+                "'tab' node is only valid as a direct child of 'tabs'",
+                node.span,
+            );
+        }
+        if node.kind == ViewKind::Tabs {
+            let mut seen_values: HashSet<&'a str> = HashSet::new();
+            for child in &node.children {
+                if child.kind != ViewKind::Tab {
+                    self.error(
+                        "invalid_tabs_child",
+                        format!(
+                            "'tabs' node can only contain 'tab' children, got '{}'",
+                            child.kind.as_str()
+                        ),
+                        child.span,
+                    );
+                } else if let Some(val_prop) = child.prop("value")
+                    && let PropValue::Literal(LiteralValue::Str(s)) = &val_prop.value
+                    && !s.is_empty()
+                    && !seen_values.insert(s.as_str())
+                {
+                    self.error(
+                        "duplicate_tab_value",
+                        format!("duplicate tab ':value' \"{s}\" inside 'tabs'"),
+                        val_prop.value_span,
+                    );
+                }
+            }
+        }
+        for child in &node.children {
+            self.verify_tab_placement(child, Some(node.kind));
+        }
+    }
+
+    fn verify_option_placement(&mut self, node: &'a ViewNode, parent_kind: Option<ViewKind>) {
+        let is_option_parent = |kind: ViewKind| {
+            matches!(
+                kind,
+                ViewKind::Segmented | ViewKind::RadioGroup | ViewKind::Select
+            )
+        };
+        if node.kind == ViewKind::Option && !parent_kind.is_some_and(is_option_parent) {
+            self.error(
+                "invalid_option_parent",
+                "'option' node is only valid as a direct child of 'segmented', 'radio-group', or 'select'",
+                node.span,
+            );
+        }
+        if is_option_parent(node.kind) {
+            if !node.children.is_empty() && node.prop("options").is_some() {
+                self.error(
+                    "conflicting_options_source",
+                    format!(
+                        "'{}' node cannot specify both ':options' and child 'option' nodes",
+                        node.kind.as_str()
+                    ),
+                    node.prop("options").map_or(node.span, |p| p.key_span),
+                );
+            }
+            let mut seen_values: HashSet<&'a str> = HashSet::new();
+            for child in &node.children {
+                if child.kind != ViewKind::Option {
+                    self.error(
+                        "invalid_option_child",
+                        format!(
+                            "'{}' node can only contain 'option' children, got '{}'",
+                            node.kind.as_str(),
+                            child.kind.as_str()
+                        ),
+                        child.span,
+                    );
+                } else if let Some(val_prop) = child.prop("value")
+                    && let PropValue::Literal(LiteralValue::Str(s)) = &val_prop.value
+                    && !s.is_empty()
+                    && !seen_values.insert(s.as_str())
+                {
+                    self.error(
+                        "duplicate_option_value",
+                        format!(
+                            "duplicate option ':value' \"{s}\" inside '{}'",
+                            node.kind.as_str()
+                        ),
+                        val_prop.value_span,
+                    );
+                }
+            }
+        }
+        for child in &node.children {
+            self.verify_option_placement(child, Some(node.kind));
+        }
+    }
+
+    fn verify_disclosure_header_placement(
+        &mut self,
+        node: &'a ViewNode,
+        parent_kind: Option<ViewKind>,
+    ) {
+        if node.kind == ViewKind::DisclosureHeader && parent_kind != Some(ViewKind::Disclosure) {
+            self.error(
+                "invalid_disclosure_header_parent",
+                "'disclosure-header' node is only valid as a direct child of 'disclosure'",
+                node.span,
+            );
+        }
+        if node.kind == ViewKind::Disclosure {
+            let mut seen_header = false;
+            for child in &node.children {
+                if child.kind == ViewKind::DisclosureHeader {
+                    if seen_header {
+                        self.error(
+                            "duplicate_disclosure_header",
+                            "'disclosure' node can contain at most one 'disclosure-header' child",
+                            child.span,
+                        );
+                    }
+                    seen_header = true;
+                }
+            }
+        }
+        for child in &node.children {
+            self.verify_disclosure_header_placement(child, Some(node.kind));
+        }
+    }
+
+    fn verify_if_transition_placement(&mut self, node: &'a ViewNode, parent_kind: Option<ViewKind>) {
+        if node.kind == ViewKind::If {
+            let transition_kw = node.prop("transition").and_then(|p| match &p.value {
+                PropValue::Literal(LiteralValue::Keyword(kw)) => Some(kw.as_str()),
+                _ => None,
+            });
+            let has_active_transition = transition_kw.is_some_and(|kw| kw != "none");
+            if has_active_transition {
+                if node.children.len() != 1 {
+                    self.error(
+                        "invalid_if_transition",
+                        "property ':transition' on 'if' is only supported on single-branch 'if' nodes without an else branch",
+                        node.prop("transition").map_or(node.span, |p| p.key_span),
+                    );
+                }
+                let valid_parent = matches!(
+                    parent_kind,
+                    Some(
+                        ViewKind::VStack
+                            | ViewKind::HStack
+                            | ViewKind::ZStack
+                            | ViewKind::Box
+                            | ViewKind::Grid
+                            | ViewKind::Tab
+                            | ViewKind::Disclosure
+                            | ViewKind::Sheet
+                            | ViewKind::Dialog
+                    )
+                );
+                if !valid_parent {
+                    self.error(
+                        "invalid_if_transition_parent",
+                        "'if' node with ':transition' must be a direct child of a container (vstack, hstack, zstack, box, grid, tab, disclosure, sheet, or dialog), not a screen root or another if/for",
+                        node.span,
+                    );
+                }
+            }
+            if let Some(dur_prop) = node.prop("duration")
+                && !has_active_transition
+            {
+                self.error(
+                    "invalid_prop_value",
+                    "property ':duration' on 'if' requires a non-:none ':transition' property",
+                    dur_prop.key_span,
+                );
+            }
+        }
+        for child in &node.children {
+            self.verify_if_transition_placement(child, Some(node.kind));
+        }
+    }
+
+    fn verify_flex_and_scroll_rules(
+        &mut self,
+        node: &'a ViewNode,
+        parent_structural: Option<&'a ViewNode>,
+        unbounded_v_scroll: bool,
+        unbounded_h_scroll: bool,
+    ) {
+        let has_fixed_height = node.prop("height").is_some_and(prop_is_fixed_numeric);
+        let has_fixed_width = node.prop("width").is_some_and(prop_is_fixed_numeric);
+        let node_unbounded_v = if has_fixed_height {
+            false
+        } else {
+            unbounded_v_scroll
+        };
+        let node_unbounded_h = if has_fixed_width {
+            false
+        } else {
+            unbounded_h_scroll
+        };
+
+        // Check tabs :position :bottom under unbounded vertical scroll ancestor (M7c)
+        if node.kind == ViewKind::Tabs
+            && node_unbounded_v
+            && let Some(pos_prop) = node.prop("position")
+            && matches!(
+                &pos_prop.value,
+                PropValue::Literal(LiteralValue::Keyword(kw)) if kw == "bottom"
+            )
+        {
+            self.error(
+                "tabs_bottom_in_unbounded_scroll",
+                "'tabs' with ':position :bottom' cannot be placed inside a vertically scrolling container without an intermediate fixed ':height'",
+                pos_prop.key_span,
+            );
+        }
+
+        // Check :on-refresh requires vertical or both scroll on vstack/box/zstack/grid
+        if let Some(refresh_prop) = node.prop("on-refresh") {
+            let scroll = ScrollAxis::from_node(node);
+            let allowed_kind = matches!(
+                node.kind,
+                ViewKind::VStack | ViewKind::Box | ViewKind::ZStack | ViewKind::Grid
+            );
+            if !allowed_kind || !matches!(scroll, ScrollAxis::Vertical | ScrollAxis::Both) {
+                self.error(
+                    "invalid_on_refresh",
+                    "property ':on-refresh' requires ':scroll :vertical' (or ':scroll :both') on vstack, box, zstack, or grid",
+                    refresh_prop.key_span,
+                );
+            }
+        }
+
+        // Check :flex placement, parent :wrap/:justify, explicit main-axis size, and scroll-ancestor guard
+        let flex_prop = node
+            .prop("flex")
+            .or_else(|| node.states.iter().find_map(|s| s.prop("flex")));
+        if let Some(flex_prop) = flex_prop {
+            match parent_structural {
+                Some(parent) if matches!(parent.kind, ViewKind::HStack | ViewKind::VStack) => {
+                    let parent_is_horizontal = match parent.prop("direction") {
+                        Some(dir) => match &dir.value {
+                            PropValue::Literal(LiteralValue::Keyword(kw)) if kw == "horizontal" => {
+                                true
+                            }
+                            PropValue::Literal(LiteralValue::Keyword(kw)) if kw == "vertical" => {
+                                false
+                            }
+                            _ => parent.kind == ViewKind::HStack,
+                        },
+                        None => parent.kind == ViewKind::HStack,
+                    };
+
+                    // Reject :wrap true on parent stack
+                    if let Some(wrap_prop) = parent.prop("wrap") {
+                        let wraps = matches!(
+                            &wrap_prop.value,
+                            PropValue::Literal(LiteralValue::Bool(true))
+                        ) || matches!(
+                            &wrap_prop.value,
+                            PropValue::Literal(LiteralValue::Keyword(kw)) if kw == "wrap"
+                        );
+                        if wraps {
+                            self.error(
+                                "flex_in_wrapped_stack",
+                                "property ':flex' cannot be used inside a stack with ':wrap true'",
+                                flex_prop.key_span,
+                            );
+                        }
+                    }
+
+                    // Reject non-:start :justify on parent stack (M7b)
+                    if let Some(justify_prop) = parent.prop("justify")
+                        && let PropValue::Literal(LiteralValue::Keyword(kw)) = &justify_prop.value
+                        && MainAxisJustify::from_keyword(kw) != Some(MainAxisJustify::Start)
+                    {
+                        self.error(
+                            "flex_in_justified_stack",
+                            format!(
+                                "property ':flex' cannot be used inside a stack with ':justify :{kw}'; use ':justify :start' or omit ':justify'"
+                            ),
+                            flex_prop.key_span,
+                        );
+                    }
+
+                    // Reject unbounded same-axis scroll ancestor (M7c)
+                    if (parent_is_horizontal && unbounded_h_scroll)
+                        || (!parent_is_horizontal && unbounded_v_scroll)
+                    {
+                        let axis = if parent_is_horizontal {
+                            "horizontal"
+                        } else {
+                            "vertical"
+                        };
+                        let dim = if parent_is_horizontal {
+                            ":width"
+                        } else {
+                            ":height"
+                        };
+                        self.error(
+                            "flex_in_unbounded_scroll",
+                            format!(
+                                "property ':flex' cannot be used inside a {axis}ly scrolling ancestor without an intermediate fixed numeric '{dim}'"
+                            ),
+                            flex_prop.key_span,
+                        );
+                    }
+
+                    // Cannot combine :flex with explicit main-axis size
+                    let main_dim = if parent_is_horizontal {
+                        "width"
+                    } else {
+                        "height"
+                    };
+                    if node.prop("flex").is_some() && node.prop(main_dim).is_some() {
+                        self.error(
+                            "flex_with_explicit_size",
+                            format!(
+                                "property ':flex' cannot be combined with explicit ':{main_dim}' inside '{}'",
+                                parent.kind.as_str()
+                            ),
+                            flex_prop.key_span,
+                        );
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_flex_parent",
+                        "property ':flex' is only valid on children of 'hstack' or 'vstack'",
+                        flex_prop.key_span,
+                    );
+                }
+            }
+        }
+
+        let scroll = ScrollAxis::from_node(node);
+        let child_unbounded_v = if matches!(scroll, ScrollAxis::Vertical | ScrollAxis::Both) {
+            true
+        } else {
+            node_unbounded_v
+        };
+        let child_unbounded_h = if matches!(scroll, ScrollAxis::Horizontal | ScrollAxis::Both) {
+            true
+        } else {
+            node_unbounded_h
+        };
+        let next_structural = if matches!(node.kind, ViewKind::If | ViewKind::For) {
+            parent_structural
+        } else {
+            Some(node)
+        };
+        for child in &node.children {
+            self.verify_flex_and_scroll_rules(
+                child,
+                next_structural,
+                child_unbounded_v,
+                child_unbounded_h,
+            );
+        }
+    }
+
     fn verify_animation_triggers(&mut self, root: &'a ViewNode) {
         fn collect<'a>(
             node: &'a ViewNode,
@@ -2833,6 +3769,8 @@ impl<'a> Verifier<'a> {
                                             | ViewKind::Checkbox
                                             | ViewKind::Slider
                                             | ViewKind::Select
+                                            | ViewKind::Segmented
+                                            | ViewKind::Stepper
                                             | ViewKind::DatePicker
                                     )
                             );
@@ -2840,7 +3778,7 @@ impl<'a> Verifier<'a> {
                                 let expected = match event {
                                     "tap" => "a button node",
                                     "submit" => "a text-field or password-field node",
-                                    _ => "a toggle, checkbox, slider, select, or date-picker node",
+                                    _ => "a toggle, checkbox, slider, select, segmented, stepper, or date-picker node",
                                 };
                                 self.error(
                                     "invalid_animation_trigger_source",
@@ -2888,11 +3826,13 @@ impl<'a> Verifier<'a> {
             .or_else(|| self.app_fns.get(name).copied())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_stmt(
         &mut self,
         stmt: &'a Stmt,
         state_types: &HashMap<&'a str, ValueType>,
         screen_params: &HashSet<&'a str>,
+        derived_names: &HashSet<&'a str>,
         env: &HashMap<&'a str, InferredType>,
         ctx: &CheckCtx<'_, 'a>,
         animation_targets: &HashMap<&'a str, bool>,
@@ -2900,7 +3840,15 @@ impl<'a> Verifier<'a> {
         match stmt {
             Stmt::Do { stmts, .. } => {
                 for s in stmts {
-                    self.check_stmt(s, state_types, screen_params, env, ctx, animation_targets);
+                    self.check_stmt(
+                        s,
+                        state_types,
+                        screen_params,
+                        derived_names,
+                        env,
+                        ctx,
+                        animation_targets,
+                    );
                 }
             }
             Stmt::Set {
@@ -2924,6 +3872,12 @@ impl<'a> Verifier<'a> {
                         self.error(
                             "immutable_viewport_var",
                             format!("cannot mutate read-only viewport variable '{target}' with set!"),
+                            *target_span,
+                        );
+                    } else if derived_names.contains(target.as_str()) {
+                        self.error(
+                            "immutable_derived",
+                            format!("cannot mutate read-only derived state '{target}' with set!"),
                             *target_span,
                         );
                     } else if screen_params.contains(target.as_str()) {
@@ -3042,12 +3996,21 @@ impl<'a> Verifier<'a> {
                     then_branch,
                     state_types,
                     screen_params,
+                    derived_names,
                     env,
                     ctx,
                     animation_targets,
                 );
                 if let Some(eb) = else_branch {
-                    self.check_stmt(eb, state_types, screen_params, env, ctx, animation_targets);
+                    self.check_stmt(
+                        eb,
+                        state_types,
+                        screen_params,
+                        derived_names,
+                        env,
+                        ctx,
+                        animation_targets,
+                    );
                 }
             }
             Stmt::Let { bindings, body, .. } => {
@@ -3060,6 +4023,7 @@ impl<'a> Verifier<'a> {
                     body,
                     state_types,
                     screen_params,
+                    derived_names,
                     &local_env,
                     ctx,
                     animation_targets,
@@ -3079,6 +4043,7 @@ impl<'a> Verifier<'a> {
                         &arm.body,
                         state_types,
                         screen_params,
+                        derived_names,
                         &arm_env,
                         ctx,
                         animation_targets,
@@ -3973,6 +4938,69 @@ impl<'a> Verifier<'a> {
                 }
                 InferredType::Known(ValueType::Int)
             }
+            "floor" | "ceil" | "round" => {
+                if !self.check_arity(name, args, 1, span) {
+                    return InferredType::Error;
+                }
+                let t = self.check_expr(&args[0], env, ctx, None);
+                if !matches!(
+                    t,
+                    InferredType::Known(ValueType::Int | ValueType::Float)
+                        | InferredType::Any
+                        | InferredType::Error
+                ) {
+                    self.error(
+                        "type_mismatch",
+                        format!("{name} expects :int or :float, got {}", t.display()),
+                        args[0].span(),
+                    );
+                }
+                InferredType::Known(ValueType::Int)
+            }
+            "sqrt" => {
+                if !self.check_arity(name, args, 1, span) {
+                    return InferredType::Error;
+                }
+                let t = self.check_expr(&args[0], env, ctx, None);
+                if !matches!(
+                    t,
+                    InferredType::Known(ValueType::Int | ValueType::Float)
+                        | InferredType::Any
+                        | InferredType::Error
+                ) {
+                    self.error(
+                        "type_mismatch",
+                        format!("sqrt expects :int or :float, got {}", t.display()),
+                        args[0].span(),
+                    );
+                }
+                InferredType::Known(ValueType::Float)
+            }
+            "pow" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                for (idx, arg) in args.iter().enumerate() {
+                    let t = self.check_expr(arg, env, ctx, None);
+                    if !matches!(
+                        t,
+                        InferredType::Known(ValueType::Int | ValueType::Float)
+                            | InferredType::Any
+                            | InferredType::Error
+                    ) {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "argument {} of pow expects :int or :float, got {}",
+                                idx + 1,
+                                t.display()
+                            ),
+                            arg.span(),
+                        );
+                    }
+                }
+                InferredType::Known(ValueType::Float)
+            }
 
             // --- String ---
             "trim" | "lower" | "upper" => {
@@ -4046,6 +5074,33 @@ impl<'a> Verifier<'a> {
                     );
                 }
                 InferredType::Known(ValueType::String)
+            }
+            "substring" => {
+                if !self.check_arity(name, args, 3, span) {
+                    return InferredType::Error;
+                }
+                let s = self.check_expr(&args[0], env, ctx, Some(&ValueType::String));
+                let start = self.check_expr(&args[1], env, ctx, Some(&ValueType::Int));
+                let end = self.check_expr(&args[2], env, ctx, Some(&ValueType::Int));
+                self.expect_assignable(&s, &ValueType::String, args[0].span(), "substring string");
+                self.expect_assignable(&start, &ValueType::Int, args[1].span(), "substring start");
+                self.expect_assignable(&end, &ValueType::Int, args[2].span(), "substring end");
+                InferredType::Known(ValueType::String)
+            }
+            "index-of" => {
+                if !self.check_arity(name, args, 2, span) {
+                    return InferredType::Error;
+                }
+                let s = self.check_expr(&args[0], env, ctx, Some(&ValueType::String));
+                let needle = self.check_expr(&args[1], env, ctx, Some(&ValueType::String));
+                self.expect_assignable(&s, &ValueType::String, args[0].span(), "index-of string");
+                self.expect_assignable(
+                    &needle,
+                    &ValueType::String,
+                    args[1].span(),
+                    "index-of needle",
+                );
+                InferredType::Known(ValueType::Int)
             }
             "split" => {
                 if !self.check_arity(name, args, 2, span) {
@@ -5467,10 +6522,12 @@ impl<'a> Verifier<'a> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn verify_view_node(
         &mut self,
         node: &'a ViewNode,
         state_types: &HashMap<&'a str, ValueType>,
+        derived_names: &HashSet<&'a str>,
         env: &HashMap<&'a str, InferredType>,
         actions: &HashMap<&'a str, &'a ActionDecl>,
         pure_ctx: &CheckCtx<'_, 'a>,
@@ -5523,12 +6580,30 @@ impl<'a> Verifier<'a> {
                     prop.key_span,
                 );
             }
-            self.verify_prop(node.kind, prop, state_types, env, actions, pure_ctx);
+            self.verify_prop(
+                node.kind,
+                prop,
+                state_types,
+                derived_names,
+                env,
+                actions,
+                pure_ctx,
+            );
         }
 
         // 2b. Component state overrides `(when :<name> <cond> :prop val ...)`
         if !node.states.is_empty() {
-            if matches!(node.kind, ViewKind::If | ViewKind::For) {
+            if matches!(
+                node.kind,
+                ViewKind::If
+                    | ViewKind::For
+                    | ViewKind::Alert
+                    | ViewKind::Sheet
+                    | ViewKind::Dialog
+                    | ViewKind::Tab
+                    | ViewKind::Option
+                    | ViewKind::DisclosureHeader
+            ) {
                 self.error(
                     "invalid_view_state",
                     format!(
@@ -5612,7 +6687,15 @@ impl<'a> Verifier<'a> {
                             );
                             continue;
                         }
-                        self.verify_prop(node.kind, prop, state_types, env, actions, pure_ctx);
+                        self.verify_prop(
+                            node.kind,
+                            prop,
+                            state_types,
+                            derived_names,
+                            env,
+                            actions,
+                            pure_ctx,
+                        );
                     }
                 }
             }
@@ -5656,6 +6739,7 @@ impl<'a> Verifier<'a> {
             | ViewKind::Toggle
             | ViewKind::Checkbox
             | ViewKind::Slider
+            | ViewKind::Stepper
             | ViewKind::DatePicker
                 if node.prop("bind").is_none() =>
             {
@@ -5665,18 +6749,164 @@ impl<'a> Verifier<'a> {
                     node.span,
                 );
             }
-            ViewKind::Select => {
+            ViewKind::Select | ViewKind::Segmented | ViewKind::RadioGroup => {
                 if node.prop("bind").is_none() {
                     self.error(
                         "missing_required_prop",
-                        "select node requires ':bind' property",
+                        format!("{} node requires ':bind' property", node.kind.as_str()),
                         node.span,
                     );
                 }
-                if node.prop("options").is_none() {
+                if node.prop("options").is_none() && node.children.is_empty() {
                     self.error(
                         "missing_required_prop",
-                        "select node requires ':options' property",
+                        format!(
+                            "{} node requires ':options' property or child 'option' nodes",
+                            node.kind.as_str()
+                        ),
+                        node.span,
+                    );
+                }
+            }
+            ViewKind::Sheet | ViewKind::Dialog | ViewKind::Tabs => {
+                if node.prop("bind").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        format!("{} node requires ':bind' property", node.kind.as_str()),
+                        node.span,
+                    );
+                }
+                if node.children.is_empty() {
+                    self.error(
+                        "missing_children",
+                        format!(
+                            "{} node requires at least one child view node",
+                            node.kind.as_str()
+                        ),
+                        node.span,
+                    );
+                }
+            }
+            ViewKind::Tab => {
+                if node.prop("value").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        "tab node requires ':value' property",
+                        node.span,
+                    );
+                }
+                if node.prop("label").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        "tab node requires ':label' property",
+                        node.span,
+                    );
+                }
+                if node.children.is_empty() {
+                    self.error(
+                        "missing_children",
+                        "tab node requires at least one child view node",
+                        node.span,
+                    );
+                }
+            }
+            ViewKind::Option => {
+                if node.prop("value").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        "option node requires ':value' property",
+                        node.span,
+                    );
+                }
+                if node.prop("label").is_none()
+                    && node.prop("icon").is_none()
+                    && node.children.is_empty()
+                {
+                    self.error(
+                        "missing_required_prop",
+                        "option node requires ':label', ':icon', or child view nodes",
+                        node.span,
+                    );
+                }
+            }
+            ViewKind::Disclosure => {
+                if node.prop("bind").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        "disclosure node requires ':bind' property",
+                        node.span,
+                    );
+                }
+                let has_header_child = node
+                    .children
+                    .iter()
+                    .any(|c| c.kind == ViewKind::DisclosureHeader);
+                let has_body_child = node
+                    .children
+                    .iter()
+                    .any(|c| c.kind != ViewKind::DisclosureHeader);
+                if node.prop("label").is_none() && !has_header_child {
+                    self.error(
+                        "missing_required_prop",
+                        "disclosure node requires ':label' property or a 'disclosure-header' child",
+                        node.span,
+                    );
+                }
+                if !has_body_child {
+                    self.error(
+                        "missing_children",
+                        "disclosure node requires at least one body child view node",
+                        node.span,
+                    );
+                }
+            }
+            ViewKind::DisclosureHeader => {
+                if node.children.is_empty() {
+                    self.error(
+                        "missing_children",
+                        "disclosure-header node requires at least one child view node",
+                        node.span,
+                    );
+                }
+            }
+            ViewKind::Progress if node.prop("value").is_none() => {
+                self.error(
+                    "missing_required_prop",
+                    "progress node requires ':value' property",
+                    node.span,
+                );
+            }
+            ViewKind::Alert => {
+                if node.prop("bind").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        "alert node requires ':bind' property",
+                        node.span,
+                    );
+                }
+                if node.prop("title").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        "alert node requires ':title' property",
+                        node.span,
+                    );
+                }
+            }
+            ViewKind::Link => {
+                if node.prop("url").is_none() {
+                    self.error(
+                        "missing_required_prop",
+                        "link node requires ':url' property",
+                        node.span,
+                    );
+                }
+                if node.prop("label").is_none()
+                    && node.prop("icon").is_none()
+                    && node.children.is_empty()
+                {
+                    self.error(
+                        "missing_required_prop",
+                        "link node requires ':label', ':icon', or child view nodes",
                         node.span,
                     );
                 }
@@ -5684,8 +6914,8 @@ impl<'a> Verifier<'a> {
             _ => {}
         }
 
-        // Cross-property range validation for slider
-        if node.kind == ViewKind::Slider {
+        // Cross-property range validation for slider and stepper
+        if matches!(node.kind, ViewKind::Slider | ViewKind::Stepper) {
             let min_val = node.prop("min").and_then(|p| static_number(&p.value));
             let max_val = node.prop("max").and_then(|p| static_number(&p.value));
             if let (Some(min), Some(max)) = (min_val, max_val)
@@ -5696,9 +6926,42 @@ impl<'a> Verifier<'a> {
                     .map_or(node.span, |p| p.value_span);
                 self.error(
                     "invalid_prop_value",
-                    format!("slider ':min' ({min}) must be less than ':max' ({max})"),
+                    format!(
+                        "{} ':min' ({min}) must be less than ':max' ({max})",
+                        node.kind.as_str()
+                    ),
                     span,
                 );
+            }
+        }
+
+        // Cross-property type validation for stepper: min/max/step must match bound state type
+        if node.kind == ViewKind::Stepper
+            && let Some(bind_prop) = node.prop("bind")
+            && let PropValue::StateBind { name: state_name } = &bind_prop.value
+            && let Some(bound_ty) = state_types.get(state_name.as_str())
+            && *bound_ty == ValueType::Int
+        {
+            for prop_name in ["min", "max", "step"] {
+                if let Some(p) = node.prop(prop_name) {
+                    let is_float = match &p.value {
+                        PropValue::Literal(LiteralValue::Float(_)) => true,
+                        PropValue::Expr { expr, .. } => matches!(
+                            self.check_expr(expr, env, pure_ctx, None),
+                            InferredType::Known(ValueType::Float)
+                        ),
+                        _ => false,
+                    };
+                    if is_float {
+                        self.error(
+                            "type_mismatch",
+                            format!(
+                                "stepper ':{prop_name}' must be :int to match :int state '{state_name}', got :float"
+                            ),
+                            p.value_span,
+                        );
+                    }
+                }
             }
         }
 
@@ -5709,14 +6972,13 @@ impl<'a> Verifier<'a> {
             | ViewKind::TextArea
             | ViewKind::PasswordField
             | ViewKind::Image
-            | ViewKind::Toggle
-            | ViewKind::Checkbox
             | ViewKind::Slider
-            | ViewKind::Select
             | ViewKind::DatePicker
             | ViewKind::Spinner
             | ViewKind::Divider
-            | ViewKind::Spacer => {
+            | ViewKind::Spacer
+            | ViewKind::Progress
+            | ViewKind::Alert => {
                 if !node.children.is_empty() {
                     self.error(
                         "unexpected_children",
@@ -5811,6 +7073,7 @@ impl<'a> Verifier<'a> {
                     self.verify_view_node(
                         child,
                         state_types,
+                        derived_names,
                         &loop_env,
                         actions,
                         pure_ctx,
@@ -5825,11 +7088,33 @@ impl<'a> Verifier<'a> {
             | ViewKind::Box
             | ViewKind::Grid
             | ViewKind::Text
-            | ViewKind::Button => {}
+            | ViewKind::Button
+            | ViewKind::Toggle
+            | ViewKind::Checkbox
+            | ViewKind::Stepper
+            | ViewKind::Link
+            | ViewKind::Select
+            | ViewKind::Segmented
+            | ViewKind::RadioGroup
+            | ViewKind::Sheet
+            | ViewKind::Dialog
+            | ViewKind::Tabs
+            | ViewKind::Tab
+            | ViewKind::Option
+            | ViewKind::Disclosure
+            | ViewKind::DisclosureHeader => {}
         }
 
         for child in &node.children {
-            self.verify_view_node(child, state_types, env, actions, pure_ctx, seen_ids);
+            self.verify_view_node(
+                child,
+                state_types,
+                derived_names,
+                env,
+                actions,
+                pure_ctx,
+                seen_ids,
+            );
         }
     }
 
@@ -5864,11 +7149,13 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn verify_prop(
         &mut self,
         kind: ViewKind,
         prop: &'a PropEntry,
         state_types: &HashMap<&'a str, ValueType>,
+        derived_names: &HashSet<&'a str>,
         env: &HashMap<&'a str, InferredType>,
         actions: &HashMap<&'a str, &'a ActionDecl>,
         pure_ctx: &CheckCtx<'_, 'a>,
@@ -5880,9 +7167,16 @@ impl<'a> Verifier<'a> {
                     " (only button and container nodes vstack/hstack/zstack/box/grid support :on-tap)"
                         .to_string()
                 }
+                "on-long-press" | "on-double-tap" => {
+                    " (only vstack, hstack, zstack, box, text, and image nodes support :on-long-press and :on-double-tap; button is not supported)"
+                        .to_string()
+                }
+                "on-confirm" | "on-dismiss" => {
+                    " (only alert nodes support :on-confirm and :on-dismiss)".to_string()
+                }
                 "on-submit" => " (only text-field and password-field nodes support :on-submit)".to_string(),
-                "on-change" => " (only text-field, text-area, password-field, toggle, checkbox, slider, select, and date-picker nodes support :on-change)".to_string(),
-                "bind" => " (only interactive input nodes support :bind)".to_string(),
+                "on-change" => " (only text-field, text-area, password-field, toggle, checkbox, slider, select, segmented, stepper, and date-picker nodes support :on-change)".to_string(),
+                "bind" => " (only interactive input and alert nodes support :bind)".to_string(),
                 name if name.contains("animate") || name.contains("tick") => format!(
                     " (for UI transitions use :animate, :animate-on, :duration, :delay, :loop, :easing, :keyframes, or (animate \"<node-id>\"); for continuous motion/loops use screen on-tick with :offset-x/:offset-y; allowed on '{}': {})",
                     kind.as_str(),
@@ -5938,7 +7232,58 @@ impl<'a> Verifier<'a> {
                     prop.value_span,
                 ),
             },
-            "value" | "label" | "placeholder" | "alt" => match &prop.value {
+            "value" if matches!(kind, ViewKind::Tab | ViewKind::Option) => match &prop.value {
+                PropValue::Literal(LiteralValue::Str(s)) if !s.trim().is_empty() => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        format!(
+                            "property ':value' on '{}' must be a non-empty string literal",
+                            kind.as_str()
+                        ),
+                        prop.value_span,
+                    );
+                }
+            },
+            "value" if kind == ViewKind::Progress => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(_)) => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, None);
+                    match ty {
+                        InferredType::Known(ValueType::Int | ValueType::Float)
+                        | InferredType::Any
+                        | InferredType::Error => {}
+                        other => {
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "property ':value' on progress expects a numeric value, got {}",
+                                    other.display()
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':value' on progress must be a finite number or numeric expression",
+                        prop.value_span,
+                    );
+                }
+            },
+            "value"
+            | "label"
+            | "placeholder"
+            | "alt"
+            | "url"
+            | "title"
+            | "message"
+            | "confirm-label"
+            | "cancel-label"
+            | "a11y-label" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(_)) => {}
                 PropValue::Expr { expr, .. } => {
                     let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::String));
@@ -6029,7 +7374,7 @@ impl<'a> Verifier<'a> {
                     pure_ctx,
                 );
             }
-            "disabled" => match &prop.value {
+            "disabled" | "dismissible" => match &prop.value {
                 PropValue::Literal(LiteralValue::Bool(_)) => {}
                 PropValue::Expr { expr, .. } => {
                     let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Bool));
@@ -6037,13 +7382,16 @@ impl<'a> Verifier<'a> {
                         &ty,
                         &ValueType::Bool,
                         prop.value_span,
-                        "property ':disabled'",
+                        &format!("property ':{}'", prop.name),
                     );
                 }
                 _ => {
                     self.error(
                         "invalid_prop_value",
-                        "property ':disabled' must be a boolean literal or boolean expression",
+                        format!(
+                            "property ':{}' must be a boolean literal or boolean expression",
+                            prop.name
+                        ),
                         prop.value_span,
                     );
                 }
@@ -6098,6 +7446,36 @@ impl<'a> Verifier<'a> {
                                     "property ':{}' on date-picker must be a 'YYYY-MM-DD' string or string expression",
                                     prop.name
                                 ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                } else if kind == ViewKind::Progress && prop.name == "max" {
+                    match &prop.value {
+                        PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => {}
+                        PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f > 0.0 => {}
+                        PropValue::Expr { expr, .. } => {
+                            let ty = self.check_expr(expr, env, pure_ctx, None);
+                            match ty {
+                                InferredType::Known(ValueType::Int | ValueType::Float)
+                                | InferredType::Any
+                                | InferredType::Error => {}
+                                other => {
+                                    self.error(
+                                        "type_mismatch",
+                                        format!(
+                                            "property ':max' on progress expects a positive numeric value, got {}",
+                                            other.display()
+                                        ),
+                                        prop.value_span,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            self.error(
+                                "invalid_prop_value",
+                                "property ':max' on progress must be a positive finite number",
                                 prop.value_span,
                             );
                         }
@@ -6182,14 +7560,26 @@ impl<'a> Verifier<'a> {
                 PropValue::StateBind { name } => match state_types.get(name.as_str()) {
                     Some(ty) => {
                         let valid = match kind {
-                            ViewKind::Toggle | ViewKind::Checkbox => *ty == ValueType::Bool,
-                            ViewKind::Slider => matches!(ty, ValueType::Int | ValueType::Float),
+                            ViewKind::Toggle
+                            | ViewKind::Checkbox
+                            | ViewKind::Alert
+                            | ViewKind::Sheet
+                            | ViewKind::Dialog
+                            | ViewKind::Disclosure => *ty == ValueType::Bool,
+                            ViewKind::Slider | ViewKind::Stepper => {
+                                matches!(ty, ValueType::Int | ValueType::Float)
+                            }
                             _ => *ty == ValueType::String,
                         };
                         if !valid {
                             let expected = match kind {
-                                ViewKind::Toggle | ViewKind::Checkbox => ":bool",
-                                ViewKind::Slider => ":int or :float",
+                                ViewKind::Toggle
+                                | ViewKind::Checkbox
+                                | ViewKind::Alert
+                                | ViewKind::Sheet
+                                | ViewKind::Dialog
+                                | ViewKind::Disclosure => ":bool",
+                                ViewKind::Slider | ViewKind::Stepper => ":int or :float",
                                 _ => ":string",
                             };
                             self.error(
@@ -6209,6 +7599,14 @@ impl<'a> Verifier<'a> {
                                 "immutable_viewport_var",
                                 format!(
                                     "cannot bind read-only viewport variable '{name}' with ':bind'"
+                                ),
+                                prop.value_span,
+                            );
+                        } else if derived_names.contains(name.as_str()) {
+                            self.error(
+                                "immutable_derived",
+                                format!(
+                                    "cannot bind read-only derived state '{name}' with ':bind'"
                                 ),
                                 prop.value_span,
                             );
@@ -6330,7 +7728,7 @@ impl<'a> Verifier<'a> {
             "duration" | "delay" => {
                 self.verify_animation_number_prop(prop, env, pure_ctx);
             }
-            "color" | "bg" | "border-color" | "accent" => match &prop.value {
+            "color" | "bg" | "border-color" | "accent" | "shadow-color" => match &prop.value {
                 PropValue::Literal(LiteralValue::Str(hex)) => {
                     if !is_valid_hex_color(hex) {
                         self.error(
@@ -6368,6 +7766,9 @@ impl<'a> Verifier<'a> {
                 PropValue::LinearGradient(grad) if prop.name == "bg" => {
                     self.verify_linear_gradient(grad);
                 }
+                PropValue::RadialGradient(grad) if prop.name == "bg" => {
+                    self.verify_radial_gradient(grad);
+                }
                 _ => {
                     self.error(
                         "invalid_prop_value",
@@ -6375,6 +7776,171 @@ impl<'a> Verifier<'a> {
                             "property ':{}' must be a :color/* token or hex color string; expressions are not supported. Use (when :<state> <cond> :{} ...) on the same node when the color depends on state",
                             prop.name, prop.name,
                         ),
+                        prop.value_span,
+                    );
+                }
+            },
+            "flex" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f > 0.0 => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, None);
+                    match ty {
+                        InferredType::Known(ValueType::Int | ValueType::Float)
+                        | InferredType::Any
+                        | InferredType::Error => {}
+                        other => {
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "property ':flex' expects :int or :float, got {}",
+                                    other.display()
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':flex' must be a positive finite number or numeric expression",
+                        prop.value_span,
+                    );
+                }
+            },
+            "border-style" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::BORDER_STYLE_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':border-style' must be :solid, :dashed, or :dotted",
+                        prop.value_span,
+                    );
+                }
+            },
+            "shadow-x" | "shadow-y" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(_)) => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, None);
+                    match ty {
+                        InferredType::Known(ValueType::Int | ValueType::Float)
+                        | InferredType::Any
+                        | InferredType::Error => {}
+                        other => {
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "property ':{}' expects a numeric value, got {}",
+                                    prop.name,
+                                    other.display()
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        format!(
+                            "property ':{}' must be a finite number or numeric expression",
+                            prop.name
+                        ),
+                        prop.value_span,
+                    );
+                }
+            },
+            "shadow-blur" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i >= 0 => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() && *f >= 0.0 => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, None);
+                    match ty {
+                        InferredType::Known(ValueType::Int | ValueType::Float)
+                        | InferredType::Any
+                        | InferredType::Error => {}
+                        other => {
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "property ':shadow-blur' expects a numeric value, got {}",
+                                    other.display()
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':shadow-blur' must be a non-negative finite number or numeric expression",
+                        prop.value_span,
+                    );
+                }
+            },
+            "keyboard-type" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::KEYBOARD_TYPE_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':keyboard-type' must be :default, :email, :number, :decimal, :phone, or :url",
+                        prop.value_span,
+                    );
+                }
+            },
+            "max-length" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(i)) if *i > 0 => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Int));
+                    self.expect_assignable(
+                        &ty,
+                        &ValueType::Int,
+                        prop.value_span,
+                        "property ':max-length'",
+                    );
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':max-length' must be a positive integer or :int expression",
+                        prop.value_span,
+                    );
+                }
+            },
+            "transition" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::TRANSITION_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':transition' must be :none, :fade, :scale, :slide-up, :slide-down, :slide-left, or :slide-right",
+                        prop.value_span,
+                    );
+                }
+            },
+            "layout-direction" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::LAYOUT_DIRECTION_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':layout-direction' must be :ltr or :rtl",
+                        prop.value_span,
+                    );
+                }
+            },
+            "position" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::TAB_POSITION_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':position' must be :top or :bottom",
                         prop.value_span,
                     );
                 }
@@ -6468,9 +8034,17 @@ impl<'a> Verifier<'a> {
             | "padding"
             | "padding-x"
             | "padding-y"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
             | "margin"
             | "margin-x"
             | "margin-y"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
             | "border"
             | "border-top"
             | "border-right"
@@ -6513,6 +8087,35 @@ impl<'a> Verifier<'a> {
             "offset-x" | "offset-y" | "rotate" | "letter-spacing" => {
                 self.verify_offset_prop(prop, env, pure_ctx);
             }
+            "z-index" => match &prop.value {
+                PropValue::Literal(LiteralValue::Int(_)) => {}
+                PropValue::Literal(LiteralValue::Float(f)) if f.is_finite() => {}
+                PropValue::Expr { expr, .. } => {
+                    let ty = self.check_expr(expr, env, pure_ctx, None);
+                    match ty {
+                        InferredType::Known(ValueType::Int | ValueType::Float)
+                        | InferredType::Any
+                        | InferredType::Error => {}
+                        other => {
+                            self.error(
+                                "type_mismatch",
+                                format!(
+                                    "property ':z-index' expects a numeric value, got {}",
+                                    other.display()
+                                ),
+                                prop.value_span,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':z-index' must be a finite number or numeric expression",
+                        prop.value_span,
+                    );
+                }
+            },
             "opacity" => {
                 self.verify_opacity_prop(prop, env, pure_ctx);
             }
@@ -6525,7 +8128,13 @@ impl<'a> Verifier<'a> {
             "max-lines" => {
                 self.verify_max_lines_prop(prop, env, pure_ctx);
             }
-            "clip" | "visible" | "underline" | "strikethrough" => match &prop.value {
+            "clip"
+            | "visible"
+            | "underline"
+            | "strikethrough"
+            | "italic"
+            | "tabular-nums"
+            | "a11y-hidden" => match &prop.value {
                 PropValue::Literal(LiteralValue::Bool(_)) => {}
                 PropValue::Expr { expr, .. } => {
                     let ty = self.check_expr(expr, env, pure_ctx, Some(&ValueType::Bool));
@@ -6677,7 +8286,36 @@ impl<'a> Verifier<'a> {
                     );
                 }
             },
-            "on-tap" | "on-submit" | "on-change" => match &prop.value {
+            "ime-action" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::IME_ACTION_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':ime-action' must be :default, :done, :go, :next, :search, or :send",
+                        prop.value_span,
+                    );
+                }
+            },
+            "a11y-role" => match &prop.value {
+                PropValue::Literal(LiteralValue::Keyword(kw))
+                    if crate::schema::A11Y_ROLE_KEYWORDS.contains(&kw.as_str()) => {}
+                _ => {
+                    self.error(
+                        "invalid_prop_value",
+                        "property ':a11y-role' must be :header, :button, or :image",
+                        prop.value_span,
+                    );
+                }
+            },
+            "on-tap"
+            | "on-submit"
+            | "on-change"
+            | "on-long-press"
+            | "on-double-tap"
+            | "on-confirm"
+            | "on-dismiss"
+            | "on-refresh" => match &prop.value {
                 PropValue::ActionCall { name, args } => {
                     self.verify_action_call(name, args, prop.value_span, env, actions, pure_ctx);
                 }
@@ -6802,6 +8440,49 @@ impl<'a> Verifier<'a> {
                 self.error(
                     "invalid_prop_value",
                     "linear-gradient stop position must be between 0% and 100%",
+                    stop.position_span.unwrap_or(stop.span),
+                );
+            }
+        }
+    }
+
+    fn verify_radial_gradient(&mut self, grad: &crate::ast::RadialGradient) {
+        if grad.stops.len() < 2 {
+            self.error(
+                "invalid_prop_value",
+                "radial-gradient requires at least 2 color stops",
+                grad.span,
+            );
+        }
+        for stop in &grad.stops {
+            match &stop.color {
+                crate::ast::GradientColor::Hex(hex) => {
+                    if !is_valid_hex_color(hex) {
+                        self.error(
+                            "invalid_color_hex",
+                            format!(
+                                "invalid color literal '{hex}' in radial-gradient (expected #RRGGBB or #RRGGBBAA)"
+                            ),
+                            stop.color_span,
+                        );
+                    }
+                }
+                crate::ast::GradientColor::Token { name, raw } => {
+                    if self.app.tokens.find_color(name).is_none() {
+                        self.error(
+                            "unknown_token_ref",
+                            format!("undefined color token '{raw}' in radial-gradient"),
+                            stop.color_span,
+                        );
+                    }
+                }
+            }
+            if let Some(pos) = stop.position
+                && (!pos.is_finite() || !(0.0..=1.0).contains(&pos))
+            {
+                self.error(
+                    "invalid_prop_value",
+                    "radial-gradient stop position must be between 0% and 100%",
                     stop.position_span.unwrap_or(stop.span),
                 );
             }
@@ -7669,9 +9350,28 @@ pub fn validate_asset_path(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn prop_is_fixed_numeric(prop: &PropEntry) -> bool {
+    match &prop.value {
+        PropValue::Literal(LiteralValue::Int(i)) => *i > 0,
+        PropValue::Literal(LiteralValue::Float(f)) => f.is_finite() && *f > 0.0,
+        PropValue::TokenRef {
+            category: TokenCategory::Space,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
 fn align_choices(kind: ViewKind) -> &'static str {
     match kind {
-        ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box | ViewKind::Grid => {
+        ViewKind::VStack
+        | ViewKind::HStack
+        | ViewKind::ZStack
+        | ViewKind::Box
+        | ViewKind::Grid
+        | ViewKind::Sheet
+        | ViewKind::Dialog
+        | ViewKind::DisclosureHeader => {
             ":center, :leading, :left, :trailing, :right, :top, :bottom, :top-leading, :left-top, :top-trailing, :right-top, :bottom-leading, :left-bottom, :bottom-trailing, :right-bottom"
         }
         ViewKind::Text
@@ -7689,6 +9389,16 @@ fn align_choices(kind: ViewKind) -> &'static str {
         | ViewKind::Spinner
         | ViewKind::Divider
         | ViewKind::Spacer
+        | ViewKind::Progress
+        | ViewKind::Segmented
+        | ViewKind::Stepper
+        | ViewKind::Alert
+        | ViewKind::Tabs
+        | ViewKind::Tab
+        | ViewKind::Option
+        | ViewKind::RadioGroup
+        | ViewKind::Disclosure
+        | ViewKind::Link
         | ViewKind::If
         | ViewKind::For => "",
     }

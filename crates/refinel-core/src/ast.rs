@@ -186,6 +186,11 @@ pub const BUILTIN_PURE_FUNCTIONS: &[&str] = &[
     "min",
     "max",
     "clamp",
+    "floor",
+    "ceil",
+    "round",
+    "sqrt",
+    "pow",
     "to-float",
     "to-int",
     // String
@@ -196,6 +201,8 @@ pub const BUILTIN_PURE_FUNCTIONS: &[&str] = &[
     "starts-with?",
     "ends-with?",
     "replace",
+    "substring",
+    "index-of",
     "split",
     "join",
     "parse-int",
@@ -293,6 +300,7 @@ pub struct App {
     pub enums: Vec<EnumDecl>,
     pub functions: Vec<FnDecl>,
     pub states: Vec<StateDecl>,
+    pub derived: Vec<DerivedDecl>,
     pub actions: Vec<ActionDecl>,
     /// User-defined components. Every instance in `screens` is already expanded
     /// into plain view nodes, so consumers that only render can ignore this.
@@ -308,6 +316,10 @@ impl App {
 
     pub fn find_state(&self, name: &str) -> Option<&StateDecl> {
         self.states.iter().find(|s| s.name == name)
+    }
+
+    pub fn find_derived(&self, name: &str) -> Option<&DerivedDecl> {
+        self.derived.iter().find(|d| d.name == name)
     }
 
     pub fn find_action(&self, name: &str) -> Option<&ActionDecl> {
@@ -403,8 +415,20 @@ impl App {
         if !self.records.is_empty() || !self.enums.is_empty() || !self.functions.is_empty() {
             return true;
         }
+        if self
+            .capabilities
+            .iter()
+            .any(|cap| cap.name == "storage/get" || cap.name.starts_with("http/"))
+        {
+            return true;
+        }
         for st in &self.states {
             if !st.ty.is_primitive() || expr_needs_logic_support(&st.init) {
+                return true;
+            }
+        }
+        for d in &self.derived {
+            if !d.ty.is_primitive() || expr_needs_logic_support(&d.expr) {
                 return true;
             }
         }
@@ -429,6 +453,11 @@ impl App {
             }
             for st in &screen.states {
                 if !st.ty.is_primitive() || expr_needs_logic_support(&st.init) {
+                    return true;
+                }
+            }
+            for d in &screen.derived {
+                if !d.ty.is_primitive() || expr_needs_logic_support(&d.expr) {
                     return true;
                 }
             }
@@ -863,6 +892,7 @@ pub struct Screen {
     pub name_span: Span,
     pub params: Vec<FnParam>,
     pub states: Vec<StateDecl>,
+    pub derived: Vec<DerivedDecl>,
     pub functions: Vec<FnDecl>,
     pub actions: Vec<ActionDecl>,
     pub ticks: Vec<TickDecl>,
@@ -880,6 +910,10 @@ impl Screen {
 
     pub fn find_state(&self, name: &str) -> Option<&StateDecl> {
         self.states.iter().find(|s| s.name == name)
+    }
+
+    pub fn find_derived(&self, name: &str) -> Option<&DerivedDecl> {
+        self.derived.iter().find(|d| d.name == name)
     }
 
     pub fn find_action(&self, name: &str) -> Option<&ActionDecl> {
@@ -985,6 +1019,188 @@ pub struct StateDecl {
     pub ty: ValueType,
     pub init: Expr,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DerivedDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub ty: ValueType,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+fn collect_free_vars_in_expr<'a>(
+    expr: &'a Expr,
+    shadowed: &HashSet<&'a str>,
+    out: &mut Vec<&'a str>,
+) {
+    match expr {
+        Expr::Var(name, _) => {
+            if !shadowed.contains(name.as_str()) {
+                out.push(name.as_str());
+            }
+        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::None { .. }
+        | Expr::InteractionQuery { .. } => {}
+        Expr::ListLiteral { items, .. }
+        | Expr::StrConcat { args: items, .. }
+        | Expr::CallCapability { args: items, .. }
+        | Expr::Call { args: items, .. } => {
+            for item in items {
+                collect_free_vars_in_expr(item, shadowed, out);
+            }
+        }
+        Expr::RecordConstruct { fields, .. } => {
+            for f in fields {
+                collect_free_vars_in_expr(&f.value, shadowed, out);
+            }
+        }
+        Expr::FieldAccess { target, .. } => collect_free_vars_in_expr(target, shadowed, out),
+        Expr::RecordUpdate { base, updates, .. } => {
+            collect_free_vars_in_expr(base, shadowed, out);
+            for u in updates {
+                collect_free_vars_in_expr(&u.value, shadowed, out);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(p) = payload {
+                collect_free_vars_in_expr(p, shadowed, out);
+            }
+        }
+        Expr::Some(inner, _)
+        | Expr::Ok(inner, _)
+        | Expr::Err(inner, _)
+        | Expr::Unary { expr: inner, .. } => collect_free_vars_in_expr(inner, shadowed, out),
+        Expr::Let { bindings, body, .. } => {
+            let mut inner = shadowed.clone();
+            for b in bindings {
+                collect_free_vars_in_expr(&b.value, &inner, out);
+                inner.insert(b.name.as_str());
+            }
+            collect_free_vars_in_expr(body, &inner, out);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_free_vars_in_expr(scrutinee, shadowed, out);
+            for arm in arms {
+                let mut inner = shadowed.clone();
+                match &arm.pattern {
+                    Pattern::Binding(n, _) => {
+                        inner.insert(n.as_str());
+                    }
+                    Pattern::Some { inner: p, .. }
+                    | Pattern::Ok { inner: p, .. }
+                    | Pattern::Err { inner: p, .. } => {
+                        if let Some(n) = p.binding_name() {
+                            inner.insert(n);
+                        }
+                    }
+                    Pattern::EnumVariant {
+                        payload: Some(p), ..
+                    } => {
+                        if let Some(n) = p.binding_name() {
+                            inner.insert(n);
+                        }
+                    }
+                    _ => {}
+                }
+                collect_free_vars_in_expr(&arm.body, &inner, out);
+            }
+        }
+        Expr::Lambda { params, body, .. } => {
+            let mut inner = shadowed.clone();
+            for p in params {
+                inner.insert(p.name.as_str());
+            }
+            collect_free_vars_in_expr(body, &inner, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_free_vars_in_expr(left, shadowed, out);
+            collect_free_vars_in_expr(right, shadowed, out);
+        }
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_free_vars_in_expr(cond, shadowed, out);
+            collect_free_vars_in_expr(then_expr, shadowed, out);
+            collect_free_vars_in_expr(else_expr, shadowed, out);
+        }
+    }
+}
+
+/// Topologically sorts `DerivedDecl` items using 3-color DFS so dependencies appear
+/// before dependents. Returns `Err(cycle_names)` when a direct or mutual cycle exists.
+pub fn topo_sort_deriveds(decls: &[DerivedDecl]) -> Result<Vec<usize>, Vec<String>> {
+    let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(decls.len());
+    for (idx, decl) in decls.iter().enumerate() {
+        name_to_idx.entry(decl.name.as_str()).or_insert(idx);
+    }
+
+    let empty_shadow: HashSet<&str> = HashSet::new();
+    let mut deps: Vec<Vec<usize>> = Vec::with_capacity(decls.len());
+    for decl in decls {
+        let mut vars = Vec::new();
+        collect_free_vars_in_expr(&decl.expr, &empty_shadow, &mut vars);
+        let mut adj = Vec::new();
+        for v in vars {
+            if let Some(&dep_idx) = name_to_idx.get(v)
+                && !adj.contains(&dep_idx)
+            {
+                adj.push(dep_idx);
+            }
+        }
+        deps.push(adj);
+    }
+
+    fn dfs(
+        u: usize,
+        decls: &[DerivedDecl],
+        deps: &[Vec<usize>],
+        color: &mut [u8],
+        stack: &mut Vec<usize>,
+        order: &mut Vec<usize>,
+    ) -> Result<(), Vec<String>> {
+        color[u] = 1;
+        stack.push(u);
+        for &v in &deps[u] {
+            match color[v] {
+                0 => dfs(v, decls, deps, color, stack, order)?,
+                1 => {
+                    let pos = stack.iter().position(|&x| x == v).unwrap_or(0);
+                    let mut cycle: Vec<String> = stack[pos..]
+                        .iter()
+                        .map(|&idx| decls[idx].name.clone())
+                        .collect();
+                    cycle.push(decls[v].name.clone());
+                    return Err(cycle);
+                }
+                _ => {}
+            }
+        }
+        stack.pop();
+        color[u] = 2;
+        order.push(u);
+        Ok(())
+    }
+
+    let mut color = vec![0u8; decls.len()];
+    let mut stack = Vec::new();
+    let mut order = Vec::with_capacity(decls.len());
+    for i in 0..decls.len() {
+        if color[i] == 0 {
+            dfs(i, decls, &deps, &mut color, &mut stack, &mut order)?;
+        }
+    }
+    Ok(order)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1644,6 +1860,19 @@ pub enum ViewKind {
     Spinner,
     Divider,
     Spacer,
+    Progress,
+    Segmented,
+    Stepper,
+    Alert,
+    Sheet,
+    Dialog,
+    Tabs,
+    Tab,
+    RadioGroup,
+    Disclosure,
+    DisclosureHeader,
+    Option,
+    Link,
     If,
     For,
 }
@@ -1909,7 +2138,7 @@ impl ScrollAxis {
 }
 
 impl ViewKind {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 35] = [
         Self::VStack,
         Self::HStack,
         Self::ZStack,
@@ -1930,6 +2159,19 @@ impl ViewKind {
         Self::Spinner,
         Self::Divider,
         Self::Spacer,
+        Self::Progress,
+        Self::Segmented,
+        Self::Stepper,
+        Self::Alert,
+        Self::Sheet,
+        Self::Dialog,
+        Self::Tabs,
+        Self::Tab,
+        Self::RadioGroup,
+        Self::Disclosure,
+        Self::DisclosureHeader,
+        Self::Option,
+        Self::Link,
         Self::If,
         Self::For,
     ];
@@ -1956,6 +2198,19 @@ impl ViewKind {
             ViewKind::Spinner => "spinner",
             ViewKind::Divider => "divider",
             ViewKind::Spacer => "spacer",
+            ViewKind::Progress => "progress",
+            ViewKind::Segmented => "segmented",
+            ViewKind::Stepper => "stepper",
+            ViewKind::Alert => "alert",
+            ViewKind::Sheet => "sheet",
+            ViewKind::Dialog => "dialog",
+            ViewKind::Tabs => "tabs",
+            ViewKind::Tab => "tab",
+            ViewKind::RadioGroup => "radio-group",
+            ViewKind::Disclosure => "disclosure",
+            ViewKind::DisclosureHeader => "disclosure-header",
+            ViewKind::Option => "option",
+            ViewKind::Link => "link",
             ViewKind::If => "if",
             ViewKind::For => "for",
         }
@@ -1983,6 +2238,19 @@ impl ViewKind {
             "spinner" => Some(ViewKind::Spinner),
             "divider" => Some(ViewKind::Divider),
             "spacer" => Some(ViewKind::Spacer),
+            "progress" => Some(ViewKind::Progress),
+            "segmented" => Some(ViewKind::Segmented),
+            "stepper" => Some(ViewKind::Stepper),
+            "alert" => Some(ViewKind::Alert),
+            "sheet" => Some(ViewKind::Sheet),
+            "dialog" => Some(ViewKind::Dialog),
+            "tabs" => Some(ViewKind::Tabs),
+            "tab" => Some(ViewKind::Tab),
+            "radio-group" => Some(ViewKind::RadioGroup),
+            "disclosure" => Some(ViewKind::Disclosure),
+            "disclosure-header" => Some(ViewKind::DisclosureHeader),
+            "option" => Some(ViewKind::Option),
+            "link" => Some(ViewKind::Link),
             "if" => Some(ViewKind::If),
             "for" => Some(ViewKind::For),
             _ => None,
@@ -2071,54 +2339,87 @@ pub struct LinearGradient {
     pub span: Span,
 }
 
+fn resolve_gradient_stop_positions(stops: &[GradientStop]) -> Vec<f64> {
+    let len = stops.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    if len == 1 {
+        return vec![stops[0].position.unwrap_or(0.0).clamp(0.0, 1.0)];
+    }
+    let mut out: Vec<Option<f64>> = stops
+        .iter()
+        .map(|s| s.position.map(|p| p.clamp(0.0, 1.0)))
+        .collect();
+    if out[0].is_none() {
+        out[0] = Some(0.0);
+    }
+    if out[len - 1].is_none() {
+        out[len - 1] = Some(1.0);
+    }
+    let mut i = 0;
+    while i < len {
+        if out[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let start_idx = i - 1;
+        let start_val = out[start_idx].unwrap_or(0.0);
+        let mut end_idx = i + 1;
+        while end_idx < len && out[end_idx].is_none() {
+            end_idx += 1;
+        }
+        let end_val = out[end_idx].unwrap_or(1.0);
+        let span = (end_idx - start_idx) as f64;
+        for (k, slot) in out.iter_mut().enumerate().take(end_idx).skip(start_idx + 1) {
+            let t = (k - start_idx) as f64 / span;
+            *slot = Some(start_val + (end_val - start_val) * t);
+        }
+        i = end_idx + 1;
+    }
+    out.into_iter().map(|v| v.unwrap_or(0.0)).collect()
+}
+
 impl LinearGradient {
     /// Returns normalized stop positions in `0.0..=1.0`, filling omitted positions evenly.
     pub fn resolved_positions(&self) -> Vec<f64> {
-        let len = self.stops.len();
-        if len == 0 {
-            return Vec::new();
-        }
-        if len == 1 {
-            return vec![self.stops[0].position.unwrap_or(0.0).clamp(0.0, 1.0)];
-        }
-        let mut out: Vec<Option<f64>> = self
-            .stops
-            .iter()
-            .map(|s| s.position.map(|p| p.clamp(0.0, 1.0)))
-            .collect();
-        if out[0].is_none() {
-            out[0] = Some(0.0);
-        }
-        if out[len - 1].is_none() {
-            out[len - 1] = Some(1.0);
-        }
-        let mut i = 0;
-        while i < len {
-            if out[i].is_some() {
-                i += 1;
-                continue;
-            }
-            let start_idx = i - 1;
-            let start_val = out[start_idx].unwrap_or(0.0);
-            let mut end_idx = i + 1;
-            while end_idx < len && out[end_idx].is_none() {
-                end_idx += 1;
-            }
-            let end_val = out[end_idx].unwrap_or(1.0);
-            let span = (end_idx - start_idx) as f64;
-            for (k, slot) in out.iter_mut().enumerate().take(end_idx).skip(start_idx + 1) {
-                let t = (k - start_idx) as f64 / span;
-                *slot = Some(start_val + (end_val - start_val) * t);
-            }
-            i = end_idx + 1;
-        }
-        out.into_iter().map(|v| v.unwrap_or(0.0)).collect()
+        resolve_gradient_stop_positions(&self.stops)
     }
 
     pub fn to_sexpr_string(&self) -> String {
         let mut parts = Vec::with_capacity(self.stops.len() + 2);
         parts.push("linear-gradient".to_string());
         parts.push(format_number(self.angle));
+        for stop in &self.stops {
+            if let Some(pos) = stop.position {
+                parts.push(format!(
+                    "(stop {} {}%)",
+                    stop.color.to_sexpr_string(),
+                    format_number(pos * 100.0)
+                ));
+            } else {
+                parts.push(stop.color.to_sexpr_string());
+            }
+        }
+        format!("({})", parts.join(" "))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadialGradient {
+    pub stops: Vec<GradientStop>,
+    pub span: Span,
+}
+
+impl RadialGradient {
+    /// Returns normalized stop positions in `0.0..=1.0`, filling omitted positions evenly.
+    pub fn resolved_positions(&self) -> Vec<f64> {
+        resolve_gradient_stop_positions(&self.stops)
+    }
+
+    pub fn to_sexpr_string(&self) -> String {
+        let mut parts = Vec::with_capacity(self.stops.len() + 1);
+        parts.push("radial-gradient".to_string());
         for stop in &self.stops {
             if let Some(pos) = stop.position {
                 parts.push(format!(
@@ -2168,6 +2469,7 @@ pub enum PropValue {
         raw: String,
     },
     LinearGradient(LinearGradient),
+    RadialGradient(RadialGradient),
     ActionCall {
         name: String,
         args: Vec<Expr>,
@@ -2476,6 +2778,7 @@ pub(crate) fn parse_app_from_sexpr_with_components(
     let mut enums = Vec::new();
     let mut functions = Vec::new();
     let mut states = Vec::new();
+    let mut derived = Vec::new();
     let mut actions = Vec::new();
     let mut screen_exprs: Vec<&SExpr> = Vec::new();
     let mut component_exprs: Vec<&SExpr> = Vec::new();
@@ -2519,6 +2822,9 @@ pub(crate) fn parse_app_from_sexpr_with_components(
             }
             "state" => {
                 states.push(parse_state(source, section)?);
+            }
+            "derived" => {
+                derived.push(parse_derived(source, section)?);
             }
             "action" => {
                 actions.push(parse_action(source, section)?);
@@ -2580,6 +2886,7 @@ pub(crate) fn parse_app_from_sexpr_with_components(
         enums,
         functions,
         states,
+        derived,
         actions,
         components,
         screens,
@@ -3731,6 +4038,7 @@ fn parse_screen(source: &str, expr: &SExpr, ctx: &ViewCtx) -> Result<Screen, Par
     };
 
     let mut states = Vec::new();
+    let mut derived = Vec::new();
     let mut functions = Vec::new();
     let mut actions = Vec::new();
     let mut ticks = Vec::new();
@@ -3752,6 +4060,7 @@ fn parse_screen(source: &str, expr: &SExpr, ctx: &ViewCtx) -> Result<Screen, Par
         })?;
         match head {
             "state" => states.push(parse_state(source, item)?),
+            "derived" => derived.push(parse_derived(source, item)?),
             "fn" => functions.push(parse_fn_decl(source, item)?),
             "action" => actions.push(parse_action(source, item)?),
             "on-tick" => ticks.push(parse_tick(source, item)?),
@@ -3796,6 +4105,7 @@ fn parse_screen(source: &str, expr: &SExpr, ctx: &ViewCtx) -> Result<Screen, Par
         name_span,
         params,
         states,
+        derived,
         functions,
         actions,
         ticks,
@@ -4182,6 +4492,30 @@ fn parse_state(source: &str, expr: &SExpr) -> Result<StateDecl, ParseError> {
         name_span: items[1].span,
         ty,
         init,
+        span: expr.span,
+    })
+}
+
+fn parse_derived(source: &str, expr: &SExpr) -> Result<DerivedDecl, ParseError> {
+    let items = expr.as_list().unwrap();
+    if items.len() != 4 {
+        return Err(ParseError::ast(
+            source,
+            "derived declaration must be (derived <name> <Type> <expr>)",
+            expr.span,
+        ));
+    }
+    let name = items[1]
+        .as_symbol()
+        .ok_or_else(|| ParseError::ast(source, "derived name must be a symbol", items[1].span))?
+        .to_string();
+    let ty = parse_type(source, &items[2])?;
+    let body = parse_expr(source, &items[3])?;
+    Ok(DerivedDecl {
+        name,
+        name_span: items[1].span,
+        ty,
+        expr: body,
         span: expr.span,
     })
 }
@@ -5530,7 +5864,17 @@ pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Re
         });
     }
 
-    if prop_name == "on-tap" || prop_name == "on-submit" || prop_name == "on-change" {
+    if matches!(
+        prop_name,
+        "on-tap"
+            | "on-submit"
+            | "on-change"
+            | "on-long-press"
+            | "on-double-tap"
+            | "on-confirm"
+            | "on-dismiss"
+            | "on-refresh"
+    ) {
         let items = val.as_list().ok_or_else(|| {
             ParseError::ast(
                 source,
@@ -5561,10 +5905,13 @@ pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Re
         });
     }
 
-    if let Some(items) = val.as_list()
-        && items.first().and_then(SExpr::as_symbol) == Some("linear-gradient")
-    {
-        return parse_linear_gradient(source, val, items).map(PropValue::LinearGradient);
+    if let Some(items) = val.as_list() {
+        if items.first().and_then(SExpr::as_symbol) == Some("linear-gradient") {
+            return parse_linear_gradient(source, val, items).map(PropValue::LinearGradient);
+        }
+        if items.first().and_then(SExpr::as_symbol) == Some("radial-gradient") {
+            return parse_radial_gradient(source, val, items).map(PropValue::RadialGradient);
+        }
     }
 
     match &val.kind {
@@ -5833,6 +6180,60 @@ fn parse_linear_gradient(
     Ok(LinearGradient {
         angle,
         angle_span,
+        stops,
+        span: expr.span,
+    })
+}
+
+fn parse_radial_gradient(
+    source: &str,
+    expr: &SExpr,
+    items: &[SExpr],
+) -> Result<RadialGradient, ParseError> {
+    if items.len() < 3 {
+        return Err(ParseError::ast(
+            source,
+            "radial-gradient requires at least 2 color stops: (radial-gradient <color1> <color2> ...)",
+            expr.span,
+        ));
+    }
+    let mut idx = 1usize;
+    let mut stops = Vec::new();
+    while idx < items.len() {
+        if items[idx].as_keyword() == Some("stops") {
+            if idx + 1 >= items.len() {
+                return Err(ParseError::ast(
+                    source,
+                    "radial-gradient :stops is missing a vector of color stops",
+                    items[idx].span,
+                ));
+            }
+            let stop_vec = items[idx + 1].as_vector().ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    "radial-gradient :stops must be a vector of color stops",
+                    items[idx + 1].span,
+                )
+            })?;
+            for s in stop_vec {
+                stops.push(parse_gradient_stop(source, s)?);
+            }
+            idx += 2;
+            continue;
+        }
+        stops.push(parse_gradient_stop(source, &items[idx])?);
+        idx += 1;
+    }
+
+    if stops.len() < 2 {
+        return Err(ParseError::ast(
+            source,
+            "radial-gradient requires at least 2 color stops",
+            expr.span,
+        ));
+    }
+
+    Ok(RadialGradient {
         stops,
         span: expr.span,
     })

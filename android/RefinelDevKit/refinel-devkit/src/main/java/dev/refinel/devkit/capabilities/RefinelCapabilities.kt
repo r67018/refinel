@@ -3,12 +3,17 @@ package dev.refinel.devkit.capabilities
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import dev.refinel.devkit.protocol.RuntimeValue
 import java.util.Collections
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 sealed class RefinelCapabilityException(message: String) : Exception(message) {
     class UnsupportedCapability(val capability: String) :
@@ -93,6 +98,185 @@ class MockClipboardCapability : RefinelCapabilityExecutor {
             ?: throw RefinelCapabilityException.InvalidArguments("clipboard/copy expects 1 string argument")
         synchronized(mutableCopiedTexts) { mutableCopiedTexts.add(text) }
         return RuntimeValue.UnitVal
+    }
+}
+
+/** Checks whether an external URL uses an allowed scheme (`http`, `https`, `mailto`, `tel`). */
+fun isAllowedExternalUrl(raw: String): Boolean {
+    val trimmed = raw.trim()
+    val lower = trimmed.lowercase()
+    return lower.startsWith("http://") ||
+        lower.startsWith("https://") ||
+        lower.startsWith("mailto:") ||
+        lower.startsWith("tel:")
+}
+
+/** Real Android key-value storage binding via `SharedPreferences("refinel_storage")`. */
+class AndroidStorageCapability(
+    private val context: Context,
+) : RefinelCapabilityExecutor {
+    override fun supports(capability: String): Boolean =
+        capability == "storage/get" || capability == "storage/set" || capability == "storage/remove"
+
+    override suspend fun execute(capability: String, args: List<RuntimeValue>): RuntimeValue {
+        val prefs = context.applicationContext.getSharedPreferences("refinel_storage", Context.MODE_PRIVATE)
+        return when (capability) {
+            "storage/get" -> {
+                val key = args.firstOrNull()?.stringValue
+                    ?: throw RefinelCapabilityException.InvalidArguments("storage/get expects 1 string argument")
+                val value = prefs.getString(key, null)
+                RuntimeValue.OptionVal(value?.let { RuntimeValue.StringVal(it) })
+            }
+            "storage/set" -> {
+                val key = args.getOrNull(0)?.stringValue
+                val value = args.getOrNull(1)?.stringValue
+                if (key == null || value == null) {
+                    throw RefinelCapabilityException.InvalidArguments("storage/set expects 2 string arguments")
+                }
+                prefs.edit().putString(key, value).apply()
+                RuntimeValue.UnitVal
+            }
+            "storage/remove" -> {
+                val key = args.firstOrNull()?.stringValue
+                    ?: throw RefinelCapabilityException.InvalidArguments("storage/remove expects 1 string argument")
+                prefs.edit().remove(key).apply()
+                RuntimeValue.UnitVal
+            }
+            else -> throw RefinelCapabilityException.UnsupportedCapability(capability)
+        }
+    }
+}
+
+/** Real Android external URL opener via `Intent.ACTION_VIEW` with scheme validation. */
+class AndroidUrlOpenCapability(
+    private val context: Context,
+) : RefinelCapabilityExecutor {
+    override fun supports(capability: String): Boolean = capability == "url/open"
+
+    override suspend fun execute(capability: String, args: List<RuntimeValue>): RuntimeValue {
+        if (capability != "url/open") {
+            throw RefinelCapabilityException.UnsupportedCapability(capability)
+        }
+        val rawUrl = args.firstOrNull()?.stringValue
+            ?: throw RefinelCapabilityException.InvalidArguments("url/open expects 1 string argument")
+        if (!isAllowedExternalUrl(rawUrl)) {
+            return RuntimeValue.BoolVal(false)
+        }
+        val opened = runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl.trim())).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.applicationContext.startActivity(intent)
+            true
+        }.getOrDefault(false)
+        return RuntimeValue.BoolVal(opened)
+    }
+}
+
+/** In-memory mock key-value storage capability for isolated unit tests. */
+class MockStorageCapability : RefinelCapabilityExecutor {
+    private val store = ConcurrentHashMap<String, String>()
+
+    override fun supports(capability: String): Boolean =
+        capability == "storage/get" || capability == "storage/set" || capability == "storage/remove"
+
+    override suspend fun execute(capability: String, args: List<RuntimeValue>): RuntimeValue = when (capability) {
+        "storage/get" -> {
+            val key = args.firstOrNull()?.stringValue
+                ?: throw RefinelCapabilityException.InvalidArguments("storage/get expects 1 string argument")
+            RuntimeValue.OptionVal(store[key]?.let { RuntimeValue.StringVal(it) })
+        }
+        "storage/set" -> {
+            val key = args.getOrNull(0)?.stringValue
+            val value = args.getOrNull(1)?.stringValue
+            if (key == null || value == null) {
+                throw RefinelCapabilityException.InvalidArguments("storage/set expects 2 string arguments")
+            }
+            store[key] = value
+            RuntimeValue.UnitVal
+        }
+        "storage/remove" -> {
+            val key = args.firstOrNull()?.stringValue
+                ?: throw RefinelCapabilityException.InvalidArguments("storage/remove expects 1 string argument")
+            store.remove(key)
+            RuntimeValue.UnitVal
+        }
+        else -> throw RefinelCapabilityException.UnsupportedCapability(capability)
+    }
+}
+
+/** In-memory mock URL opener for isolated unit tests. */
+class MockUrlOpenCapability : RefinelCapabilityExecutor {
+    private val mutableOpenedUrls: MutableList<String> = Collections.synchronizedList(mutableListOf())
+
+    val openedUrls: List<String>
+        get() = synchronized(mutableOpenedUrls) { mutableOpenedUrls.toList() }
+
+    override fun supports(capability: String): Boolean = capability == "url/open"
+
+    override suspend fun execute(capability: String, args: List<RuntimeValue>): RuntimeValue {
+        if (capability != "url/open") {
+            throw RefinelCapabilityException.UnsupportedCapability(capability)
+        }
+        val rawUrl = args.firstOrNull()?.stringValue
+            ?: throw RefinelCapabilityException.InvalidArguments("url/open expects 1 string argument")
+        if (!isAllowedExternalUrl(rawUrl)) {
+            return RuntimeValue.BoolVal(false)
+        }
+        synchronized(mutableOpenedUrls) { mutableOpenedUrls.add(rawUrl.trim()) }
+        return RuntimeValue.BoolVal(true)
+    }
+}
+
+/** Real Android RFC 4122 v4 UUID capability (`device/uuid`). */
+class AndroidDeviceUuidCapability : RefinelCapabilityExecutor {
+    override fun supports(capability: String): Boolean = capability == "device/uuid"
+
+    override suspend fun execute(capability: String, args: List<RuntimeValue>): RuntimeValue {
+        if (capability != "device/uuid") {
+            throw RefinelCapabilityException.UnsupportedCapability(capability)
+        }
+        return RuntimeValue.StringVal(UUID.randomUUID().toString().lowercase(Locale.ROOT))
+    }
+}
+
+/** Real Android Unix epoch millisecond clock capability (`clock/now-ms`). */
+class AndroidClockCapability : RefinelCapabilityExecutor {
+    override fun supports(capability: String): Boolean = capability == "clock/now-ms"
+
+    override suspend fun execute(capability: String, args: List<RuntimeValue>): RuntimeValue {
+        if (capability != "clock/now-ms") {
+            throw RefinelCapabilityException.UnsupportedCapability(capability)
+        }
+        return RuntimeValue.FloatVal(System.currentTimeMillis().toDouble())
+    }
+}
+
+/** Deterministic mock UUID capability for isolated unit tests. */
+class MockDeviceUuidCapability(
+    private val nextUuid: () -> String = { "00000000-0000-4000-8000-000000000001" },
+) : RefinelCapabilityExecutor {
+    override fun supports(capability: String): Boolean = capability == "device/uuid"
+
+    override suspend fun execute(capability: String, args: List<RuntimeValue>): RuntimeValue {
+        if (capability != "device/uuid") {
+            throw RefinelCapabilityException.UnsupportedCapability(capability)
+        }
+        return RuntimeValue.StringVal(nextUuid().lowercase(Locale.ROOT))
+    }
+}
+
+/** Deterministic mock clock capability for isolated unit tests. */
+class MockClockCapability(
+    private val nowMs: () -> Long = { 1_700_000_000_000L },
+) : RefinelCapabilityExecutor {
+    override fun supports(capability: String): Boolean = capability == "clock/now-ms"
+
+    override suspend fun execute(capability: String, args: List<RuntimeValue>): RuntimeValue {
+        if (capability != "clock/now-ms") {
+            throw RefinelCapabilityException.UnsupportedCapability(capability)
+        }
+        return RuntimeValue.FloatVal(nowMs().toDouble())
     }
 }
 

@@ -5,11 +5,12 @@ use crate::text_input::{StudioTextInput, TextHorizontalAlign, TextInputStyle};
 use crate::theme::{self, ResolvedTheme};
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, BoxShadow, ContentMask, Corners, CursorStyle,
-    DispatchPhase, Element, ElementId, Entity, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
-    Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    PathBuilder, Pixels, Point, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign,
-    TextRun, UnderlineStyle, Window, WrappedLine, canvas, div, fill, font, hsla, linear_color_stop,
-    linear_gradient, point, prelude::*, px, relative, size,
+    DispatchPhase, Element, ElementId, Entity, Font, FontFeatures, FontStyle, FontWeight,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, PathBuilder, Pixels, Point, ShapedLine,
+    SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window,
+    WrappedLine, canvas, div, fill, font, hsla, linear_color_stop, linear_gradient, point,
+    prelude::*, px, relative, size,
 };
 use refinel_core::ast::ViewKind;
 use refinel_core::{
@@ -20,6 +21,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::f32::consts::PI;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Live geometry record captured from GPUI `canvas()` prepaint for every rendered node.
 #[derive(Debug, Clone)]
@@ -351,6 +353,16 @@ pub struct CanvasSliderDragStart {
     pub change_event_source: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct LongPressStart {
+    pub node_id: String,
+    pub action: String,
+    pub args: Vec<RuntimeValue>,
+    pub start_pos: Point<Pixels>,
+    pub tap_fallback: Option<(String, Vec<RuntimeValue>)>,
+    pub tap_event_source: Option<String>,
+}
+
 /// Callbacks wired from `StudioView` into the canvas tree renderer.
 pub struct CanvasCallbacks {
     pub on_invoke_action: Rc<dyn Fn(String, Vec<RuntimeValue>, &mut Window, &mut gpui::App)>,
@@ -358,6 +370,7 @@ pub struct CanvasCallbacks {
     pub on_set_state: Rc<dyn Fn(String, RuntimeValue, &mut Window, &mut gpui::App)>,
     pub on_start_canvas_slider_drag:
         Rc<dyn Fn(CanvasSliderDragStart, &mut Window, &mut gpui::App)>,
+    pub on_start_long_press: Rc<dyn Fn(LongPressStart, &mut Window, &mut gpui::App)>,
     pub on_toggle_select: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
     pub on_toggle_date_picker: Rc<dyn Fn(String, i32, u32, &mut Window, &mut gpui::App)>,
     pub on_navigate_date_picker: Rc<dyn Fn(i32, u32, &mut Window, &mut gpui::App)>,
@@ -394,7 +407,283 @@ pub struct CanvasRenderOptions<'a> {
     pub open_select_id: Option<&'a str>,
     pub open_date_picker: Option<(&'a str, i32, u32)>,
     pub revealed_passwords: Option<&'a std::collections::HashSet<String>>,
+    pub if_transitions: Option<&'a IfTransitionCache>,
     pub is_component_preview: bool,
+    pub is_ui_test_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IfTransitionKind {
+    None,
+    Fade,
+    Scale,
+    SlideUp,
+    SlideDown,
+    SlideLeft,
+    SlideRight,
+}
+
+impl IfTransitionKind {
+    pub fn from_keyword(kw: Option<&str>) -> Self {
+        match kw.map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("fade") => Self::Fade,
+            Some("scale") => Self::Scale,
+            Some("slide-up") => Self::SlideUp,
+            Some("slide-down") => Self::SlideDown,
+            Some("slide-left") => Self::SlideLeft,
+            Some("slide-right") => Self::SlideRight,
+            _ => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IfTransitionFrame {
+    pub opacity: f32,
+    pub translate_x: f32,
+    pub translate_y: f32,
+    pub scale: f32,
+}
+
+impl Default for IfTransitionFrame {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            translate_x: 0.0,
+            translate_y: 0.0,
+            scale: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IfTransitionEntry {
+    pub last_visible: bool,
+    pub cached_child: Option<RenderNode>,
+    pub transition: IfTransitionKind,
+    pub duration_ms: f32,
+    pub anim_start_ms: Option<f64>,
+    pub anim_entering: bool,
+}
+
+/// Tracks enter/exit animation state and caches the last non-empty child subtree for
+/// transitioned `if` nodes (Plan M2) so exit transitions render smoothly without phantom gaps.
+#[derive(Debug, Default, Clone)]
+pub struct IfTransitionCache {
+    pub entries: HashMap<String, IfTransitionEntry>,
+}
+
+/// Evaluates the `(0.4, 0.0, 0.2, 1.0)` Material/SwiftUI standard cubic-bezier curve.
+pub(crate) fn cubic_bezier_fast_out_slow_in(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    for _ in 0..14 {
+        let u = 0.5 * (lo + hi);
+        let inv = 1.0 - u;
+        let x = 3.0 * inv * inv * u * 0.4 + 3.0 * inv * u * u * 0.2 + u * u * u;
+        if x < t {
+            lo = u;
+        } else {
+            hi = u;
+        }
+    }
+    let u = 0.5 * (lo + hi);
+    let inv = 1.0 - u;
+    (3.0 * inv * u * u + u * u * u).clamp(0.0, 1.0)
+}
+
+pub(crate) fn evaluate_if_transition_frame(
+    kind: IfTransitionKind,
+    progress: f32,
+    is_rtl: bool,
+) -> IfTransitionFrame {
+    let p = progress.clamp(0.0, 1.0);
+    let inv = 1.0 - p;
+    match kind {
+        IfTransitionKind::None => IfTransitionFrame::default(),
+        IfTransitionKind::Fade => IfTransitionFrame {
+            opacity: p,
+            ..Default::default()
+        },
+        IfTransitionKind::Scale => IfTransitionFrame {
+            opacity: p,
+            scale: 0.85 + 0.15 * p,
+            ..Default::default()
+        },
+        IfTransitionKind::SlideUp => IfTransitionFrame {
+            opacity: p,
+            translate_y: inv * 24.0,
+            ..Default::default()
+        },
+        IfTransitionKind::SlideDown => IfTransitionFrame {
+            opacity: p,
+            translate_y: -inv * 24.0,
+            ..Default::default()
+        },
+        IfTransitionKind::SlideLeft => {
+            let dir = if is_rtl { -1.0 } else { 1.0 };
+            IfTransitionFrame {
+                opacity: p,
+                translate_x: inv * 32.0 * dir,
+                ..Default::default()
+            }
+        }
+        IfTransitionKind::SlideRight => {
+            let dir = if is_rtl { -1.0 } else { 1.0 };
+            IfTransitionFrame {
+                opacity: p,
+                translate_x: -inv * 32.0 * dir,
+                ..Default::default()
+            }
+        }
+    }
+}
+
+impl IfTransitionCache {
+    pub fn sync_tree(
+        &mut self,
+        root: &RenderNode,
+        now_ms: f64,
+        client: &StudioClientState,
+        apply_live_overrides: bool,
+    ) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        self.sync_node(root, now_ms, client, apply_live_overrides, &mut seen);
+        self.entries.retain(|id, _| seen.contains(id));
+        self.has_active(now_ms)
+    }
+
+    fn sync_node(
+        &mut self,
+        node: &RenderNode,
+        now_ms: f64,
+        client: &StudioClientState,
+        apply_live_overrides: bool,
+        seen: &mut std::collections::HashSet<String>,
+    ) {
+        if node.kind == "if" && !node.id.is_empty() {
+            let props = node_props(node, client, apply_live_overrides);
+            let transition = IfTransitionKind::from_keyword(keyword_val(props.get("transition")));
+            if transition != IfTransitionKind::None {
+                seen.insert(node.id.clone());
+                let duration_ms = number_val(props.get("duration"))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(250.0);
+                let visible = node.active_branch.unwrap_or(!node.children.is_empty());
+                if let Some(entry) = self.entries.get_mut(&node.id) {
+                    entry.transition = transition;
+                    entry.duration_ms = duration_ms;
+                    if visible {
+                        if let Some(child) = node.children.first() {
+                            entry.cached_child = Some(child.clone());
+                        }
+                        if !entry.last_visible {
+                            entry.last_visible = true;
+                            entry.anim_entering = true;
+                            entry.anim_start_ms = Some(now_ms);
+                        } else if entry.anim_entering
+                            && let Some(start) = entry.anim_start_ms
+                            && (now_ms - start) >= f64::from(duration_ms)
+                        {
+                            entry.anim_start_ms = None;
+                        }
+                    } else if entry.last_visible {
+                        entry.last_visible = false;
+                        entry.anim_entering = false;
+                        entry.anim_start_ms = Some(now_ms);
+                    } else if let Some(start) = entry.anim_start_ms {
+                        if (now_ms - start) >= f64::from(duration_ms) {
+                            entry.anim_start_ms = None;
+                            entry.cached_child = None;
+                        }
+                    } else {
+                        entry.cached_child = None;
+                    }
+                } else {
+                    self.entries.insert(
+                        node.id.clone(),
+                        IfTransitionEntry {
+                            last_visible: visible,
+                            cached_child: if visible {
+                                node.children.first().cloned()
+                            } else {
+                                None
+                            },
+                            transition,
+                            duration_ms,
+                            anim_start_ms: None,
+                            anim_entering: true,
+                        },
+                    );
+                }
+            }
+        }
+        for child in &node.children {
+            self.sync_node(child, now_ms, client, apply_live_overrides, seen);
+        }
+    }
+
+    pub fn has_active(&self, now_ms: f64) -> bool {
+        self.entries.values().any(|entry| {
+            entry
+                .anim_start_ms
+                .is_some_and(|start| (now_ms - start).max(0.0) < f64::from(entry.duration_ms))
+        })
+    }
+
+    /// Resolves the rendered child (live or cached-for-exit) and optional transition frame for an
+    /// `if` node. Returns `None` when hidden and no exit animation is active (zero phantom gap).
+    pub fn resolve_if_child<'a>(
+        &'a self,
+        node: &'a RenderNode,
+        now_ms: Option<f64>,
+        is_rtl: bool,
+    ) -> Option<(&'a RenderNode, Option<IfTransitionFrame>)> {
+        let Some(entry) = self.entries.get(&node.id) else {
+            return node.children.first().map(|c| (c, None));
+        };
+        let visible = node.active_branch.unwrap_or(!node.children.is_empty());
+        let now = now_ms.unwrap_or(0.0);
+        if visible {
+            let child = node.children.first().or(entry.cached_child.as_ref())?;
+            let frame = if entry.anim_entering
+                && let Some(start) = entry.anim_start_ms
+            {
+                let elapsed = (now - start).max(0.0) as f32;
+                if elapsed < entry.duration_ms {
+                    let eased = cubic_bezier_fast_out_slow_in(elapsed / entry.duration_ms);
+                    Some(evaluate_if_transition_frame(entry.transition, eased, is_rtl))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            Some((child, frame))
+        } else if !entry.anim_entering
+            && let Some(start) = entry.anim_start_ms
+            && let Some(ref cached) = entry.cached_child
+        {
+            let elapsed = (now - start).max(0.0) as f32;
+            if elapsed < entry.duration_ms {
+                let eased = cubic_bezier_fast_out_slow_in(elapsed / entry.duration_ms);
+                let frame =
+                    evaluate_if_transition_frame(entry.transition, 1.0 - eased, is_rtl);
+                Some((cached, Some(frame)))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
 }
 
 impl<'a> CanvasRenderOptions<'a> {
@@ -418,6 +707,8 @@ struct NodeMotionTransform {
     opacity: f32,
     translate_x: f32,
     translate_y: f32,
+    scale: f32,
+    rotation_deg: f32,
 }
 
 fn resolve_motion_and_offset(
@@ -448,26 +739,65 @@ fn resolve_motion_and_offset(
         opacity: eff_opacity,
         translate_x: frame.translate_x + offset_x,
         translate_y: frame.translate_y + offset_y,
+        scale: frame.scale,
+        rotation_deg: frame.rotation_deg,
     })
 }
 
-pub(crate) fn apply_motion_and_offset(
+pub(crate) fn effective_node_scale(
+    node: &RenderNode,
+    props: &HashMap<String, ResolvedPropValue>,
+    opts: &CanvasRenderOptions<'_>,
+) -> f32 {
+    let base = scale_val(props.get("scale"));
+    let anim = resolve_motion_and_offset(node, props, opts)
+        .map(|m| m.scale)
+        .unwrap_or(1.0);
+    (base * anim).clamp(0.0, 10.0)
+}
+
+pub(crate) fn effective_node_rotate_deg(
+    node: &RenderNode,
+    props: &HashMap<String, ResolvedPropValue>,
+    opts: &CanvasRenderOptions<'_>,
+) -> f32 {
+    let base = rotate_val(props.get("rotate"));
+    let anim = resolve_motion_and_offset(node, props, opts)
+        .map(|m| m.rotation_deg)
+        .unwrap_or(0.0);
+    base + anim
+}
+
+pub(crate) fn apply_motion_and_transition(
     mut d: gpui::Stateful<gpui::Div>,
     node: &RenderNode,
     props: &HashMap<String, ResolvedPropValue>,
     opts: &CanvasRenderOptions<'_>,
+    transition_frame: Option<IfTransitionFrame>,
 ) -> gpui::Stateful<gpui::Div> {
-    let Some(motion) = resolve_motion_and_offset(node, props, opts) else {
+    let base = resolve_motion_and_offset(node, props, opts);
+    if base.is_none() && transition_frame.is_none() {
         return d;
-    };
-    if motion.opacity < 0.999 {
-        d = d.opacity(motion.opacity.clamp(0.0, 1.0));
     }
-    if motion.translate_x.abs() > 0.01 {
-        d = d.left(px(motion.translate_x));
+    let m = base.unwrap_or(NodeMotionTransform {
+        opacity: 1.0,
+        translate_x: 0.0,
+        translate_y: 0.0,
+        scale: 1.0,
+        rotation_deg: 0.0,
+    });
+    let tf = transition_frame.unwrap_or_default();
+    let eff_opacity = (m.opacity * tf.opacity).clamp(0.0, 1.0);
+    let eff_tx = m.translate_x + tf.translate_x;
+    let eff_ty = m.translate_y + tf.translate_y;
+    if eff_opacity < 0.999 {
+        d = d.opacity(eff_opacity);
     }
-    if motion.translate_y.abs() > 0.01 {
-        d = d.top(px(motion.translate_y));
+    if eff_tx.abs() > 0.01 {
+        d = d.left(px(eff_tx));
+    }
+    if eff_ty.abs() > 0.01 {
+        d = d.top(px(eff_ty));
     }
     d
 }
@@ -607,6 +937,8 @@ pub fn render_canvas_tree(
         None,
         !opts.is_component_preview,
         false,
+        false,
+        None,
         client,
         theme,
         fonts,
@@ -675,6 +1007,49 @@ pub fn render_canvas_tree(
         )
         .child(scroll_wrap);
 
+    // Dedicated modal overlay pass with strict z-order: `sheet` < `dialog` < `alert`
+    // (ZERO layout footprint in parent stacks; open overlays remain rendered and canvas-selectable
+    // in Edit Mode per Plan M12).
+    let open_sheets = collect_open_sheets(root, client, opts.apply_live_overrides);
+    for (sheet_node, sheet_rtl) in &open_sheets {
+        container = container.child(render_open_sheet_overlay(
+            sheet_node,
+            *sheet_rtl,
+            client,
+            theme,
+            fonts,
+            text_inputs,
+            &bounds_reg,
+            opts,
+            callbacks,
+            is_edit_mode,
+        ));
+    }
+    let open_dialogs = collect_open_dialogs(root, client, opts.apply_live_overrides);
+    for (dialog_node, dialog_rtl) in &open_dialogs {
+        container = container.child(render_open_dialog_overlay(
+            dialog_node,
+            *dialog_rtl,
+            client,
+            theme,
+            fonts,
+            text_inputs,
+            &bounds_reg,
+            opts,
+            callbacks,
+            is_edit_mode,
+        ));
+    }
+    let open_alerts = collect_open_alerts(root, client, opts.apply_live_overrides);
+    if !open_alerts.is_empty() {
+        container = container.child(render_open_alerts_overlay(
+            &open_alerts,
+            theme,
+            callbacks,
+            is_edit_mode,
+        ));
+    }
+
     // Edit Mode overlay pass: runs AFTER `scroll_wrap` prepaint so dashed selection/hover
     // outlines, floating node pill, and interactive padding/gap handles always track current-frame
     // layout and scroll bounds with zero 1-frame lag.
@@ -693,14 +1068,26 @@ pub fn render_canvas_tree(
         let selected_meta = selected_id.as_deref().map(|sel_id| {
             let pill_label = client.display_label_for_node_id(sel_id);
             let spacing = client.selected_node().and_then(|sel_node| {
-                let is_container = matches!(sel_node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box");
+                let is_container = matches!(
+                    sel_node.kind.as_str(),
+                    "vstack" | "hstack" | "zstack" | "box" | "sheet" | "dialog"
+                );
                 if !is_container {
                     return None;
                 }
                 let eff_props = client.effective_props(sel_node);
-                let cur_padding = number_val(eff_props.get("padding")).unwrap_or(0.0).max(0.0);
+                let default_pad = if matches!(sel_node.kind.as_str(), "sheet" | "dialog") {
+                    20.0
+                } else {
+                    0.0
+                };
+                let cur_padding =
+                    resolved_padding_edges(&eff_props, default_pad, default_pad).right;
                 let cur_gap = number_val(eff_props.get("gap")).unwrap_or(0.0).max(0.0);
-                let is_stack = matches!(sel_node.kind.as_str(), "vstack" | "hstack");
+                let is_stack = matches!(
+                    sel_node.kind.as_str(),
+                    "vstack" | "hstack" | "sheet" | "dialog"
+                );
                 Some((cur_padding, cur_gap, is_stack))
             });
             (sel_id.to_string(), pill_label, spacing)
@@ -1824,12 +2211,1316 @@ fn collect_transparent_children<'a>(children: &'a [RenderNode], out: &mut Vec<&'
     }
 }
 
+/// Returns the children that participate in container layout & stack gap calculation.
+/// Expands transparent `if`/`for` nodes, skips `visible == false` nodes, AND skips `"alert"`,
+/// `"sheet"`, and `"dialog"` nodes so overlays consume ZERO layout footprint and ZERO stack gap.
+#[cfg(test)]
+pub(crate) fn layout_visible_children<'a>(
+    children: &'a [RenderNode],
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+) -> Vec<&'a RenderNode> {
+    flatten_transparent_children(children)
+        .into_iter()
+        .filter(|child| {
+            if matches!(child.kind.as_str(), "alert" | "sheet" | "dialog") {
+                return false;
+            }
+            let child_props = node_props(child, client, apply_live_overrides);
+            bool_val(child_props.get("visible")) != Some(false)
+        })
+        .collect()
+}
+
+/// Transition-aware variant of `layout_visible_children` that keeps exiting `if :transition`
+/// cached subtrees visible only while their exit animation is active, and yields nothing
+/// (zero phantom gap) once hidden.
+pub(crate) fn layout_visible_children_with_transitions<'a>(
+    children: &'a [RenderNode],
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+    opts: &'a CanvasRenderOptions<'a>,
+    is_rtl: bool,
+) -> Vec<(&'a RenderNode, Option<IfTransitionFrame>)> {
+    let mut out = Vec::new();
+    collect_visible_children_with_transitions(
+        children,
+        client,
+        apply_live_overrides,
+        opts,
+        is_rtl,
+        &mut out,
+    );
+    out
+}
+
+fn collect_visible_children_with_transitions<'a>(
+    children: &'a [RenderNode],
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+    opts: &'a CanvasRenderOptions<'a>,
+    is_rtl: bool,
+    out: &mut Vec<(&'a RenderNode, Option<IfTransitionFrame>)>,
+) {
+    for child in children {
+        match child.kind.as_str() {
+            "if" => {
+                if let Some(cache) = opts.if_transitions {
+                    let props = node_props(child, client, apply_live_overrides);
+                    let trans = IfTransitionKind::from_keyword(keyword_val(props.get("transition")));
+                    if trans != IfTransitionKind::None {
+                        if let Some((resolved, frame)) =
+                            cache.resolve_if_child(child, opts.animation_now_ms, is_rtl)
+                            && !matches!(resolved.kind.as_str(), "alert" | "sheet" | "dialog")
+                        {
+                            let rp = node_props(resolved, client, apply_live_overrides);
+                            if bool_val(rp.get("visible")) != Some(false) {
+                                out.push((resolved, frame));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if let Some(active) = child.children.first() {
+                    collect_visible_children_with_transitions(
+                        std::slice::from_ref(active),
+                        client,
+                        apply_live_overrides,
+                        opts,
+                        is_rtl,
+                        out,
+                    );
+                }
+            }
+            "for" => {
+                collect_visible_children_with_transitions(
+                    &child.children,
+                    client,
+                    apply_live_overrides,
+                    opts,
+                    is_rtl,
+                    out,
+                );
+            }
+            "alert" | "sheet" | "dialog" => {}
+            _ => {
+                let child_props = node_props(child, client, apply_live_overrides);
+                if bool_val(child_props.get("visible")) != Some(false) {
+                    out.push((child, None));
+                }
+            }
+        }
+    }
+}
+
+/// Neutral adaptive surface background for `sheet` & `dialog` overlays when `:bg` is omitted:
+/// `#FFFFFF` (light) / `#1C1C1E` (dark) per Plan R2-m1.
+pub(crate) fn overlay_default_bg(theme: &ResolvedTheme) -> Hsla {
+    if theme.is_dark {
+        theme::rgb_u8(28, 28, 30) // #1C1C1E
+    } else {
+        theme::rgb_u8(255, 255, 255) // #FFFFFF
+    }
+}
+
+/// Resolves `:layout-direction` (`:ltr` / `:rtl`), inheriting `inherited_rtl` when omitted.
+pub(crate) fn resolve_layout_direction(
+    props: &HashMap<String, ResolvedPropValue>,
+    inherited_rtl: bool,
+) -> bool {
+    match keyword_val(props.get("layout-direction"))
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("rtl") => true,
+        Some("ltr") => false,
+        _ => inherited_rtl,
+    }
+}
+
+/// Flips horizontal `AxisAlign::Start` <-> `AxisAlign::End` under RTL.
+pub(crate) fn flip_axis_align_for_rtl(align: AxisAlign, is_rtl: bool) -> AxisAlign {
+    if !is_rtl {
+        return align;
+    }
+    match align {
+        AxisAlign::Start => AxisAlign::End,
+        AxisAlign::End => AxisAlign::Start,
+        AxisAlign::Center => AxisAlign::Center,
+    }
+}
+
+/// Resolves horizontal text alignment with RTL awareness (`leading` -> Right, `trailing` -> Left).
+pub(crate) fn resolve_text_align_for_rtl(raw_align: Option<&str>, is_rtl: bool) -> TextAlign {
+    match raw_align.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("center") => TextAlign::Center,
+        Some("trailing") | Some("right") => {
+            if is_rtl {
+                TextAlign::Left
+            } else {
+                TextAlign::Right
+            }
+        }
+        _ => {
+            if is_rtl {
+                TextAlign::Right
+            } else {
+                TextAlign::Left
+            }
+        }
+    }
+}
+
+/// Resolves active `tab` index inside `tabs` using Plan M5 deterministic fallback:
+/// 1. Tab whose `:value == bound_value`
+/// 2. Else first enabled tab (`:disabled != true`)
+/// 3. Else index `0` (or `None` if `tabs` is empty).
+pub(crate) fn resolve_active_tab_index(
+    tabs: &[&RenderNode],
+    bound_value: &str,
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+) -> Option<usize> {
+    if tabs.is_empty() {
+        return None;
+    }
+    if let Some(pos) = tabs.iter().position(|tab| {
+        let tp = node_props(tab, client, apply_live_overrides);
+        string_val(tp.get("value")).as_deref() == Some(bound_value)
+    }) {
+        return Some(pos);
+    }
+    if let Some(pos) = tabs.iter().position(|tab| {
+        let tp = node_props(tab, client, apply_live_overrides);
+        bool_val(tp.get("disabled")) != Some(true)
+    }) {
+        return Some(pos);
+    }
+    Some(0)
+}
+
+/// Extracts positive `:flex` weight (clamped `>= 0.001` matching Compose/SwiftUI).
+pub(crate) fn flex_val(props: &HashMap<String, ResolvedPropValue>) -> Option<f32> {
+    number_val(props.get("flex"))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.max(0.001))
+}
+
+/// Applies `:flex` proportional main-axis sizing (`flex_grow = weight`, `flex_basis = 0px`,
+/// `min_w_0` / `min_h_0`, omitting `flex_shrink_0`).
+pub(crate) fn apply_flex_prop(
+    mut d: gpui::Stateful<gpui::Div>,
+    weight: f32,
+    parent_is_hstack: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let s = d.style();
+    s.flex_grow = Some(weight);
+    s.flex_shrink = Some(1.0);
+    s.flex_basis = Some(px(0.0).into());
+    if parent_is_hstack {
+        d.min_w_0()
+    } else {
+        d.min_h_0()
+    }
+}
+
+/// Reference Pass 1 / Pass 2 flex distribution algorithm matching `RefinelFlexStackLayout`
+/// and Compose `Row`/`Column` weighted sizing (`items`: `(fixed_size, Option<flex_weight>)`).
+#[cfg(test)]
+pub(crate) fn compute_flex_distribution(
+    available_main: f32,
+    spacing: f32,
+    items: &[(f32, Option<f32>)],
+) -> Vec<f32> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let total_spacing = spacing * items.len().saturating_sub(1) as f32;
+    let mut used_main = 0.0_f32;
+    let mut total_weight = 0.0_f32;
+    for &(fixed, weight) in items {
+        if let Some(w) = weight.filter(|w| w.is_finite() && *w > 0.0) {
+            total_weight += w.max(0.001);
+        } else {
+            used_main += fixed.max(0.0);
+        }
+    }
+    let remaining = (available_main - total_spacing - used_main).max(0.0);
+    items
+        .iter()
+        .map(|&(fixed, weight)| {
+            if let Some(w) = weight.filter(|w| w.is_finite() && *w > 0.0) {
+                if total_weight > 0.0 {
+                    remaining * (w.max(0.001) / total_weight)
+                } else {
+                    0.0
+                }
+            } else {
+                fixed.max(0.0)
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn z_index_val(props: &HashMap<String, ResolvedPropValue>) -> f32 {
+    number_val(props.get("z-index"))
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
+/// Stable-sorts sibling nodes by `:z-index` ascending (higher paints later / on top),
+/// preserving original source order for equal z-index values.
+pub(crate) fn sort_children_by_z_index<'a>(
+    mut children: Vec<&'a RenderNode>,
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+) -> Vec<&'a RenderNode> {
+    let mut keyed: Vec<(f32, usize, &'a RenderNode)> = children
+        .drain(..)
+        .enumerate()
+        .map(|(idx, child)| {
+            let props = node_props(child, client, apply_live_overrides);
+            (z_index_val(&props), idx, child)
+        })
+        .collect();
+    keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    keyed.into_iter().map(|(_, _, child)| child).collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct OpenAlertSpec {
+    pub id: String,
+    pub state_name: Option<String>,
+    pub title: String,
+    pub message: Option<String>,
+    pub confirm_label: String,
+    pub cancel_label: Option<String>,
+    pub on_confirm: Option<(String, Vec<RuntimeValue>)>,
+    pub on_dismiss: Option<(String, Vec<RuntimeValue>)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AlertDismissCommand {
+    pub state_name: Option<String>,
+    pub on_dismiss: Option<(String, Vec<RuntimeValue>)>,
+}
+
+fn is_alert_open(
+    props: &HashMap<String, ResolvedPropValue>,
+    client: &StudioClientState,
+) -> (bool, Option<String>) {
+    if let Some((state_name, fallback)) = state_bind_val(props.get("bind")) {
+        let open = if let Some(RuntimeValue::Bool(b)) = client
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.state.get(&state_name))
+        {
+            *b
+        } else {
+            fallback == "true"
+        };
+        return (open, Some(state_name));
+    }
+    (bool_val(props.get("bind")).unwrap_or(false), None)
+}
+
+/// Walks the entire render tree (including inside `if`/`for`/containers) and collects all
+/// currently open `alert` nodes (`:bind` bool == true) for the dedicated modal overlay pass.
+pub(crate) fn collect_open_alerts(
+    node: &RenderNode,
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+) -> Vec<OpenAlertSpec> {
+    let mut out = Vec::new();
+    collect_open_alerts_inner(node, client, apply_live_overrides, &mut out);
+    out
+}
+
+fn collect_open_alerts_inner(
+    node: &RenderNode,
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+    out: &mut Vec<OpenAlertSpec>,
+) {
+    if node.kind == "if" {
+        if let Some(active) = node.children.first() {
+            collect_open_alerts_inner(active, client, apply_live_overrides, out);
+        }
+        return;
+    }
+    if node.kind == "alert" {
+        let props = node_props(node, client, apply_live_overrides);
+        let (open, state_name) = is_alert_open(&props, client);
+        if open {
+            let title = string_val(props.get("title")).unwrap_or_default();
+            let message = string_val(props.get("message")).filter(|m| !m.is_empty());
+            let confirm_label = string_val(props.get("confirm-label"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "OK".to_string());
+            let cancel_label = string_val(props.get("cancel-label")).filter(|s| !s.is_empty());
+            let on_confirm = action_val(props.get("on-confirm"))
+                .map(|(n, a)| (n.to_string(), a.to_vec()));
+            let on_dismiss = action_val(props.get("on-dismiss"))
+                .map(|(n, a)| (n.to_string(), a.to_vec()));
+            out.push(OpenAlertSpec {
+                id: node.id.clone(),
+                state_name,
+                title,
+                message,
+                confirm_label,
+                cancel_label,
+                on_confirm,
+                on_dismiss,
+            });
+        }
+        return;
+    }
+    let props = node_props(node, client, apply_live_overrides);
+    if bool_val(props.get("visible")) == Some(false) {
+        return;
+    }
+    for child in &node.children {
+        collect_open_alerts_inner(child, client, apply_live_overrides, out);
+    }
+}
+
+/// Returns the Escape-key dismissal command for the topmost open `alert` that defines
+/// `:cancel-label`. Alerts without `:cancel-label` cannot be dismissed via Escape.
+#[cfg(test)]
+pub(crate) fn open_alert_escape_dismiss_action(
+    root: &RenderNode,
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+) -> Option<AlertDismissCommand> {
+    let alerts = collect_open_alerts(root, client, apply_live_overrides);
+    let top = alerts.last()?;
+    top.cancel_label.as_ref()?;
+    Some(AlertDismissCommand {
+        state_name: top.state_name.clone(),
+        on_dismiss: top.on_dismiss.clone(),
+    })
+}
+
+/// Collects all currently open `sheet` nodes (`:bind` bool == true) with inherited RTL flag.
+pub(crate) fn collect_open_sheets<'a>(
+    node: &'a RenderNode,
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+) -> Vec<(&'a RenderNode, bool)> {
+    let mut out = Vec::new();
+    collect_open_overlay_nodes_inner(node, "sheet", false, client, apply_live_overrides, &mut out);
+    out
+}
+
+/// Collects all currently open `dialog` nodes (`:bind` bool == true) with inherited RTL flag.
+pub(crate) fn collect_open_dialogs<'a>(
+    node: &'a RenderNode,
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+) -> Vec<(&'a RenderNode, bool)> {
+    let mut out = Vec::new();
+    collect_open_overlay_nodes_inner(node, "dialog", false, client, apply_live_overrides, &mut out);
+    out
+}
+
+fn collect_open_overlay_nodes_inner<'a>(
+    node: &'a RenderNode,
+    target_kind: &str,
+    inherited_rtl: bool,
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+    out: &mut Vec<(&'a RenderNode, bool)>,
+) {
+    if node.kind == "if" {
+        if let Some(active) = node.children.first() {
+            collect_open_overlay_nodes_inner(
+                active,
+                target_kind,
+                inherited_rtl,
+                client,
+                apply_live_overrides,
+                out,
+            );
+        }
+        return;
+    }
+    let props = node_props(node, client, apply_live_overrides);
+    let next_rtl = resolve_layout_direction(&props, inherited_rtl);
+    if node.kind == target_kind {
+        let (open, _) = is_alert_open(&props, client);
+        if open {
+            out.push((node, next_rtl));
+        }
+        return;
+    }
+    if matches!(node.kind.as_str(), "alert" | "sheet" | "dialog") {
+        return;
+    }
+    if bool_val(props.get("visible")) == Some(false) {
+        return;
+    }
+    for child in &node.children {
+        collect_open_overlay_nodes_inner(
+            child,
+            target_kind,
+            next_rtl,
+            client,
+            apply_live_overrides,
+            out,
+        );
+    }
+}
+
+/// Returns all currently open overlays ordered strictly by paint z-order (`sheet < dialog < alert`).
+#[cfg(test)]
+pub(crate) fn collect_open_overlays_z_order(
+    root: &RenderNode,
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for (sheet, _) in collect_open_sheets(root, client, apply_live_overrides) {
+        out.push(("sheet", sheet.id.clone()));
+    }
+    for (dialog, _) in collect_open_dialogs(root, client, apply_live_overrides) {
+        out.push(("dialog", dialog.id.clone()));
+    }
+    for alert in collect_open_alerts(root, client, apply_live_overrides) {
+        out.push(("alert", alert.id));
+    }
+    out
+}
+
+/// Unified Escape-key dismissal across all open overlays in strict reverse z-order:
+/// `alert` (topmost, only if `:cancel-label` set), then `dialog` (only if `:dismissible` != false),
+/// then `sheet` (always dismissible). A non-dismissible higher overlay blocks Escape from reaching
+/// lower overlays.
+pub(crate) fn open_overlay_escape_dismiss_action(
+    root: &RenderNode,
+    client: &StudioClientState,
+    apply_live_overrides: bool,
+) -> Option<AlertDismissCommand> {
+    let alerts = collect_open_alerts(root, client, apply_live_overrides);
+    if let Some(top_alert) = alerts.last() {
+        top_alert.cancel_label.as_ref()?;
+        return Some(AlertDismissCommand {
+            state_name: top_alert.state_name.clone(),
+            on_dismiss: top_alert.on_dismiss.clone(),
+        });
+    }
+    let dialogs = collect_open_dialogs(root, client, apply_live_overrides);
+    if let Some((top_dialog, _)) = dialogs.last() {
+        let props = node_props(top_dialog, client, apply_live_overrides);
+        let dismissible = bool_val(props.get("dismissible")).unwrap_or(true);
+        if !dismissible {
+            return None;
+        }
+        let (_, state_name) = is_alert_open(&props, client);
+        let on_dismiss = action_val(props.get("on-dismiss"))
+            .map(|(n, a)| (n.to_string(), a.to_vec()));
+        return Some(AlertDismissCommand {
+            state_name,
+            on_dismiss,
+        });
+    }
+    let sheets = collect_open_sheets(root, client, apply_live_overrides);
+    if let Some((top_sheet, _)) = sheets.last() {
+        let props = node_props(top_sheet, client, apply_live_overrides);
+        let (_, state_name) = is_alert_open(&props, client);
+        let on_dismiss = action_val(props.get("on-dismiss"))
+            .map(|(n, a)| (n.to_string(), a.to_vec()));
+        return Some(AlertDismissCommand {
+            state_name,
+            on_dismiss,
+        });
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
-fn render_node(
+fn render_open_sheet_overlay(
+    node: &RenderNode,
+    is_rtl: bool,
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    text_inputs: &HashMap<String, Entity<StudioTextInput>>,
+    bounds_reg: &Rc<RefCell<NodeBoundsRegistry>>,
+    opts: &CanvasRenderOptions<'_>,
+    callbacks: &CanvasCallbacks,
+    is_edit_mode: bool,
+) -> AnyElement {
+    let props = node_props(node, client, opts.apply_live_overrides);
+    let (_, state_name) = is_alert_open(&props, client);
+    let on_dismiss = action_val(props.get("on-dismiss"))
+        .map(|(n, a)| (n.to_string(), a.to_vec()));
+    let eff_is_rtl = resolve_layout_direction(&props, is_rtl);
+    let pad = resolved_padding_edges(&props, 20.0, 20.0);
+    let gap = number_val(props.get("gap")).unwrap_or(0.0);
+    let base_radius = number_val(props.get("radius")).unwrap_or(16.0).max(0.0);
+    let corner_radii = (
+        number_val(props.get("radius-top-left"))
+            .or_else(|| number_val(props.get("radius-top")))
+            .unwrap_or(base_radius)
+            .max(0.0),
+        number_val(props.get("radius-top-right"))
+            .or_else(|| number_val(props.get("radius-top")))
+            .unwrap_or(base_radius)
+            .max(0.0),
+        number_val(props.get("radius-bottom-right"))
+            .or_else(|| number_val(props.get("radius-bottom")))
+            .unwrap_or(0.0)
+            .max(0.0),
+        number_val(props.get("radius-bottom-left"))
+            .or_else(|| number_val(props.get("radius-bottom")))
+            .unwrap_or(0.0)
+            .max(0.0),
+    );
+    let max_radius = corner_radii
+        .0
+        .max(corner_radii.1)
+        .max(corner_radii.2)
+        .max(corner_radii.3);
+    let anchor =
+        AlignAnchor::from_keyword_for_kind(ViewKind::Sheet, keyword_val(props.get("align")));
+    let horiz = flip_axis_align_for_rtl(anchor.horizontal, eff_is_rtl);
+
+    let visible_children = layout_visible_children_with_transitions(
+        &node.children,
+        client,
+        opts.apply_live_overrides,
+        opts,
+        eff_is_rtl,
+    );
+    let direct_child_ids: Vec<String> = visible_children
+        .iter()
+        .filter(|(c, _)| !c.id.is_empty())
+        .map(|(c, _)| c.id.clone())
+        .collect();
+
+    let reg_track = Rc::clone(bounds_reg);
+    let node_id = node.id.clone();
+    let tracks_hover = node.tracks_hover;
+    let tracks_press = node.tracks_press;
+    let tracks_focus = node.tracks_focus;
+    let bounds_tracker = canvas(
+        move |bounds, _, _| {
+            if !node_id.is_empty() {
+                let mut reg = reg_track.borrow_mut();
+                reg.paint_order.push(node_id.clone());
+                reg.nodes.insert(
+                    node_id.clone(),
+                    NodeGeometry {
+                        id: node_id.clone(),
+                        kind: "sheet".to_string(),
+                        parent_id: None,
+                        child_ids: direct_child_ids.clone(),
+                        bounds,
+                        radius: max_radius,
+                        is_root: false,
+                        is_container: true,
+                        is_hstack: false,
+                        tracks_hover,
+                        tracks_press,
+                        tracks_focus,
+                    },
+                );
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0();
+
+    let has_custom_bg = matches!(
+        props.get("bg"),
+        Some(
+            ResolvedPropValue::LinearGradient { .. }
+                | ResolvedPropValue::RadialGradient { .. }
+                | ResolvedPropValue::Color { .. }
+                | ResolvedPropValue::String { .. }
+        )
+    );
+    let mut card = div()
+        .id(SharedString::from(format!(
+            "sheet_card:{}:{}",
+            opts.scope_id, node.id
+        )))
+        .relative()
+        .w_full()
+        .max_h(relative(0.85))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(gap))
+        .shadow(theme.popover_shadows());
+    card = apply_padding_edges(card, pad);
+    card = apply_corner_radii(card, corner_radii);
+    card = match horiz {
+        AxisAlign::Start => card.items_start(),
+        AxisAlign::End => card.items_end(),
+        AxisAlign::Center => card.items_center(),
+    };
+    if has_custom_bg {
+        card = apply_background_fill_with_rotation(card, &props, 0.0, theme);
+    } else {
+        card = card.bg(overlay_default_bg(theme));
+    }
+    card = apply_backdrop_and_border_with_rotation(card, &props, corner_radii, 0.0, theme);
+
+    // Edit Mode: selecting open sheet card & right-click menu (M12).
+    if opts.allow_editing && !node.id.is_empty() {
+        let on_rc = Rc::clone(&callbacks.on_right_click_node);
+        let nid = node.id.clone();
+        card = card.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            cx.stop_propagation();
+            on_rc(nid.clone(), ev.position, window, cx);
+        });
+    }
+    if is_edit_mode && !node.id.is_empty() {
+        let on_sel = Rc::clone(&callbacks.on_select_node);
+        let nid = node.id.clone();
+        card = card.cursor_pointer().on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_sel(nid.clone(), window, cx);
+        });
+    } else {
+        card = card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    }
+
+    card = card.child(bounds_tracker);
+    for (child, frame) in &visible_children {
+        card = card.child(render_node(
+            child,
+            Some(&node.id),
+            false,
+            false,
+            eff_is_rtl,
+            *frame,
+            client,
+            theme,
+            fonts,
+            text_inputs,
+            bounds_reg,
+            opts,
+            callbacks,
+            is_edit_mode,
+        ));
+    }
+
+    let backdrop_bg = hsla(0.0, 0.0, 0.0, if theme.is_dark { 0.50 } else { 0.36 });
+    let mut backdrop = div()
+        .id(SharedString::from(format!(
+            "sheet_backdrop:{}:{}",
+            opts.scope_id, node.id
+        )))
+        .absolute()
+        .inset_0()
+        .bg(backdrop_bg)
+        .flex()
+        .flex_col()
+        .justify_end();
+    if !is_edit_mode {
+        let on_set_state = Rc::clone(&callbacks.on_set_state);
+        let on_act = Rc::clone(&callbacks.on_invoke_action);
+        backdrop = backdrop.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            if let Some(name) = &state_name {
+                on_set_state(name.clone(), RuntimeValue::Bool(false), window, cx);
+            }
+            if let Some((action, args)) = &on_dismiss {
+                on_act(action.clone(), args.clone(), window, cx);
+            }
+        });
+    } else {
+        backdrop = backdrop.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    }
+    backdrop.child(card).into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_open_dialog_overlay(
+    node: &RenderNode,
+    is_rtl: bool,
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    text_inputs: &HashMap<String, Entity<StudioTextInput>>,
+    bounds_reg: &Rc<RefCell<NodeBoundsRegistry>>,
+    opts: &CanvasRenderOptions<'_>,
+    callbacks: &CanvasCallbacks,
+    is_edit_mode: bool,
+) -> AnyElement {
+    let props = node_props(node, client, opts.apply_live_overrides);
+    let (_, state_name) = is_alert_open(&props, client);
+    let dismissible = bool_val(props.get("dismissible")).unwrap_or(true);
+    let on_dismiss = action_val(props.get("on-dismiss"))
+        .map(|(n, a)| (n.to_string(), a.to_vec()));
+    let eff_is_rtl = resolve_layout_direction(&props, is_rtl);
+    let pad = resolved_padding_edges(&props, 20.0, 20.0);
+    let gap = number_val(props.get("gap")).unwrap_or(0.0);
+    let max_w = number_val(props.get("max-width"))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(420.0);
+    let explicit_w = number_val(props.get("width")).filter(|v| v.is_finite() && *v > 0.0);
+    let has_any_radius_prop = props.contains_key("radius")
+        || props.contains_key("radius-top")
+        || props.contains_key("radius-bottom")
+        || props.contains_key("radius-top-left")
+        || props.contains_key("radius-top-right")
+        || props.contains_key("radius-bottom-right")
+        || props.contains_key("radius-bottom-left");
+    let corner_radii = if has_any_radius_prop {
+        resolved_corner_radii(&props, 0.0)
+    } else {
+        (16.0, 16.0, 16.0, 16.0)
+    };
+    let max_radius = corner_radii
+        .0
+        .max(corner_radii.1)
+        .max(corner_radii.2)
+        .max(corner_radii.3);
+    let anchor =
+        AlignAnchor::from_keyword_for_kind(ViewKind::Dialog, keyword_val(props.get("align")));
+    let horiz = flip_axis_align_for_rtl(anchor.horizontal, eff_is_rtl);
+
+    let visible_children = layout_visible_children_with_transitions(
+        &node.children,
+        client,
+        opts.apply_live_overrides,
+        opts,
+        eff_is_rtl,
+    );
+    let direct_child_ids: Vec<String> = visible_children
+        .iter()
+        .filter(|(c, _)| !c.id.is_empty())
+        .map(|(c, _)| c.id.clone())
+        .collect();
+
+    let reg_track = Rc::clone(bounds_reg);
+    let node_id = node.id.clone();
+    let tracks_hover = node.tracks_hover;
+    let tracks_press = node.tracks_press;
+    let tracks_focus = node.tracks_focus;
+    let bounds_tracker = canvas(
+        move |bounds, _, _| {
+            if !node_id.is_empty() {
+                let mut reg = reg_track.borrow_mut();
+                reg.paint_order.push(node_id.clone());
+                reg.nodes.insert(
+                    node_id.clone(),
+                    NodeGeometry {
+                        id: node_id.clone(),
+                        kind: "dialog".to_string(),
+                        parent_id: None,
+                        child_ids: direct_child_ids.clone(),
+                        bounds,
+                        radius: max_radius,
+                        is_root: false,
+                        is_container: true,
+                        is_hstack: false,
+                        tracks_hover,
+                        tracks_press,
+                        tracks_focus,
+                    },
+                );
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0();
+
+    let has_custom_bg = matches!(
+        props.get("bg"),
+        Some(
+            ResolvedPropValue::LinearGradient { .. }
+                | ResolvedPropValue::RadialGradient { .. }
+                | ResolvedPropValue::Color { .. }
+                | ResolvedPropValue::String { .. }
+        )
+    );
+    let custom_shadows = resolve_element_shadows(&props, theme);
+    let mut card = div()
+        .id(SharedString::from(format!(
+            "dialog_card:{}:{}",
+            opts.scope_id, node.id
+        )))
+        .relative()
+        .flex()
+        .flex_col()
+        .gap(px(gap))
+        .max_h(relative(0.86))
+        .overflow_y_scroll();
+    // Exact B5 width & outer margin contract (backdrop applies `px(24.0)` outer horizontal margin).
+    if let Some(w) = explicit_w {
+        card = card.w(px(w.min(max_w))).max_w_full();
+    } else {
+        card = card.w_full().max_w(px(max_w));
+    }
+    card = apply_padding_edges(card, pad);
+    card = apply_corner_radii(card, corner_radii);
+    card = match horiz {
+        AxisAlign::Start => card.items_start(),
+        AxisAlign::End => card.items_end(),
+        AxisAlign::Center => card.items_center(),
+    };
+    if has_custom_bg {
+        card = apply_background_fill_with_rotation(card, &props, 0.0, theme);
+    } else {
+        card = card.bg(overlay_default_bg(theme));
+    }
+    if custom_shadows.is_empty() {
+        card = card.shadow(theme.popover_shadows());
+    } else {
+        card = card.shadow(custom_shadows);
+    }
+    card = apply_backdrop_and_border_with_rotation(card, &props, corner_radii, 0.0, theme);
+
+    // Edit Mode: selecting open dialog card & right-click menu (M12).
+    if opts.allow_editing && !node.id.is_empty() {
+        let on_rc = Rc::clone(&callbacks.on_right_click_node);
+        let nid = node.id.clone();
+        card = card.on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            cx.stop_propagation();
+            on_rc(nid.clone(), ev.position, window, cx);
+        });
+    }
+    if is_edit_mode && !node.id.is_empty() {
+        let on_sel = Rc::clone(&callbacks.on_select_node);
+        let nid = node.id.clone();
+        card = card.cursor_pointer().on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_sel(nid.clone(), window, cx);
+        });
+    } else {
+        card = card.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    }
+
+    card = card.child(bounds_tracker);
+    for (child, frame) in &visible_children {
+        card = card.child(render_node(
+            child,
+            Some(&node.id),
+            false,
+            false,
+            eff_is_rtl,
+            *frame,
+            client,
+            theme,
+            fonts,
+            text_inputs,
+            bounds_reg,
+            opts,
+            callbacks,
+            is_edit_mode,
+        ));
+    }
+
+    let backdrop_bg = hsla(0.0, 0.0, 0.0, if theme.is_dark { 0.54 } else { 0.40 });
+    let mut backdrop = div()
+        .id(SharedString::from(format!(
+            "dialog_backdrop:{}:{}",
+            opts.scope_id, node.id
+        )))
+        .absolute()
+        .inset_0()
+        .px(px(24.0))
+        .bg(backdrop_bg)
+        .flex()
+        .items_center()
+        .justify_center();
+    if !is_edit_mode {
+        let on_set_state = Rc::clone(&callbacks.on_set_state);
+        let on_act = Rc::clone(&callbacks.on_invoke_action);
+        backdrop = backdrop.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            if dismissible {
+                if let Some(name) = &state_name {
+                    on_set_state(name.clone(), RuntimeValue::Bool(false), window, cx);
+                }
+                if let Some((action, args)) = &on_dismiss {
+                    on_act(action.clone(), args.clone(), window, cx);
+                }
+            }
+        });
+    } else {
+        backdrop = backdrop.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    }
+    backdrop.child(card).into_any_element()
+}
+
+fn render_open_alerts_overlay(
+    alerts: &[OpenAlertSpec],
+    theme: &ResolvedTheme,
+    callbacks: &CanvasCallbacks,
+    is_edit_mode: bool,
+) -> AnyElement {
+    let Some(alert) = alerts.last() else {
+        return div().into_any_element();
+    };
+    let backdrop_bg = hsla(0.0, 0.0, 0.0, if theme.is_dark { 0.56 } else { 0.42 });
+    let mut card_bg = theme.popover_surface;
+    card_bg.a = 1.0;
+
+    let mut actions_row = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0))
+        .pt(px(6.0));
+
+    if let Some(cancel_label) = &alert.cancel_label {
+        let mut cancel_btn = div()
+            .id(SharedString::from(format!("alert_cancel:{}", alert.id)))
+            .px(px(14.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme.control_fill)
+            .hover(|s| s.bg(theme.control_hover))
+            .font_family(ui_font_family())
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(13.5))
+            .text_color(theme.text_primary)
+            .when(!is_edit_mode, |el| el.cursor_pointer())
+            .child(cancel_label.clone());
+        if !is_edit_mode {
+            let state_name = alert.state_name.clone();
+            let on_dismiss = alert.on_dismiss.clone();
+            let on_set_state = Rc::clone(&callbacks.on_set_state);
+            let on_act = Rc::clone(&callbacks.on_invoke_action);
+            cancel_btn = cancel_btn.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                if let Some(name) = &state_name {
+                    on_set_state(name.clone(), RuntimeValue::Bool(false), window, cx);
+                }
+                if let Some((action, args)) = &on_dismiss {
+                    on_act(action.clone(), args.clone(), window, cx);
+                }
+            });
+        }
+        actions_row = actions_row.child(cancel_btn);
+    }
+
+    let mut confirm_btn = div()
+        .id(SharedString::from(format!("alert_confirm:{}", alert.id)))
+        .px(px(14.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .bg(theme.accent)
+        .hover(|s| s.bg(theme.accent_hover))
+        .font_family(ui_font_family())
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(px(13.5))
+        .text_color(theme.on_accent)
+        .when(!is_edit_mode, |el| el.cursor_pointer())
+        .child(alert.confirm_label.clone());
+    if !is_edit_mode {
+        let state_name = alert.state_name.clone();
+        let on_confirm = alert.on_confirm.clone();
+        let on_set_state = Rc::clone(&callbacks.on_set_state);
+        let on_act = Rc::clone(&callbacks.on_invoke_action);
+        confirm_btn = confirm_btn.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            if let Some(name) = &state_name {
+                on_set_state(name.clone(), RuntimeValue::Bool(false), window, cx);
+            }
+            if let Some((action, args)) = &on_confirm {
+                on_act(action.clone(), args.clone(), window, cx);
+            }
+        });
+    }
+    actions_row = actions_row.child(confirm_btn);
+
+    let mut card = div()
+        .id(SharedString::from(format!("alert_dialog:{}", alert.id)))
+        .w(px(300.0))
+        .max_w(relative(0.86))
+        .p(px(20.0))
+        .rounded(px(14.0))
+        .bg(card_bg)
+        .shadow(theme.popover_shadows())
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .font_family(ui_font_family())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(16.0))
+                .text_color(theme.text_primary)
+                .child(alert.title.clone()),
+        );
+    if let Some(message) = &alert.message {
+        card = card.child(
+            div()
+                .font_family(ui_font_family())
+                .font_weight(FontWeight::NORMAL)
+                .text_size(px(13.5))
+                .text_color(theme.text_secondary)
+                .child(message.clone()),
+        );
+    }
+    card = card.child(actions_row);
+
+    div()
+        .id(SharedString::from(format!("alert_backdrop:{}", alert.id)))
+        .absolute()
+        .inset_0()
+        .bg(backdrop_bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(card)
+        .into_any_element()
+}
+
+/// Only `vstack`, `hstack`, `zstack`, `box`, `text`, and `image` support `:on-long-press`
+/// and `:on-double-tap` (explicitly NOT `button`).
+pub(crate) fn supports_run_mode_gestures(kind: &str) -> bool {
+    matches!(
+        kind,
+        "vstack" | "hstack" | "zstack" | "box" | "text" | "image"
+    )
+}
+
+/// Guard for Run Mode double-tap dispatch: never fires in Edit Mode or on unsupported kinds.
+pub(crate) fn should_dispatch_double_tap(
+    kind: &str,
+    is_edit_mode: bool,
+    click_count: usize,
+    has_on_double_tap: bool,
+) -> bool {
+    !is_edit_mode && supports_run_mode_gestures(kind) && has_on_double_tap && click_count >= 2
+}
+
+/// Guard for Run Mode 500 ms left-button press-and-hold start: never fires in Edit Mode or on unsupported kinds.
+pub(crate) fn should_start_long_press(
+    kind: &str,
+    is_edit_mode: bool,
+    click_count: usize,
+    has_on_long_press: bool,
+) -> bool {
+    !is_edit_mode && supports_run_mode_gestures(kind) && has_on_long_press && click_count == 1
+}
+
+/// Guard for interactive button taps in Run Mode: disabled buttons suppress click dispatch.
+pub(crate) fn is_button_interactive(is_edit_mode: bool, disabled: bool) -> bool {
+    !is_edit_mode && !disabled
+}
+
+/// Guard for `link` URL opening: Run Mode ONLY, never in UI-test mode, and allowed schemes only.
+pub(crate) fn should_open_link_url(
+    url: &str,
+    is_edit_mode: bool,
+    is_ui_test_active: bool,
+) -> bool {
+    let env_ui_test = std::env::var_os(crate::storage::UI_TEST_SCRIPT_ENV)
+        .is_some_and(|v| !v.is_empty());
+    !is_edit_mode
+        && !is_ui_test_active
+        && !env_ui_test
+        && refinel_core::is_allowed_external_url(url)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_run_mode_gestures(
+    mut el: gpui::Stateful<gpui::Div>,
+    node: &RenderNode,
+    props: &HashMap<String, ResolvedPropValue>,
+    client: &StudioClientState,
+    callbacks: &CanvasCallbacks,
+    is_edit_mode: bool,
+) -> gpui::Stateful<gpui::Div> {
+    if is_edit_mode {
+        return el;
+    }
+    let is_container_tappable = matches!(
+        node.kind.as_str(),
+        "vstack" | "hstack" | "zstack" | "box" | "grid"
+    );
+    let can_gesture = supports_run_mode_gestures(&node.kind);
+
+    let on_tap = if is_container_tappable {
+        action_val(props.get("on-tap")).map(|(name, args)| (name.to_string(), args.to_vec()))
+    } else {
+        None
+    };
+    let on_double_tap = if can_gesture {
+        action_val(props.get("on-double-tap"))
+            .map(|(name, args)| (name.to_string(), args.to_vec()))
+    } else {
+        None
+    };
+    let on_long_press = if can_gesture {
+        action_val(props.get("on-long-press"))
+            .map(|(name, args)| (name.to_string(), args.to_vec()))
+    } else {
+        None
+    };
+    let source_id = node
+        .source_id
+        .clone()
+        .unwrap_or_else(|| node.id.clone());
+    let has_tap_trigger = is_container_tappable && client.has_animation_trigger("tap", &source_id);
+
+    if on_tap.is_none()
+        && on_double_tap.is_none()
+        && on_long_press.is_none()
+        && !has_tap_trigger
+    {
+        return el;
+    }
+
+    let kind = node.kind.clone();
+    let node_id = node.id.clone();
+    let on_act = Rc::clone(&callbacks.on_invoke_action);
+    let on_event = Rc::clone(&callbacks.on_invoke_event);
+    let on_lp = Rc::clone(&callbacks.on_start_long_press);
+    el = el.cursor_pointer().on_mouse_down(
+        MouseButton::Left,
+        move |ev: &MouseDownEvent, window, cx| {
+            if should_dispatch_double_tap(
+                &kind,
+                false,
+                ev.click_count,
+                on_double_tap.is_some(),
+            ) {
+                cx.stop_propagation();
+                if let Some((action, args)) = &on_double_tap {
+                    on_act(action.clone(), args.clone(), window, cx);
+                }
+                return;
+            }
+            if should_start_long_press(&kind, false, ev.click_count, on_long_press.is_some()) {
+                cx.stop_propagation();
+                if let Some((action, args)) = &on_long_press {
+                    on_lp(
+                        LongPressStart {
+                            node_id: node_id.clone(),
+                            action: action.clone(),
+                            args: args.clone(),
+                            start_pos: ev.position,
+                            tap_fallback: on_tap.clone(),
+                            tap_event_source: has_tap_trigger.then(|| source_id.clone()),
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
+            if on_tap.is_some() || has_tap_trigger {
+                cx.stop_propagation();
+                if let Some((action, action_args)) = &on_tap {
+                    on_act(action.clone(), action_args.clone(), window, cx);
+                }
+                if has_tap_trigger {
+                    on_event("tap".to_string(), source_id.clone(), window, cx);
+                }
+            }
+        },
+    );
+    el
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_child_bounds_tracker(
+    node: &RenderNode,
+    parent_id: Option<&str>,
+    radius: f32,
+    is_container: bool,
+    is_hstack: bool,
+    bounds_reg: &Rc<RefCell<NodeBoundsRegistry>>,
+) -> AnyElement {
+    let reg_track = Rc::clone(bounds_reg);
+    let node_id = node.id.clone();
+    let node_kind = node.kind.clone();
+    let parent_owned = parent_id.map(ToOwned::to_owned);
+    let child_ids: Vec<String> = node
+        .children
+        .iter()
+        .filter(|c| !c.id.is_empty())
+        .map(|c| c.id.clone())
+        .collect();
+    let tracks_hover = node.tracks_hover;
+    let tracks_press = node.tracks_press;
+    let tracks_focus = node.tracks_focus;
+    canvas(
+        move |bounds, _, _| {
+            if !node_id.is_empty() {
+                let mut reg = reg_track.borrow_mut();
+                reg.paint_order.push(node_id.clone());
+                reg.nodes.insert(
+                    node_id.clone(),
+                    NodeGeometry {
+                        id: node_id.clone(),
+                        kind: node_kind.clone(),
+                        parent_id: parent_owned.clone(),
+                        child_ids: child_ids.clone(),
+                        bounds,
+                        radius,
+                        is_root: false,
+                        is_container,
+                        is_hstack,
+                        tracks_hover,
+                        tracks_press,
+                        tracks_focus,
+                    },
+                );
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+pub(crate) fn wrap_child_interactive(
+    mut el: gpui::Stateful<gpui::Div>,
+    node: &RenderNode,
+    opts: &CanvasRenderOptions<'_>,
+    callbacks: &CanvasCallbacks,
+    is_edit_mode: bool,
+) -> gpui::Stateful<gpui::Div> {
+    if opts.allow_editing && !node.id.is_empty() {
+        let on_rc = Rc::clone(&callbacks.on_right_click_node);
+        let nid = node.id.clone();
+        el = el.on_mouse_down(
+            MouseButton::Right,
+            move |ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                on_rc(nid.clone(), ev.position, window, cx);
+            },
+        );
+    }
+    if is_edit_mode && !node.id.is_empty() {
+        let on_sel = Rc::clone(&callbacks.on_select_node);
+        let nid = node.id.clone();
+        el = el.cursor_pointer().on_mouse_down(
+            MouseButton::Left,
+            move |_ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                on_sel(nid.clone(), window, cx);
+            },
+        );
+    }
+    el
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_node(
     node: &RenderNode,
     parent_id: Option<&str>,
     is_root: bool,
     parent_is_hstack: bool,
+    inherited_rtl: bool,
+    transition_frame: Option<IfTransitionFrame>,
     client: &StudioClientState,
     theme: &ResolvedTheme,
     fonts: &FontCatalog,
@@ -1840,12 +3531,41 @@ fn render_node(
     is_edit_mode: bool,
 ) -> AnyElement {
     if node.kind == "if" {
+        if let Some(cache) = opts.if_transitions {
+            let props = node_props(node, client, opts.apply_live_overrides);
+            let trans = IfTransitionKind::from_keyword(keyword_val(props.get("transition")));
+            if trans != IfTransitionKind::None {
+                if let Some((resolved, frame)) =
+                    cache.resolve_if_child(node, opts.animation_now_ms, inherited_rtl)
+                {
+                    return render_node(
+                        resolved,
+                        parent_id,
+                        is_root,
+                        parent_is_hstack,
+                        inherited_rtl,
+                        frame.or(transition_frame),
+                        client,
+                        theme,
+                        fonts,
+                        text_inputs,
+                        bounds_reg,
+                        opts,
+                        callbacks,
+                        is_edit_mode,
+                    );
+                }
+                return div().w(px(0.0)).h(px(0.0)).into_any_element();
+            }
+        }
         if let Some(active) = node.children.first() {
             return render_node(
                 active,
                 parent_id,
                 is_root,
                 parent_is_hstack,
+                inherited_rtl,
+                transition_frame,
                 client,
                 theme,
                 fonts,
@@ -1859,8 +3579,21 @@ fn render_node(
         return div().w(px(0.0)).h(px(0.0)).into_any_element();
     }
 
+    if matches!(
+        node.kind.as_str(),
+        "alert" | "sheet" | "dialog" | "tab" | "option" | "disclosure-header"
+    ) {
+        return div().into_any_element();
+    }
+
     if node.kind == "for" {
-        let visible_children = flatten_transparent_children(&node.children);
+        let visible_children = layout_visible_children_with_transitions(
+            &node.children,
+            client,
+            opts.apply_live_overrides,
+            opts,
+            inherited_rtl,
+        );
         let mut d = div()
             .id(SharedString::from(format!(
                 "node:{}:{}",
@@ -1872,12 +3605,14 @@ fn render_node(
         if is_root {
             d = d.w_full().min_h_full().flex_shrink_0();
         }
-        for child in visible_children {
+        for (child, child_frame) in visible_children {
             d = d.child(render_node(
                 child,
                 parent_id,
                 false,
                 false,
+                inherited_rtl,
+                child_frame,
                 client,
                 theme,
                 fonts,
@@ -1895,6 +3630,11 @@ fn render_node(
     if bool_val(props.get("visible")) == Some(false) {
         return div().into_any_element();
     }
+    let is_rtl = resolve_layout_direction(&props, inherited_rtl);
+    let eff_scale = (effective_node_scale(node, &props, opts)
+        * transition_frame.map(|f| f.scale).unwrap_or(1.0))
+    .clamp(0.0, 10.0);
+    let eff_rotate_deg = effective_node_rotate_deg(node, &props, opts);
     let corner_radii = resolved_corner_radii(
         &props,
         if is_root && opts.root_corner_radius > 0.0 {
@@ -1905,12 +3645,16 @@ fn render_node(
     );
     let radius = corner_radii.0.max(corner_radii.1).max(corner_radii.2).max(corner_radii.3);
 
-    let visible_children: Vec<&RenderNode> = flatten_transparent_children(&node.children)
-        .into_iter()
-        .filter(|child| {
-            let child_props = node_props(child, client, opts.apply_live_overrides);
-            bool_val(child_props.get("visible")) != Some(false)
-        })
+    let visible_children_with_frames = layout_visible_children_with_transitions(
+        &node.children,
+        client,
+        opts.apply_live_overrides,
+        opts,
+        is_rtl,
+    );
+    let visible_children: Vec<&RenderNode> = visible_children_with_frames
+        .iter()
+        .map(|(c, _)| *c)
         .collect();
     let direct_child_ids: Vec<String> = visible_children
         .iter()
@@ -2005,45 +3749,13 @@ fn render_node(
     };
 
     let elem_id = SharedString::from(format!("node:{}:{}", opts.scope_id, node.id));
-    let is_container_tappable = !is_edit_mode
-        && matches!(
-            node.kind.as_str(),
-            "vstack" | "hstack" | "zstack" | "box" | "grid"
-        );
-    let wrap_container_tap = |mut el: gpui::Stateful<gpui::Div>| -> gpui::Stateful<gpui::Div> {
-        if !is_container_tappable {
-            return el;
-        }
-        let action_call = action_val(props.get("on-tap"))
-            .map(|(name, args)| (name.to_string(), args.to_vec()));
-        let source_id = node
-            .source_id
-            .clone()
-            .unwrap_or_else(|| node.id.clone());
-        let has_tap_trigger = client.has_animation_trigger("tap", &source_id);
-        if action_call.is_none() && !has_tap_trigger {
-            return el;
-        }
-        let on_act = Rc::clone(&callbacks.on_invoke_action);
-        let on_event = Rc::clone(&callbacks.on_invoke_event);
-        el = el.cursor_pointer().on_mouse_down(
-            MouseButton::Left,
-            move |_, window, cx| {
-                cx.stop_propagation();
-                if let Some((action, action_args)) = &action_call {
-                    on_act(action.clone(), action_args.clone(), window, cx);
-                }
-                if has_tap_trigger {
-                    on_event("tap".to_string(), source_id.clone(), window, cx);
-                }
-            },
-        );
-        el
+    let wrap_container_tap = |el: gpui::Stateful<gpui::Div>| -> gpui::Stateful<gpui::Div> {
+        apply_run_mode_gestures(el, node, &props, client, callbacks, is_edit_mode)
     };
 
     match effective_kind {
         "vstack" => {
-            let (pad_x, pad_y) = resolved_padding(&props, 0.0, 0.0);
+            let pad = resolved_padding_edges(&props, 0.0, 0.0).scaled(eff_scale);
             let gap = number_val(props.get("gap")).unwrap_or(0.0);
             let anchor =
                 AlignAnchor::from_keyword_for_kind(ViewKind::VStack, keyword_val(props.get("align")));
@@ -2057,23 +3769,32 @@ fn render_node(
                 .relative()
                 .flex()
                 .flex_col()
-                .px(px(pad_x))
-                .py(px(pad_y))
                 .gap(px(gap))
                 .when(wrap, |el| el.flex_wrap());
+            d = apply_padding_edges(d, pad);
             d = apply_corner_radii(d, corner_radii);
             d = apply_container_scroll(d, scroll, clip);
             d = apply_main_axis_justify(d, justify, anchor.vertical);
-            d = match anchor.horizontal {
+            d = match flip_axis_align_for_rtl(anchor.horizontal, is_rtl) {
                 AxisAlign::Start => d.items_start(),
                 AxisAlign::End => d.items_end(),
                 _ => d.items_center(),
             };
 
-            d = apply_size_and_bg(d, effective_kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_size_and_bg(
+                d,
+                effective_kind,
+                &props,
+                is_root,
+                parent_is_hstack,
+                eff_scale,
+                eff_rotate_deg,
+                theme,
+            );
             let has_explicit_w = number_val(props.get("width")).is_some()
                 || percent_val(props.get("width")).is_some()
-                || is_fill_val(props.get("width"));
+                || is_fill_val(props.get("width"))
+                || (parent_is_hstack && flex_val(&props).is_some());
             if !is_root
                 && !has_explicit_w
                 && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
@@ -2085,18 +3806,25 @@ fn render_node(
                 };
                 d = apply_size_constraints(d, &props, is_root);
             }
-            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = wrap_container_tap(d);
-            d = apply_backdrop_layers(d, &props, corner_radii, theme);
+            d = apply_backdrop_and_border_with_rotation(
+                d,
+                &props,
+                corner_radii,
+                eff_rotate_deg,
+                theme,
+            );
             d = d.child(bounds_tracker);
 
-            for child in &visible_children {
+            for (child, child_frame) in &visible_children_with_frames {
                 d = d.child(render_node(
                     child,
                     Some(&node.id),
                     false,
                     false,
+                    is_rtl,
+                    *child_frame,
                     client,
                     theme,
                     fonts,
@@ -2107,11 +3835,11 @@ fn render_node(
                     is_edit_mode,
                 ));
             }
-            d = apply_motion_and_offset(d, node, &props, opts);
+            d = apply_motion_and_transition(d, node, &props, opts, transition_frame);
             d.into_any_element()
         }
         "hstack" => {
-            let (pad_x, pad_y) = resolved_padding(&props, 0.0, 0.0);
+            let pad = resolved_padding_edges(&props, 0.0, 0.0).scaled(eff_scale);
             let gap = number_val(props.get("gap")).unwrap_or(0.0);
             let anchor =
                 AlignAnchor::from_keyword_for_kind(ViewKind::HStack, keyword_val(props.get("align")));
@@ -2124,11 +3852,11 @@ fn render_node(
                 .id(elem_id)
                 .relative()
                 .flex()
-                .flex_row()
-                .px(px(pad_x))
-                .py(px(pad_y))
+                .when(is_rtl, |el| el.flex_row_reverse())
+                .when(!is_rtl, |el| el.flex_row())
                 .gap(px(gap))
                 .when(wrap, |el| el.flex_wrap());
+            d = apply_padding_edges(d, pad);
             d = apply_corner_radii(d, corner_radii);
             d = apply_container_scroll(d, scroll, clip);
             d = apply_main_axis_justify(d, justify, anchor.horizontal);
@@ -2138,10 +3866,20 @@ fn render_node(
                 _ => d.items_center(),
             };
 
-            d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_size_and_bg(
+                d,
+                &node.kind,
+                &props,
+                is_root,
+                parent_is_hstack,
+                eff_scale,
+                eff_rotate_deg,
+                theme,
+            );
             let has_explicit_w = number_val(props.get("width")).is_some()
                 || percent_val(props.get("width")).is_some()
-                || is_fill_val(props.get("width"));
+                || is_fill_val(props.get("width"))
+                || (parent_is_hstack && flex_val(&props).is_some());
             if !is_root
                 && !has_explicit_w
                 && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
@@ -2153,18 +3891,25 @@ fn render_node(
                 };
                 d = apply_size_constraints(d, &props, is_root);
             }
-            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = wrap_container_tap(d);
-            d = apply_backdrop_layers(d, &props, corner_radii, theme);
+            d = apply_backdrop_and_border_with_rotation(
+                d,
+                &props,
+                corner_radii,
+                eff_rotate_deg,
+                theme,
+            );
             d = d.child(bounds_tracker);
 
-            for child in &visible_children {
+            for (child, child_frame) in &visible_children_with_frames {
                 d = d.child(render_node(
                     child,
                     Some(&node.id),
                     false,
                     true,
+                    is_rtl,
+                    *child_frame,
                     client,
                     theme,
                     fonts,
@@ -2175,11 +3920,11 @@ fn render_node(
                     is_edit_mode,
                 ));
             }
-            d = apply_motion_and_offset(d, node, &props, opts);
+            d = apply_motion_and_transition(d, node, &props, opts, transition_frame);
             d.into_any_element()
         }
         "box" => {
-            let (pad_x, pad_y) = resolved_padding(&props, 0.0, 0.0);
+            let pad = resolved_padding_edges(&props, 0.0, 0.0).scaled(eff_scale);
             let anchor =
                 AlignAnchor::from_keyword_for_kind(ViewKind::Box, keyword_val(props.get("align")));
             let scroll = resolved_scroll(&props);
@@ -2188,9 +3933,8 @@ fn render_node(
                 .id(elem_id)
                 .relative()
                 .flex()
-                .flex_col()
-                .px(px(pad_x))
-                .py(px(pad_y));
+                .flex_col();
+            d = apply_padding_edges(d, pad);
             d = apply_corner_radii(d, corner_radii);
             d = apply_container_scroll(d, scroll, clip);
 
@@ -2199,16 +3943,26 @@ fn render_node(
                 AxisAlign::End => d.justify_end(),
                 AxisAlign::Center => d.justify_center(),
             };
-            d = match anchor.horizontal {
+            d = match flip_axis_align_for_rtl(anchor.horizontal, is_rtl) {
                 AxisAlign::Start => d.items_start(),
                 AxisAlign::End => d.items_end(),
                 AxisAlign::Center => d.items_center(),
             };
 
-            d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_size_and_bg(
+                d,
+                &node.kind,
+                &props,
+                is_root,
+                parent_is_hstack,
+                eff_scale,
+                eff_rotate_deg,
+                theme,
+            );
             let has_explicit_w = number_val(props.get("width")).is_some()
                 || percent_val(props.get("width")).is_some()
-                || is_fill_val(props.get("width"));
+                || is_fill_val(props.get("width"))
+                || (parent_is_hstack && flex_val(&props).is_some());
             if !is_root
                 && !has_explicit_w
                 && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
@@ -2220,18 +3974,25 @@ fn render_node(
                 };
                 d = apply_size_constraints(d, &props, is_root);
             }
-            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = wrap_container_tap(d);
-            d = apply_backdrop_layers(d, &props, corner_radii, theme);
+            d = apply_backdrop_and_border_with_rotation(
+                d,
+                &props,
+                corner_radii,
+                eff_rotate_deg,
+                theme,
+            );
             d = d.child(bounds_tracker);
 
-            for child in &visible_children {
+            for (child, child_frame) in &visible_children_with_frames {
                 d = d.child(render_node(
                     child,
                     Some(&node.id),
                     false,
                     false,
+                    is_rtl,
+                    *child_frame,
                     client,
                     theme,
                     fonts,
@@ -2242,38 +4003,48 @@ fn render_node(
                     is_edit_mode,
                 ));
             }
-            d = apply_motion_and_offset(d, node, &props, opts);
+            d = apply_motion_and_transition(d, node, &props, opts, transition_frame);
             d.into_any_element()
         }
         "zstack" => {
-            let (pad_x, pad_y) = resolved_padding(&props, 0.0, 0.0);
+            let pad = resolved_padding_edges(&props, 0.0, 0.0).scaled(eff_scale);
             let anchor =
                 AlignAnchor::from_keyword_for_kind(ViewKind::ZStack, keyword_val(props.get("align")));
+            let horiz = flip_axis_align_for_rtl(anchor.horizontal, is_rtl);
             let clip = bool_val(props.get("clip")).unwrap_or(false);
             let mut d = div()
                 .id(elem_id)
                 .relative()
                 .flex()
                 .flex_col()
-                .px(px(pad_x))
-                .py(px(pad_y))
                 .when(clip, |el| el.overflow_hidden());
+            d = apply_padding_edges(d, pad);
             d = apply_corner_radii(d, corner_radii);
             d = match anchor.vertical {
                 AxisAlign::Start => d.justify_start(),
                 AxisAlign::End => d.justify_end(),
                 AxisAlign::Center => d.justify_center(),
             };
-            d = match anchor.horizontal {
+            d = match horiz {
                 AxisAlign::Start => d.items_start(),
                 AxisAlign::End => d.items_end(),
                 AxisAlign::Center => d.items_center(),
             };
 
-            d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_size_and_bg(
+                d,
+                &node.kind,
+                &props,
+                is_root,
+                parent_is_hstack,
+                eff_scale,
+                eff_rotate_deg,
+                theme,
+            );
             let has_explicit_w = number_val(props.get("width")).is_some()
                 || percent_val(props.get("width")).is_some()
-                || is_fill_val(props.get("width"));
+                || is_fill_val(props.get("width"))
+                || (parent_is_hstack && flex_val(&props).is_some());
             if !is_root
                 && !has_explicit_w
                 && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
@@ -2285,18 +4056,32 @@ fn render_node(
                 };
                 d = apply_size_constraints(d, &props, is_root);
             }
-            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = wrap_container_tap(d);
-            d = apply_backdrop_layers(d, &props, corner_radii, theme);
+            d = apply_backdrop_and_border_with_rotation(
+                d,
+                &props,
+                corner_radii,
+                eff_rotate_deg,
+                theme,
+            );
             d = d.child(bounds_tracker);
 
-            for (idx, child) in visible_children.iter().enumerate() {
+            let frame_by_id: HashMap<&str, Option<IfTransitionFrame>> = visible_children_with_frames
+                .iter()
+                .map(|(c, f)| (c.id.as_str(), *f))
+                .collect();
+            let sorted_children =
+                sort_children_by_z_index(visible_children, client, opts.apply_live_overrides);
+            for (idx, child) in sorted_children.iter().enumerate() {
+                let child_frame = frame_by_id.get(child.id.as_str()).copied().flatten();
                 let rendered = render_node(
                     child,
                     Some(&node.id),
                     false,
                     false,
+                    is_rtl,
+                    child_frame,
                     client,
                     theme,
                     fonts,
@@ -2314,14 +4099,16 @@ fn render_node(
                         .inset_0()
                         .flex()
                         .flex_col()
-                        .px(px(pad_x))
-                        .py(px(pad_y));
+                        .pt(px(pad.top))
+                        .pr(px(pad.right))
+                        .pb(px(pad.bottom))
+                        .pl(px(pad.left));
                     layer = match anchor.vertical {
                         AxisAlign::Start => layer.justify_start(),
                         AxisAlign::End => layer.justify_end(),
                         AxisAlign::Center => layer.justify_center(),
                     };
-                    layer = match anchor.horizontal {
+                    layer = match horiz {
                         AxisAlign::Start => layer.items_start(),
                         AxisAlign::End => layer.items_end(),
                         AxisAlign::Center => layer.items_center(),
@@ -2330,11 +4117,11 @@ fn render_node(
                     d = d.child(layer);
                 }
             }
-            d = apply_motion_and_offset(d, node, &props, opts);
+            d = apply_motion_and_transition(d, node, &props, opts, transition_frame);
             d.into_any_element()
         }
         "grid" => {
-            let (pad_x, pad_y) = resolved_padding(&props, 0.0, 0.0);
+            let pad = resolved_padding_edges(&props, 0.0, 0.0).scaled(eff_scale);
             let gap = number_val(props.get("gap")).unwrap_or(0.0);
             let col_gap = number_val(props.get("column-gap")).unwrap_or(gap);
             let row_gap = number_val(props.get("row-gap")).unwrap_or(gap);
@@ -2344,6 +4131,7 @@ fn render_node(
             let has_explicit_align = keyword_val(props.get("align")).is_some();
             let anchor =
                 AlignAnchor::from_keyword_for_kind(ViewKind::Grid, keyword_val(props.get("align")));
+            let horiz = flip_axis_align_for_rtl(anchor.horizontal, is_rtl);
             let scroll = resolved_scroll(&props);
             let clip = bool_val(props.get("clip")).unwrap_or(false);
 
@@ -2352,16 +4140,25 @@ fn render_node(
                 .relative()
                 .flex()
                 .flex_col()
-                .px(px(pad_x))
-                .py(px(pad_y))
-                .gap(px(row_gap))
-                .rounded(px(radius));
+                .gap(px(row_gap));
+            d = apply_padding_edges(d, pad);
+            d = apply_corner_radii(d, corner_radii);
             d = apply_container_scroll(d, scroll, clip);
 
-            d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_size_and_bg(
+                d,
+                &node.kind,
+                &props,
+                is_root,
+                parent_is_hstack,
+                eff_scale,
+                eff_rotate_deg,
+                theme,
+            );
             let has_explicit_w = number_val(props.get("width")).is_some()
                 || percent_val(props.get("width")).is_some()
-                || is_fill_val(props.get("width"));
+                || is_fill_val(props.get("width"))
+                || (parent_is_hstack && flex_val(&props).is_some());
             if !is_root && !has_explicit_w {
                 if parent_is_hstack {
                     d = d.flex_1().min_w_0();
@@ -2370,29 +4167,36 @@ fn render_node(
                 }
                 d = apply_size_constraints(d, &props, is_root);
             }
-            d = apply_border(d, &props, theme);
             d = wrap_interactive(d);
             d = wrap_container_tap(d);
+            d = apply_backdrop_and_border_with_rotation(
+                d,
+                &props,
+                corner_radii,
+                eff_rotate_deg,
+                theme,
+            );
             d = d.child(bounds_tracker);
 
-            for row_children in visible_children.chunks(cols) {
+            for row_children in visible_children_with_frames.chunks(cols) {
                 let mut row = div()
                     .w_full()
                     .flex()
-                    .flex_row()
+                    .when(is_rtl, |el| el.flex_row_reverse())
+                    .when(!is_rtl, |el| el.flex_row())
                     .gap(px(col_gap));
                 row = match anchor.vertical {
                     AxisAlign::Start => row.items_start(),
                     AxisAlign::End => row.items_end(),
                     AxisAlign::Center => row.items_center(),
                 };
-                for child in row_children {
+                for (child, child_frame) in row_children {
                     let child_props = node_props(child, client, opts.apply_live_overrides);
                     let child_has_fixed_w = number_val(child_props.get("width")).is_some()
                         || percent_val(child_props.get("width")).is_some();
                     let mut cell = div().w_full().min_w_0().flex().flex_col();
                     if has_explicit_align && child_has_fixed_w {
-                        cell = match anchor.horizontal {
+                        cell = match horiz {
                             AxisAlign::Start => cell.items_start(),
                             AxisAlign::End => cell.items_end(),
                             AxisAlign::Center => cell.items_center(),
@@ -2403,6 +4207,8 @@ fn render_node(
                         Some(&node.id),
                         false,
                         false,
+                        is_rtl,
+                        *child_frame,
                         client,
                         theme,
                         fonts,
@@ -2419,7 +4225,590 @@ fn render_node(
                 }
                 d = d.child(row);
             }
-            d = apply_motion_and_offset(d, node, &props, opts);
+            d = apply_motion_and_transition(d, node, &props, opts, transition_frame);
+            d.into_any_element()
+        }
+        "tabs" => {
+            let bound = state_bind_val(props.get("bind"));
+            let current_val = bound
+                .as_ref()
+                .and_then(|(name, fallback)| {
+                    client
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.state.get(name))
+                        .and_then(|v| v.as_str().map(ToOwned::to_owned))
+                        .or_else(|| Some(fallback.clone()))
+                })
+                .unwrap_or_default();
+            let is_bottom = keyword_val(props.get("position"))
+                .is_some_and(|kw| kw.eq_ignore_ascii_case("bottom"));
+            let on_change = action_val(props.get("on-change"))
+                .map(|(n, a)| (n.to_string(), a.to_vec()));
+            let source_id = node
+                .source_id
+                .clone()
+                .unwrap_or_else(|| node.id.clone());
+            let has_change_trigger = client.has_animation_trigger("change", &source_id);
+            let accent = color_val(props.get("accent"), theme).unwrap_or(theme.accent);
+            let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
+            let family = fonts.resolve(props.get("font"));
+            let weight = RefinelWeight::from_keyword(
+                keyword_val(props.get("weight")),
+                RefinelWeight::Medium,
+            );
+            let default_font_size = if is_bottom { 11.0 } else { 14.0 };
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(default_font_size)
+                .clamp(9.0, 36.0);
+            let pad = resolved_padding_edges(&props, 0.0, 0.0).scaled(eff_scale);
+
+            let tab_nodes: Vec<&RenderNode> = node
+                .children
+                .iter()
+                .filter(|c| c.kind == "tab")
+                .collect();
+            let active_idx = resolve_active_tab_index(
+                &tab_nodes,
+                &current_val,
+                client,
+                opts.apply_live_overrides,
+            );
+
+            let mut d = div()
+                .id(elem_id)
+                .relative()
+                .flex()
+                .flex_col();
+            d = apply_padding_edges(d, pad);
+            d = apply_corner_radii(d, corner_radii);
+            d = apply_size_and_bg(
+                d,
+                &node.kind,
+                &props,
+                is_root,
+                parent_is_hstack,
+                eff_scale,
+                eff_rotate_deg,
+                theme,
+            );
+            let has_explicit_w = number_val(props.get("width")).is_some()
+                || percent_val(props.get("width")).is_some()
+                || is_fill_val(props.get("width"))
+                || (parent_is_hstack && flex_val(&props).is_some());
+            if !is_root && !has_explicit_w {
+                if parent_is_hstack {
+                    d = d.flex_1().min_w_0();
+                } else {
+                    d = d.w_full().min_w_0();
+                }
+                d = apply_size_constraints(d, &props, is_root);
+            }
+            d = wrap_interactive(d);
+            d = apply_backdrop_and_border_with_rotation(
+                d,
+                &props,
+                corner_radii,
+                eff_rotate_deg,
+                theme,
+            );
+            d = d.child(bounds_tracker);
+
+            // Custom-drawn 44px top / 56px bottom tab bar (Plan M6)
+            let hairline_color = fg.opacity(0.12);
+            let bar_h = if is_bottom { 56.0 } else { 44.0 };
+            let mut tab_bar = div()
+                .w_full()
+                .h(px(bar_h))
+                .flex_shrink_0()
+                .relative()
+                .flex()
+                .when(is_rtl, |el| el.flex_row_reverse())
+                .when(!is_rtl, |el| el.flex_row())
+                .items_center();
+
+            // Subtle 1px hairline
+            if is_bottom {
+                tab_bar = tab_bar.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.0))
+                        .bg(hairline_color),
+                );
+            } else {
+                tab_bar = tab_bar.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.0))
+                        .bg(hairline_color),
+                );
+            }
+
+            for (idx, tab_node) in tab_nodes.iter().enumerate() {
+                let tp = node_props(tab_node, client, opts.apply_live_overrides);
+                let tab_value = string_val(tp.get("value")).unwrap_or_default();
+                let tab_label = string_val(tp.get("label")).unwrap_or_default();
+                let tab_icon = icon_name_val(tp.get("icon"));
+                let tab_disabled = bool_val(tp.get("disabled")).unwrap_or(false);
+                let is_active = active_idx == Some(idx);
+                let tab_accent = color_val(tp.get("accent"), theme).unwrap_or(accent);
+                let tab_fg = color_val(tp.get("color"), theme).unwrap_or(fg);
+                let tab_family = if tp.contains_key("font") {
+                    fonts.resolve(tp.get("font"))
+                } else {
+                    family.clone()
+                };
+                let tab_weight = RefinelWeight::from_keyword(keyword_val(tp.get("weight")), weight);
+                let tab_size_pt = number_val(tp.get("size")).unwrap_or(size_pt).clamp(9.0, 36.0);
+                let item_color = if is_active {
+                    tab_accent
+                } else {
+                    tab_fg.opacity(0.65)
+                };
+
+                let mut item = div()
+                    .id(SharedString::from(format!(
+                        "tab_item:{}:{}:{idx}",
+                        opts.scope_id, node.id
+                    )))
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(tab_disabled, |el| el.opacity(0.4))
+                    .when(!tab_disabled && !is_edit_mode, |el| el.cursor_pointer())
+                    .child(make_child_bounds_tracker(
+                        tab_node,
+                        Some(&node.id),
+                        0.0,
+                        false,
+                        false,
+                        bounds_reg,
+                    ));
+                item = wrap_child_interactive(item, tab_node, opts, callbacks, is_edit_mode);
+
+                if is_bottom {
+                    item = item.flex_col().gap(px(3.0));
+                    if let Some(ref icon_name) = tab_icon {
+                        item = item.child(catalog_icon_transformed(
+                            icon_name,
+                            20.0,
+                            item_color,
+                            1.0,
+                            0.0,
+                        ));
+                    }
+                    item = item.child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_family(tab_family)
+                            .font_weight(tab_weight.to_gpui())
+                            .text_size(px(tab_size_pt))
+                            .text_color(item_color)
+                            .child(tab_label),
+                    );
+                } else {
+                    item = item
+                        .when(is_rtl, |el| el.flex_row_reverse())
+                        .when(!is_rtl, |el| el.flex_row())
+                        .gap(px(6.0));
+                    if let Some(ref icon_name) = tab_icon {
+                        item = item.child(catalog_icon_transformed(
+                            icon_name,
+                            16.0,
+                            item_color,
+                            1.0,
+                            0.0,
+                        ));
+                    }
+                    item = item.child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_family(tab_family)
+                            .font_weight(tab_weight.to_gpui())
+                            .text_size(px(tab_size_pt))
+                            .text_color(item_color)
+                            .child(tab_label),
+                    );
+                    if is_active {
+                        item = item.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.0))
+                                .bg(tab_accent),
+                        );
+                    }
+                }
+
+                if !is_edit_mode
+                    && !tab_disabled
+                    && let Some((state_name, _)) = &bound
+                {
+                    let sname = state_name.clone();
+                    let next_val = tab_value.clone();
+                    let on_set = Rc::clone(&callbacks.on_set_state);
+                    let on_act = Rc::clone(&callbacks.on_invoke_action);
+                    let on_evt = Rc::clone(&callbacks.on_invoke_event);
+                    let on_change_cb = on_change.clone();
+                    let src_for_evt = source_id.clone();
+                    item = item.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_set(sname.clone(), RuntimeValue::Str(next_val.clone()), window, cx);
+                        if let Some((action, args)) = &on_change_cb {
+                            on_act(action.clone(), args.clone(), window, cx);
+                        }
+                        if has_change_trigger {
+                            on_evt("change".to_string(), src_for_evt.clone(), window, cx);
+                        }
+                    });
+                }
+                tab_bar = tab_bar.child(item);
+            }
+
+            let mut tab_body = div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .when(is_bottom, |el| el.flex_1().min_h_0());
+            if let Some(active_tab) = active_idx.and_then(|i| tab_nodes.get(i)) {
+                let body_children = layout_visible_children_with_transitions(
+                    &active_tab.children,
+                    client,
+                    opts.apply_live_overrides,
+                    opts,
+                    is_rtl,
+                );
+                for (child, child_frame) in &body_children {
+                    tab_body = tab_body.child(render_node(
+                        child,
+                        Some(&node.id),
+                        false,
+                        false,
+                        is_rtl,
+                        *child_frame,
+                        client,
+                        theme,
+                        fonts,
+                        text_inputs,
+                        bounds_reg,
+                        opts,
+                        callbacks,
+                        is_edit_mode,
+                    ));
+                }
+            }
+
+            if is_bottom {
+                d = d.child(tab_body).child(tab_bar);
+            } else {
+                d = d.child(tab_bar).child(tab_body);
+            }
+            d = apply_motion_and_transition(d, node, &props, opts, transition_frame);
+            d.into_any_element()
+        }
+        "disclosure" => {
+            let bound = state_bind_val(props.get("bind"));
+            let expanded = bound
+                .as_ref()
+                .map(|(n, fallback)| {
+                    if let Some(RuntimeValue::Bool(b)) = client
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.state.get(n))
+                    {
+                        *b
+                    } else {
+                        fallback == "true"
+                    }
+                })
+                .unwrap_or(false);
+            let label = string_val(props.get("label")).unwrap_or_default();
+            let disabled = bool_val(props.get("disabled")).unwrap_or(false);
+            let icon_name = icon_name_val(props.get("icon"));
+            let gap = number_val(props.get("gap")).unwrap_or(8.0);
+            let pad = resolved_padding_edges(&props, 0.0, 0.0).scaled(eff_scale);
+            let size_pt = number_val(props.get("size")).unwrap_or(15.0).clamp(10.0, 48.0);
+            let weight = RefinelWeight::from_keyword(
+                keyword_val(props.get("weight")),
+                RefinelWeight::Medium,
+            );
+            let family = fonts.resolve(props.get("font"));
+            let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
+            let chevron_color = color_val(props.get("accent"), theme).unwrap_or(fg);
+            let on_change = action_val(props.get("on-change"))
+                .map(|(n, a)| (n.to_string(), a.to_vec()));
+            let source_id = node
+                .source_id
+                .clone()
+                .unwrap_or_else(|| node.id.clone());
+            let has_change_trigger = client.has_animation_trigger("change", &source_id);
+
+            let mut d = div()
+                .id(elem_id)
+                .relative()
+                .flex()
+                .flex_col()
+                .when(disabled, |el| el.opacity(0.45));
+            d = apply_padding_edges(d, pad);
+            d = apply_corner_radii(d, corner_radii);
+            d = apply_size_and_bg(
+                d,
+                &node.kind,
+                &props,
+                is_root,
+                parent_is_hstack,
+                eff_scale,
+                eff_rotate_deg,
+                theme,
+            );
+            let has_explicit_w = number_val(props.get("width")).is_some()
+                || percent_val(props.get("width")).is_some()
+                || is_fill_val(props.get("width"))
+                || (parent_is_hstack && flex_val(&props).is_some());
+            if !is_root && !has_explicit_w {
+                if parent_is_hstack {
+                    d = d.flex_1().min_w_0();
+                } else {
+                    d = d.w_full().min_w_0();
+                }
+                d = apply_size_constraints(d, &props, is_root);
+            }
+            d = wrap_interactive(d);
+            d = apply_backdrop_and_border_with_rotation(
+                d,
+                &props,
+                corner_radii,
+                eff_rotate_deg,
+                theme,
+            );
+            d = d.child(bounds_tracker);
+
+            let disc_header = node.children.iter().find(|c| c.kind == "disclosure-header");
+            let disc_header_props =
+                disc_header.map(|hdr| node_props(hdr, client, opts.apply_live_overrides));
+            let chevron_color = disc_header_props
+                .as_ref()
+                .and_then(|hp| color_val(hp.get("accent"), theme))
+                .unwrap_or(chevron_color);
+
+            // Custom-drawn header row + trailing 14px 0°->90° vector chevron (Plan M6)
+            let chevron_canvas = canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+                    let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+                    let angle_rad = if expanded {
+                        PI * 0.5
+                    } else if is_rtl {
+                        PI
+                    } else {
+                        0.0
+                    };
+                    let (sin_a, cos_a) = angle_rad.sin_cos();
+                    let rot = |dx: f32, dy: f32| {
+                        point(
+                            px(cx + dx * cos_a - dy * sin_a),
+                            px(cy + dx * sin_a + dy * cos_a),
+                        )
+                    };
+                    let mut b = PathBuilder::stroke(px(2.0));
+                    b.move_to(rot(-2.5, -4.5));
+                    b.line_to(rot(2.5, 0.0));
+                    b.line_to(rot(-2.5, 4.5));
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, chevron_color);
+                    }
+                },
+            )
+            .w(px(14.0))
+            .h(px(14.0))
+            .flex_shrink_0();
+
+            let mut header = div()
+                .id(SharedString::from(format!(
+                    "disc_hdr:{}:{}",
+                    opts.scope_id, node.id
+                )))
+                .w_full()
+                .min_h(px(36.0))
+                .flex()
+                .when(is_rtl, |el| el.flex_row_reverse())
+                .when(!is_rtl, |el| el.flex_row())
+                .items_center()
+                .gap(px(8.0))
+                .when(!disabled && !is_edit_mode, |el| el.cursor_pointer());
+
+            if !is_edit_mode
+                && !disabled
+                && let Some((state_name, _)) = bound
+            {
+                let on_set = Rc::clone(&callbacks.on_set_state);
+                let on_act = Rc::clone(&callbacks.on_invoke_action);
+                let on_evt = Rc::clone(&callbacks.on_invoke_event);
+                let on_change_cb = on_change.clone();
+                let src_for_evt = source_id.clone();
+                header = header.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_set(state_name.clone(), RuntimeValue::Bool(!expanded), window, cx);
+                    if let Some((action, args)) = &on_change_cb {
+                        on_act(action.clone(), args.clone(), window, cx);
+                    }
+                    if has_change_trigger {
+                        on_evt("change".to_string(), src_for_evt.clone(), window, cx);
+                    }
+                });
+            }
+
+            if let (Some(hdr_node), Some(hp)) = (disc_header, disc_header_props.as_ref()) {
+                let hdr_is_rtl = resolve_layout_direction(hp, is_rtl);
+                let hdr_gap = number_val(hp.get("gap")).unwrap_or(8.0);
+                let hdr_pad = resolved_padding_edges(hp, 0.0, 0.0).scaled(eff_scale);
+                let hdr_radii = resolved_corner_radii(hp, 0.0);
+                let hdr_radius = hdr_radii.0.max(hdr_radii.1).max(hdr_radii.2).max(hdr_radii.3);
+                let hdr_anchor = AlignAnchor::from_keyword_for_kind(
+                    ViewKind::HStack,
+                    keyword_val(hp.get("align")),
+                );
+                let mut hdr_el = div()
+                    .id(SharedString::from(format!(
+                        "disc_hdr_node:{}:{}",
+                        opts.scope_id, hdr_node.id
+                    )))
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .when(hdr_is_rtl, |el| el.flex_row_reverse())
+                    .when(!hdr_is_rtl, |el| el.flex_row())
+                    .gap(px(hdr_gap));
+                hdr_el = match hdr_anchor.vertical {
+                    AxisAlign::Start => hdr_el.items_start(),
+                    AxisAlign::End => hdr_el.items_end(),
+                    _ => hdr_el.items_center(),
+                };
+                hdr_el = apply_padding_edges(hdr_el, hdr_pad);
+                hdr_el = apply_corner_radii(hdr_el, hdr_radii);
+                if let Some(hdr_bg) = color_val(hp.get("bg"), theme) {
+                    hdr_el = hdr_el.bg(hdr_bg);
+                }
+                if hp.contains_key("font") {
+                    hdr_el = hdr_el.font_family(fonts.resolve(hp.get("font")));
+                }
+                if let Some(hdr_weight) = keyword_val(hp.get("weight")) {
+                    hdr_el = hdr_el.font_weight(
+                        RefinelWeight::from_keyword(Some(hdr_weight), weight).to_gpui(),
+                    );
+                }
+                if let Some(hdr_size) = number_val(hp.get("size")) {
+                    hdr_el = hdr_el.text_size(px(hdr_size.clamp(9.0, 48.0)));
+                }
+                if let Some(hdr_fg) = color_val(hp.get("color"), theme) {
+                    hdr_el = hdr_el.text_color(hdr_fg);
+                }
+                hdr_el = hdr_el.child(make_child_bounds_tracker(
+                    hdr_node,
+                    Some(&node.id),
+                    hdr_radius,
+                    true,
+                    true,
+                    bounds_reg,
+                ));
+                hdr_el = wrap_child_interactive(hdr_el, hdr_node, opts, callbacks, is_edit_mode);
+                let hdr_children = layout_visible_children_with_transitions(
+                    &hdr_node.children,
+                    client,
+                    opts.apply_live_overrides,
+                    opts,
+                    hdr_is_rtl,
+                );
+                for (child, child_frame) in &hdr_children {
+                    hdr_el = hdr_el.child(render_node(
+                        child,
+                        Some(&hdr_node.id),
+                        false,
+                        true,
+                        hdr_is_rtl,
+                        *child_frame,
+                        client,
+                        theme,
+                        fonts,
+                        text_inputs,
+                        bounds_reg,
+                        opts,
+                        callbacks,
+                        is_edit_mode,
+                    ));
+                }
+                header = header.child(hdr_el).child(chevron_canvas);
+            } else {
+                if let Some(ref name) = icon_name {
+                    header = header.child(catalog_icon_transformed(name, 16.0, fg, 1.0, 0.0));
+                }
+                header = header
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .when(is_rtl, |el| el.justify_end())
+                            .font_family(family)
+                            .font_weight(weight.to_gpui())
+                            .text_size(px(size_pt))
+                            .text_color(fg)
+                            .child(label),
+                    )
+                    .child(chevron_canvas);
+            }
+
+            d = d.child(header);
+
+            if expanded {
+                let mut body = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(gap))
+                    .pt(px(gap));
+                for (child, child_frame) in &visible_children_with_frames {
+                    if child.kind == "disclosure-header" {
+                        continue;
+                    }
+                    body = body.child(render_node(
+                        child,
+                        Some(&node.id),
+                        false,
+                        false,
+                        is_rtl,
+                        *child_frame,
+                        client,
+                        theme,
+                        fonts,
+                        text_inputs,
+                        bounds_reg,
+                        opts,
+                        callbacks,
+                        is_edit_mode,
+                    ));
+                }
+                d = d.child(body);
+            }
+
+            d = apply_motion_and_transition(d, node, &props, opts, transition_frame);
             d.into_any_element()
         }
         "spacer" => {
@@ -2440,7 +4829,9 @@ fn render_node(
             } else if let Some(h) = explicit_h {
                 d = d.h(px(h)).flex_shrink_0();
             }
-            if !has_explicit_w && !has_explicit_h {
+            if let Some(weight) = flex_val(&props) {
+                d = apply_flex_prop(d, weight, parent_is_hstack);
+            } else if !has_explicit_w && !has_explicit_h {
                 if parent_is_hstack {
                     d = d.flex_1().min_w_0();
                 } else {
@@ -2454,8 +4845,8 @@ fn render_node(
         }
         "text" => {
             let text = string_val(props.get("value")).unwrap_or_default();
-            let scale = scale_val(props.get("scale"));
-            let rotate_deg = rotate_val(props.get("rotate"));
+            let scale = eff_scale;
+            let rotate_deg = eff_rotate_deg;
             let base_size_pt = number_val(props.get("size"))
                 .unwrap_or(16.0)
                 .clamp(6.0, 240.0);
@@ -2465,13 +4856,15 @@ fn render_node(
             let max_lines = number_val(props.get("max-lines")).map(|v| (v.round() as usize).max(1));
             let underline = bool_val(props.get("underline")).unwrap_or(false);
             let strikethrough = bool_val(props.get("strikethrough")).unwrap_or(false);
+            let italic = bool_val(props.get("italic")).unwrap_or(false);
+            let tabular_nums = bool_val(props.get("tabular-nums")).unwrap_or(false);
             let weight = RefinelWeight::from_keyword(
                 keyword_val(props.get("weight")),
                 RefinelWeight::Regular,
             );
             let family = fonts.resolve(props.get("font"));
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
-            let (pad_x, pad_y) = resolved_padding(&props, 0.0, 0.0);
+            let pad = resolved_padding_edges(&props, 0.0, 0.0);
             let icon_name = icon_name_val(props.get("icon"));
             let wrap_mode = TextWrap::from_resolved(props.get("wrap"));
             let text_align = keyword_val(props.get("align"))
@@ -2490,34 +4883,59 @@ fn render_node(
                 .id(elem_id)
                 .relative()
                 .flex()
-                .flex_row()
+                .when(is_rtl, |el| el.flex_row_reverse())
+                .when(!is_rtl, |el| el.flex_row())
                 .items_center()
                 .when(icon_name.is_some() && has_text, |el| el.gap(px(6.0)))
-                .px(px(pad_x))
-                .py(px(pad_y))
                 .font_family(family.clone())
                 .font_weight(weight.to_gpui())
                 .text_size(px(size_pt))
                 .line_height(px(line_height_pt))
                 .text_color(fg);
+            d = apply_padding_edges(d, pad);
+            d = apply_div_typography_flags(d, italic, tabular_nums);
             d = apply_corner_radii(d, corner_radii);
-            d = match text_align.as_str() {
-                "center" => d.justify_center(),
-                "trailing" | "right" => d.justify_end(),
-                _ => d.justify_start(),
+            let rtl_text_align = resolve_text_align_for_rtl(Some(text_align.as_str()), is_rtl);
+            d = match rtl_text_align {
+                TextAlign::Center => d.justify_center(),
+                TextAlign::Right => {
+                    if is_rtl {
+                        d.justify_start()
+                    } else {
+                        d.justify_end()
+                    }
+                }
+                _ => {
+                    if is_rtl {
+                        d.justify_end()
+                    } else {
+                        d.justify_start()
+                    }
+                }
             };
             if !is_root
                 && number_val(props.get("width")).is_none()
                 && percent_val(props.get("width")).is_none()
                 && !is_fill_val(props.get("width"))
+                && flex_val(&props).is_none()
             {
                 d = d.max_w_full().min_w_0();
             }
 
-            d = apply_size_and_bg(d, &node.kind, &props, is_root, parent_is_hstack, theme);
+            d = apply_size_and_bg(
+                d,
+                &node.kind,
+                &props,
+                is_root,
+                parent_is_hstack,
+                scale,
+                rotate_deg,
+                theme,
+            );
             let has_explicit_w = number_val(props.get("width")).is_some()
                 || percent_val(props.get("width")).is_some()
-                || is_fill_val(props.get("width"));
+                || is_fill_val(props.get("width"))
+                || (parent_is_hstack && flex_val(&props).is_some());
             if !is_root
                 && !has_explicit_w
                 && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
@@ -2529,7 +4947,6 @@ fn render_node(
                 };
                 d = apply_size_constraints(d, &props, is_root);
             }
-            d = apply_border(d, &props, theme);
             if inline_edit.is_some()
                 && !is_root
                 && number_val(props.get("width")).is_none()
@@ -2538,7 +4955,8 @@ fn render_node(
                 d = d.min_w(px((size_pt * 2.5).max(64.0)));
             }
             d = wrap_interactive(d);
-            d = apply_backdrop_layers(d, &props, corner_radii, theme);
+            d = wrap_container_tap(d);
+            d = apply_backdrop_and_border_with_rotation(d, &props, corner_radii, rotate_deg, theme);
             d = d.child(bounds_tracker);
 
             if let Some(ref name) = icon_name {
@@ -2555,17 +4973,15 @@ fn render_node(
                     || strikethrough
                     || wrap_mode == TextWrap::Ellipsis;
                 if needs_rich {
-                    let align = match text_align.as_str() {
-                        "center" => TextAlign::Center,
-                        "trailing" | "right" => TextAlign::Right,
-                        _ => TextAlign::Left,
-                    };
+                    let align = rtl_text_align;
                     let mut segments: Vec<RichTextSegment> = Vec::new();
                     if !text.is_empty() {
                         segments.push(RichTextSegment {
                             text: text.clone(),
                             font_family: family.clone(),
                             weight: weight.to_gpui(),
+                            italic,
+                            tabular_nums,
                             color: fg,
                             bg: None,
                             underline,
@@ -2598,10 +5014,14 @@ fn render_node(
                         let s_bg = color_val(sp.get("bg"), theme);
                         let s_ul = bool_val(sp.get("underline")).unwrap_or(underline);
                         let s_st = bool_val(sp.get("strikethrough")).unwrap_or(strikethrough);
+                        let s_italic = bool_val(sp.get("italic")).unwrap_or(italic);
+                        let s_tnum = bool_val(sp.get("tabular-nums")).unwrap_or(tabular_nums);
                         segments.push(RichTextSegment {
                             text: stxt,
                             font_family: s_family,
                             weight: s_weight.to_gpui(),
+                            italic: s_italic,
+                            tabular_nums: s_tnum,
                             color: s_fg,
                             bg: s_bg,
                             underline: s_ul,
@@ -2625,11 +5045,7 @@ fn render_node(
                         hidden: inline_edit.is_some(),
                     });
                 } else if wrap_mode == TextWrap::Wrap {
-                    let align = match text_align.as_str() {
-                        "center" => TextAlign::Center,
-                        "trailing" | "right" => TextAlign::Right,
-                        _ => TextAlign::Left,
-                    };
+                    let align = rtl_text_align;
                     d = d.child(CanvasWrappedText {
                         text: SharedString::from(text),
                         font_size: px(size_pt),
@@ -2659,14 +5075,15 @@ fn render_node(
                         .child(edit.input.clone()),
                 );
             }
-            d = apply_motion_and_offset(d, node, &props, opts);
+            d = apply_motion_and_transition(d, node, &props, opts, transition_frame);
             d.into_any_element()
         }
         "span" => div().w(px(0.0)).h(px(0.0)).into_any_element(),
         "button" => {
             let label = string_val(props.get("label")).unwrap_or_default();
-            let scale = scale_val(props.get("scale"));
-            let rotate_deg = rotate_val(props.get("rotate"));
+            let disabled = bool_val(props.get("disabled")).unwrap_or(false);
+            let scale = eff_scale;
+            let rotate_deg = eff_rotate_deg;
             let base_size_pt = number_val(props.get("size"))
                 .unwrap_or(16.0)
                 .clamp(6.0, 240.0);
@@ -2674,6 +5091,8 @@ fn render_node(
             let line_height_pt = resolved_line_height(&props, size_pt).max(18.0);
             let underline = bool_val(props.get("underline")).unwrap_or(false);
             let strikethrough = bool_val(props.get("strikethrough")).unwrap_or(false);
+            let italic = bool_val(props.get("italic")).unwrap_or(false);
+            let tabular_nums = bool_val(props.get("tabular-nums")).unwrap_or(false);
             let weight = RefinelWeight::from_keyword(
                 keyword_val(props.get("weight")),
                 RefinelWeight::Medium,
@@ -2683,7 +5102,10 @@ fn render_node(
             let bg = color_val(props.get("bg"), theme);
             let has_gradient_bg = matches!(
                 props.get("bg"),
-                Some(ResolvedPropValue::LinearGradient { .. })
+                Some(
+                    ResolvedPropValue::LinearGradient { .. }
+                        | ResolvedPropValue::RadialGradient { .. }
+                )
             );
             let icon_name = icon_name_val(props.get("icon"));
             let action_call = action_val(props.get("on-tap"))
@@ -2713,24 +5135,21 @@ fn render_node(
                 } else {
                     (16.0, 10.0)
                 };
-            let (pad_x, pad_y) = resolved_padding(&props, default_pad_x, default_pad_y);
-            let (margin_x, margin_y) = resolved_margin(&props);
+            let pad = resolved_padding_edges(&props, default_pad_x, default_pad_y).scaled(scale);
+            let margin = resolved_margin_edges(&props);
 
             let mut d = div()
                 .id(elem_id)
                 .relative()
                 .flex()
-                .flex_row()
+                .when(is_rtl, |el| el.flex_row_reverse())
+                .when(!is_rtl, |el| el.flex_row())
                 .items_center()
                 .justify_center()
                 .when(
                     visible_children.is_empty() && icon_name.is_some() && has_label,
                     |el| el.gap(px(6.0)),
                 )
-                .px(px(pad_x * scale))
-                .py(px(pad_y * scale))
-                .when(margin_x > 0.0, |el| el.mx(px(margin_x)))
-                .when(margin_y > 0.0, |el| el.my(px(margin_y)))
                 .font_family(family)
                 .font_weight(weight.to_gpui())
                 .text_size(px(size_pt))
@@ -2738,24 +5157,29 @@ fn render_node(
                 .text_color(fg)
                 .when(underline, |el| el.underline())
                 .when(strikethrough, |el| el.line_through())
-                .cursor_pointer();
+                .when(disabled, |el| el.opacity(0.45))
+                .when(!disabled || is_edit_mode, |el| el.cursor_pointer());
+            d = apply_padding_edges(d, pad);
+            d = apply_margin_edges(d, margin);
+            d = apply_div_typography_flags(d, italic, tabular_nums);
             d = apply_corner_radii(d, corner_radii);
 
             if has_gradient_bg {
-                d = apply_background_fill(d, &props, theme);
+                d = apply_background_fill_with_rotation(d, &props, rotate_deg, theme);
             } else if let Some(base_bg) = bg {
                 let hover_bg = if theme.is_dark {
                     theme::lerp_hsla(base_bg, gpui::white(), 0.08)
                 } else {
                     theme::lerp_hsla(base_bg, gpui::black(), 0.06)
                 };
-                d = d.bg(base_bg);
-                if !node.tracks_hover {
-                    d = d.hover(move |s| s.bg(hover_bg));
+                if rotate_deg.abs() <= 0.01 {
+                    d = d.bg(base_bg);
+                    if !node.tracks_hover && !disabled {
+                        d = d.hover(move |s| s.bg(hover_bg));
+                    }
                 }
             }
-            d = apply_border(d, &props, theme);
-            d = apply_element_shadow(d, &props);
+            d = apply_element_shadow(d, &props, theme);
             if is_root {
                 d = d.w_full().min_h_full().flex_shrink_0();
             } else {
@@ -2765,33 +5189,42 @@ fn render_node(
                 let height_percent = percent_val(props.get("height"));
                 let width_fill = is_fill_val(props.get("width"));
                 let height_fill = is_fill_val(props.get("height"));
-                if width_fill {
-                    if parent_is_hstack {
-                        d = d.flex_1().min_w_0();
-                    } else {
-                        d = d.w_full().min_w_0();
-                    }
-                } else if let Some(pct) = width_percent {
-                    d = d.w(relative(pct / 100.0)).min_w_0();
-                } else if let Some(w) = explicit_w {
-                    d = d.w(px(w));
+                let flex_weight = flex_val(&props);
+                if let Some(weight) = flex_weight {
+                    d = apply_flex_prop(d, weight, parent_is_hstack);
                 }
-                if height_fill {
-                    if parent_is_hstack {
-                        d = d.h_full();
-                    } else {
-                        d = d.flex_1().min_h_0();
+                if !(parent_is_hstack && flex_weight.is_some()) {
+                    if width_fill {
+                        if parent_is_hstack {
+                            d = d.flex_1().min_w_0();
+                        } else {
+                            d = d.w_full().min_w_0();
+                        }
+                    } else if let Some(pct) = width_percent {
+                        d = d.w(relative(pct / 100.0)).min_w_0();
+                    } else if let Some(w) = explicit_w {
+                        d = d.w(px(w * scale));
                     }
-                } else if let Some(pct) = height_percent {
-                    d = d.h(relative(pct / 100.0)).min_h_0();
-                } else if let Some(h) = explicit_h {
-                    d = d.h(px(h));
                 }
-                let main_axis_fill = if parent_is_hstack {
-                    width_fill
-                } else {
-                    height_fill
-                };
+                if !(!parent_is_hstack && flex_weight.is_some()) {
+                    if height_fill {
+                        if parent_is_hstack {
+                            d = d.h_full();
+                        } else {
+                            d = d.flex_1().min_h_0();
+                        }
+                    } else if let Some(pct) = height_percent {
+                        d = d.h(relative(pct / 100.0)).min_h_0();
+                    } else if let Some(h) = explicit_h {
+                        d = d.h(px(h * scale));
+                    }
+                }
+                let main_axis_fill = flex_weight.is_some()
+                    || if parent_is_hstack {
+                        width_fill
+                    } else {
+                        height_fill
+                    };
                 if !main_axis_fill
                     && should_prevent_flex_shrink(
                         "button",
@@ -2813,12 +5246,15 @@ fn render_node(
             }
 
             d = wrap_interactive(d);
+            d = apply_backdrop_and_border_with_rotation(d, &props, corner_radii, rotate_deg, theme);
             let source_id = node
                 .source_id
                 .clone()
                 .unwrap_or_else(|| node.id.clone());
             let has_tap_trigger = client.has_animation_trigger("tap", &source_id);
-            if !is_edit_mode && (action_call.is_some() || has_tap_trigger) {
+            if is_button_interactive(is_edit_mode, disabled)
+                && (action_call.is_some() || has_tap_trigger)
+            {
                 let on_act = Rc::clone(&callbacks.on_invoke_action);
                 let on_event = Rc::clone(&callbacks.on_invoke_event);
                 let source_for_event = source_id.clone();
@@ -2835,12 +5271,14 @@ fn render_node(
 
             d = d.child(bounds_tracker);
             if !visible_children.is_empty() {
-                for child in &visible_children {
+                for (child, child_frame) in &visible_children_with_frames {
                     d = d.child(render_node(
                         child,
                         Some(&node.id),
                         false,
                         true,
+                        is_rtl,
+                        *child_frame,
                         client,
                         theme,
                         fonts,
@@ -2880,12 +5318,15 @@ fn render_node(
                     );
                 }
             }
-            d = apply_motion_and_offset(d, node, &props, opts);
+            d = apply_motion_and_transition(d, node, &props, opts, transition_frame);
             d.into_any_element()
         }
         "text-field" => {
             let placeholder = string_val(props.get("placeholder")).unwrap_or_default();
             let bound = state_bind_val(props.get("bind"));
+            let disabled = bool_val(props.get("disabled")).unwrap_or(false);
+            let italic = bool_val(props.get("italic")).unwrap_or(false);
+            let tabular_nums = bool_val(props.get("tabular-nums")).unwrap_or(false);
             let size_pt = number_val(props.get("size"))
                 .unwrap_or(16.0)
                 .clamp(6.0, 240.0);
@@ -2897,8 +5338,8 @@ fn render_node(
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let bg = color_val(props.get("bg"), theme);
             let align_kw = keyword_val(props.get("align"));
-            let (pad_x, pad_y) = resolved_padding(&props, 12.0, 10.0);
-            let (margin_x, margin_y) = resolved_margin(&props);
+            let pad = resolved_padding_edges(&props, 12.0, 10.0);
+            let margin = resolved_margin_edges(&props);
             let ext_value = bound.as_ref().map(|(_, v)| v.as_str()).unwrap_or("");
             let input_key = format!("tf:{}:{}", opts.scope_id, node.id);
 
@@ -2907,7 +5348,11 @@ fn render_node(
             let width_fill = is_fill_val(props.get("width"));
             let height_fill = is_fill_val(props.get("height"));
             let has_explicit_width = explicit_width.is_some() || width_percent.is_some() || width_fill;
-            let ideal_content_w = default_text_field_content_width(&placeholder, size_pt, pad_x);
+            let ideal_content_w = default_text_field_content_width(
+                &placeholder,
+                size_pt,
+                (pad.left + pad.right) * 0.5,
+            );
 
             let mut d = div()
                 .id(elem_id)
@@ -2916,8 +5361,8 @@ fn render_node(
                 .flex_col()
                 .justify_center()
                 .min_w_0()
-                .when(margin_x > 0.0, |el| el.mx(px(margin_x)))
-                .when(margin_y > 0.0, |el| el.my(px(margin_y)));
+                .when(disabled, |el| el.opacity(0.45));
+            d = apply_margin_edges(d, margin);
             d = apply_corner_radii(d, corner_radii);
 
             // Screen root always fills the viewport; otherwise SwiftUI TextField spans full
@@ -2927,37 +5372,46 @@ fn render_node(
             } else {
                 let explicit_h = number_val(props.get("height"));
                 let height_percent = percent_val(props.get("height"));
-                if width_fill {
-                    if parent_is_hstack {
-                        d = d.flex_1().min_w_0();
+                let flex_weight = flex_val(&props);
+                if let Some(weight) = flex_weight {
+                    d = apply_flex_prop(d, weight, parent_is_hstack);
+                }
+                if !(parent_is_hstack && flex_weight.is_some()) {
+                    if width_fill {
+                        if parent_is_hstack {
+                            d = d.flex_1().min_w_0();
+                        } else {
+                            d = d.w_full().max_w_full();
+                        }
+                    } else if let Some(pct) = width_percent {
+                        d = d.w(relative(pct / 100.0)).min_w_0();
+                    } else if let Some(w) = explicit_width {
+                        d = d.w(px(w * eff_scale));
+                    } else if parent_is_hstack {
+                        d = d.flex_grow().flex_shrink().max_w_full();
                     } else {
                         d = d.w_full().max_w_full();
                     }
-                } else if let Some(pct) = width_percent {
-                    d = d.w(relative(pct / 100.0)).min_w_0();
-                } else if let Some(w) = explicit_width {
-                    d = d.w(px(w));
-                } else if parent_is_hstack {
-                    d = d.flex_grow().flex_shrink().max_w_full();
-                } else {
-                    d = d.w_full().max_w_full();
                 }
-                if height_fill {
-                    if parent_is_hstack {
-                        d = d.h_full();
-                    } else {
-                        d = d.flex_1().min_h_0();
+                if !(!parent_is_hstack && flex_weight.is_some()) {
+                    if height_fill {
+                        if parent_is_hstack {
+                            d = d.h_full();
+                        } else {
+                            d = d.flex_1().min_h_0();
+                        }
+                    } else if let Some(pct) = height_percent {
+                        d = d.h(relative(pct / 100.0)).min_h_0();
+                    } else if let Some(h) = explicit_h {
+                        d = d.h(px(h * eff_scale));
                     }
-                } else if let Some(pct) = height_percent {
-                    d = d.h(relative(pct / 100.0)).min_h_0();
-                } else if let Some(h) = explicit_h {
-                    d = d.h(px(h));
                 }
-                let main_axis_fill = if parent_is_hstack {
-                    width_fill
-                } else {
-                    height_fill
-                };
+                let main_axis_fill = flex_weight.is_some()
+                    || if parent_is_hstack {
+                        width_fill
+                    } else {
+                        height_fill
+                    };
                 if !main_axis_fill
                     && should_prevent_flex_shrink(
                         "text-field",
@@ -2975,13 +5429,13 @@ fn render_node(
             if let Some(fill_bg) = bg {
                 d = d.bg(fill_bg);
             }
-            d = apply_border(d, &props, theme);
-            d = apply_element_shadow(d, &props);
+            d = apply_border_with_rotation(d, &props, eff_rotate_deg, theme);
+            d = apply_element_shadow(d, &props, theme);
 
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
-            if is_edit_mode {
+            if is_edit_mode || disabled {
                 let display = if ext_value.is_empty() {
                     placeholder
                 } else {
@@ -3004,9 +5458,10 @@ fn render_node(
                     .text_size(px(size_pt))
                     .line_height(px((size_pt * 1.32).max(20.0)))
                     .text_color(text_col);
-                text_row = match align_kw.map(|s| s.to_ascii_lowercase()).as_deref() {
-                    Some("center") => text_row.justify_center(),
-                    Some("trailing") | Some("right") => text_row.justify_end(),
+                text_row = apply_plain_div_typography_flags(text_row, italic, tabular_nums);
+                text_row = match resolve_text_align_for_rtl(align_kw, is_rtl) {
+                    TextAlign::Center => text_row.justify_center(),
+                    TextAlign::Right => text_row.justify_end(),
                     _ => text_row.justify_start(),
                 };
                 let mut inner = div()
@@ -3016,8 +5471,10 @@ fn render_node(
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .px(px(pad_x))
-                    .py(px(pad_y))
+                    .pt(px(pad.top))
+                    .pr(px(pad.right))
+                    .pb(px(pad.bottom))
+                    .pl(px(pad.left))
                     .child(text_row.child(display));
                 if !has_explicit_width {
                     inner = inner.child(IntrinsicWidthSpacer::new(ideal_content_w));
@@ -3032,6 +5489,20 @@ fn render_node(
                 } else {
                     ext_value.to_string()
                 };
+                let mut text_div = div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .font_family(family)
+                    .font_weight(weight.to_gpui())
+                    .text_size(px(size_pt))
+                    .text_color(if ext_value.is_empty() {
+                        fg.opacity(0.38)
+                    } else {
+                        fg
+                    });
+                text_div = apply_plain_div_typography_flags(text_div, italic, tabular_nums);
                 let mut inner = div()
                     .w_full()
                     .min_w_0()
@@ -3039,30 +5510,17 @@ fn render_node(
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .px(px(pad_x))
-                    .py(px(pad_y))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .font_family(family)
-                            .font_weight(weight.to_gpui())
-                            .text_size(px(size_pt))
-                            .text_color(if ext_value.is_empty() {
-                                fg.opacity(0.38)
-                            } else {
-                                fg
-                            })
-                            .child(display),
-                    );
+                    .pt(px(pad.top))
+                    .pr(px(pad.right))
+                    .pb(px(pad.bottom))
+                    .pl(px(pad.left))
+                    .child(text_div.child(display));
                 if !has_explicit_width {
                     inner = inner.child(IntrinsicWidthSpacer::new(ideal_content_w));
                 }
                 d = d.child(inner);
             }
-            d = apply_motion_and_offset(d, node, &props, opts);
+            d = apply_motion_and_transition(d, node, &props, opts, transition_frame);
             d.into_any_element()
         }
         other => {
@@ -3073,10 +5531,13 @@ fn render_node(
                 radius,
                 is_root,
                 parent_is_hstack,
+                is_rtl,
+                transition_frame,
                 client,
                 theme,
                 fonts,
                 text_inputs,
+                bounds_reg,
                 opts,
                 callbacks,
                 is_edit_mode,
@@ -3106,11 +5567,35 @@ pub fn collect_text_field_specs(
     apply_live_overrides: bool,
     out: &mut Vec<TextFieldSyncSpec>,
 ) {
+    collect_text_field_specs_inner(
+        node,
+        scope_id,
+        false,
+        client,
+        theme,
+        fonts,
+        apply_live_overrides,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_text_field_specs_inner(
+    node: &RenderNode,
+    scope_id: &str,
+    inherited_rtl: bool,
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+    fonts: &FontCatalog,
+    apply_live_overrides: bool,
+    out: &mut Vec<TextFieldSyncSpec>,
+) {
     if node.kind == "if" {
         if let Some(active) = node.children.first() {
-            collect_text_field_specs(
+            collect_text_field_specs_inner(
                 active,
                 scope_id,
+                inherited_rtl,
                 client,
                 theme,
                 fonts,
@@ -3121,13 +5606,15 @@ pub fn collect_text_field_specs(
         return;
     }
 
+    let props = node_props(node, client, apply_live_overrides);
+    let is_rtl = resolve_layout_direction(&props, inherited_rtl);
+
     if matches!(
         node.kind.as_str(),
         "text-field" | "text-area" | "password-field"
     ) {
         let is_area = node.kind == "text-area";
         let is_password = node.kind == "password-field";
-        let props = node_props(node, client, apply_live_overrides);
         let placeholder = string_val(props.get("placeholder")).unwrap_or_default();
         let bound = state_bind_val(props.get("bind"));
         let on_submit = if is_area {
@@ -3142,17 +5629,19 @@ pub fn collect_text_field_specs(
             .unwrap_or(if is_area { 15.0 } else { 16.0 })
             .clamp(6.0, 240.0);
         let rows = number_val(props.get("rows")).unwrap_or(4.0).clamp(1.0, 24.0) as usize;
+        let max_length = number_val(props.get("max-length"))
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.floor() as usize);
         let weight =
             RefinelWeight::from_keyword(keyword_val(props.get("weight")), RefinelWeight::Regular);
         let family = fonts.resolve(props.get("font"));
+        let italic = bool_val(props.get("italic")).unwrap_or(false);
+        let tabular_nums = bool_val(props.get("tabular-nums")).unwrap_or(false);
         let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
-        let (pad_x, pad_y) = resolved_padding(&props, 12.0, 10.0);
-        let align = match keyword_val(props.get("align"))
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("center") => TextHorizontalAlign::Center,
-            Some("trailing") | Some("right") => TextHorizontalAlign::Trailing,
+        let pad = resolved_padding_edges(&props, 12.0, 10.0);
+        let align = match resolve_text_align_for_rtl(keyword_val(props.get("align")), is_rtl) {
+            TextAlign::Center => TextHorizontalAlign::Center,
+            TextAlign::Right => TextHorizontalAlign::Trailing,
             _ => TextHorizontalAlign::Leading,
         };
         let radius = number_val(props.get("radius")).unwrap_or(0.0);
@@ -3161,7 +5650,7 @@ pub fn collect_text_field_specs(
             || percent_val(props.get("width")).is_some()
             || is_fill_val(props.get("width"));
         let intrinsic_content_width = (!has_explicit_width)
-            .then(|| default_text_field_content_width(&placeholder, size_pt, pad_x));
+            .then(|| default_text_field_content_width(&placeholder, size_pt, (pad.left + pad.right) * 0.5));
         out.push(TextFieldSyncSpec {
             key: format!("tf:{scope_id}:{}", node.id),
             node_id: node.id.clone(),
@@ -3179,19 +5668,26 @@ pub fn collect_text_field_specs(
                 font_family: family,
                 font_weight: weight.to_gpui(),
                 font_size: size_pt,
+                italic,
+                tabular_nums,
                 text_color: fg,
                 placeholder_color: fg.opacity(0.38),
                 selection_bg: theme.accent.opacity(0.28),
                 caret_color: theme.accent,
                 bg_color: None,
                 radius,
-                pad_x,
-                pad_y,
+                pad_x: (pad.left + pad.right) * 0.5,
+                pad_y: (pad.top + pad.bottom) * 0.5,
+                pad_top: Some(pad.top),
+                pad_right: Some(pad.right),
+                pad_bottom: Some(pad.bottom),
+                pad_left: Some(pad.left),
                 align,
                 masked: is_password,
                 multiline: is_area,
                 enter_inserts_newline: is_area,
                 max_lines: if is_area { rows } else { 1 },
+                max_length,
                 line_height: None,
                 intrinsic_content_width,
             },
@@ -3199,9 +5695,10 @@ pub fn collect_text_field_specs(
     }
 
     for child in &node.children {
-        collect_text_field_specs(
+        collect_text_field_specs_inner(
             child,
             scope_id,
+            is_rtl,
             client,
             theme,
             fonts,
@@ -3347,22 +5844,127 @@ pub(crate) fn should_prevent_flex_shrink(
     }
 }
 
-fn resolved_padding(
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct EdgeInsets {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+impl EdgeInsets {
+    pub(crate) fn scaled(self, scale: f32) -> Self {
+        Self {
+            top: self.top * scale,
+            right: self.right * scale,
+            bottom: self.bottom * scale,
+            left: self.left * scale,
+        }
+    }
+
+    pub(crate) fn min_side(self) -> f32 {
+        self.top.min(self.right).min(self.bottom).min(self.left)
+    }
+}
+
+/// Resolves 4-sided padding with precedence: specific side > axis (`padding-x`/`padding-y`) > uniform (`padding`) > default.
+pub(crate) fn resolved_padding_edges(
     props: &HashMap<String, ResolvedPropValue>,
     default_x: f32,
     default_y: f32,
-) -> (f32, f32) {
+) -> EdgeInsets {
     let base = number_val(props.get("padding"));
     let px_val = number_val(props.get("padding-x")).or(base).unwrap_or(default_x);
     let py_val = number_val(props.get("padding-y")).or(base).unwrap_or(default_y);
-    (px_val, py_val)
+    EdgeInsets {
+        top: number_val(props.get("padding-top")).unwrap_or(py_val).max(0.0),
+        right: number_val(props.get("padding-right")).unwrap_or(px_val).max(0.0),
+        bottom: number_val(props.get("padding-bottom")).unwrap_or(py_val).max(0.0),
+        left: number_val(props.get("padding-left")).unwrap_or(px_val).max(0.0),
+    }
 }
 
-fn resolved_margin(props: &HashMap<String, ResolvedPropValue>) -> (f32, f32) {
+/// Resolves 4-sided margin with precedence: specific side > axis (`margin-x`/`margin-y`) > uniform (`margin`) > 0.
+pub(crate) fn resolved_margin_edges(props: &HashMap<String, ResolvedPropValue>) -> EdgeInsets {
     let base = number_val(props.get("margin"));
     let mx_val = number_val(props.get("margin-x")).or(base).unwrap_or(0.0);
     let my_val = number_val(props.get("margin-y")).or(base).unwrap_or(0.0);
-    (mx_val, my_val)
+    EdgeInsets {
+        top: number_val(props.get("margin-top")).unwrap_or(my_val).max(0.0),
+        right: number_val(props.get("margin-right")).unwrap_or(mx_val).max(0.0),
+        bottom: number_val(props.get("margin-bottom")).unwrap_or(my_val).max(0.0),
+        left: number_val(props.get("margin-left")).unwrap_or(mx_val).max(0.0),
+    }
+}
+
+pub(crate) fn apply_padding_edges(
+    d: gpui::Stateful<gpui::Div>,
+    edges: EdgeInsets,
+) -> gpui::Stateful<gpui::Div> {
+    d.pt(px(edges.top))
+        .pr(px(edges.right))
+        .pb(px(edges.bottom))
+        .pl(px(edges.left))
+}
+
+pub(crate) fn apply_margin_edges(
+    d: gpui::Stateful<gpui::Div>,
+    edges: EdgeInsets,
+) -> gpui::Stateful<gpui::Div> {
+    d.when(edges.top > 0.0, |el| el.mt(px(edges.top)))
+        .when(edges.right > 0.0, |el| el.mr(px(edges.right)))
+        .when(edges.bottom > 0.0, |el| el.mb(px(edges.bottom)))
+        .when(edges.left > 0.0, |el| el.ml(px(edges.left)))
+}
+
+pub(crate) fn tabular_nums_features() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
+}
+
+pub(crate) fn apply_font_style_and_features(
+    mut f: Font,
+    italic: bool,
+    tabular_nums: bool,
+) -> Font {
+    if italic {
+        f.style = FontStyle::Italic;
+    }
+    if tabular_nums {
+        f.features = tabular_nums_features();
+    }
+    f
+}
+
+pub(crate) fn apply_div_typography_flags(
+    mut d: gpui::Stateful<gpui::Div>,
+    italic: bool,
+    tabular_nums: bool,
+) -> gpui::Stateful<gpui::Div> {
+    if italic {
+        d = d.italic();
+    }
+    if tabular_nums {
+        d.text_style()
+            .get_or_insert_with(Default::default)
+            .font_features = Some(tabular_nums_features());
+    }
+    d
+}
+
+pub(crate) fn apply_plain_div_typography_flags(
+    mut d: gpui::Div,
+    italic: bool,
+    tabular_nums: bool,
+) -> gpui::Div {
+    if italic {
+        d = d.italic();
+    }
+    if tabular_nums {
+        d.text_style()
+            .get_or_insert_with(Default::default)
+            .font_features = Some(tabular_nums_features());
+    }
+    d
 }
 
 fn resolved_justify(props: &HashMap<String, ResolvedPropValue>) -> Option<MainAxisJustify> {
@@ -3528,12 +6130,60 @@ pub(crate) fn apply_corner_radii(
     d
 }
 
-pub(crate) fn apply_background_fill(
-    mut d: gpui::Stateful<gpui::Div>,
+/// Computes the Plan M8 radial gradient radius (`min(width, height) / 2`).
+pub(crate) fn radial_gradient_radius(width: f32, height: f32) -> f32 {
+    width.min(height).max(0.0) * 0.5
+}
+
+/// Samples a sorted list of `(Hsla, position)` gradient stops at `t` in `[0.0, 1.0]`.
+pub(crate) fn sample_gradient_stops(stops: &[(Hsla, f32)], t: f32) -> Hsla {
+    if stops.is_empty() {
+        return gpui::transparent_black();
+    }
+    let t = t.clamp(0.0, 1.0);
+    if t <= stops[0].1 {
+        return stops[0].0;
+    }
+    for pair in stops.windows(2) {
+        let (c0, p0) = pair[0];
+        let (c1, p1) = pair[1];
+        if t <= p1 {
+            let span = (p1 - p0).max(1e-6);
+            let frac = ((t - p0) / span).clamp(0.0, 1.0);
+            return theme::lerp_hsla(c0, c1, frac);
+        }
+    }
+    stops[stops.len() - 1].0
+}
+
+fn resolved_radial_stops(
     props: &HashMap<String, ResolvedPropValue>,
     theme: &ResolvedTheme,
+) -> Option<Vec<(Hsla, f32)>> {
+    let ResolvedPropValue::RadialGradient { stops } = props.get("bg")? else {
+        return None;
+    };
+    if stops.len() < 2 {
+        return None;
+    }
+    let mut out: Vec<(Hsla, f32)> = stops
+        .iter()
+        .map(|s| {
+            let hex = if theme.is_dark { &s.dark } else { &s.light };
+            let c = theme::parse_hex_hsla(hex).unwrap_or_else(gpui::transparent_black);
+            (c, (s.position as f32).clamp(0.0, 1.0))
+        })
+        .collect();
+    out.sort_by(|a, b| a.1.total_cmp(&b.1));
+    Some(out)
+}
+
+pub(crate) fn apply_background_fill_with_rotation(
+    mut d: gpui::Stateful<gpui::Div>,
+    props: &HashMap<String, ResolvedPropValue>,
+    rotate_deg: f32,
+    theme: &ResolvedTheme,
 ) -> gpui::Stateful<gpui::Div> {
-    let rotate_deg = rotate_val(props.get("rotate"));
     if rotate_deg.abs() > 0.01 {
         // Rotated shapes paint their background via rotated PathBuilder canvas.
         return d;
@@ -3560,6 +6210,9 @@ pub(crate) fn apply_background_fill(
                 linear_color_stop(c1, last.position as f32),
             ));
         }
+        Some(ResolvedPropValue::RadialGradient { .. }) => {
+            // Painted via concentric multi-ring canvas layer in `apply_backdrop_and_border_with_rotation`.
+        }
         _ => {
             if let Some(bg) = color_val(props.get("bg"), theme) {
                 d = d.bg(bg);
@@ -3569,135 +6222,410 @@ pub(crate) fn apply_background_fill(
     d
 }
 
-pub(crate) fn apply_backdrop_layers(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DecorationOverlayLayer {
+    RadialGradient,
+    RotatedFillAndBorder,
+    BackdropBlur,
+    PartialCircularBorder,
+    StyledBorder,
+}
+
+fn resolved_border_widths(props: &HashMap<String, ResolvedPropValue>) -> (f32, f32, f32, f32) {
+    let base = number_val(props.get("border")).unwrap_or(0.0).max(0.0);
+    let top = number_val(props.get("border-top")).unwrap_or(base).max(0.0);
+    let right = number_val(props.get("border-right"))
+        .unwrap_or(base)
+        .max(0.0);
+    let bottom = number_val(props.get("border-bottom"))
+        .unwrap_or(base)
+        .max(0.0);
+    let left = number_val(props.get("border-left"))
+        .unwrap_or(base)
+        .max(0.0);
+    (top, right, bottom, left)
+}
+
+fn has_styled_border_overlay(props: &HashMap<String, ResolvedPropValue>) -> bool {
+    let (top, right, bottom, left) = resolved_border_widths(props);
+    (top > 0.0 || right > 0.0 || bottom > 0.0 || left > 0.0) && border_style_val(props) != "solid"
+}
+
+fn rotated_fill_color(
+    props: &HashMap<String, ResolvedPropValue>,
+    theme: &ResolvedTheme,
+) -> Option<Hsla> {
+    match props.get("bg") {
+        Some(ResolvedPropValue::LinearGradient { stops, .. })
+        | Some(ResolvedPropValue::RadialGradient { stops })
+            if !stops.is_empty() =>
+        {
+            let s0 = &stops[0];
+            theme::parse_hex_hsla(if theme.is_dark { &s0.dark } else { &s0.light })
+        }
+        other => color_val(other, theme),
+    }
+}
+
+fn is_circular_border_candidate(
+    props: &HashMap<String, ResolvedPropValue>,
+    radii: (f32, f32, f32, f32),
+) -> bool {
+    let min_r = radii.0.min(radii.1).min(radii.2).min(radii.3);
+    if min_r <= 0.0 {
+        return false;
+    }
+    if let (Some(w), Some(h)) = (number_val(props.get("width")), number_val(props.get("height"))) {
+        let min_dim = w.min(h);
+        min_dim > 0.0 && min_r >= min_dim * 0.45
+    } else {
+        min_r >= 100.0
+    }
+}
+
+fn has_partial_circular_solid_border(
+    props: &HashMap<String, ResolvedPropValue>,
+    radii: (f32, f32, f32, f32),
+) -> bool {
+    if border_style_val(props) != "solid" || !is_circular_border_candidate(props, radii) {
+        return false;
+    }
+    let (top, right, bottom, left) = resolved_border_widths(props);
+    let has_any = top > 0.0 || right > 0.0 || bottom > 0.0 || left > 0.0;
+    let uniform = (top - right).abs() < 0.01
+        && (top - bottom).abs() < 0.01
+        && (top - left).abs() < 0.01
+        && top > 0.0;
+    has_any && !uniform
+}
+
+pub(crate) fn circular_border_arc_segments(
+    widths: (f32, f32, f32, f32),
+) -> Vec<(f32, f32, f32)> {
+    let (top, right, bottom, left) = widths;
+    let uniform = (top - right).abs() < 0.01
+        && (top - bottom).abs() < 0.01
+        && (top - left).abs() < 0.01
+        && top > 0.0;
+    if uniform {
+        return vec![(top, 0.0, std::f32::consts::TAU)];
+    }
+    let sides = [
+        (top, -3.0 * PI * 0.25, -PI * 0.25),
+        (right, -PI * 0.25, PI * 0.25),
+        (bottom, PI * 0.25, 3.0 * PI * 0.25),
+        (left, 3.0 * PI * 0.25, 5.0 * PI * 0.25),
+    ];
+    let mut segments: Vec<(f32, f32, f32)> = Vec::with_capacity(4);
+    for (stroke_w, start, end) in sides {
+        if stroke_w <= 0.0 {
+            continue;
+        }
+        if let Some(prev) = segments.last_mut()
+            && (prev.0 - stroke_w).abs() < 0.01
+            && (prev.2 - start).abs() < 0.01
+        {
+            prev.2 = end;
+        } else {
+            segments.push((stroke_w, start, end));
+        }
+    }
+    // Wrap-around merge when left connects back to top.
+    if segments.len() >= 2
+        && (segments[0].0 - segments.last().unwrap().0).abs() < 0.01
+        && ((segments.last().unwrap().2 - std::f32::consts::TAU) - segments[0].1).abs() < 0.01
+    {
+        let last = segments.pop().unwrap();
+        segments[0].1 = last.1 - std::f32::consts::TAU;
+    }
+    segments
+}
+
+fn paint_circular_border_arcs(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    widths: (f32, f32, f32, f32),
+    rotate_rad: f32,
+    border_color: Hsla,
+) {
+    use crate::canvas_controls::{ArcStroke, paint_arc_stroke};
+    let (top, right, bottom, left) = widths;
+    let max_stroke = top.max(right).max(bottom).max(left);
+    if max_stroke <= 0.0 {
+        return;
+    }
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    let cx = f32::from(bounds.origin.x) + bw * 0.5;
+    let cy = f32::from(bounds.origin.y) + bh * 0.5;
+    let radius = (bw.min(bh) * 0.5 - max_stroke * 0.5).max(1.0);
+    for (stroke_w, start, end) in circular_border_arc_segments(widths) {
+        let span = (end - start).abs();
+        let steps = ((span / (PI * 0.5)) * 18.0).round().clamp(12.0, 48.0) as usize;
+        paint_arc_stroke(
+            window,
+            ArcStroke {
+                cx,
+                cy,
+                radius,
+                start: start + rotate_rad,
+                end: end + rotate_rad,
+                stroke_w,
+                color: border_color,
+                steps,
+            },
+        );
+    }
+}
+
+/// Returns the deterministic paint order of `.absolute().inset_0()` decoration canvas layers
+/// for a node. Backdrop layers (radial gradient, backdrop blur) always precede styled
+/// dashed/dotted borders so borders remain visible above opaque radial-gradient fills.
+pub(crate) fn decoration_overlay_order(
+    props: &HashMap<String, ResolvedPropValue>,
+    rotate_deg: f32,
+    theme: &ResolvedTheme,
+) -> Vec<DecorationOverlayLayer> {
+    let mut layers = Vec::new();
+    let radii = resolved_corner_radii(props, 0.0);
+    if rotate_deg.abs() <= 0.01 && resolved_radial_stops(props, theme).is_some() {
+        layers.push(DecorationOverlayLayer::RadialGradient);
+    }
+    if rotate_deg.abs() > 0.01 {
+        let fill_color = rotated_fill_color(props, theme);
+        let (top, right, bottom, left) = resolved_border_widths(props);
+        if fill_color.is_some() || top > 0.0 || right > 0.0 || bottom > 0.0 || left > 0.0 {
+            layers.push(DecorationOverlayLayer::RotatedFillAndBorder);
+        }
+    }
+    if number_val(props.get("backdrop-blur")).unwrap_or(0.0) > 0.0 {
+        layers.push(DecorationOverlayLayer::BackdropBlur);
+    }
+    if rotate_deg.abs() <= 0.01 && has_partial_circular_solid_border(props, radii) {
+        layers.push(DecorationOverlayLayer::PartialCircularBorder);
+    }
+    if rotate_deg.abs() <= 0.01 && has_styled_border_overlay(props) {
+        layers.push(DecorationOverlayLayer::StyledBorder);
+    }
+    layers
+}
+
+pub(crate) fn apply_backdrop_and_border_with_rotation(
     mut d: gpui::Stateful<gpui::Div>,
     props: &HashMap<String, ResolvedPropValue>,
     radii: (f32, f32, f32, f32),
+    rotate_deg: f32,
     theme: &ResolvedTheme,
 ) -> gpui::Stateful<gpui::Div> {
-    let backdrop_blur = number_val(props.get("backdrop-blur")).unwrap_or(0.0);
-    let rotate_deg = rotate_val(props.get("rotate"));
+    d = apply_solid_border_if_needed(d, props, rotate_deg, theme);
+    for layer in decoration_overlay_order(props, rotate_deg, theme) {
+        match layer {
+            DecorationOverlayLayer::RadialGradient => {
+                if let Some(stops) = resolved_radial_stops(props, theme) {
+                    let (tl, tr, br, bl) = radii;
+                    d = d.child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let bw = f32::from(bounds.size.width);
+                                let bh = f32::from(bounds.size.height);
+                                if bw <= 0.5 || bh <= 0.5 {
+                                    return;
+                                }
+                                let outer_color = sample_gradient_stops(&stops, 1.0);
+                                let mut base_q = fill(bounds, outer_color);
+                                base_q.corner_radii = Corners {
+                                    top_left: px(tl),
+                                    top_right: px(tr),
+                                    bottom_right: px(br),
+                                    bottom_left: px(bl),
+                                };
+                                window.paint_quad(base_q);
 
-    if rotate_deg.abs() > 0.01 {
-        let fill_color = match props.get("bg") {
-            Some(ResolvedPropValue::LinearGradient { stops, .. }) if !stops.is_empty() => {
-                let s0 = &stops[0];
-                theme::parse_hex_hsla(if theme.is_dark { &s0.dark } else { &s0.light })
-            }
-            other => color_val(other, theme),
-        };
-        let border_w = number_val(props.get("border")).unwrap_or(0.0);
-        let border_color = color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
-        if fill_color.is_some() || border_w > 0.0 {
-            let rad = rotate_deg.to_radians();
-            let (sin_r, cos_r) = rad.sin_cos();
-            d = d.child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        let cx = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
-                        let cy = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
-                        let hw = f32::from(bounds.size.width) * 0.5;
-                        let hh = f32::from(bounds.size.height) * 0.5;
-                        let rot_pt = |dx: f32, dy: f32| {
-                            point(
-                                px(cx + dx * cos_r - dy * sin_r),
-                                px(cy + dx * sin_r + dy * cos_r),
-                            )
-                        };
-                        let corners = [
-                            rot_pt(-hw, -hh),
-                            rot_pt(hw, -hh),
-                            rot_pt(hw, hh),
-                            rot_pt(-hw, hh),
-                        ];
-                        if let Some(bg) = fill_color {
-                            let mut b = PathBuilder::fill();
-                            b.move_to(corners[0]);
-                            b.line_to(corners[1]);
-                            b.line_to(corners[2]);
-                            b.line_to(corners[3]);
-                            b.close();
-                            if let Ok(path) = b.build() {
-                                window.paint_path(path, bg);
-                            }
-                        }
-                        if border_w > 0.0 {
-                            let mut b = PathBuilder::stroke(px(border_w));
-                            b.move_to(corners[0]);
-                            b.line_to(corners[1]);
-                            b.line_to(corners[2]);
-                            b.line_to(corners[3]);
-                            b.close();
-                            if let Ok(path) = b.build() {
-                                window.paint_path(path, border_color);
-                            }
-                        }
-                    },
-                )
-                .absolute()
-                .inset_0(),
-            );
-        }
-    }
-
-    if backdrop_blur > 0.0 {
-        let strength = (backdrop_blur / 24.0).clamp(0.15, 1.0);
-        let glass_tint = if theme.is_dark {
-            hsla(220.0 / 360.0, 0.22, 0.72, 0.12 + 0.14 * strength)
-        } else {
-            hsla(0.0, 0.0, 1.0, 0.32 + 0.24 * strength)
-        };
-        let top_sheen = if theme.is_dark {
-            hsla(0.0, 0.0, 1.0, 0.16 * strength)
-        } else {
-            hsla(0.0, 0.0, 1.0, 0.55 * strength)
-        };
-        let (tl, tr, br, bl) = radii;
-        d = d.child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, _| {
-                    let mut q = fill(
-                        bounds,
-                        linear_gradient(
-                            180.0,
-                            linear_color_stop(top_sheen, 0.0),
-                            linear_color_stop(glass_tint, 0.35),
-                        ),
+                                let radius = radial_gradient_radius(bw, bh);
+                                if radius <= 0.5 {
+                                    return;
+                                }
+                                let cx = f32::from(bounds.origin.x) + bw * 0.5;
+                                let cy = f32::from(bounds.origin.y) + bh * 0.5;
+                                const RINGS: usize = 24;
+                                for step in (1..=RINGS).rev() {
+                                    let t = (step as f32 - 0.5) / RINGS as f32;
+                                    let r = radius * (step as f32 / RINGS as f32);
+                                    let color = sample_gradient_stops(&stops, t);
+                                    let circle_bounds = Bounds::new(
+                                        point(px(cx - r), px(cy - r)),
+                                        size(px(r * 2.0), px(r * 2.0)),
+                                    );
+                                    let mut q = fill(circle_bounds, color);
+                                    q.corner_radii = Corners::all(px(r));
+                                    window.paint_quad(q);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
                     );
-                    q.corner_radii = Corners {
-                        top_left: px(tl),
-                        top_right: px(tr),
-                        bottom_right: px(br),
-                        bottom_left: px(bl),
+                }
+            }
+            DecorationOverlayLayer::RotatedFillAndBorder => {
+                let fill_color = rotated_fill_color(props, theme);
+                let widths = resolved_border_widths(props);
+                let has_any_border =
+                    widths.0 > 0.0 || widths.1 > 0.0 || widths.2 > 0.0 || widths.3 > 0.0;
+                let border_w = number_val(props.get("border")).unwrap_or(0.0);
+                let border_color =
+                    color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
+                if fill_color.is_some() || has_any_border {
+                    let rad = rotate_deg.to_radians();
+                    let (sin_r, cos_r) = rad.sin_cos();
+                    let min_r = radii.0.min(radii.1).min(radii.2).min(radii.3);
+                    d = d.child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let bw = f32::from(bounds.size.width);
+                                let bh = f32::from(bounds.size.height);
+                                let is_circle = min_r > 0.0 && min_r >= bw.min(bh) * 0.45;
+                                if is_circle {
+                                    if let Some(bg) = fill_color {
+                                        let mut q = fill(bounds, bg);
+                                        q.corner_radii = Corners::all(px(bw.min(bh) * 0.5));
+                                        window.paint_quad(q);
+                                    }
+                                    if has_any_border {
+                                        paint_circular_border_arcs(
+                                            window,
+                                            bounds,
+                                            widths,
+                                            rad,
+                                            border_color,
+                                        );
+                                    }
+                                    return;
+                                }
+                                let cx = f32::from(bounds.origin.x) + bw * 0.5;
+                                let cy = f32::from(bounds.origin.y) + bh * 0.5;
+                                let hw = bw * 0.5;
+                                let hh = bh * 0.5;
+                                let rot_pt = |dx: f32, dy: f32| {
+                                    point(
+                                        px(cx + dx * cos_r - dy * sin_r),
+                                        px(cy + dx * sin_r + dy * cos_r),
+                                    )
+                                };
+                                let corners = [
+                                    rot_pt(-hw, -hh),
+                                    rot_pt(hw, -hh),
+                                    rot_pt(hw, hh),
+                                    rot_pt(-hw, hh),
+                                ];
+                                if let Some(bg) = fill_color {
+                                    let mut b = PathBuilder::fill();
+                                    b.move_to(corners[0]);
+                                    b.line_to(corners[1]);
+                                    b.line_to(corners[2]);
+                                    b.line_to(corners[3]);
+                                    b.close();
+                                    if let Ok(path) = b.build() {
+                                        window.paint_path(path, bg);
+                                    }
+                                }
+                                if border_w > 0.0 {
+                                    let mut b = PathBuilder::stroke(px(border_w));
+                                    b.move_to(corners[0]);
+                                    b.line_to(corners[1]);
+                                    b.line_to(corners[2]);
+                                    b.line_to(corners[3]);
+                                    b.close();
+                                    if let Ok(path) = b.build() {
+                                        window.paint_path(path, border_color);
+                                    }
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    );
+                }
+            }
+            DecorationOverlayLayer::BackdropBlur => {
+                let backdrop_blur = number_val(props.get("backdrop-blur")).unwrap_or(0.0);
+                if backdrop_blur > 0.0 {
+                    let strength = (backdrop_blur / 24.0).clamp(0.15, 1.0);
+                    let glass_tint = if theme.is_dark {
+                        hsla(220.0 / 360.0, 0.22, 0.72, 0.12 + 0.14 * strength)
+                    } else {
+                        hsla(0.0, 0.0, 1.0, 0.32 + 0.24 * strength)
                     };
-                    window.paint_quad(q);
-                },
-            )
-            .absolute()
-            .inset_0(),
-        );
+                    let top_sheen = if theme.is_dark {
+                        hsla(0.0, 0.0, 1.0, 0.16 * strength)
+                    } else {
+                        hsla(0.0, 0.0, 1.0, 0.55 * strength)
+                    };
+                    let (tl, tr, br, bl) = radii;
+                    d = d.child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let mut q = fill(
+                                    bounds,
+                                    linear_gradient(
+                                        180.0,
+                                        linear_color_stop(top_sheen, 0.0),
+                                        linear_color_stop(glass_tint, 0.35),
+                                    ),
+                                );
+                                q.corner_radii = Corners {
+                                    top_left: px(tl),
+                                    top_right: px(tr),
+                                    bottom_right: px(br),
+                                    bottom_left: px(bl),
+                                };
+                                window.paint_quad(q);
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    );
+                }
+            }
+            DecorationOverlayLayer::PartialCircularBorder => {
+                let widths = resolved_border_widths(props);
+                let border_color =
+                    color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
+                d = d.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            paint_circular_border_arcs(window, bounds, widths, 0.0, border_color);
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                );
+            }
+            DecorationOverlayLayer::StyledBorder => {
+                d = append_styled_border_canvas(d, props, theme);
+            }
+        }
     }
     d
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_size_and_bg(
     mut d: gpui::Stateful<gpui::Div>,
     kind: &str,
     props: &HashMap<String, ResolvedPropValue>,
     is_root: bool,
     parent_is_hstack: bool,
+    scale: f32,
+    rotate_deg: f32,
     theme: &ResolvedTheme,
 ) -> gpui::Stateful<gpui::Div> {
-    let scale = scale_val(props.get("scale"));
-    let (margin_x, margin_y) = resolved_margin(props);
-    if margin_x > 0.0 {
-        d = d.mx(px(margin_x));
-    }
-    if margin_y > 0.0 {
-        d = d.my(px(margin_y));
-    }
+    let margin = resolved_margin_edges(props);
+    d = apply_margin_edges(d, margin);
     if is_root {
         d = d.w_full().min_h_full().flex_shrink_0();
     } else {
@@ -3707,33 +6635,42 @@ fn apply_size_and_bg(
         let height_percent = percent_val(props.get("height"));
         let width_fill = is_fill_val(props.get("width"));
         let height_fill = is_fill_val(props.get("height"));
-        if width_fill {
-            if parent_is_hstack {
-                d = d.flex_1().min_w_0();
-            } else {
-                d = d.w_full().min_w_0();
-            }
-        } else if let Some(pct) = width_percent {
-            d = d.w(relative(pct / 100.0)).min_w_0();
-        } else if let Some(w) = explicit_w {
-            d = d.w(px(w * scale));
+        let flex_weight = flex_val(props);
+        if let Some(weight) = flex_weight {
+            d = apply_flex_prop(d, weight, parent_is_hstack);
         }
-        if height_fill {
-            if parent_is_hstack {
-                d = d.h_full();
-            } else {
-                d = d.flex_1().min_h_0();
+        if !(parent_is_hstack && flex_weight.is_some()) {
+            if width_fill {
+                if parent_is_hstack {
+                    d = d.flex_1().min_w_0();
+                } else {
+                    d = d.w_full().min_w_0();
+                }
+            } else if let Some(pct) = width_percent {
+                d = d.w(relative(pct / 100.0)).min_w_0();
+            } else if let Some(w) = explicit_w {
+                d = d.w(px(w * scale));
             }
-        } else if let Some(pct) = height_percent {
-            d = d.h(relative(pct / 100.0)).min_h_0();
-        } else if let Some(h) = explicit_h {
-            d = d.h(px(h * scale));
         }
-        let main_axis_fill = if parent_is_hstack {
-            width_fill
-        } else {
-            height_fill
-        };
+        if !(!parent_is_hstack && flex_weight.is_some()) {
+            if height_fill {
+                if parent_is_hstack {
+                    d = d.h_full();
+                } else {
+                    d = d.flex_1().min_h_0();
+                }
+            } else if let Some(pct) = height_percent {
+                d = d.h(relative(pct / 100.0)).min_h_0();
+            } else if let Some(h) = explicit_h {
+                d = d.h(px(h * scale));
+            }
+        }
+        let main_axis_fill = flex_weight.is_some()
+            || if parent_is_hstack {
+                width_fill
+            } else {
+                height_fill
+            };
         if !main_axis_fill
             && should_prevent_flex_shrink(
                 kind,
@@ -3746,8 +6683,8 @@ fn apply_size_and_bg(
         }
         d = apply_size_constraints(d, props, is_root);
     }
-    d = apply_background_fill(d, props, theme);
-    apply_element_shadow(d, props)
+    d = apply_background_fill_with_rotation(d, props, rotate_deg, theme);
+    apply_element_shadow(d, props, theme)
 }
 
 pub(crate) fn aspect_ratio_val(val: Option<&ResolvedPropValue>) -> Option<f32> {
@@ -3796,12 +6733,43 @@ pub(crate) fn apply_size_constraints(
     d
 }
 
-pub(crate) fn apply_element_shadow(
-    mut d: gpui::Stateful<gpui::Div>,
+/// Resolves drop shadows for a node. When ANY structured shadow prop (`:shadow-color`,
+/// `:shadow-x`, `:shadow-y`, `:shadow-blur`) is set, legacy `:shadow` is suppressed and
+/// replaced by the structured drop shadow (Plan m5).
+pub(crate) fn resolve_element_shadows(
     props: &HashMap<String, ResolvedPropValue>,
-) -> gpui::Stateful<gpui::Div> {
+    theme: &ResolvedTheme,
+) -> Vec<BoxShadow> {
     let mut shadows = Vec::new();
-    if let Some(strength) = number_val(props.get("shadow")) {
+    let has_structured = props.contains_key("shadow-color")
+        || props.contains_key("shadow-x")
+        || props.contains_key("shadow-y")
+        || props.contains_key("shadow-blur");
+    if has_structured {
+        let color = color_val(props.get("shadow-color"), theme).unwrap_or_else(|| {
+            let alpha = number_val(props.get("shadow"))
+                .map(|s| refinel_core::shadow_alpha(f64::from(s)) as f32)
+                .filter(|a| *a > 0.0)
+                .unwrap_or(0.20);
+            hsla(0.0, 0.0, 0.0, alpha)
+        });
+        let offset_x = number_val(props.get("shadow-x"))
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let offset_y = number_val(props.get("shadow-y"))
+            .filter(|v| v.is_finite())
+            .unwrap_or(refinel_core::SHADOW_OFFSET_Y as f32);
+        let blur_radius = number_val(props.get("shadow-blur"))
+            .filter(|v| v.is_finite())
+            .unwrap_or(refinel_core::SHADOW_BLUR_RADIUS as f32)
+            .max(0.0);
+        shadows.push(BoxShadow {
+            color,
+            offset: point(px(offset_x), px(offset_y)),
+            blur_radius: px(blur_radius),
+            spread_radius: px(0.0),
+        });
+    } else if let Some(strength) = number_val(props.get("shadow")) {
         let alpha = refinel_core::shadow_alpha(f64::from(strength)) as f32;
         if alpha > 0.0 {
             shadows.push(BoxShadow {
@@ -3822,31 +6790,123 @@ pub(crate) fn apply_element_shadow(
             spread_radius: px(blur_r * 0.25),
         });
     }
+    shadows
+}
+
+pub(crate) fn apply_element_shadow(
+    mut d: gpui::Stateful<gpui::Div>,
+    props: &HashMap<String, ResolvedPropValue>,
+    theme: &ResolvedTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let shadows = resolve_element_shadows(props, theme);
     if !shadows.is_empty() {
         d = d.shadow(shadows);
     }
     d
 }
 
-pub(crate) fn apply_border(
+pub(crate) fn border_style_val(props: &HashMap<String, ResolvedPropValue>) -> &'static str {
+    match keyword_val(props.get("border-style"))
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("dashed") => "dashed",
+        Some("dotted") => "dotted",
+        _ => "solid",
+    }
+}
+
+fn paint_dotted_rounded_rect(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    radius: f32,
+    stroke_w: f32,
+    gap: f32,
+    color: Hsla,
+) {
+    let segs = build_dashed_rounded_rect_segments(bounds, radius, stroke_w.max(1.0), gap);
+    let dot_r = (stroke_w * 0.5).max(0.75);
+    for seg in segs {
+        if let Some(&(x, y)) = seg.first() {
+            let mut q = fill(
+                Bounds::new(
+                    point(px(x - dot_r), px(y - dot_r)),
+                    size(px(dot_r * 2.0), px(dot_r * 2.0)),
+                ),
+                color,
+            );
+            q.corner_radii = Corners::all(px(dot_r));
+            window.paint_quad(q);
+        }
+    }
+}
+
+fn paint_styled_line(
+    window: &mut Window,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    stroke_w: f32,
+    dotted: bool,
+    color: Hsla,
+) {
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let len = dx.hypot(dy);
+    if len < 0.5 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    if dotted {
+        let gap = (stroke_w * 2.5).max(4.0);
+        let step = stroke_w + gap;
+        let dot_r = (stroke_w * 0.5).max(0.75);
+        let mut s = dot_r;
+        while s <= len - dot_r * 0.5 {
+            let x = p0.0 + ux * s;
+            let y = p0.1 + uy * s;
+            let mut q = fill(
+                Bounds::new(
+                    point(px(x - dot_r), px(y - dot_r)),
+                    size(px(dot_r * 2.0), px(dot_r * 2.0)),
+                ),
+                color,
+            );
+            q.corner_radii = Corners::all(px(dot_r));
+            window.paint_quad(q);
+            s += step;
+        }
+    } else {
+        let dash = (stroke_w * 4.0).max(6.0);
+        let gap = (stroke_w * 3.0).max(4.0);
+        let period = dash + gap;
+        let mut s = 0.0_f32;
+        while s < len {
+            let s_end = (s + dash).min(len);
+            let mut b = PathBuilder::stroke(px(stroke_w));
+            b.move_to(point(px(p0.0 + ux * s), px(p0.1 + uy * s)));
+            b.line_to(point(px(p0.0 + ux * s_end), px(p0.1 + uy * s_end)));
+            if let Ok(path) = b.build() {
+                window.paint_path(path, color);
+            }
+            s += period;
+        }
+    }
+}
+
+fn apply_solid_border_if_needed(
     mut d: gpui::Stateful<gpui::Div>,
     props: &HashMap<String, ResolvedPropValue>,
+    rotate_deg: f32,
     theme: &ResolvedTheme,
 ) -> gpui::Stateful<gpui::Div> {
-    if rotate_val(props.get("rotate")).abs() > 0.01 {
+    if rotate_deg.abs() > 0.01
+        || border_style_val(props) != "solid"
+        || has_partial_circular_solid_border(props, resolved_corner_radii(props, 0.0))
+    {
         return d;
     }
-    let base = number_val(props.get("border")).unwrap_or(0.0).max(0.0);
-    let top = number_val(props.get("border-top")).unwrap_or(base).max(0.0);
-    let right = number_val(props.get("border-right"))
-        .unwrap_or(base)
-        .max(0.0);
-    let bottom = number_val(props.get("border-bottom"))
-        .unwrap_or(base)
-        .max(0.0);
-    let left = number_val(props.get("border-left"))
-        .unwrap_or(base)
-        .max(0.0);
+    let (top, right, bottom, left) = resolved_border_widths(props);
     if top > 0.0 || right > 0.0 || bottom > 0.0 || left > 0.0 {
         let color = color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
         d = d.border_color(color);
@@ -3863,6 +6923,104 @@ pub(crate) fn apply_border(
         if left > 0.0 {
             s.border_widths.left = Some(px(left).into());
         }
+    }
+    d
+}
+
+fn append_styled_border_canvas(
+    mut d: gpui::Stateful<gpui::Div>,
+    props: &HashMap<String, ResolvedPropValue>,
+    theme: &ResolvedTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let (top, right, bottom, left) = resolved_border_widths(props);
+    if top <= 0.0 && right <= 0.0 && bottom <= 0.0 && left <= 0.0 {
+        return d;
+    }
+    let style = border_style_val(props);
+    if style == "solid" {
+        return d;
+    }
+    let color = color_val(props.get("border-color"), theme).unwrap_or(theme.text_primary);
+    let dotted = style == "dotted";
+    let radii = resolved_corner_radii(props, 0.0);
+    let max_r = radii.0.max(radii.1).max(radii.2).max(radii.3);
+    let uniform = (top - right).abs() < 0.01
+        && (top - bottom).abs() < 0.01
+        && (top - left).abs() < 0.01
+        && top > 0.0;
+    d = d.child(
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let x0 = f32::from(bounds.origin.x);
+                let y0 = f32::from(bounds.origin.y);
+                let bw = f32::from(bounds.size.width);
+                let bh = f32::from(bounds.size.height);
+                if uniform {
+                    let w = top;
+                    let half = w * 0.5;
+                    if bw <= w || bh <= w {
+                        return;
+                    }
+                    let inset_bounds = Bounds::new(
+                        point(px(x0 + half), px(y0 + half)),
+                        size(px(bw - w), px(bh - w)),
+                    );
+                    let inset_r = (max_r - half).max(0.0);
+                    if dotted {
+                        let gap = (w * 2.5).max(4.0);
+                        paint_dotted_rounded_rect(window, inset_bounds, inset_r, w, gap, color);
+                    } else {
+                        let dash = (w * 4.0).max(6.0);
+                        let gap = (w * 3.0).max(4.0);
+                        paint_dashed_rounded_rect(
+                            window,
+                            inset_bounds,
+                            inset_r,
+                            w,
+                            dash,
+                            gap,
+                            color,
+                        );
+                    }
+                } else {
+                    if top > 0.0 {
+                        let y = y0 + top * 0.5;
+                        paint_styled_line(window, (x0, y), (x0 + bw, y), top, dotted, color);
+                    }
+                    if right > 0.0 {
+                        let x = x0 + bw - right * 0.5;
+                        paint_styled_line(window, (x, y0), (x, y0 + bh), right, dotted, color);
+                    }
+                    if bottom > 0.0 {
+                        let y = y0 + bh - bottom * 0.5;
+                        paint_styled_line(window, (x0, y), (x0 + bw, y), bottom, dotted, color);
+                    }
+                    if left > 0.0 {
+                        let x = x0 + left * 0.5;
+                        paint_styled_line(window, (x, y0), (x, y0 + bh), left, dotted, color);
+                    }
+                }
+            },
+        )
+        .absolute()
+        .inset_0(),
+    );
+    d
+}
+
+pub(crate) fn apply_border_with_rotation(
+    mut d: gpui::Stateful<gpui::Div>,
+    props: &HashMap<String, ResolvedPropValue>,
+    rotate_deg: f32,
+    theme: &ResolvedTheme,
+) -> gpui::Stateful<gpui::Div> {
+    if rotate_deg.abs() > 0.01 {
+        return d;
+    }
+    d = apply_solid_border_if_needed(d, props, rotate_deg, theme);
+    if has_styled_border_overlay(props) {
+        d = append_styled_border_canvas(d, props, theme);
     }
     d
 }
@@ -4034,6 +7192,8 @@ struct RichTextSegment {
     text: String,
     font_family: SharedString,
     weight: FontWeight,
+    italic: bool,
+    tabular_nums: bool,
     color: Hsla,
     bg: Option<Hsla>,
     underline: bool,
@@ -4091,6 +7251,7 @@ impl CanvasRichText {
             }
             let mut f = font(seg.font_family.clone());
             f.weight = seg.weight;
+            f = apply_font_style_and_features(f, seg.italic, seg.tabular_nums);
             runs.push(TextRun {
                 len: chunk.len(),
                 font: f,
@@ -4122,6 +7283,7 @@ impl CanvasRichText {
         for seg in &self.segments {
             let mut f = font(seg.font_family.clone());
             f.weight = seg.weight;
+            f = apply_font_style_and_features(f, seg.italic, seg.tabular_nums);
             for ch in seg.text.chars() {
                 if ch == '\r' {
                     continue;
@@ -4306,7 +7468,17 @@ impl Element for CanvasRichText {
 
         // Use a dynamic measure callback when wrapping so multi-line height adapts to actual width!
         let layout_id = if self.allow_wrap && !single_line_ellipsis {
-            let segments_clone: Vec<(String, SharedString, FontWeight, Hsla, Option<Hsla>, bool, bool)> = self
+            let segments_clone: Vec<(
+                String,
+                SharedString,
+                FontWeight,
+                bool,
+                bool,
+                Hsla,
+                Option<Hsla>,
+                bool,
+                bool,
+            )> = self
                 .segments
                 .iter()
                 .map(|s| {
@@ -4314,6 +7486,8 @@ impl Element for CanvasRichText {
                         s.text.clone(),
                         s.font_family.clone(),
                         s.weight,
+                        s.italic,
+                        s.tabular_nums,
                         s.color,
                         s.bg,
                         s.underline,
@@ -4339,10 +7513,12 @@ impl Element for CanvasRichText {
                 let probe = CanvasRichText {
                     segments: segments_clone
                         .iter()
-                        .map(|(t, ff, wt, col, bg, ul, st)| RichTextSegment {
+                        .map(|(t, ff, wt, it, tn, col, bg, ul, st)| RichTextSegment {
                             text: t.clone(),
                             font_family: ff.clone(),
                             weight: *wt,
+                            italic: *it,
+                            tabular_nums: *tn,
                             color: *col,
                             bg: *bg,
                             underline: *ul,
@@ -4543,7 +7719,7 @@ impl Element for CanvasRichText {
     }
 }
 
-fn node_props(
+pub(crate) fn node_props(
     node: &RenderNode,
     client: &StudioClientState,
     apply_live_overrides: bool,
@@ -4573,6 +7749,7 @@ pub fn string_val(val: Option<&ResolvedPropValue>) -> Option<String> {
         ResolvedPropValue::StringList { values } => Some(values.join(", ")),
         ResolvedPropValue::Color { .. }
         | ResolvedPropValue::LinearGradient { .. }
+        | ResolvedPropValue::RadialGradient { .. }
         | ResolvedPropValue::Action { .. } => None,
     }
 }
@@ -4709,12 +7886,11 @@ pub fn inline_text_edit_style(
         },
     );
     let family = fonts.resolve(props.get("font"));
+    let italic = bool_val(props.get("italic")).unwrap_or(false);
+    let tabular_nums = bool_val(props.get("tabular-nums")).unwrap_or(false);
     let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
-    let (pad_x, pad_y) = match number_val(props.get("padding")) {
-        Some(p) => (p, p),
-        None if is_button => (16.0, 10.0),
-        None => (0.0, 0.0),
-    };
+    let (default_px, default_py) = if is_button { (16.0, 10.0) } else { (0.0, 0.0) };
+    let pad = resolved_padding_edges(&props, default_px, default_py);
     let line_height = if is_button {
         (size_pt * 1.24).max(18.0)
     } else {
@@ -4736,19 +7912,26 @@ pub fn inline_text_edit_style(
         font_family: family,
         font_weight: weight.to_gpui(),
         font_size: size_pt,
+        italic,
+        tabular_nums,
         text_color: fg,
         placeholder_color: fg.opacity(0.38),
         selection_bg: theme.accent.opacity(0.28),
         caret_color: theme.accent,
         bg_color: None,
         radius: 0.0,
-        pad_x,
-        pad_y,
+        pad_x: (pad.left + pad.right) * 0.5,
+        pad_y: (pad.top + pad.bottom) * 0.5,
+        pad_top: Some(pad.top),
+        pad_right: Some(pad.right),
+        pad_bottom: Some(pad.bottom),
+        pad_left: Some(pad.left),
         align,
         masked: false,
         multiline: false,
         enter_inserts_newline: false,
         max_lines: 1,
+        max_length: None,
         line_height: Some(line_height),
         intrinsic_content_width: None,
     })

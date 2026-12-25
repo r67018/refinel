@@ -2,10 +2,10 @@
 
 use crate::ast::{LiteralValue, ScreenHookKind, TokenCategory, ViewKind};
 use crate::document::{
-    ActionSpec, AssetSpec, BindingSpec, ComponentParamSpec, ComponentSpec, DocumentSpec, EnumSpec,
-    ExprSpec, FnSpec, NodeSpec, NodeStateSpec, ParamSpec, PatternSpec, PayloadPatternSpec,
-    PropValueSpec, RecordSpec, ScreenChangeHookSpec, ScreenHookSpec, ScreenSpec, StateSpec,
-    StmtSpec, StyleSpec, TickSpec, TypeSpec,
+    ActionSpec, AssetSpec, BindingSpec, ComponentParamSpec, ComponentSpec, DerivedSpec,
+    DocumentSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, NodeStateSpec, ParamSpec, PatternSpec,
+    PayloadPatternSpec, PropValueSpec, RecordSpec, ScreenChangeHookSpec, ScreenHookSpec,
+    ScreenSpec, StateSpec, StmtSpec, StyleSpec, TickSpec, TypeSpec,
 };
 use crate::schema::all_view_kind_tags;
 use crate::sexpr::{escape_string, format_number};
@@ -561,7 +561,17 @@ pub fn render_prop_value(prop_name: &str, value: &PropValueSpec) -> Result<Strin
         return validate_variable(name, "bound state name");
     }
 
-    if prop_name == "on-tap" || prop_name == "on-submit" || prop_name == "on-change" {
+    if matches!(
+        prop_name,
+        "on-tap"
+            | "on-submit"
+            | "on-change"
+            | "on-long-press"
+            | "on-double-tap"
+            | "on-confirm"
+            | "on-dismiss"
+            | "on-refresh"
+    ) {
         return match value {
             PropValueSpec::ActionCall { name, args } => render_action_call(name, args),
             PropValueSpec::Literal(LiteralValue::Str(name)) => render_action_call(name, &[]),
@@ -632,6 +642,25 @@ pub fn render_prop_value(prop_name: &str, value: &PropValueSpec) -> Result<Strin
             let mut parts = Vec::with_capacity(stops.len() + 2);
             parts.push("linear-gradient".to_string());
             parts.push(format_number(*angle));
+            for stop in stops {
+                let color_sexpr = stop.color.to_sexpr_string();
+                if let Some(pos) = stop.position {
+                    parts.push(format!(
+                        "(stop {color_sexpr} {}%)",
+                        format_number(pos * 100.0)
+                    ));
+                } else {
+                    parts.push(color_sexpr);
+                }
+            }
+            Ok(format!("({})", parts.join(" ")))
+        }
+        PropValueSpec::RadialGradient { stops } => {
+            if stops.len() < 2 {
+                return Err("radial_gradient requires at least 2 color stops".to_string());
+            }
+            let mut parts = Vec::with_capacity(stops.len() + 1);
+            parts.push("radial-gradient".to_string());
             for stop in stops {
                 let color_sexpr = stop.color.to_sexpr_string();
                 if let Some(pos) = stop.position {
@@ -896,6 +925,15 @@ pub fn render_state(state: &StateSpec) -> Result<String, String> {
     ))
 }
 
+pub fn render_derived(derived: &DerivedSpec) -> Result<String, String> {
+    let name = validate_variable(&derived.name, "derived name")?;
+    Ok(format!(
+        "(derived {name} {} {})",
+        render_type(&derived.ty)?,
+        render_expr(&derived.expr)?
+    ))
+}
+
 pub fn render_action(action: &ActionSpec, indent: usize) -> Result<String, String> {
     let name = validate_ident(&action.name, "action name")?;
     let params = render_param_list(&action.params, false)?;
@@ -960,6 +998,11 @@ pub fn render_screen(screen: &ScreenSpec, indent: usize) -> Result<String, Strin
         out.push('\n');
         out.push_str(&spaces(indent + 2));
         out.push_str(&render_state(state)?);
+    }
+    for derived in &screen.derived {
+        out.push('\n');
+        out.push_str(&spaces(indent + 2));
+        out.push_str(&render_derived(derived)?);
     }
     for function in &screen.functions {
         out.push('\n');
@@ -1237,6 +1280,10 @@ pub fn render_document(doc: &DocumentSpec) -> Result<String, String> {
 
     for state in &doc.states {
         sections.push(indent_multiline(&render_state(state)?, 2));
+    }
+
+    for derived in &doc.derived {
+        sections.push(indent_multiline(&render_derived(derived)?, 2));
     }
 
     for action in &doc.actions {

@@ -420,6 +420,12 @@ sealed interface ResolvedPropValue {
     ) : ResolvedPropValue
 
     @Serializable
+    @SerialName("radial_gradient")
+    data class RadialGradient(
+        val stops: List<GradientStop>,
+    ) : ResolvedPropValue
+
+    @Serializable
     @SerialName("keyword")
     data class Keyword(val value: String) : ResolvedPropValue
 
@@ -582,6 +588,7 @@ data class RuntimeSnapshot(
     val state: Map<String, RuntimeValue> = emptyMap(),
     @SerialName("shared_state")
     val sharedState: Map<String, RuntimeValue> = emptyMap(),
+    val derived: Map<String, RuntimeValue> = emptyMap(),
     val tree: RenderNode,
     val revision: Long,
 ) {

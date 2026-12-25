@@ -5,6 +5,7 @@ public enum RefinelAnimationLimits {
     public static let maxKeyframes = 8
     public static let minKeyframes = 2
     public static let maxOffsetPx = 500.0
+    public static let maxScale = 5.0
     public static let defaultDurationMs = 340.0
     public static let customAnimateKeyword = "custom"
 }
@@ -44,6 +45,7 @@ private func clamp(_ value: Double, to range: ClosedRange<Double>) -> Double {
 
 public enum RefinelAnimationPreset: String, CaseIterable, Sendable, Hashable {
     case fadeIn = "fade-in"
+    case scaleIn = "scale-in"
     case slideUp = "slide-up"
     case slideDown = "slide-down"
     case slideLeft = "slide-left"
@@ -64,7 +66,7 @@ public enum RefinelAnimationPreset: String, CaseIterable, Sendable, Hashable {
         switch self {
         case .pulse, .float, .bounce, .shake:
             return true
-        case .fadeIn, .slideUp, .slideDown, .slideLeft, .slideRight:
+        case .fadeIn, .scaleIn, .slideUp, .slideDown, .slideLeft, .slideRight:
             return false
         }
     }
@@ -290,12 +292,23 @@ public struct RefinelAnimationKeyframe: Sendable, Equatable {
     public let opacity: Double
     public let x: Double
     public let y: Double
+    public let scale: Double
+    public let rotate: Double
 
-    public init(atPercent: Double, opacity: Double = 1.0, x: Double = 0.0, y: Double = 0.0) {
+    public init(
+        atPercent: Double,
+        opacity: Double = 1.0,
+        x: Double = 0.0,
+        y: Double = 0.0,
+        scale: Double = 1.0,
+        rotate: Double = 0.0
+    ) {
         self.atPercent = atPercent
         self.opacity = opacity
         self.x = x
         self.y = y
+        self.scale = scale
+        self.rotate = rotate
     }
 }
 
@@ -304,19 +317,32 @@ public struct RefinelAnimationFrame: Sendable, Equatable {
     public let opacity: Double
     public let translateX: Double
     public let translateY: Double
+    public let scale: Double
+    public let rotationDeg: Double
     public let finished: Bool
 
     public static let identity = RefinelAnimationFrame(
         opacity: 1.0,
         translateX: 0.0,
         translateY: 0.0,
+        scale: 1.0,
+        rotationDeg: 0.0,
         finished: true
     )
 
-    public init(opacity: Double, translateX: Double, translateY: Double, finished: Bool) {
+    public init(
+        opacity: Double,
+        translateX: Double,
+        translateY: Double,
+        scale: Double = 1.0,
+        rotationDeg: Double = 0.0,
+        finished: Bool
+    ) {
         self.opacity = opacity
         self.translateX = translateX
         self.translateY = translateY
+        self.scale = scale
+        self.rotationDeg = rotationDeg
         self.finished = finished
     }
 }
@@ -447,7 +473,7 @@ public struct RefinelAnimationSpec: Sendable, Equatable {
             return 420.0
         case .pulse, .float, .bounce:
             return 1400.0
-        case .fadeIn, .slideUp, .slideDown, .slideLeft, .slideRight:
+        case .fadeIn, .scaleIn, .slideUp, .slideDown, .slideLeft, .slideRight:
             return RefinelAnimationLimits.defaultDurationMs
         }
     }
@@ -463,6 +489,11 @@ public struct RefinelAnimationSpec: Sendable, Equatable {
             return [
                 RefinelAnimationKeyframe(atPercent: 0.0, opacity: 0.0),
                 RefinelAnimationKeyframe(atPercent: 100.0, opacity: 1.0)
+            ]
+        case .scaleIn:
+            return [
+                RefinelAnimationKeyframe(atPercent: 0.0, opacity: 0.0, scale: 0.92),
+                RefinelAnimationKeyframe(atPercent: 100.0, opacity: 1.0, scale: 1.0)
             ]
         case .slideUp:
             return [
@@ -571,6 +602,8 @@ public struct RefinelAnimationSpec: Sendable, Equatable {
             opacity: min(max(last.opacity, 0), 1),
             translateX: last.x,
             translateY: last.y,
+            scale: last.scale,
+            rotationDeg: last.rotate,
             finished: true
         )
     }
@@ -602,6 +635,8 @@ public struct RefinelAnimationSpec: Sendable, Equatable {
             opacity: clamp(from.opacity + (to.opacity - from.opacity) * eased, to: 0.0...1.0),
             translateX: from.x + (to.x - from.x) * eased,
             translateY: from.y + (to.y - from.y) * eased,
+            scale: from.scale + (to.scale - from.scale) * eased,
+            rotationDeg: from.rotate + (to.rotate - from.rotate) * eased,
             finished: finished
         )
     }
@@ -611,6 +646,8 @@ public struct RefinelAnimationSpec: Sendable, Equatable {
             opacity: clamp(keyframe.opacity, to: 0.0...1.0),
             translateX: keyframe.x,
             translateY: keyframe.y,
+            scale: keyframe.scale,
+            rotationDeg: keyframe.rotate,
             finished: finished
         )
     }
@@ -658,7 +695,9 @@ public struct RefinelAnimationSpec: Sendable, Equatable {
             var opacity = 1.0
             var x = 0.0
             var y = 0.0
-            var seen = [false, false, false]
+            var scale = 1.0
+            var rotate = 0.0
+            var seen = [false, false, false, false, false]
             var position = 1
             while position < tokens.count {
                 let token = tokens[position]
@@ -678,8 +717,13 @@ public struct RefinelAnimationSpec: Sendable, Equatable {
                     key = token
                     valueToken = tokens[position]
                 }
-                let valueRaw = trimmingTrailing(trimmingTrailing(valueToken, suffix: "%"), suffix: "px")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let valueRaw = trimmingTrailing(
+                    trimmingTrailing(
+                        trimmingTrailing(valueToken.trimmingCharacters(in: .whitespacesAndNewlines), suffix: "%"),
+                        suffix: "px"
+                    ),
+                    suffix: "deg"
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard let value = Double(valueRaw) else {
                     throw RefinelAnimationParseError(
                         "keyframe \(index + 1): '\(valueToken)' is not a number for '\(key)'"
@@ -716,14 +760,40 @@ public struct RefinelAnimationSpec: Sendable, Equatable {
                         throw RefinelAnimationParseError("keyframe \(index + 1): y must be between -500 and 500")
                     }
                     y = value
+                case "scale":
+                    if seen[3] {
+                        throw RefinelAnimationParseError("keyframe \(index + 1): duplicate scale")
+                    }
+                    seen[3] = true
+                    guard (0.0...RefinelAnimationLimits.maxScale).contains(value) else {
+                        throw RefinelAnimationParseError(
+                            "keyframe \(index + 1): scale must be between 0 and \(RefinelAnimationLimits.maxScale)"
+                        )
+                    }
+                    scale = value
+                case "rotate":
+                    if seen[4] {
+                        throw RefinelAnimationParseError("keyframe \(index + 1): duplicate rotate")
+                    }
+                    seen[4] = true
+                    rotate = value
                 default:
                     throw RefinelAnimationParseError(
-                        "keyframe \(index + 1): unknown channel '\(key.lowercased())' (use opacity, x, or y)"
+                        "keyframe \(index + 1): unknown channel '\(key.lowercased())' (use opacity, x, y, scale, or rotate)"
                     )
                 }
                 position += 1
             }
-            frames.append(RefinelAnimationKeyframe(atPercent: atPercent, opacity: opacity, x: x, y: y))
+            frames.append(
+                RefinelAnimationKeyframe(
+                    atPercent: atPercent,
+                    opacity: opacity,
+                    x: x,
+                    y: y,
+                    scale: scale,
+                    rotate: rotate
+                )
+            )
         }
         try validateKeyframes(frames)
         return frames
@@ -753,7 +823,9 @@ public struct RefinelAnimationSpec: Sendable, Equatable {
             if !keyframe.atPercent.isFinite
                 || !keyframe.opacity.isFinite
                 || !keyframe.x.isFinite
-                || !keyframe.y.isFinite {
+                || !keyframe.y.isFinite
+                || !keyframe.scale.isFinite
+                || !keyframe.rotate.isFinite {
                 throw RefinelAnimationParseError("keyframe values must be finite numbers")
             }
             if !(0.0...1.0).contains(keyframe.opacity) {
@@ -762,6 +834,11 @@ public struct RefinelAnimationSpec: Sendable, Equatable {
             if !(-RefinelAnimationLimits.maxOffsetPx...RefinelAnimationLimits.maxOffsetPx).contains(keyframe.x)
                 || !(-RefinelAnimationLimits.maxOffsetPx...RefinelAnimationLimits.maxOffsetPx).contains(keyframe.y) {
                 throw RefinelAnimationParseError("keyframe offsets must be between -500 and 500")
+            }
+            if !(0.0...RefinelAnimationLimits.maxScale).contains(keyframe.scale) {
+                throw RefinelAnimationParseError(
+                    "keyframe scale must be between 0 and \(RefinelAnimationLimits.maxScale)"
+                )
             }
         }
     }

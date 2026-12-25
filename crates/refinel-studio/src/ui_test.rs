@@ -52,6 +52,7 @@ pub enum TestStep {
         node_id: String,
     },
     SimulateClickContextMenuDelete,
+    SimulateClickContextMenuDecompose,
     SimulateClickPoint {
         x: f64,
         y: f64,
@@ -564,6 +565,7 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                     .to_string(),
             },
             "simulate_click_context_menu_delete" => TestStep::SimulateClickContextMenuDelete,
+            "simulate_click_context_menu_decompose" => TestStep::SimulateClickContextMenuDecompose,
             "simulate_click_point" => TestStep::SimulateClickPoint {
                 x: item
                     .get("x")

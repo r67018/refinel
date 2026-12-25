@@ -8,6 +8,7 @@ use std::collections::HashMap;
 pub const MAX_KEYFRAMES: usize = 8;
 pub const MIN_KEYFRAMES: usize = 2;
 pub const MAX_OFFSET_PX: f32 = 500.0;
+pub const MAX_SCALE: f32 = 5.0;
 pub const DEFAULT_DURATION_MS: f32 = 340.0;
 pub const CUSTOM_ANIMATE_KEYWORD: &str = "custom";
 
@@ -15,6 +16,7 @@ pub const CUSTOM_ANIMATE_KEYWORD: &str = "custom";
 #[serde(rename_all = "kebab-case")]
 pub enum AnimationPreset {
     FadeIn,
+    ScaleIn,
     SlideUp,
     SlideDown,
     SlideLeft,
@@ -26,8 +28,9 @@ pub enum AnimationPreset {
 }
 
 impl AnimationPreset {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::FadeIn,
+        Self::ScaleIn,
         Self::SlideUp,
         Self::SlideDown,
         Self::SlideLeft,
@@ -41,6 +44,7 @@ impl AnimationPreset {
     pub fn keyword(self) -> &'static str {
         match self {
             Self::FadeIn => "fade-in",
+            Self::ScaleIn => "scale-in",
             Self::SlideUp => "slide-up",
             Self::SlideDown => "slide-down",
             Self::SlideLeft => "slide-left",
@@ -316,13 +320,16 @@ impl AnimationLoop {
 
 /// A single keyframe on the normalized timeline.
 ///
-/// `at_percent` is 0..=100, `opacity` is 0..=1, and `x`/`y` are pixel offsets.
+/// `at_percent` is 0..=100, `opacity` is 0..=1, `x`/`y` are pixel offsets,
+/// `scale` is 0..=5 (default 1.0), and `rotate` is clockwise degrees (default 0.0).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnimationKeyframe {
     pub at_percent: f32,
     pub opacity: f32,
     pub x: f32,
     pub y: f32,
+    pub scale: f32,
+    pub rotate: f32,
 }
 
 impl AnimationKeyframe {
@@ -332,6 +339,26 @@ impl AnimationKeyframe {
             opacity,
             x,
             y,
+            scale: 1.0,
+            rotate: 0.0,
+        }
+    }
+
+    pub fn with_transform(
+        at_percent: f32,
+        opacity: f32,
+        x: f32,
+        y: f32,
+        scale: f32,
+        rotate: f32,
+    ) -> Self {
+        Self {
+            at_percent,
+            opacity,
+            x,
+            y,
+            scale,
+            rotate,
         }
     }
 
@@ -341,6 +368,8 @@ impl AnimationKeyframe {
             opacity: 1.0,
             x: 0.0,
             y: 0.0,
+            scale: 1.0,
+            rotate: 0.0,
         }
     }
 }
@@ -382,6 +411,10 @@ impl AnimationSpec {
             AnimationPreset::FadeIn => vec![
                 AnimationKeyframe::new(0.0, 0.0, 0.0, 0.0),
                 AnimationKeyframe::new(100.0, 1.0, 0.0, 0.0),
+            ],
+            AnimationPreset::ScaleIn => vec![
+                AnimationKeyframe::with_transform(0.0, 0.0, 0.0, 0.0, 0.92, 0.0),
+                AnimationKeyframe::with_transform(100.0, 1.0, 0.0, 0.0, 1.0, 0.0),
             ],
             AnimationPreset::SlideUp => vec![
                 AnimationKeyframe::new(0.0, 0.0, 0.0, 18.0),
@@ -669,8 +702,8 @@ impl AnimationSpec {
             opacity: (a.opacity + (b.opacity - a.opacity) * eased).clamp(0.0, 1.0),
             translate_x: a.x + (b.x - a.x) * eased,
             translate_y: a.y + (b.y - a.y) * eased,
-            scale: 1.0,
-            rotation_deg: 0.0,
+            scale: a.scale + (b.scale - a.scale) * eased,
+            rotation_deg: a.rotate + (b.rotate - a.rotate) * eased,
             finished: false,
         }
     }
@@ -706,8 +739,8 @@ impl AnimationFrame {
             opacity: kf.opacity.clamp(0.0, 1.0),
             translate_x: kf.x,
             translate_y: kf.y,
-            scale: 1.0,
-            rotation_deg: 0.0,
+            scale: kf.scale,
+            rotation_deg: kf.rotate,
             finished: false,
         }
     }
@@ -757,7 +790,9 @@ pub fn parse_keyframes(raw: &str) -> Result<Vec<AnimationKeyframe>, String> {
         let mut opacity = 1.0_f32;
         let mut x = 0.0_f32;
         let mut y = 0.0_f32;
-        let mut seen = [false; 3];
+        let mut scale = 1.0_f32;
+        let mut rotate = 0.0_f32;
+        let mut seen = [false; 5];
         let mut pos = 1usize;
         while pos < tokens.len() {
             let token = tokens[pos];
@@ -775,10 +810,12 @@ pub fn parse_keyframes(raw: &str) -> Result<Vec<AnimationKeyframe>, String> {
                     pos += 1;
                     (token.to_string(), value.to_string())
                 };
+            let key_lower = key.to_ascii_lowercase();
             let value_raw = value_token
                 .trim()
                 .trim_end_matches('%')
                 .trim_end_matches("px")
+                .trim_end_matches("deg")
                 .trim();
             let value: f32 = value_raw.parse().map_err(|_| {
                 format!(
@@ -795,7 +832,7 @@ pub fn parse_keyframes(raw: &str) -> Result<Vec<AnimationKeyframe>, String> {
                     key
                 ));
             }
-            match key.to_ascii_lowercase().as_str() {
+            match key_lower.as_str() {
                 "opacity" => {
                     if seen[0] {
                         return Err(format!("keyframe {}: duplicate opacity", idx + 1));
@@ -839,9 +876,30 @@ pub fn parse_keyframes(raw: &str) -> Result<Vec<AnimationKeyframe>, String> {
                     }
                     y = value;
                 }
+                "scale" => {
+                    if seen[3] {
+                        return Err(format!("keyframe {}: duplicate scale", idx + 1));
+                    }
+                    seen[3] = true;
+                    if !(0.0..=MAX_SCALE).contains(&value) {
+                        return Err(format!(
+                            "keyframe {}: scale must be between 0 and {}",
+                            idx + 1,
+                            MAX_SCALE
+                        ));
+                    }
+                    scale = value;
+                }
+                "rotate" => {
+                    if seen[4] {
+                        return Err(format!("keyframe {}: duplicate rotate", idx + 1));
+                    }
+                    seen[4] = true;
+                    rotate = value;
+                }
                 other => {
                     return Err(format!(
-                        "keyframe {}: unknown channel '{}' (use opacity, x, or y)",
+                        "keyframe {}: unknown channel '{}' (use opacity, x, y, scale, or rotate)",
                         idx + 1,
                         other
                     ));
@@ -854,6 +912,8 @@ pub fn parse_keyframes(raw: &str) -> Result<Vec<AnimationKeyframe>, String> {
             opacity,
             x,
             y,
+            scale,
+            rotate,
         });
     }
     validate_keyframes(&out)?;
@@ -883,6 +943,8 @@ fn validate_keyframes(keyframes: &[AnimationKeyframe]) -> Result<(), String> {
             || !kf.opacity.is_finite()
             || !kf.x.is_finite()
             || !kf.y.is_finite()
+            || !kf.scale.is_finite()
+            || !kf.rotate.is_finite()
         {
             return Err("keyframe values must be finite numbers".to_string());
         }
@@ -896,6 +958,11 @@ fn validate_keyframes(keyframes: &[AnimationKeyframe]) -> Result<(), String> {
                 "keyframe offsets must be between -{MAX_OFFSET_PX} and {MAX_OFFSET_PX}"
             ));
         }
+        if !(0.0..=MAX_SCALE).contains(&kf.scale) {
+            return Err(format!(
+                "keyframe scale must be between 0 and {MAX_SCALE}"
+            ));
+        }
     }
     Ok(())
 }
@@ -905,13 +972,20 @@ pub fn format_keyframes(keyframes: &[AnimationKeyframe]) -> String {
     keyframes
         .iter()
         .map(|kf| {
-            format!(
+            let mut s = format!(
                 "{}% opacity={} x={} y={}",
                 format_decimal(kf.at_percent, 2),
                 format_decimal(kf.opacity * 100.0, 1),
                 format_decimal(kf.x, 2),
                 format_decimal(kf.y, 2)
-            )
+            );
+            if (kf.scale - 1.0).abs() > 1e-4 {
+                s.push_str(&format!(" scale={}", format_decimal(kf.scale, 3)));
+            }
+            if kf.rotate.abs() > 1e-4 {
+                s.push_str(&format!(" rotate={}", format_decimal(kf.rotate, 2)));
+            }
+            s
         })
         .collect::<Vec<_>>()
         .join("; ")
@@ -1008,7 +1082,53 @@ mod tests {
         assert!(parse_keyframes("50% opacity=0; 100% opacity=100").is_err());
         assert!(parse_keyframes("0% opacity=0; 100% opacity=100; 50% opacity=100").is_err());
         assert!(parse_keyframes("0% opacity=0; 100% opacity=120").is_err());
-        assert!(parse_keyframes("0% rotate=10; 100%").is_err());
+        assert!(parse_keyframes("0% skew=10; 100%").is_err());
+        assert!(parse_keyframes("0% scale=-0.1; 100% scale=1").is_err());
+        assert!(parse_keyframes("0% scale=5.5; 100% scale=1").is_err());
+
+        let sr = parse_keyframes("0% opacity=0 scale=0.8 rotate=-15; 100% opacity=100 scale=1.2 rotate=30").unwrap();
+        assert!((sr[0].scale - 0.8).abs() < 1e-5);
+        assert!((sr[0].rotate + 15.0).abs() < 1e-5);
+        assert!((sr[1].scale - 1.2).abs() < 1e-5);
+        assert!((sr[1].rotate - 30.0).abs() < 1e-5);
+        let sr_encoded = format_keyframes(&sr);
+        assert_eq!(parse_keyframes(&sr_encoded).unwrap(), sr);
+    }
+
+    #[test]
+    fn scale_in_preset_and_transform_interpolation() {
+        let spec = AnimationSpec::from_parts(
+            Some("scale-in"),
+            Some(200.0),
+            Some(0.0),
+            Some("once"),
+            Some("linear"),
+        )
+        .unwrap();
+        assert_eq!(spec.preset, Some(AnimationPreset::ScaleIn));
+        let start = spec.evaluate(0.0);
+        assert!(start.opacity.abs() < 1e-4);
+        assert!((start.scale - 0.92).abs() < 1e-4);
+        let mid = spec.evaluate(100.0);
+        assert!((mid.opacity - 0.5).abs() < 1e-3);
+        assert!((mid.scale - 0.96).abs() < 1e-3);
+        let end = spec.evaluate(200.0);
+        assert!(end.finished);
+        assert!((end.opacity - 1.0).abs() < 1e-4);
+        assert!((end.scale - 1.0).abs() < 1e-4);
+
+        let rot = AnimationSpec::from_raw(
+            Some("custom"),
+            Some("0% scale=0.5 rotate=0; 100% scale=1.5 rotate=180"),
+            Some(1000.0),
+            Some(0.0),
+            Some("once"),
+            Some("linear"),
+        )
+        .unwrap();
+        let rot_mid = rot.evaluate(500.0);
+        assert!((rot_mid.scale - 1.0).abs() < 1e-3);
+        assert!((rot_mid.rotation_deg - 90.0).abs() < 1e-2);
     }
 
     #[test]

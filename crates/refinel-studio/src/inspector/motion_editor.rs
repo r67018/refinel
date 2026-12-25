@@ -294,9 +294,10 @@ pub(super) fn render_motion_preset_card(
     let has_animate_prop = node.props.iter().any(|p| p.name == "animate");
     let has_keyframes_prop = node.props.iter().any(|p| p.name == "keyframes");
     let has_animate_on_prop = node.props.iter().any(|p| p.name == "animate-on");
-    let options: [(&str, &str, Icon); 10] = [
+    let options: [(&str, &str, Icon); 11] = [
         ("none", "なし", Icon::CloseX),
         ("fade-in", "フェードイン", Icon::Sparkles),
+        ("scale-in", "ズームイン", Icon::Maximize),
         ("slide-up", "下から", Icon::ArrowUp),
         ("slide-down", "上から", Icon::ChevronDown),
         ("slide-left", "右から", Icon::ArrowRight),
@@ -1243,6 +1244,8 @@ pub(super) fn render_motion_keyframes_card(
         (KeyframeChannel::Opacity, "不透明度"),
         (KeyframeChannel::X, "横移動"),
         (KeyframeChannel::Y, "縦移動"),
+        (KeyframeChannel::Scale, "拡大率"),
+        (KeyframeChannel::Rotate, "回転"),
     ] {
         let (target_min, target_max) = channel.slider_range();
         let value = channel.value(&selected_kf);
@@ -1256,7 +1259,7 @@ pub(super) fn render_motion_keyframes_card(
             target_max,
             channel.unit(),
             entity,
-            Some(format_number(value)),
+            Some(channel.format_value(value)),
             mono.clone(),
             card_inner_w,
             theme,
@@ -1440,10 +1443,12 @@ pub(super) fn collect_motion_input_specs(
         KeyframeChannel::Opacity,
         KeyframeChannel::X,
         KeyframeChannel::Y,
+        KeyframeChannel::Scale,
+        KeyframeChannel::Rotate,
     ] {
         specs.push(InspectorInputSpec {
             key: keyframe_input_key(&node.id, selected, channel),
-            initial_value: format_number(channel.value(&kf)),
+            initial_value: channel.format_value(channel.value(&kf)),
             placeholder: String::new(),
             monospace: true,
             align_right: true,
@@ -1469,9 +1474,10 @@ pub(super) fn render_animation_preset_editor(
         ResolvedPropValue::Keyword { value } => value.trim().trim_start_matches(':').to_string(),
         _ => String::new(),
     };
-    let options: [(&str, &str, Icon); 10] = [
+    let options: [(&str, &str, Icon); 11] = [
         ("none", "なし", Icon::CloseX),
         ("fade-in", "フェードイン", Icon::Sparkles),
+        ("scale-in", "ズームイン", Icon::Maximize),
         ("slide-up", "下から", Icon::ArrowUp),
         ("slide-down", "上から", Icon::ChevronDown),
         ("slide-left", "右から", Icon::ArrowRight),

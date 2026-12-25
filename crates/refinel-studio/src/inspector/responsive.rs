@@ -578,19 +578,27 @@ pub fn clamp_prop_numeric_value(prop: &str, raw: f64) -> f64 {
     match prop {
         "columns" => raw.round().clamp(1.0, 12.0),
         "aspect-ratio" => ((raw * 100.0).round() / 100.0).clamp(0.05, 20.0),
+        "flex" => ((raw * 100.0).round() / 100.0).clamp(0.1, 100.0),
         "size" => raw.clamp(1.0, 240.0),
         "thickness" => raw.clamp(0.5, 32.0),
         "rows" => raw.round().clamp(1.0, 24.0),
         "duration" => raw.round().clamp(50.0, 5000.0),
         "delay" => raw.round().clamp(0.0, 3000.0),
         "shadow" => raw.round().clamp(0.0, 100.0),
+        "shadow-x" | "shadow-y" => raw.round().clamp(-200.0, 200.0),
+        "shadow-blur" => raw.round().clamp(0.0, 200.0),
+        "z-index" => raw.round().clamp(-1000.0, 1000.0),
         _ => raw.clamp(0.0, 2400.0),
     }
 }
 
 pub fn number_to_literal(prop: &str, value: f64) -> LiteralValue {
     let clamped = clamp_prop_numeric_value(prop, value);
-    if prop == "columns" || prop == "rows" || (clamped - clamped.round()).abs() < 1e-6 {
+    if prop == "columns"
+        || prop == "rows"
+        || prop == "z-index"
+        || (clamped - clamped.round()).abs() < 1e-6
+    {
         LiteralValue::Int(clamped.round() as i64)
     } else {
         LiteralValue::Float(clamped)

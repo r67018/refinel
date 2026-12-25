@@ -40,10 +40,27 @@ pub(super) fn render_literal_editor(
             card_inner_w,
             callbacks,
         ),
-        "bg" if matches!(effective, ResolvedPropValue::LinearGradient { .. }) => {
-            render_expression_editor(prop_name, effective, theme, preview_is_dark, fonts)
+        "bg" if matches!(
+            effective,
+            ResolvedPropValue::LinearGradient { .. } | ResolvedPropValue::RadialGradient { .. }
+        ) =>
+        {
+            let bg_prop = node.props.iter().find(|p| p.name == "bg");
+            render_gradient_editor(
+                node,
+                bg_prop,
+                effective,
+                tokens,
+                ui_state,
+                theme,
+                preview_is_dark,
+                fonts,
+                motion,
+                card_inner_w,
+                callbacks,
+            )
         }
-        "bg" | "color" | "border-color" | "accent" => render_literal_color_editor(
+        "bg" | "color" | "border-color" | "accent" | "shadow-color" => render_literal_color_editor(
             node,
             prop_name,
             effective,
@@ -56,6 +73,22 @@ pub(super) fn render_literal_editor(
             fonts,
             card_inner_w,
             inputs,
+            callbacks,
+        ),
+        "layout-direction" => render_layout_direction_editor(
+            node,
+            effective,
+            theme,
+            motion,
+            card_inner_w,
+            callbacks,
+        ),
+        "border-style" => render_border_style_control(
+            node,
+            effective,
+            theme,
+            motion,
+            card_inner_w,
             callbacks,
         ),
         "src" => render_src_editor(node, effective, tokens, theme, inputs, callbacks),
@@ -240,12 +273,15 @@ pub(super) fn render_literal_editor(
             inputs,
             callbacks,
         ),
-        "size" | "padding" | "padding-x" | "padding-y" | "margin" | "margin-x" | "margin-y"
-        | "gap" | "column-gap" | "row-gap" | "columns" | "radius" | "radius-top"
-        | "radius-bottom" | "radius-top-left" | "radius-top-right" | "radius-bottom-right"
-        | "radius-bottom-left" | "shadow" | "border" | "border-top" | "border-right"
-        | "border-bottom" | "border-left" | "thickness" | "rows" | "step" | "opacity" | "scale"
-        | "rotate" | "backdrop-blur" | "blur" | "line-height" | "letter-spacing" | "max-lines" => {
+        "size" | "padding" | "padding-x" | "padding-y" | "padding-top" | "padding-right"
+        | "padding-bottom" | "padding-left" | "margin" | "margin-x" | "margin-y" | "margin-top"
+        | "margin-right" | "margin-bottom" | "margin-left" | "z-index" | "gap" | "column-gap"
+        | "row-gap" | "columns" | "radius" | "radius-top" | "radius-bottom"
+        | "radius-top-left" | "radius-top-right" | "radius-bottom-right" | "radius-bottom-left"
+        | "shadow" | "shadow-x" | "shadow-y" | "shadow-blur" | "flex" | "border"
+        | "border-top" | "border-right" | "border-bottom" | "border-left"
+        | "thickness" | "rows" | "step" | "opacity" | "scale" | "rotate" | "backdrop-blur"
+        | "blur" | "line-height" | "letter-spacing" | "max-lines" => {
             render_numeric_editor(
                 node,
                 prop_name,
@@ -275,7 +311,12 @@ pub(super) fn render_literal_editor(
             inputs,
             callbacks,
         ),
-        "align" if matches!(node.kind.as_str(), "vstack" | "hstack" | "zstack" | "box" | "grid") => {
+        "align"
+            if matches!(
+                node.kind.as_str(),
+                "vstack" | "hstack" | "zstack" | "box" | "grid" | "sheet" | "dialog"
+            ) =>
+        {
             render_align_editor(
                 node,
                 prop_name,
@@ -397,6 +438,7 @@ pub(super) fn render_literal_editor(
                 render_src_editor(node, effective, tokens, theme, inputs, callbacks)
             }
             ResolvedPropValue::LinearGradient { .. }
+            | ResolvedPropValue::RadialGradient { .. }
             | ResolvedPropValue::StringList { .. }
             | ResolvedPropValue::Action { .. }
             | ResolvedPropValue::StateBind { .. } => {
@@ -960,11 +1002,17 @@ pub(super) fn render_numeric_editor(
             num_box = num_box.child(div().w(px(36.0)).child(entity.clone()));
         }
     } else if is_auto {
+        let placeholder_text = match prop_name {
+            "shadow" | "shadow-x" => "0",
+            "shadow-y" => "4",
+            "shadow-blur" => "12",
+            _ => "自動",
+        };
         num_box = num_box.child(
             div()
                 .text_size(px(11.0))
                 .text_color(theme.text_tertiary)
-                .child(if prop_name == "shadow" { "0" } else { "自動" }),
+                .child(placeholder_text),
         );
     } else {
         num_box = num_box.child(
@@ -975,7 +1023,7 @@ pub(super) fn render_numeric_editor(
                 .child(format_number(current)),
         );
     }
-    if !is_auto || prop_name == "shadow" {
+    if !is_auto || matches!(prop_name, "shadow" | "shadow-x" | "shadow-y" | "shadow-blur") {
         let unit = if matches!(prop_name, "duration" | "delay") {
             "ms"
         } else if prop_name == "rotate" {
@@ -990,7 +1038,7 @@ pub(super) fn render_numeric_editor(
             "%"
         } else if prop_name == "columns" {
             "列"
-        } else if prop_name == "aspect-ratio" {
+        } else if matches!(prop_name, "aspect-ratio" | "z-index" | "flex") {
             ""
         } else {
             "pt"
@@ -1241,6 +1289,587 @@ pub(super) fn render_aspect_ratio_editor(
                 .child(num_box),
         )
         .into_any_element()
+}
+
+/// 4-sided padding property names in clockwise order (top, right, bottom, left).
+pub const PADDING_EDGE_PROPS: [&str; 4] = [
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+];
+
+/// 4-sided margin property names in clockwise order (top, right, bottom, left).
+pub const MARGIN_EDGE_PROPS: [&str; 4] = [
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+];
+
+pub(super) fn spacing_edge_props(prefix: &str) -> ([&'static str; 4], &'static str, &'static str) {
+    if prefix == "margin" {
+        (MARGIN_EDGE_PROPS, "margin-x", "margin-y")
+    } else {
+        (PADDING_EDGE_PROPS, "padding-x", "padding-y")
+    }
+}
+
+pub(super) fn spacing_family_props(prefix: &str) -> [&'static str; 7] {
+    if prefix == "margin" {
+        [
+            "margin",
+            "margin-x",
+            "margin-y",
+            "margin-top",
+            "margin-right",
+            "margin-bottom",
+            "margin-left",
+        ]
+    } else {
+        [
+            "padding",
+            "padding-x",
+            "padding-y",
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ]
+    }
+}
+
+/// Returns `true` when any axis or per-side prop for `prefix` (`"padding"` or `"margin"`)
+/// is set on the node or active as a live override.
+pub fn is_per_side_spacing(
+    client: &StudioClientState,
+    node: &RenderNode,
+    prefix: &str,
+) -> bool {
+    let (sides, axis_x, axis_y) = spacing_edge_props(prefix);
+    let keys = [sides[0], sides[1], sides[2], sides[3], axis_x, axis_y];
+    keys.iter().any(|name| {
+        node.props.iter().any(|p| p.name == *name)
+            || live_override_value(client, node, name).is_some()
+    })
+}
+
+fn spacing_number_for_prop(
+    client: &StudioClientState,
+    node: &RenderNode,
+    prop_name: &str,
+) -> Option<f64> {
+    if let Some(live) = live_override_value(client, node, prop_name) {
+        return match live {
+            ResolvedPropValue::Number { value } => Some(value.max(0.0)),
+            _ => None,
+        };
+    }
+    let prop = node.props.iter().find(|p| p.name == prop_name)?;
+    match client.effective_value_for_node(node, prop) {
+        ResolvedPropValue::Number { value } => Some(value.max(0.0)),
+        _ => None,
+    }
+}
+
+/// Resolves `[top, right, bottom, left]` spacing values using Refinel precedence:
+/// specific side > axis (`-x`/`-y`) > uniform (`padding`/`margin`) > `0`.
+pub fn resolve_spacing_side_values(
+    client: &StudioClientState,
+    node: &RenderNode,
+    prefix: &str,
+) -> [f64; 4] {
+    let (sides, axis_x, axis_y) = spacing_edge_props(prefix);
+    let base = spacing_number_for_prop(client, node, prefix);
+    let x = spacing_number_for_prop(client, node, axis_x)
+        .or(base)
+        .unwrap_or(0.0);
+    let y = spacing_number_for_prop(client, node, axis_y)
+        .or(base)
+        .unwrap_or(0.0);
+    [
+        spacing_number_for_prop(client, node, sides[0]).unwrap_or(y),
+        spacing_number_for_prop(client, node, sides[1]).unwrap_or(x),
+        spacing_number_for_prop(client, node, sides[2]).unwrap_or(y),
+        spacing_number_for_prop(client, node, sides[3]).unwrap_or(x),
+    ]
+}
+
+fn space_token_name_for_prop(node: &RenderNode, prop_name: &str) -> Option<String> {
+    node.props
+        .iter()
+        .find(|p| p.name == prop_name)
+        .and_then(|p| match &p.provenance {
+            PropProvenance::Token {
+                category,
+                token_name,
+                ..
+            } if category == "space" => Some(token_name.clone()),
+            _ => None,
+        })
+}
+
+/// Builds atomic rewrite ops to switch a spacing card between uniform (`すべて`) and 4-sided (`各辺`).
+pub fn spacing_mode_switch_ops(
+    node: &RenderNode,
+    edit_id: &str,
+    prefix: &str,
+    to_per_side: bool,
+    client: &StudioClientState,
+) -> Vec<RewriteOp> {
+    let (sides, axis_x, axis_y) = spacing_edge_props(prefix);
+    let has_local = |name: &str| {
+        node.props
+            .iter()
+            .any(|p| p.name == name && !prop_is_inherited_style(p))
+    };
+    let resolved = resolve_spacing_side_values(client, node, prefix);
+    let mut ops = Vec::new();
+    if to_per_side {
+        for name in [prefix, axis_x, axis_y] {
+            if has_local(name) {
+                ops.push(RewriteOp::RemoveNodeProp {
+                    node_id: edit_id.to_string(),
+                    prop: name.to_string(),
+                });
+            }
+        }
+        let uniform_tok = space_token_name_for_prop(node, prefix);
+        let x_tok = space_token_name_for_prop(node, axis_x);
+        let y_tok = space_token_name_for_prop(node, axis_y);
+        for (idx, side) in sides.into_iter().enumerate() {
+            let axis_tok = if idx == 0 || idx == 2 { &y_tok } else { &x_tok };
+            let tok = space_token_name_for_prop(node, side)
+                .or_else(|| axis_tok.clone())
+                .or_else(|| uniform_tok.clone());
+            if let Some(tok_name) = tok {
+                ops.push(RewriteOp::SetNodePropToken {
+                    node_id: edit_id.to_string(),
+                    prop: side.to_string(),
+                    token_ref: format!(":space/{tok_name}"),
+                });
+            } else {
+                ops.push(RewriteOp::SetNodePropLiteral {
+                    node_id: edit_id.to_string(),
+                    prop: side.to_string(),
+                    value: number_to_literal(side, resolved[idx]),
+                });
+            }
+        }
+    } else {
+        for name in [sides[0], sides[1], sides[2], sides[3], axis_x, axis_y] {
+            if has_local(name) {
+                ops.push(RewriteOp::RemoveNodeProp {
+                    node_id: edit_id.to_string(),
+                    prop: name.to_string(),
+                });
+            }
+        }
+        let representative_tok = sides
+            .iter()
+            .find_map(|s| space_token_name_for_prop(node, s))
+            .or_else(|| space_token_name_for_prop(node, axis_y))
+            .or_else(|| space_token_name_for_prop(node, axis_x));
+        if let Some(tok_name) = representative_tok {
+            ops.push(RewriteOp::SetNodePropToken {
+                node_id: edit_id.to_string(),
+                prop: prefix.to_string(),
+                token_ref: format!(":space/{tok_name}"),
+            });
+        } else {
+            let seed = resolved
+                .iter()
+                .copied()
+                .find(|v| *v > 0.0)
+                .unwrap_or(resolved[0]);
+            ops.push(RewriteOp::SetNodePropLiteral {
+                node_id: edit_id.to_string(),
+                prop: prefix.to_string(),
+                value: number_to_literal(prefix, seed),
+            });
+        }
+    }
+    ops
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_spacing_edges_editor(
+    node: &RenderNode,
+    uniform_slot: &PropertySlot,
+    tokens: &TokensSnapshot,
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let prefix = uniform_slot.name.as_str();
+    let edit_id = editable_node_id(node).to_string();
+    let is_split = is_per_side_spacing(client, node, prefix);
+    let switch_to_split_ops = spacing_mode_switch_ops(node, &edit_id, prefix, true, client);
+    let switch_to_uniform_ops = spacing_mode_switch_ops(node, &edit_id, prefix, false, client);
+    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(px(9.0))
+        .w_full()
+        .child(widgets::segmented_control(
+            "spacing_mode",
+            &format!("spacing_mode:{}:{prefix}", node.id),
+            &["すべて", "各辺"],
+            usize::from(is_split),
+            card_inner_w,
+            26.0,
+            11.0,
+            false,
+            SegmentStyle::Accent,
+            theme,
+            motion,
+            move |idx, window, cx| {
+                let want_split = idx == 1;
+                if want_split == is_split {
+                    return;
+                }
+                let ops = if want_split {
+                    switch_to_split_ops.clone()
+                } else {
+                    switch_to_uniform_ops.clone()
+                };
+                if !ops.is_empty() {
+                    on_commit(ops, window, cx);
+                }
+            },
+        ));
+
+    if !is_split {
+        let active_token = match uniform_slot.prop.as_ref().map(|p| &p.provenance) {
+            Some(PropProvenance::Token {
+                category,
+                token_name,
+                ..
+            }) if category == "space" => Some(token_name.as_str()),
+            _ => None,
+        };
+        let effective = effective_slot_value(client, node, uniform_slot, preview_is_dark);
+        let is_set_or_live =
+            uniform_slot.prop.is_some() || live_override_value(client, node, prefix).is_some();
+        col = col.child(render_numeric_editor(
+            node,
+            prefix,
+            &effective,
+            is_set_or_live,
+            tokens,
+            active_token,
+            theme,
+            preview_is_dark,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ));
+        return col.into_any_element();
+    }
+
+    let (sides, _, _) = spacing_edge_props(prefix);
+    let resolved = resolve_spacing_side_values(client, node, prefix);
+    let side_labels = ["上", "右", "下", "左"];
+    let states_ref = client
+        .selected_node()
+        .map(|n| n.states.as_slice())
+        .unwrap_or(&[]);
+    let label_w = 18.0_f32;
+    let num_box_w = 60.0_f32;
+    let row_gap = 6.0_f32;
+    let slider_w = (card_inner_w - label_w - num_box_w - row_gap * 2.0).max(64.0);
+
+    let mut rows = div().flex().flex_col().gap(px(6.0)).w_full();
+    for idx in 0..4 {
+        let side_prop = sides[idx];
+        let side_label = side_labels[idx];
+        let existing = node.props.iter().find(|p| p.name == side_prop);
+        if let Some(PropProvenance::Expression { source }) = existing.map(|p| &p.provenance) {
+            let eff = existing
+                .map(|p| client.effective_value_for_node(node, p))
+                .unwrap_or(ResolvedPropValue::Number {
+                    value: resolved[idx],
+                });
+            let expr_el = if let Some(rule) = ResponsiveNumericRule::parse(source) {
+                render_responsive_expression_bridge(
+                    node,
+                    side_prop,
+                    &rule,
+                    &eff,
+                    states_ref,
+                    theme,
+                    preview_is_dark,
+                    fonts,
+                    callbacks,
+                )
+            } else {
+                render_expression_editor(side_prop, &eff, theme, preview_is_dark, fonts)
+            };
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .w_full()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .child(side_label),
+                    )
+                    .child(expr_el),
+            );
+            continue;
+        }
+
+        let current = resolved[idx];
+        let (min_v, max_v) = slider_range(side_prop);
+        let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
+        let target = SliderTarget::NodeNumber {
+            node_id: edit_id.clone(),
+            prop: side_prop.to_string(),
+            min: min_v,
+            max: max_v,
+            percent: false,
+        };
+        let input_key = format!("num:{}:{side_prop}", node.id);
+        let mut num_box = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_end()
+            .gap(px(2.0))
+            .w(px(num_box_w))
+            .h(px(26.0))
+            .px(px(6.0))
+            .rounded(px(7.0))
+            .bg(theme.recessed_fill)
+            .flex_shrink_0();
+        if let Some(entity) = inputs.entities.get(&input_key) {
+            num_box = num_box.child(div().flex_1().min_w_0().child(entity.clone()));
+        } else {
+            num_box = num_box.child(
+                div()
+                    .font_family(fonts.mono())
+                    .text_size(px(11.5))
+                    .text_color(theme.text_primary)
+                    .child(format_number(current)),
+            );
+        }
+        num_box = num_box.child(
+            div()
+                .text_size(px(10.5))
+                .text_color(theme.text_secondary)
+                .child("pt"),
+        );
+
+        rows = rows.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(row_gap))
+                .w_full()
+                .min_h(px(26.0))
+                .child(
+                    div()
+                        .w(px(label_w))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_secondary)
+                        .whitespace_nowrap()
+                        .child(side_label),
+                )
+                .child(widgets::swiftui_slider(
+                    format!("num_slider:{}:{side_prop}", node.id),
+                    slider_w,
+                    current.clamp(min_v, max_v),
+                    min_v,
+                    max_v,
+                    None,
+                    true,
+                    theme,
+                    move |ev, bounds, window, cx| {
+                        on_drag(target.clone(), bounds, ev, window, cx);
+                    },
+                ))
+                .child(num_box),
+        );
+    }
+
+    col.child(rows).into_any_element()
+}
+
+/// Builds the real-time rewrite op for toggling a boolean typography property (`italic`, `tabular-nums`).
+pub fn text_bool_toggle_ops(
+    edit_id: &str,
+    prop_name: &str,
+    current_value: bool,
+    is_inherited_style: bool,
+) -> Vec<RewriteOp> {
+    if !current_value {
+        vec![RewriteOp::SetNodePropLiteral {
+            node_id: edit_id.to_string(),
+            prop: prop_name.to_string(),
+            value: LiteralValue::Bool(true),
+        }]
+    } else if is_inherited_style {
+        vec![RewriteOp::SetNodePropLiteral {
+            node_id: edit_id.to_string(),
+            prop: prop_name.to_string(),
+            value: LiteralValue::Bool(false),
+        }]
+    } else {
+        vec![RewriteOp::RemoveNodeProp {
+            node_id: edit_id.to_string(),
+            prop: prop_name.to_string(),
+        }]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_text_style_card(
+    node: &RenderNode,
+    italic_slot: &PropertySlot,
+    tabular_slot: &PropertySlot,
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    card_outer_w: f32,
+    card_inner_w: f32,
+    focused: bool,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let edit_id = editable_node_id(node).to_string();
+    let italic_eff = effective_slot_value(client, node, italic_slot, preview_is_dark);
+    let tabular_eff = effective_slot_value(client, node, tabular_slot, preview_is_dark);
+    let italic_on = matches!(italic_eff, ResolvedPropValue::Bool { value: true });
+    let tabular_on = matches!(tabular_eff, ResolvedPropValue::Bool { value: true });
+    let italic_inherited = italic_slot
+        .prop
+        .as_ref()
+        .is_some_and(prop_is_inherited_style);
+    let tabular_inherited = tabular_slot
+        .prop
+        .as_ref()
+        .is_some_and(prop_is_inherited_style);
+    let italic_local = italic_slot.prop.is_some() && !italic_inherited;
+    let tabular_local = tabular_slot.prop.is_some() && !tabular_inherited;
+    let any_local = italic_local || tabular_local;
+    let any_active = italic_on || tabular_on || any_local;
+
+    inspector_card(theme, card_outer_w, focused, |mut card| {
+        let mut header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .w_full()
+            .min_h(px(24.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(if any_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if any_active {
+                        theme.text_primary
+                    } else {
+                        theme.text_secondary
+                    })
+                    .whitespace_nowrap()
+                    .child("書体"),
+            );
+        if any_local {
+            let on_commit = Rc::clone(&callbacks.on_commit_ops);
+            let nid = edit_id.clone();
+            header = header.child(widgets::icon_circle_button(
+                format!("del:{}:text_style", node.id),
+                Icon::RotateCcw,
+                24.0,
+                false,
+                true,
+                theme,
+                move |window, cx| {
+                    let mut ops = Vec::new();
+                    if italic_local {
+                        ops.push(RewriteOp::RemoveNodeProp {
+                            node_id: nid.clone(),
+                            prop: "italic".to_string(),
+                        });
+                    }
+                    if tabular_local {
+                        ops.push(RewriteOp::RemoveNodeProp {
+                            node_id: nid.clone(),
+                            prop: "tabular-nums".to_string(),
+                        });
+                    }
+                    if !ops.is_empty() {
+                        on_commit(ops, window, cx);
+                    }
+                },
+            ));
+        }
+
+        let gap = 6.0_f32;
+        let italic_ops = text_bool_toggle_ops(&edit_id, "italic", italic_on, italic_inherited);
+        let tabular_ops =
+            text_bool_toggle_ops(&edit_id, "tabular-nums", tabular_on, tabular_inherited);
+        let on_commit_italic = Rc::clone(&callbacks.on_commit_ops);
+        let on_commit_tabular = Rc::clone(&callbacks.on_commit_ops);
+
+        let toggles = div()
+            .flex()
+            .flex_row()
+            .gap(px(gap))
+            .w_full()
+            .child(widgets::pill_button(
+                format!("text_toggle:{}:italic", node.id),
+                "斜体",
+                None,
+                italic_on,
+                true,
+                false,
+                Some(cell_inner_width(card_inner_w, 2, gap, 0)),
+                28.0,
+                11.5,
+                theme,
+                move |window, cx| {
+                    on_commit_italic(italic_ops.clone(), window, cx);
+                },
+            ))
+            .child(widgets::pill_button(
+                format!("text_toggle:{}:tabular-nums", node.id),
+                "等幅数字",
+                None,
+                tabular_on,
+                true,
+                false,
+                Some(cell_inner_width(card_inner_w, 2, gap, 1)),
+                28.0,
+                11.5,
+                theme,
+                move |window, cx| {
+                    on_commit_tabular(tabular_ops.clone(), window, cx);
+                },
+            ));
+
+        card = card.child(header).child(toggles);
+        card
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2074,6 +2703,7 @@ pub(super) fn render_dynamic_value_preview(
                 "aspect-ratio" => format_aspect_ratio_display(*value),
                 "duration" | "delay" => format!("{} ms", format_number(*value)),
                 "shadow" => format!("{}%", format_number(*value)),
+                "z-index" | "flex" => format_number(*value),
                 _ => format!("{} pt", format_number(*value)),
             };
             div()
@@ -2170,6 +2800,39 @@ pub(super) fn render_dynamic_value_preview(
                         ))
                         .shadow(theme.knob_shadows()),
                 )
+                .into_any_element()
+        }
+        ResolvedPropValue::RadialGradient { stops } => {
+            let mut dots = div().flex().flex_row().items_center().gap(px(4.0));
+            for stop in stops.iter().take(4) {
+                let hex = if preview_is_dark { &stop.dark } else { &stop.light };
+                let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.accent);
+                dots = dots.child(
+                    div()
+                        .w(px(11.0))
+                        .h(px(11.0))
+                        .rounded_full()
+                        .bg(swatch)
+                        .shadow(theme.knob_shadows()),
+                );
+            }
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .px(px(8.0))
+                .h(px(22.0))
+                .rounded_full()
+                .bg(theme.recessed_fill)
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.text_primary)
+                        .child("放射グラデーション"),
+                )
+                .child(dots)
                 .into_any_element()
         }
         ResolvedPropValue::StringList { values } => div()
@@ -2687,5 +3350,1005 @@ pub(super) fn render_token_picker_strip(
     }
 
     row.into_any_element()
+}
+
+pub const STRUCTURED_SHADOW_PROPS: [&str; 4] =
+    ["shadow-color", "shadow-x", "shadow-y", "shadow-blur"];
+
+/// Returns `true` when structured shadow controls (`shadow-color`, `shadow-x`, `shadow-y`,
+/// `shadow-blur`) should be revealed inside the `shadow` card.
+pub fn has_active_shadow(client: &StudioClientState, node: &RenderNode) -> bool {
+    let shadow_val = live_override_value(client, node, "shadow").or_else(|| {
+        node.props
+            .iter()
+            .find(|p| p.name == "shadow")
+            .map(|p| client.effective_value_for_node(node, p))
+    });
+    if matches!(shadow_val, Some(ResolvedPropValue::Number { value }) if value > 0.0) {
+        return true;
+    }
+    STRUCTURED_SHADOW_PROPS.iter().any(|prop| {
+        node.props.iter().any(|p| p.name == *prop)
+            || live_override_value(client, node, prop).is_some()
+    })
+}
+
+/// Builds the real-time rewrite op for `:layout-direction` (`:ltr` / `:rtl`).
+pub fn layout_direction_ops(node_id: &str, is_rtl: bool) -> Vec<RewriteOp> {
+    vec![RewriteOp::SetNodePropLiteral {
+        node_id: node_id.to_string(),
+        prop: "layout-direction".to_string(),
+        value: LiteralValue::Keyword(if is_rtl { "rtl" } else { "ltr" }.to_string()),
+    }]
+}
+
+/// Builds the real-time rewrite op for `:border-style` (`:solid` / `:dashed` / `:dotted`).
+pub fn border_style_ops(node_id: &str, style_kw: &str) -> Vec<RewriteOp> {
+    let canonical = match style_kw.trim().trim_start_matches(':') {
+        "dashed" => "dashed",
+        "dotted" => "dotted",
+        _ => "solid",
+    };
+    vec![RewriteOp::SetNodePropLiteral {
+        node_id: node_id.to_string(),
+        prop: "border-style".to_string(),
+        value: LiteralValue::Keyword(canonical.to_string()),
+    }]
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_layout_direction_editor(
+    node: &RenderNode,
+    effective: &ResolvedPropValue,
+    theme: &ResolvedTheme,
+    motion: &mut MotionStore,
+    card_inner_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let is_rtl = match effective {
+        ResolvedPropValue::Keyword { value } => {
+            fonts::normalize_keyword(value).eq_ignore_ascii_case("rtl")
+        }
+        _ => false,
+    };
+    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+    let nid = editable_node_id(node).to_string();
+    widgets::segmented_control(
+        "layout_dir_seg",
+        &format!("layout_dir:{}", node.id),
+        &["左から右", "右から左"],
+        usize::from(is_rtl),
+        card_inner_w,
+        28.0,
+        11.5,
+        false,
+        SegmentStyle::Accent,
+        theme,
+        motion,
+        move |idx, window, cx| {
+            on_commit(layout_direction_ops(&nid, idx == 1), window, cx);
+        },
+    )
+    .into_any_element()
+}
+
+pub(super) fn render_border_style_control(
+    node: &RenderNode,
+    effective: &ResolvedPropValue,
+    theme: &ResolvedTheme,
+    motion: &mut MotionStore,
+    card_inner_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let selected_idx = match effective {
+        ResolvedPropValue::Keyword { value } => {
+            match fonts::normalize_keyword(value).to_ascii_lowercase().as_str() {
+                "dashed" => 1,
+                "dotted" => 2,
+                _ => 0,
+            }
+        }
+        _ => 0,
+    };
+    let on_commit = Rc::clone(&callbacks.on_commit_ops);
+    let nid = editable_node_id(node).to_string();
+    widgets::segmented_control(
+        "border_style_seg",
+        &format!("border_style:{}", node.id),
+        &["実線", "破線", "点線"],
+        selected_idx,
+        card_inner_w,
+        27.0,
+        11.5,
+        false,
+        SegmentStyle::Accent,
+        theme,
+        motion,
+        move |idx, window, cx| {
+            let kw = match idx {
+                1 => "dashed",
+                2 => "dotted",
+                _ => "solid",
+            };
+            on_commit(border_style_ops(&nid, kw), window, cx);
+        },
+    )
+    .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_border_style_section(
+    node: &RenderNode,
+    client: &StudioClientState,
+    theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    card_inner_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let existing = node.props.iter().find(|p| p.name == "border-style").cloned();
+    let inherited = existing.as_ref().is_some_and(prop_is_inherited_style);
+    let slot = PropertySlot {
+        name: "border-style".to_string(),
+        prop: existing.clone(),
+    };
+    let effective = effective_slot_value(client, node, &slot, preview_is_dark);
+    let edit_id = editable_node_id(node).to_string();
+
+    let mut header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .child("線の種類"),
+        );
+    if !inherited && existing.is_some() {
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let nid = edit_id;
+        header = header.child(widgets::icon_circle_button(
+            format!("del:{}:border-style", node.id),
+            Icon::RotateCcw,
+            20.0,
+            false,
+            true,
+            theme,
+            move |window, cx| {
+                on_commit(
+                    vec![RewriteOp::RemoveNodeProp {
+                        node_id: nid.clone(),
+                        prop: "border-style".to_string(),
+                    }],
+                    window,
+                    cx,
+                );
+            },
+        ));
+    }
+
+    let control = match existing.as_ref().map(|p| &p.provenance) {
+        Some(PropProvenance::Expression { .. }) => {
+            render_expression_editor("border-style", &effective, theme, preview_is_dark, fonts)
+        }
+        _ => render_border_style_control(node, &effective, theme, motion, card_inner_w, callbacks),
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .w_full()
+        .pt(px(2.0))
+        .child(header)
+        .child(control)
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_structured_shadow_controls(
+    node: &RenderNode,
+    tokens: &TokensSnapshot,
+    client: &StudioClientState,
+    ui_state: &mut InspectorUiState,
+    theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    fonts: &FontCatalog,
+    card_inner_w: f32,
+    inputs: &InspectorInputs<'_>,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let edit_id = editable_node_id(node).to_string();
+    let mut section = div().flex().flex_col().gap(px(8.0)).w_full().pt(px(2.0));
+
+    // 1. Shadow color
+    {
+        let existing = node.props.iter().find(|p| p.name == "shadow-color").cloned();
+        let has_live = live_override_value(client, node, "shadow-color").is_some();
+        let inherited = existing.as_ref().is_some_and(prop_is_inherited_style);
+        let slot = PropertySlot {
+            name: "shadow-color".to_string(),
+            prop: existing.clone(),
+        };
+        let effective = effective_slot_value(client, node, &slot, preview_is_dark);
+
+        let mut header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_secondary)
+                    .child("影の色"),
+            );
+        if !inherited && existing.is_some() {
+            let on_commit = Rc::clone(&callbacks.on_commit_ops);
+            let nid = edit_id.clone();
+            header = header.child(widgets::icon_circle_button(
+                format!("del:{}:shadow-color", node.id),
+                Icon::RotateCcw,
+                20.0,
+                false,
+                true,
+                theme,
+                move |window, cx| {
+                    on_commit(
+                        vec![RewriteOp::RemoveNodeProp {
+                            node_id: nid.clone(),
+                            prop: "shadow-color".to_string(),
+                        }],
+                        window,
+                        cx,
+                    );
+                },
+            ));
+        }
+        let body = match existing.as_ref().map(|p| &p.provenance) {
+            Some(PropProvenance::Token {
+                category,
+                token_name,
+                ..
+            }) if category == "color" => render_token_editor(
+                node,
+                "shadow-color",
+                &effective,
+                category,
+                token_name,
+                tokens,
+                ui_state,
+                theme,
+                preview_is_dark,
+                fonts,
+                card_inner_w,
+                inputs,
+                callbacks,
+            ),
+            Some(PropProvenance::Expression { .. }) => {
+                render_expression_editor("shadow-color", &effective, theme, preview_is_dark, fonts)
+            }
+            _ => render_literal_color_editor(
+                node,
+                "shadow-color",
+                &effective,
+                existing.is_some() || has_live,
+                tokens,
+                None,
+                ui_state,
+                theme,
+                preview_is_dark,
+                fonts,
+                card_inner_w,
+                inputs,
+                callbacks,
+            ),
+        };
+        section = section.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .w_full()
+                .child(header)
+                .child(body),
+        );
+    }
+
+    // 2. Shadow X, Y, Blur
+    for (prop_name, label) in [
+        ("shadow-x", "影 X"),
+        ("shadow-y", "影 Y"),
+        ("shadow-blur", "影のぼかし"),
+    ] {
+        let existing = node.props.iter().find(|p| p.name == prop_name).cloned();
+        let has_live = live_override_value(client, node, prop_name).is_some();
+        let inherited = existing.as_ref().is_some_and(prop_is_inherited_style);
+        let slot = PropertySlot {
+            name: prop_name.to_string(),
+            prop: existing.clone(),
+        };
+        let effective = effective_slot_value(client, node, &slot, preview_is_dark);
+
+        let mut header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_secondary)
+                    .child(label),
+            );
+        if !inherited && existing.is_some() {
+            let on_commit = Rc::clone(&callbacks.on_commit_ops);
+            let nid = edit_id.clone();
+            let pname = prop_name.to_string();
+            header = header.child(widgets::icon_circle_button(
+                format!("del:{}:{prop_name}", node.id),
+                Icon::RotateCcw,
+                20.0,
+                false,
+                true,
+                theme,
+                move |window, cx| {
+                    on_commit(
+                        vec![RewriteOp::RemoveNodeProp {
+                            node_id: nid.clone(),
+                            prop: pname.clone(),
+                        }],
+                        window,
+                        cx,
+                    );
+                },
+            ));
+        }
+
+        let body = match existing.as_ref().map(|p| &p.provenance) {
+            Some(PropProvenance::Expression { .. }) => {
+                render_expression_editor(prop_name, &effective, theme, preview_is_dark, fonts)
+            }
+            _ => render_numeric_editor(
+                node,
+                prop_name,
+                &effective,
+                existing.is_some() || has_live,
+                tokens,
+                None,
+                theme,
+                preview_is_dark,
+                fonts,
+                card_inner_w,
+                inputs,
+                callbacks,
+            ),
+        };
+
+        section = section.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .w_full()
+                .child(header)
+                .child(body),
+        );
+    }
+
+    section.into_any_element()
+}
+
+fn parse_gradient_stop_sexpr(
+    sexpr: &refinel_core::SExpr,
+) -> Option<refinel_core::document::GradientStopSpec> {
+    use refinel_core::SExprKind;
+    use refinel_core::ast::GradientColor;
+    use refinel_core::document::GradientStopSpec;
+
+    let parse_color = |item: &refinel_core::SExpr| -> Option<GradientColor> {
+        match &item.kind {
+            SExprKind::Str(hex) => Some(GradientColor::Hex(hex.clone())),
+            SExprKind::Keyword(kw) => {
+                let raw = if kw.starts_with(':') {
+                    kw.clone()
+                } else {
+                    format!(":{kw}")
+                };
+                let name = raw.strip_prefix(":color/")?.to_string();
+                Some(GradientColor::Token { name, raw })
+            }
+            _ => None,
+        }
+    };
+
+    if let Some(color) = parse_color(sexpr) {
+        return Some(GradientStopSpec {
+            color,
+            position: None,
+        });
+    }
+    if let SExprKind::List(items) = &sexpr.kind
+        && items.len() == 2
+    {
+        let color = parse_color(&items[0])?;
+        let position = match &items[1].kind {
+            SExprKind::Int(i) => Some(*i as f64),
+            SExprKind::Float(f) => Some(*f),
+            _ => None,
+        }?;
+        return Some(GradientStopSpec {
+            color,
+            position: Some(position),
+        });
+    }
+    None
+}
+
+fn parse_gradient_stops_from_prop(
+    prop: Option<&ResolvedProp>,
+    resolved_stops: &[refinel_core::ResolvedGradientStop],
+    preview_is_dark: bool,
+) -> Vec<refinel_core::document::GradientStopSpec> {
+    use refinel_core::SExprKind;
+    use refinel_core::ast::GradientColor;
+    use refinel_core::document::GradientStopSpec;
+
+    if let Some(PropProvenance::Literal { source }) = prop.map(|p| &p.provenance)
+        && let Ok(sexpr) = refinel_core::parse_sexpr(source)
+        && let SExprKind::List(items) = &sexpr.kind
+        && let Some(SExprKind::Symbol(head)) = items.first().map(|i| &i.kind)
+    {
+        let start_idx = match head.as_str() {
+            "linear-gradient" => 2,
+            "radial-gradient" => 1,
+            _ => usize::MAX,
+        };
+        if start_idx < items.len() {
+            let parsed: Vec<GradientStopSpec> = items[start_idx..]
+                .iter()
+                .filter_map(parse_gradient_stop_sexpr)
+                .collect();
+            if parsed.len() >= 2 && parsed.len() == items.len() - start_idx {
+                return parsed;
+            }
+        }
+    }
+
+    resolved_stops
+        .iter()
+        .map(|s| GradientStopSpec {
+            color: GradientColor::Hex(if preview_is_dark {
+                s.dark.clone()
+            } else {
+                s.light.clone()
+            }),
+            position: Some(s.position),
+        })
+        .collect()
+}
+
+fn resolved_gradient_stops(
+    effective: &ResolvedPropValue,
+) -> Option<(Option<f64>, &[refinel_core::ResolvedGradientStop])> {
+    match effective {
+        ResolvedPropValue::LinearGradient { angle, stops } => Some((Some(*angle), stops.as_slice())),
+        ResolvedPropValue::RadialGradient { stops } => Some((None, stops.as_slice())),
+        _ => None,
+    }
+}
+
+/// Switches a node's `:bg` gradient between `(linear-gradient ...)` and `(radial-gradient ...)`
+/// while preserving all existing stops (including `:color/<token>` references).
+pub fn gradient_mode_switch_ops(
+    node_id: &str,
+    prop: Option<&ResolvedProp>,
+    effective: &ResolvedPropValue,
+    to_radial: bool,
+    preview_is_dark: bool,
+) -> Vec<RewriteOp> {
+    use refinel_core::document::PropValueSpec;
+
+    let Some((current_angle, resolved)) = resolved_gradient_stops(effective) else {
+        return Vec::new();
+    };
+    let is_currently_radial = current_angle.is_none();
+    if is_currently_radial == to_radial || resolved.len() < 2 {
+        return Vec::new();
+    }
+    let stops = parse_gradient_stops_from_prop(prop, resolved, preview_is_dark);
+    if stops.len() < 2 {
+        return Vec::new();
+    }
+    let value = if to_radial {
+        PropValueSpec::RadialGradient { stops }
+    } else {
+        PropValueSpec::LinearGradient {
+            angle: 135.0,
+            stops,
+        }
+    };
+    vec![RewriteOp::SetNodePropValue {
+        node_id: node_id.to_string(),
+        prop: "bg".to_string(),
+        value,
+    }]
+}
+
+/// Updates the angle of a `:bg` linear gradient in real time.
+pub fn gradient_angle_ops(
+    node_id: &str,
+    prop: Option<&ResolvedProp>,
+    effective: &ResolvedPropValue,
+    angle: f64,
+    preview_is_dark: bool,
+) -> Vec<RewriteOp> {
+    use refinel_core::document::PropValueSpec;
+
+    let Some((Some(_), resolved)) = resolved_gradient_stops(effective) else {
+        return Vec::new();
+    };
+    let stops = parse_gradient_stops_from_prop(prop, resolved, preview_is_dark);
+    if stops.len() < 2 {
+        return Vec::new();
+    }
+    vec![RewriteOp::SetNodePropValue {
+        node_id: node_id.to_string(),
+        prop: "bg".to_string(),
+        value: PropValueSpec::LinearGradient {
+            angle: angle.rem_euclid(360.0),
+            stops,
+        },
+    }]
+}
+
+/// Replaces one stop's color in a linear or radial `:bg` gradient in real time.
+pub fn gradient_replace_stop_color_ops(
+    node_id: &str,
+    prop: Option<&ResolvedProp>,
+    effective: &ResolvedPropValue,
+    stop_index: usize,
+    new_color: refinel_core::ast::GradientColor,
+    preview_is_dark: bool,
+) -> Vec<RewriteOp> {
+    use refinel_core::document::PropValueSpec;
+
+    let Some((angle, resolved)) = resolved_gradient_stops(effective) else {
+        return Vec::new();
+    };
+    let mut stops = parse_gradient_stops_from_prop(prop, resolved, preview_is_dark);
+    if stop_index >= stops.len() || stops.len() < 2 {
+        return Vec::new();
+    }
+    stops[stop_index].color = new_color;
+    let value = match angle {
+        Some(a) => PropValueSpec::LinearGradient { angle: a, stops },
+        None => PropValueSpec::RadialGradient { stops },
+    };
+    vec![RewriteOp::SetNodePropValue {
+        node_id: node_id.to_string(),
+        prop: "bg".to_string(),
+        value,
+    }]
+}
+
+/// Reverses stop colors while preserving stop positions on a linear or radial `:bg` gradient.
+pub fn gradient_reverse_stops_ops(
+    node_id: &str,
+    prop: Option<&ResolvedProp>,
+    effective: &ResolvedPropValue,
+    preview_is_dark: bool,
+) -> Vec<RewriteOp> {
+    use refinel_core::document::PropValueSpec;
+
+    let Some((angle, resolved)) = resolved_gradient_stops(effective) else {
+        return Vec::new();
+    };
+    let mut stops = parse_gradient_stops_from_prop(prop, resolved, preview_is_dark);
+    if stops.len() < 2 {
+        return Vec::new();
+    }
+    let colors: Vec<_> = stops.iter().rev().map(|s| s.color.clone()).collect();
+    for (stop, color) in stops.iter_mut().zip(colors) {
+        stop.color = color;
+    }
+    let value = match angle {
+        Some(a) => PropValueSpec::LinearGradient { angle: a, stops },
+        None => PropValueSpec::RadialGradient { stops },
+    };
+    vec![RewriteOp::SetNodePropValue {
+        node_id: node_id.to_string(),
+        prop: "bg".to_string(),
+        value,
+    }]
+}
+
+const GRADIENT_QUICK_SWATCHES: [&str; 8] = [
+    "#2563EB", "#7C3AED", "#EC4899", "#EF4444", "#F59E0B", "#10B981", "#0F172A", "#FFFFFF",
+];
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_gradient_editor(
+    node: &RenderNode,
+    prop: Option<&ResolvedProp>,
+    effective: &ResolvedPropValue,
+    tokens: &TokensSnapshot,
+    ui_state: &InspectorUiState,
+    theme: &ResolvedTheme,
+    preview_is_dark: bool,
+    fonts: &FontCatalog,
+    motion: &mut MotionStore,
+    card_inner_w: f32,
+    callbacks: &InspectorCallbacks,
+) -> AnyElement {
+    let Some((angle_opt, stops)) = resolved_gradient_stops(effective) else {
+        return render_expression_editor("bg", effective, theme, preview_is_dark, fonts);
+    };
+    let is_radial = angle_opt.is_none();
+    let edit_id = editable_node_id(node).to_string();
+    let ui_id = node.id.as_str();
+    let is_style_node = crate::backend::style_target_name(&node.id).is_some();
+
+    let mut col = div().flex().flex_col().gap(px(8.0)).w_full();
+
+    // 1. Swatch pill with non-DSL label + color stop dots
+    let first_hex = stops
+        .first()
+        .map(|s| if preview_is_dark { &s.dark } else { &s.light })
+        .map(String::as_str)
+        .unwrap_or("#2563EB");
+    let last_hex = stops
+        .last()
+        .map(|s| if preview_is_dark { &s.dark } else { &s.light })
+        .map(String::as_str)
+        .unwrap_or(first_hex);
+    let c0 = theme::parse_hex_hsla(first_hex).unwrap_or(theme.accent);
+    let c1 = theme::parse_hex_hsla(last_hex).unwrap_or(c0);
+
+    let mut stop_dots = div().flex().flex_row().items_center().gap(px(4.0));
+    for stop in stops.iter().take(5) {
+        let hex = if preview_is_dark { &stop.dark } else { &stop.light };
+        let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.accent);
+        stop_dots = stop_dots.child(
+            div()
+                .w(px(12.0))
+                .h(px(12.0))
+                .rounded_full()
+                .bg(swatch)
+                .shadow(theme.knob_shadows()),
+        );
+    }
+
+    let badge_label = match angle_opt {
+        Some(angle) => format!("線形グラデーション {}°", format_number(angle)),
+        None => "放射グラデーション".to_string(),
+    };
+    col = col.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .h(px(30.0))
+            .px(px(9.0))
+            .rounded(px(8.0))
+            .bg(theme.recessed_fill)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(stop_dots)
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_primary)
+                            .child(badge_label),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(46.0))
+                    .h(px(14.0))
+                    .rounded(px(5.0))
+                    .bg(gpui::linear_gradient(
+                        90.0,
+                        gpui::linear_color_stop(c0, 0.0),
+                        gpui::linear_color_stop(c1, 1.0),
+                    ))
+                    .shadow(theme.knob_shadows()),
+            ),
+    );
+
+    if is_style_node {
+        return col.into_any_element();
+    }
+
+    // 2. Linear / Radial mode switcher
+    {
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let nid = edit_id.clone();
+        let prop_clone = prop.cloned();
+        let eff_clone = effective.clone();
+        col = col.child(widgets::segmented_control(
+            "grad_kind",
+            &format!("grad_kind:{ui_id}"),
+            &["線形", "放射"],
+            usize::from(is_radial),
+            card_inner_w,
+            27.0,
+            11.5,
+            false,
+            SegmentStyle::Accent,
+            theme,
+            motion,
+            move |idx, window, cx| {
+                let ops = gradient_mode_switch_ops(
+                    &nid,
+                    prop_clone.as_ref(),
+                    &eff_clone,
+                    idx == 1,
+                    preview_is_dark,
+                );
+                if !ops.is_empty() {
+                    on_commit(ops, window, cx);
+                }
+            },
+        ));
+    }
+
+    // 3. Linear angle presets
+    if let Some(current_angle) = angle_opt {
+        let mut angles_row = div().flex().flex_row().flex_wrap().gap(px(5.0)).w_full();
+        for angle in [0.0_f64, 45.0, 90.0, 135.0, 180.0] {
+            let selected = (current_angle.rem_euclid(360.0) - angle).abs() < 1.0;
+            let on_commit = Rc::clone(&callbacks.on_commit_ops);
+            let nid = edit_id.clone();
+            let prop_clone = prop.cloned();
+            let eff_clone = effective.clone();
+            angles_row = angles_row.child(widgets::pill_button(
+                format!("grad_angle:{ui_id}:{}", angle as i64),
+                format!("{}°", angle as i64),
+                None,
+                selected,
+                true,
+                true,
+                None,
+                24.0,
+                11.0,
+                theme,
+                move |window, cx| {
+                    let ops = gradient_angle_ops(
+                        &nid,
+                        prop_clone.as_ref(),
+                        &eff_clone,
+                        angle,
+                        preview_is_dark,
+                    );
+                    if !ops.is_empty() {
+                        on_commit(ops, window, cx);
+                    }
+                },
+            ));
+        }
+        col = col.child(angles_row);
+    }
+
+    // 4. Live stop list + reverse action
+    let mut stops_header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_secondary)
+                .child("色の構成"),
+        );
+    {
+        let on_commit = Rc::clone(&callbacks.on_commit_ops);
+        let nid = edit_id.clone();
+        let prop_clone = prop.cloned();
+        let eff_clone = effective.clone();
+        stops_header = stops_header.child(widgets::pill_button(
+            format!("grad_rev:{ui_id}"),
+            "反転",
+            None,
+            false,
+            true,
+            true,
+            None,
+            22.0,
+            10.5,
+            theme,
+            move |window, cx| {
+                let ops = gradient_reverse_stops_ops(
+                    &nid,
+                    prop_clone.as_ref(),
+                    &eff_clone,
+                    preview_is_dark,
+                );
+                if !ops.is_empty() {
+                    on_commit(ops, window, cx);
+                }
+            },
+        ));
+    }
+    col = col.child(stops_header);
+
+    let parsed_specs = parse_gradient_stops_from_prop(prop, stops, preview_is_dark);
+    for (idx, stop) in stops.iter().enumerate() {
+        let hex = if preview_is_dark { &stop.dark } else { &stop.light };
+        let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.accent);
+        let stop_key = format!("grad_stop:{ui_id}:{idx}");
+        let is_open = ui_state.expanded_color_pickers.contains(&stop_key);
+        let on_toggle = Rc::clone(&callbacks.on_toggle_color_picker);
+        let toggle_key = stop_key.clone();
+        let display_name = match parsed_specs.get(idx).map(|s| &s.color) {
+            Some(refinel_core::ast::GradientColor::Token { name, .. }) => name.clone(),
+            _ => hex.clone(),
+        };
+
+        let mut stop_block = div().flex().flex_col().gap(px(6.0)).w_full().child(
+            div()
+                .id(SharedString::from(format!("grad_stop_row:{ui_id}:{idx}")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .h(px(28.0))
+                .px(px(9.0))
+                .rounded(px(8.0))
+                .bg(theme.recessed_fill)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle(toggle_key.clone(), window, cx);
+                })
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_secondary)
+                        .child(format!("色 {}", idx + 1)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .font_family(fonts.mono())
+                                .text_size(px(11.0))
+                                .text_color(theme.text_badge)
+                                .child(display_name),
+                        )
+                        .child(
+                            div()
+                                .w(px(15.0))
+                                .h(px(15.0))
+                                .rounded_full()
+                                .bg(swatch)
+                                .shadow(theme.knob_shadows()),
+                        ),
+                ),
+        );
+
+        if is_open {
+            let mut palette = div().flex().flex_row().flex_wrap().gap(px(6.0)).w_full();
+            for tok in &tokens.colors {
+                let tok_hex = if preview_is_dark { &tok.dark } else { &tok.light };
+                let tok_col = theme::parse_hex_hsla(tok_hex).unwrap_or(theme.accent);
+                let on_commit = Rc::clone(&callbacks.on_commit_ops);
+                let nid = edit_id.clone();
+                let prop_clone = prop.cloned();
+                let eff_clone = effective.clone();
+                let color_spec = refinel_core::ast::GradientColor::Token {
+                    name: tok.name.clone(),
+                    raw: format!(":color/{}", tok.name),
+                };
+                palette = palette.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "grad_tok:{ui_id}:{idx}:{}",
+                            tok.name
+                        )))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(23.0))
+                        .px(px(8.0))
+                        .rounded(px(7.0))
+                        .bg(theme.control_fill)
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            let ops = gradient_replace_stop_color_ops(
+                                &nid,
+                                prop_clone.as_ref(),
+                                &eff_clone,
+                                idx,
+                                color_spec.clone(),
+                                preview_is_dark,
+                            );
+                            if !ops.is_empty() {
+                                on_commit(ops, window, cx);
+                            }
+                        })
+                        .child(
+                            div()
+                                .w(px(10.0))
+                                .h(px(10.0))
+                                .rounded_full()
+                                .bg(tok_col),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_primary)
+                                .child(tok.name.clone()),
+                        ),
+                );
+            }
+            for &quick_hex in &GRADIENT_QUICK_SWATCHES {
+                let sw_col = theme::parse_hex_hsla(quick_hex).unwrap_or(theme.accent);
+                let on_commit = Rc::clone(&callbacks.on_commit_ops);
+                let nid = edit_id.clone();
+                let prop_clone = prop.cloned();
+                let eff_clone = effective.clone();
+                let color_spec = refinel_core::ast::GradientColor::Hex(quick_hex.to_string());
+                palette = palette.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "grad_sw:{ui_id}:{idx}:{quick_hex}"
+                        )))
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded_full()
+                        .bg(sw_col)
+                        .shadow(theme.knob_shadows())
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            cx.stop_propagation();
+                            let ops = gradient_replace_stop_color_ops(
+                                &nid,
+                                prop_clone.as_ref(),
+                                &eff_clone,
+                                idx,
+                                color_spec.clone(),
+                                preview_is_dark,
+                            );
+                            if !ops.is_empty() {
+                                on_commit(ops, window, cx);
+                            }
+                        }),
+                );
+            }
+            stop_block = stop_block.child(palette);
+        }
+
+        col = col.child(stop_block);
+    }
+
+    col.into_any_element()
 }
 

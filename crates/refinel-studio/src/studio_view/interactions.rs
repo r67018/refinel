@@ -1,5 +1,29 @@
 use super::*;
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ContextMenuLayout {
+    pub x: f32,
+    pub y: f32,
+    pub menu_w: f32,
+    pub component_to_edit: Option<String>,
+    pub can_decompose: bool,
+    pub can_delete: bool,
+}
+
+impl ContextMenuLayout {
+    pub(super) fn decompose_offset_y(&self) -> f32 {
+        if self.component_to_edit.is_some() {
+            110.0
+        } else {
+            78.0
+        }
+    }
+
+    pub(super) fn delete_offset_y(&self) -> f32 {
+        self.decompose_offset_y() + if self.can_decompose { 32.0 } else { 0.0 }
+    }
+}
+
 impl StudioView {
     pub(super) fn sync_text_inputs(
         &mut self,
@@ -28,6 +52,7 @@ impl StudioView {
             max_lines: 5,
             line_height: None,
             intrinsic_content_width: None,
+            ..TextInputStyle::default()
         };
         self.chat_input.update(cx, |inp, _| {
             inp.update_style_and_placeholder("画面全体のデザイン変更を依頼", chat_style.clone());
@@ -84,6 +109,7 @@ impl StudioView {
             max_lines: 1,
             line_height: None,
             intrinsic_content_width: None,
+            ..TextInputStyle::default()
         };
         let mut ai_key_style = ai_mono_style.clone();
         ai_key_style.masked = !self.ai_key_visible;
@@ -149,6 +175,7 @@ impl StudioView {
             max_lines: 1,
             line_height: None,
             intrinsic_content_width: None,
+            ..TextInputStyle::default()
         };
         let (vp_w, vp_h) = self
             .client
@@ -393,6 +420,7 @@ impl StudioView {
                 max_lines: spec.max_lines,
                 line_height: None,
                 intrinsic_content_width: None,
+                ..TextInputStyle::default()
             };
 
             let key = spec.key;
@@ -424,6 +452,31 @@ impl StudioView {
                 self.inspector_inputs.insert(key.clone(), entity);
                 self.inspector_input_subs.insert(key, sub);
             }
+        }
+    }
+
+    fn padding_handle_prop(client: &StudioClientState, node_id: &str) -> &'static str {
+        let Some(node) = client
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.tree.find_by_id(node_id))
+        else {
+            return "padding";
+        };
+        if node.props.iter().any(|p| p.name == "padding-right")
+            || client
+                .live_node_prop_override(&node.id, node.source_id.as_deref(), "padding-right")
+                .is_some()
+        {
+            "padding-right"
+        } else if node.props.iter().any(|p| p.name == "padding-x")
+            || client
+                .live_node_prop_override(&node.id, node.source_id.as_deref(), "padding-x")
+                .is_some()
+        {
+            "padding-x"
+        } else {
+            "padding"
         }
     }
 
@@ -600,9 +653,10 @@ impl StudioView {
             "duration" => (50.0, 5000.0),
             "delay" => (0.0, 3000.0),
             "shadow" => (0.0, 100.0),
+            "z-index" => (-1000.0, 1000.0),
             _ => (0.0, 1200.0),
         };
-        let clamped = if prop == "max-lines" {
+        let clamped = if matches!(prop, "max-lines" | "z-index") {
             parsed.round().clamp(lo, hi)
         } else {
             parsed.clamp(lo, hi)
@@ -610,6 +664,7 @@ impl StudioView {
         let lit = if prop == "columns"
             || prop == "rows"
             || prop == "max-lines"
+            || prop == "z-index"
             || (clamped - clamped.round()).abs() < 1e-6
         {
             LiteralValue::Int(clamped.round() as i64)
@@ -1580,7 +1635,12 @@ impl StudioView {
                 min,
                 max,
             } => {
-                let val = (min + frac * (max - min)).round().clamp(*min, *max);
+                let raw = min + frac * (max - min);
+                let val = if *channel == KeyframeChannel::Scale {
+                    ((raw * 100.0).round() / 100.0).clamp(*min, *max)
+                } else {
+                    raw.round().clamp(*min, *max)
+                };
                 let mut keyframes = self
                     .current_motion_keyframes_for_node(node_id)
                     .unwrap_or_else(default_custom_keyframes);
@@ -1927,7 +1987,9 @@ impl StudioView {
                     let now_changed = changed || (next_val - start_value).abs() > 1e-6;
                     if now_changed {
                         let prop_name = match kind {
-                            SpacingHandleKind::Padding => "padding",
+                            SpacingHandleKind::Padding => {
+                                Self::padding_handle_prop(&self.client, &node_id)
+                            }
                             SpacingHandleKind::Gap => "gap",
                         };
                         self.client.set_live_node_override(
@@ -2057,6 +2119,25 @@ impl StudioView {
             }
         }
 
+        // Cancel pending Run-Mode long-press if mode changed or pointer moved outside the node.
+        if let Some(lp) = &self.pending_long_press {
+            let cancel = if self.client.is_edit_mode() || self.client.is_comparing_variants() {
+                true
+            } else {
+                let reg = self.bounds_reg.borrow();
+                if let Some(geom) = reg.nodes.get(&lp.node_id) {
+                    !geom.bounds.contains(&event.position)
+                } else {
+                    let dx = f32::from(event.position.x) - f32::from(lp.start_pos.x);
+                    let dy = f32::from(event.position.y) - f32::from(lp.start_pos.y);
+                    (dx * dx + dy * dy).sqrt() > 12.0
+                }
+            };
+            if cancel {
+                self.pending_long_press = None;
+            }
+        }
+
         // Hover tracking in Edit Mode / Run Mode
         if self.client.is_edit_mode() && !self.client.is_comparing_variants() {
             let (hit_handle, hit_node) = {
@@ -2158,11 +2239,33 @@ impl StudioView {
 
     pub(super) fn on_root_mouse_up(
         &mut self,
-        _: &MouseUpEvent,
+        event: &MouseUpEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.sync_option_modifier(window, cx);
+        if let Some(lp) = self.pending_long_press.take()
+            && !self.client.is_edit_mode()
+            && !self.client.is_comparing_variants()
+        {
+            let still_inside = {
+                let reg = self.bounds_reg.borrow();
+                reg.nodes
+                    .get(&lp.node_id)
+                    .is_none_or(|geom| geom.bounds.contains(&event.position))
+            };
+            if still_inside {
+                if let Some((action, args)) = lp.tap_fallback {
+                    self.backend.send(ClientMessage::InvokeAction { action, args });
+                }
+                if let Some(source_id) = lp.tap_event_source {
+                    self.backend.send(ClientMessage::InvokeEvent {
+                        event: "tap".to_string(),
+                        source_id,
+                    });
+                }
+            }
+        }
         if !self.runtime_interaction.pressed.is_empty() {
             self.runtime_interaction.pressed.clear();
             self.sync_runtime_interaction_state();
@@ -2206,7 +2309,9 @@ impl StudioView {
             } => {
                 if changed {
                     let prop = match kind {
-                        SpacingHandleKind::Padding => "padding",
+                        SpacingHandleKind::Padding => {
+                            Self::padding_handle_prop(&self.client, &node_id)
+                        }
                         SpacingHandleKind::Gap => "gap",
                     };
                     self.send_commit_ops(vec![RewriteOp::SetNodePropLiteral {
@@ -2326,7 +2431,9 @@ impl StudioView {
     pub(super) fn apply_option_held(&mut self, held: bool) -> bool {
         if self.client.is_option_held != held {
             self.client.set_option_held(held);
-            if !self.client.is_edit_mode() {
+            if self.client.is_edit_mode() {
+                self.pending_long_press = None;
+            } else {
                 self.hovered_canvas_node = None;
                 self.hovered_spacing_handle = None;
                 if matches!(
@@ -2381,6 +2488,9 @@ impl StudioView {
         cx: &mut Context<Self>,
     ) {
         self.client.toggle_pinned_edit_mode();
+        if self.client.is_edit_mode() {
+            self.pending_long_press = None;
+        }
         cx.notify();
     }
 
@@ -2506,6 +2616,41 @@ impl StudioView {
         true
     }
 
+    pub(super) fn decompose_node(
+        &mut self,
+        node_id: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(op) = self.client.decompose_node(&node_id) else {
+            return false;
+        };
+        self.context_menu = None;
+        self.inline_text_edit = None;
+        self.client.cancel_pending_debounced_commits();
+        self.open_select_id = None;
+        self.open_date_picker = None;
+        self.hovered_canvas_node = None;
+        self.hovered_spacing_handle = None;
+        self.inspector_ui.armed_state_overrides.clear();
+        self.inspector_ui.state_prop_menu_open = false;
+        let editable_id = self.client.resolve_editable_node_id(&node_id);
+        let selected_inside = self
+            .client
+            .selected_node_id
+            .as_deref()
+            .is_some_and(|sel| sel != node_id && self.client.node_contains_id(&node_id, sel));
+        if selected_inside {
+            self.select_node(Some(editable_id), None, None);
+        }
+        if let Some(window) = window {
+            window.focus(&self.focus_handle);
+        }
+        self.send_commit_ops(vec![op]);
+        cx.notify();
+        true
+    }
+
     pub(super) fn action_delete_selected_node(
         &mut self,
         _: &DeleteSelectedNode,
@@ -2590,6 +2735,21 @@ impl StudioView {
             self.flush_pending_ai_settings_save(cx);
             self.clear_api_key_draft_input(cx);
             self.client.ai_settings_open = false;
+        } else if !self.client.is_edit_mode()
+            && !self.client.is_comparing_variants()
+            && let Some(dismiss) = self.client.canvas_snapshot().and_then(|snap| {
+                canvas_view::open_overlay_escape_dismiss_action(&snap.tree, &self.client, true)
+            })
+        {
+            if let Some(state_name) = dismiss.state_name {
+                self.backend.send(ClientMessage::SetState {
+                    name: state_name,
+                    value: RuntimeValue::Bool(false),
+                });
+            }
+            if let Some((action, args)) = dismiss.on_dismiss {
+                self.backend.send(ClientMessage::InvokeAction { action, args });
+            }
         } else if self.client.selected_node_id.is_some() {
             self.select_node(None, None, None);
         }
@@ -2661,7 +2821,7 @@ impl StudioView {
         canvas_origin_x: f32,
         canvas_w: f32,
         canvas_h: f32,
-    ) -> (f32, f32, f32, Option<String>, bool) {
+    ) -> ContextMenuLayout {
         let component_to_edit = self
             .client
             .snapshot
@@ -2670,16 +2830,27 @@ impl StudioView {
             .and_then(|n| n.component_name.as_deref())
             .filter(|name| *name != "__slot" && self.client.active_component_name() != Some(*name))
             .map(ToOwned::to_owned);
+        let can_decompose = self.client.can_decompose_node(&menu.node_id);
         let can_delete = !self.client.is_comparing_variants()
             && self.client.hover_preview_target.is_none()
             && self.client.can_delete_node(&menu.node_id);
         let menu_w = 200.0_f32;
-        let button_count = 1 + usize::from(component_to_edit.is_some()) + usize::from(can_delete);
+        let button_count = 1
+            + usize::from(component_to_edit.is_some())
+            + usize::from(can_decompose)
+            + usize::from(can_delete);
         let menu_h = 34.0_f32 + (button_count as f32) * 32.0;
         let local_x = f32::from(menu.position.x) - canvas_origin_x;
         let x = local_x.clamp(12.0, (canvas_w - menu_w - 12.0).max(12.0));
         let y = f32::from(menu.position.y).clamp(52.0, (canvas_h - menu_h - 12.0).max(52.0));
-        (x, y, menu_w, component_to_edit, can_delete)
+        ContextMenuLayout {
+            x,
+            y,
+            menu_w,
+            component_to_edit,
+            can_decompose,
+            can_delete,
+        }
     }
 
     pub(super) fn render_context_menu(
@@ -2691,17 +2862,17 @@ impl StudioView {
         canvas_h: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (x, y, menu_w, component_to_edit, can_delete) =
-            self.context_menu_layout(menu, canvas_origin_x, canvas_w, canvas_h);
+        let layout = self.context_menu_layout(menu, canvas_origin_x, canvas_w, canvas_h);
         let nid = menu.node_id.clone();
+        let decompose_nid = menu.node_id.clone();
         let del_nid = menu.node_id.clone();
 
         let mut popup = div()
             .id("refinel_context_menu")
             .absolute()
-            .left(px(x))
-            .top(px(y))
-            .w(px(menu_w))
+            .left(px(layout.x))
+            .top(px(layout.y))
+            .w(px(layout.menu_w))
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -2758,7 +2929,7 @@ impl StudioView {
                     .child("この要素を編集"),
             );
 
-        if let Some(comp_name) = component_to_edit {
+        if let Some(comp_name) = layout.component_to_edit {
             let open_name = comp_name.clone();
             popup = popup.child(
                 div()
@@ -2794,7 +2965,37 @@ impl StudioView {
             );
         }
 
-        if can_delete {
+        if layout.can_decompose {
+            popup = popup.child(
+                div()
+                    .id("ctx_decompose_element")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(8.0))
+                    .bg(theme.control_fill)
+                    .hover(|s| s.bg(theme.control_hover))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.decompose_node(decompose_nid.clone(), Some(window), cx);
+                        }),
+                    )
+                    .child(lucide_icon(Icon::NodeBox, 12.5, theme.text_primary))
+                    .child("プリミティブに分解"),
+            );
+        }
+
+        if layout.can_delete {
             popup = popup.child(
                 div()
                     .id("ctx_delete_element")
@@ -2925,5 +3126,46 @@ impl StudioView {
         }
 
         bar
+    }
+}
+
+#[cfg(test)]
+mod context_menu_tests {
+    use super::ContextMenuLayout;
+
+    #[test]
+    fn context_menu_layout_offsets_shift_for_component_and_decompose_rows() {
+        let base = ContextMenuLayout {
+            x: 10.0,
+            y: 52.0,
+            menu_w: 200.0,
+            component_to_edit: None,
+            can_decompose: false,
+            can_delete: true,
+        };
+        assert_eq!(base.decompose_offset_y(), 78.0);
+        assert_eq!(base.delete_offset_y(), 78.0);
+
+        let with_decompose = ContextMenuLayout {
+            can_decompose: true,
+            ..base.clone()
+        };
+        assert_eq!(with_decompose.decompose_offset_y(), 78.0);
+        assert_eq!(with_decompose.delete_offset_y(), 110.0);
+
+        let with_comp_only = ContextMenuLayout {
+            component_to_edit: Some("Card".to_string()),
+            can_decompose: false,
+            ..base
+        };
+        assert_eq!(with_comp_only.decompose_offset_y(), 110.0);
+        assert_eq!(with_comp_only.delete_offset_y(), 110.0);
+
+        let with_both = ContextMenuLayout {
+            can_decompose: true,
+            ..with_comp_only
+        };
+        assert_eq!(with_both.decompose_offset_y(), 110.0);
+        assert_eq!(with_both.delete_offset_y(), 142.0);
     }
 }

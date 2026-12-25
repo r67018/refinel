@@ -3792,6 +3792,9 @@ async fn build_inline_context(
             if !state_resp.state.is_empty() {
                 payload.insert("state".to_string(), json!(state_resp.state));
             }
+            if !state_resp.derived.is_empty() {
+                payload.insert("derived".to_string(), json!(state_resp.derived));
+            }
             if let Some(sel) = selection {
                 payload.insert(
                     "selection".to_string(),
@@ -4105,6 +4108,7 @@ fn turn_only_staged_unmounted_definitions(
         "upsert"
         | "upsert_action"
         | "upsert_state"
+        | "upsert_derived"
         | "upsert_token"
         | "upsert_style"
         | "upsert_asset"
@@ -4544,7 +4548,8 @@ pub(crate) fn validate_node_scoped_tool_call(
                     | RewriteOp::Rename { .. }
                     | RewriteOp::Remove { .. }
                     | RewriteOp::AddImport { .. }
-                    | RewriteOp::RemoveImport { .. } => {
+                    | RewriteOp::RemoveImport { .. }
+                    | RewriteOp::DecomposeNode { .. } => {
                         return Err(format!(
                             "個別調整モードのため画面構成やロジックは変更できません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
                         ));
@@ -4642,6 +4647,11 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .map(|id| format!("{id} · 更新"))
             .unwrap_or_else(|| "要素を更新".to_string()),
+        "decompose_node" => args
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(|id| format!("{id} · 分解"))
+            .unwrap_or_else(|| "プリミティブに分解".to_string()),
         "replace_screen" => args
             .get("screen_name")
             .and_then(Value::as_str)
@@ -4741,6 +4751,11 @@ fn format_tool_detail(name: &str, args: &Value) -> String {
             .and_then(Value::as_str)
             .map(String::from)
             .unwrap_or_else(|| "状態".to_string()),
+        "upsert_derived" | "remove_derived" => args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_else(|| "派生状態".to_string()),
         "upsert_action" | "remove_action" => args
             .get("name")
             .and_then(Value::as_str)
@@ -4837,6 +4852,7 @@ fn format_upsert_detail(args: &Value) -> String {
         "record" | "enum" => "データ構成を変更".to_string(),
         "function" => "処理を変更".to_string(),
         "state" => "状態を変更".to_string(),
+        "derived" => "派生状態を変更".to_string(),
         "action" | "tick" | "on_appear" | "on_disappear" | "on_change" => {
             "動きを変更".to_string()
         }
@@ -4919,6 +4935,7 @@ fn format_remove_detail(args: &Value) -> String {
             .map(|n| format!("画像を削除 · {n}"))
             .unwrap_or_else(|| "画像を削除".to_string()),
         "state" => "状態を削除".to_string(),
+        "derived" => "派生状態を削除".to_string(),
         "action" | "tick" | "on_appear" | "on_disappear" | "on_change" => {
             "動きを削除".to_string()
         }

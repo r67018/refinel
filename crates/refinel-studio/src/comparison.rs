@@ -54,6 +54,7 @@ pub fn render_comparison_workspace(
             on_invoke_event: Rc::new(|_, _, _, _| {}),
             on_set_state: Rc::new(|_, _, _, _| {}),
             on_start_canvas_slider_drag: Rc::new(|_, _, _| {}),
+            on_start_long_press: Rc::new(|_, _, _| {}),
             on_toggle_select: Rc::new(|_, _, _| {}),
             on_toggle_date_picker: Rc::new(|_, _, _, _, _| {}),
             on_navigate_date_picker: Rc::new(|_, _, _, _| {}),
@@ -81,7 +82,9 @@ pub fn render_comparison_workspace(
             open_select_id: None,
             open_date_picker: None,
             revealed_passwords: None,
+            if_transitions: None,
             is_component_preview: false,
+            is_ui_test_active: false,
         };
         let bounds_reg = Rc::new(RefCell::new(NodeBoundsRegistry::default()));
 

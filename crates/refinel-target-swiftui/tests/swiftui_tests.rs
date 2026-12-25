@@ -344,12 +344,17 @@ fn compile_swiftui_maps_abstract_icons_to_sf_symbols_without_anyview() {
     assert!(!home.contains("AnyView"));
 }
 
-fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, label: &str) {
+fn swiftc_typecheck_bundle_for_sdk(
+    files: &std::collections::BTreeMap<String, String>,
+    label: &str,
+    sdk_name: &str,
+    target_triple: Option<&str>,
+) {
     if !std::path::Path::new("/usr/bin/swiftc").exists() {
         return;
     }
     let sdk_out = Command::new("/usr/bin/xcrun")
-        .args(["--sdk", "macosx", "--show-sdk-path"])
+        .args(["--sdk", sdk_name, "--show-sdk-path"])
         .env_remove("DEVELOPER_DIR")
         .env_remove("SDKROOT")
         .env_remove("MACOSX_DEPLOYMENT_TARGET")
@@ -364,6 +369,11 @@ fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, l
     if sdk_path.is_empty() {
         return;
     }
+    let plugin_platform = if sdk_name == "iphonesimulator" {
+        "iPhoneOS.platform"
+    } else {
+        "MacOSX.platform"
+    };
     let plugin_path = Command::new("/usr/bin/xcrun")
         .args(["--find", "swiftc"])
         .env_remove("DEVELOPER_DIR")
@@ -378,13 +388,16 @@ fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, l
                 .ancestors()
                 .nth(5)
                 .map(|developer| {
-                    developer.join("Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins")
+                    developer.join(format!(
+                        "Platforms/{plugin_platform}/Developer/usr/lib/swift/host/plugins"
+                    ))
                 })
         })
         .filter(|path| path.is_dir());
 
     let tmp_dir: PathBuf = std::env::temp_dir().join(format!(
-        "refinel_swiftui_typecheck_{}_{}",
+        "refinel_swiftui_typecheck_{}_{}_{}",
+        sdk_name,
         label,
         std::process::id()
     ));
@@ -406,10 +419,16 @@ fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, l
     command
         .arg("-typecheck")
         .arg("-parse-as-library")
+        .arg("-swift-version")
+        .arg("6")
+        .arg("-warnings-as-errors")
         .arg("-module-cache-path")
         .arg(&module_cache)
         .arg("-sdk")
         .arg(&sdk_path);
+    if let Some(triple) = target_triple {
+        command.arg("-target").arg(triple);
+    }
     if let Some(path) = &plugin_path {
         command.arg("-plugin-path").arg(path);
     } else if let Some(plugin_dir) = std::path::Path::new(&sdk_path)
@@ -433,7 +452,7 @@ fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, l
 
     assert!(
         output.status.success(),
-        "swiftc -typecheck failed for {label}:\nSTDOUT:\n{}\nSTDERR:\n{}\n--- GENERATED FILES ---\n{}",
+        "swiftc -typecheck ({sdk_name}) failed for {label}:\nSTDOUT:\n{}\nSTDERR:\n{}\n--- GENERATED FILES ---\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
         files
@@ -441,6 +460,19 @@ fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, l
             .map(|(k, v)| format!("=== {k} ===\n{v}"))
             .collect::<Vec<_>>()
             .join("\n")
+    );
+}
+
+fn swiftc_typecheck_bundle(files: &std::collections::BTreeMap<String, String>, label: &str) {
+    swiftc_typecheck_bundle_for_sdk(files, label, "macosx", None);
+}
+
+fn swiftc_typecheck_bundle_ios(files: &std::collections::BTreeMap<String, String>, label: &str) {
+    swiftc_typecheck_bundle_for_sdk(
+        files,
+        label,
+        "iphonesimulator",
+        Some("arm64-apple-ios17.0-simulator"),
     );
 }
 
@@ -971,10 +1003,11 @@ fn compile_swiftui_animations_emit_unified_keyframes_and_typecheck() {
     assert!(runtime.contains("base.repeatForever(autoreverses: false)"));
     assert!(runtime.contains("base.repeatForever(autoreverses: true)"));
     assert!(runtime.contains("return delay > 0 ? looping.delay(delay) : looping"));
+    assert!(runtime.contains(".scaleEffect(frame.scale)"));
+    assert!(runtime.contains(".rotationEffect(.degrees(frame.rotation))"));
     assert!(runtime.contains(".opacity(frame.opacity)"));
     assert!(runtime.contains(".offset(x: frame.x, y: frame.y)"));
     assert!(runtime.contains("private func solveU(_ targetX: Double) -> Double"));
-    assert!(!runtime.contains("scaleEffect"));
     assert!(!runtime.contains("scaleValue"));
     assert!(!runtime.contains("easingName"));
     assert!(!runtime.contains("\"pulse\""));
@@ -1570,4 +1603,1147 @@ fn compile_swiftui_grid_constraints_aspect_ratio_and_viewport_typecheck() {
     assert!(home.contains(".aspectRatio(CGFloat("));
 
     swiftc_typecheck_bundle(&bundle.files, "responsive_grid_aspect_ratio");
+    swiftc_typecheck_bundle_ios(&bundle.files, "responsive_grid_aspect_ratio");
+}
+
+#[test]
+fn compile_swiftui_new_views_progress_segmented_stepper_link_typecheck_macos_and_ios() {
+    let source = r##"
+(app NewViewsSwiftApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :md 16)
+    (radius :md 10))
+  (state shared-qty :int 2)
+  (screen Home
+    (state done :float 35.0)
+    (state total :float 100.0)
+    (state tab :string "Day")
+    (state temp :float 21.5)
+    (state locked :bool false)
+    (state link-url :string "https://example.com/docs")
+    (state link-text :string "Docs")
+    (state changes :int 0)
+    (action on-changed [] (set! changes (+ changes 1)))
+    (view
+      (vstack :id "root" :bg :color/bg :padding :space/md :gap 12
+        (progress :id "bar" :value done :max total :color :color/primary :width :fill :height 8)
+        (progress :id "bar_default_max" :value 0.65 :color "#10B981")
+        (segmented :id "seg" :bind tab :options ["Day" "Week" "Month"]
+                   :accent :color/primary :disabled locked :on-change (call on-changed))
+        (stepper :id "qty_step" :bind shared-qty :label "Qty" :min 0 :max 10 :step 1
+                 :accent :color/primary :disabled locked :on-change (call on-changed))
+        (stepper :id "temp_step" :bind temp :min 10.0 :max 35.0 :step 0.5
+                 :color :color/text :on-change (call on-changed))
+        (link :id "docs_link" :url link-url :label link-text :icon :icon/info
+              :color :color/primary :underline true :italic true)
+        (link :id "icon_only_link" :url "mailto:hello@example.com" :icon :icon/share :color :color/primary)
+        (link :id "label_only_link" :url "https://example.com" :label "Visit" :weight :semibold :size 15)
+        (text :id "status" :value (str changes) :color :color/text)))))
+"##;
+
+    let app = parse_app(source).expect("parse new views app");
+    let bundle = compile_swiftui(&app).expect("compile new views app");
+    let home = &bundle.files["HomeView.swift"];
+
+    // Progress
+    assert!(home.contains("ProgressView(value: Swift.min(Swift.max(Double(done), 0.0)"));
+    assert!(home.contains(".progressViewStyle(.linear)"));
+    assert!(home.contains(".tint(RefinelTokens.colorPrimary)"));
+    // Segmented
+    assert!(home.contains(".pickerStyle(.segmented)"));
+    assert!(home.contains(".labelsHidden()"));
+    assert!(home.contains(".disabled(locked)"));
+    // Stepper showing live value in label on both int (shared) and float (local)
+    assert!(home.contains("Stepper(value: $refinelStore.sharedQty, in: 0...10, step: 1)"));
+    assert!(home.contains("Text(\"Qty: \\(refinelStore.sharedQty)\")"));
+    assert!(home.contains("Stepper(value: $temp, in: Double(10)...Swift.max(Double(10), Double(35)), step: Double(0.5))"));
+    assert!(home.contains("Text(\"\\(temp)\")"));
+    // Link with scheme check
+    assert!(home.contains("RefinelExternalURL.validated(linkUrl)"));
+    assert!(home.contains("Link(destination: __url)"));
+    assert!(home.contains("RefinelExternalURL.validated(\"mailto:hello@example.com\")"));
+
+    swiftc_typecheck_bundle(&bundle.files, "new_views");
+    swiftc_typecheck_bundle_ios(&bundle.files, "new_views");
+}
+
+#[test]
+fn compile_swiftui_alert_hoisting_zero_footprint_and_single_callback_macos_and_ios() {
+    let source = r##"
+(app AlertSwiftApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :text :light "#0F172A" :dark "#F8FAFC"))
+  (state global-alert :bool false)
+  (screen Home
+    (state show-confirm :bool false)
+    (state show-info :bool false)
+    (state confirm-count :int 0)
+    (state dismiss-count :int 0)
+    (action open-confirm [] (set! show-confirm true))
+    (action did-confirm [] (set! confirm-count (+ confirm-count 1)))
+    (action did-dismiss [] (set! dismiss-count (+ dismiss-count 1)))
+    (view
+      (vstack :id "root" :bg :color/bg :gap 12
+        (text :id "counts" :value (str confirm-count "/" dismiss-count) :color :color/text)
+        (button :id "trigger" :label "Delete" :on-tap (call open-confirm))
+        (alert :id "delete_alert"
+               :bind show-confirm
+               :title "Delete item?"
+               :message "This action cannot be undone."
+               :confirm-label "Delete"
+               :cancel-label "Cancel"
+               :on-confirm (call did-confirm)
+               :on-dismiss (call did-dismiss))
+        (hstack :id "row" :gap 8
+          (text :id "row_lbl" :value "Info" :color :color/text)
+          (alert :id "info_alert"
+                 :bind show-info
+                 :title "Notice"
+                 :on-confirm (call did-confirm)))
+        (box :id "shared_box"
+          (text :id "box_lbl" :value "Box" :color :color/text)
+          (alert :id "global_dlg"
+                 :bind global-alert
+                 :title "Global"
+                 :cancel-label "Close"
+                 :on-dismiss (call did-dismiss)))))))
+"##;
+
+    let app = parse_app(source).expect("parse alert app");
+    let bundle = compile_swiftui(&app).expect("compile alert app");
+    let home = &bundle.files["HomeView.swift"];
+
+    // Hoisted out of VStack/HStack/ZStack bodies: ZERO Color.clear and ZERO alert child inside stack
+    assert!(!home.contains("Color.clear"), "alert must not emit Color.clear:\n{home}");
+    assert!(!home.contains(".id(\"delete_alert\")"), "hoisted alert must not emit child node:\n{home}");
+    assert!(!home.contains(".id(\"info_alert\")"), "hoisted alert must not emit child node:\n{home}");
+    assert!(!home.contains(".id(\"global_dlg\")"), "hoisted alert must not emit child node:\n{home}");
+
+    // Confirm sets state false + fires ONLY on-confirm; cancel sets state false + fires ONLY on-dismiss
+    assert!(home.contains(".alert(\"Delete item?\", isPresented: $showConfirm)"));
+    assert!(home.contains("Button(\"Delete\") {\n                showConfirm = false\n                didConfirm()\n            }"));
+    assert!(home.contains("Button(\"Cancel\", role: .cancel) {\n                showConfirm = false\n                didDismiss()\n            }"));
+    assert!(home.contains("} message: {\n            Text(\"This action cannot be undone.\")\n        }"));
+
+    // Alert without cancel-label has only confirm button
+    let info_start = home.find(".alert(\"Notice\", isPresented: $showInfo)").expect("info alert");
+    let info_slice = &home[info_start..info_start + 220.min(home.len() - info_start)];
+    assert!(info_slice.contains("Button(\"OK\")"));
+    assert!(info_slice.contains("showInfo = false"));
+    assert!(!info_slice.contains("role: .cancel"), "alert without :cancel-label must not emit cancel button:\n{info_slice}");
+
+    // Shared state alert bind
+    assert!(home.contains(".alert(\"Global\", isPresented: $refinelStore.globalAlert)"));
+    assert!(home.contains("refinelStore.globalAlert = false"));
+
+    swiftc_typecheck_bundle(&bundle.files, "alerts_hoisted");
+    swiftc_typecheck_bundle_ios(&bundle.files, "alerts_hoisted");
+}
+
+#[test]
+fn compile_swiftui_lazy_stacks_and_nested_scroll_eager_fallback_macos_and_ios() {
+    let source = r##"
+(app LazyScrollSwiftApp
+  (screen Home
+    (state items (list :string) ["A" "B" "C"])
+    (view
+      (vstack :id "root" :gap 12
+        (vstack :id "lazy_v" :scroll :vertical :height 200
+          (for :id "lv_for" [item items] :key item
+            (text :id "lv_txt" :value item)))
+        (hstack :id "lazy_h" :scroll :horizontal :height 60
+          (for :id "lh_for" [item items] :key item
+            (text :id "lh_txt" :value item)))
+        (vstack :id "both_scroll" :scroll :both :height 150
+          (for :id "both_for" [item items]
+            (text :id "both_txt" :value item)))
+        (vstack :id "outer_v" :scroll :vertical :height 200
+          (vstack :id "nested_v" :scroll :vertical :height 120
+            (for :id "nv_for" [item items]
+              (text :id "nv_txt" :value item)))
+          (hstack :id "cross_h" :scroll :horizontal :height 50
+            (for :id "ch_for" [item items]
+              (text :id "ch_txt" :value item))))
+        (hstack :id "outer_h" :scroll :horizontal :height 80
+          (hstack :id "nested_h" :scroll :horizontal :height 60
+            (for :id "nh_for" [item items]
+              (text :id "nh_txt" :value item))))))))
+"##;
+
+    let app = parse_app(source).expect("parse lazy scroll app");
+    let bundle = compile_swiftui(&app).expect("compile lazy scroll app");
+    let home = &bundle.files["HomeView.swift"];
+
+    // Top-level vertical scroll with `for` -> LazyVStack (only 1 LazyVStack in the file!)
+    assert_eq!(home.matches("LazyVStack(").count(), 1, "expected exactly 1 LazyVStack (nested_v and both_scroll must stay eager):\n{home}");
+    // Top-level horizontal scroll + cross-axis horizontal scroll inside vertical scroll -> 2 LazyHStack (nested_h must stay eager!)
+    assert_eq!(home.matches("LazyHStack(").count(), 2, "expected exactly 2 LazyHStack (lazy_h + cross_h; nested_h must stay eager):\n{home}");
+
+    swiftc_typecheck_bundle(&bundle.files, "lazy_stacks_and_nested_fallback");
+    swiftc_typecheck_bundle_ios(&bundle.files, "lazy_stacks_and_nested_fallback");
+}
+
+#[test]
+fn compile_swiftui_cat10_controls_parity_4sided_spacing_zindex_typography_gestures_ime_a11y_and_scale_rotate_anim() {
+    let source = r##"
+(app FullParitySwiftApp
+  (tokens
+    (color :bg :light "#F8FAFC" :dark "#0F172A")
+    (color :surface :light "#FFFFFF" :dark "#1E293B")
+    (color :text :light "#0F172A" :dark "#F8FAFC")
+    (color :primary :light "#2563EB" :dark "#60A5FA")
+    (space :sm 8))
+  (state shared-flag :bool true)
+  (state shared-slider :int 40)
+  (state shared-date :string "2025-06-15")
+  (screen Home
+    (state is-disabled :bool true)
+    (state dynamic-tabular :bool true)
+    (state name :string "")
+    (state bio :string "")
+    (state secret :string "")
+    (state checked :bool false)
+    (state choice :string "")
+    (state img-src :string "https://example.com/pic.png")
+    (state events :int 0)
+    (action bump [] (set! events (+ events 1)))
+    (view
+      (vstack :id "root" :bg :color/bg
+              :padding 10 :padding-x 16 :padding-top 24
+              :margin 4 :margin-y 12 :margin-bottom 20
+              :gap 8
+        (text :id "heading" :value "Dashboard" :size 24 :weight :bold :italic true :tabular-nums true
+              :z-index 5 :a11y-label "Main Heading" :a11y-role :header
+              :on-double-tap (call bump) :on-long-press (call bump)
+              :animate :scale-in :duration 400)
+        (text :id "dyn_num" :value (str events) :tabular-nums dynamic-tabular :a11y-hidden true)
+        (text :id "rich_italic" :size 15 :color :color/text
+          (span :id "sp_it" :value "Italic " :italic true)
+          (span :id "sp_tn" :value "1234" :tabular-nums true))
+        (box :id "gesture_box" :bg :color/surface :padding-left 12 :margin-right 6 :z-index 2
+             :on-tap (call bump) :on-double-tap (call bump) :on-long-press (call bump)
+             :animate :custom :keyframes "0% opacity=0 scale=0.8 rotate=-15; 100% opacity=100 scale=1.0 rotate=0"
+          (text :id "gb_lbl" :value "Touch"))
+        (image :id "dyn_img" :src img-src :alt "Hero banner" :fit :contain :width 120 :height 80
+               :on-long-press (call bump) :a11y-role :image)
+        (button :id "dis_btn" :label "Disabled" :disabled is-disabled :a11y-role :button :on-tap (call bump))
+        (text-field :id "tf" :bind name :placeholder "Search" :ime-action :search :disabled is-disabled :italic true :on-submit (call bump))
+        (text-area :id "ta" :bind bio :placeholder "Bio" :disabled is-disabled :on-change (call bump))
+        (password-field :id "pf" :bind secret :placeholder "Pass" :ime-action :go :disabled is-disabled :on-submit (call bump))
+        (toggle :id "tog" :label "Enable" :bind shared-flag :accent :color/primary :disabled is-disabled :on-change (call bump))
+        (checkbox :id "chk" :label "Agree" :bind checked :accent :color/primary :disabled is-disabled :on-change (call bump))
+        (slider :id "sld" :bind shared-slider :min 0 :max 100 :step 5 :accent :color/primary :disabled is-disabled :on-change (call bump))
+        (select :id "sel" :bind choice :options ["One" "Two"] :placeholder "Pick one" :accent :color/primary :disabled is-disabled :on-change (call bump))
+        (date-picker :id "dp" :bind shared-date :min "2025-01-01" :max "2025-12-31" :accent :color/primary :disabled is-disabled :on-change (call bump))
+        (spinner :id "spn" :size 20 :color :color/primary :padding 4)
+        (divider :id "div" :thickness 2 :color :color/primary :margin-top 8)))))
+"##;
+
+    let app = parse_app(source).expect("parse full parity app");
+    let bundle = compile_swiftui(&app).expect("compile full parity app");
+    let home = &bundle.files["HomeView.swift"];
+
+    // 4-sided padding & margin precedence:
+    // root: padding=10, padding-x=16, padding-top=24 -> top:24, leading:16, bottom:10, trailing:16
+    assert!(home.contains(".padding(EdgeInsets(top: 24, leading: 16, bottom: 10, trailing: 16))"), "wrong 4-sided padding precedence:\n{home}");
+    // root: margin=4, margin-y=12, margin-bottom=20 -> top:12, leading:4, bottom:20, trailing:4
+    assert!(home.contains(".padding(EdgeInsets(top: 12, leading: 4, bottom: 20, trailing: 4))"), "wrong 4-sided margin precedence:\n{home}");
+
+    // z-index, italic, tabular-nums
+    assert!(home.contains(".zIndex(5)"));
+    assert!(home.contains(".zIndex(2)"));
+    assert!(home.contains(".italic(true)"));
+    assert!(home.contains(".monospacedDigit()"));
+    assert!(home.contains(".modifier(RefinelTabularNumsModifier(enabled: dynamicTabular))"));
+    assert!(home.contains("__segFont = __segFont.italic()"));
+    assert!(home.contains("__segFont = __segFont.monospacedDigit()"));
+
+    // Gestures: double-tap BEFORE single tap
+    let dt_idx = home.find(".onTapGesture(count: 2)").expect("double tap missing");
+    let st_idx = home.find(".onTapGesture {").expect("single tap missing");
+    assert!(dt_idx < st_idx, "double-tap gesture should precede single-tap gesture");
+    assert!(home.contains(".onLongPressGesture {"));
+
+    // IME actions
+    assert!(home.contains(".submitLabel(.search)"));
+    assert!(home.contains(".submitLabel(.go)"));
+
+    // A11y
+    assert!(home.contains(".accessibilityLabel(\"Main Heading\")"));
+    assert!(home.contains(".accessibilityHidden(true)"));
+    assert!(home.contains(".accessibilityAddTraits(.isHeader)"));
+    assert!(home.contains(".accessibilityAddTraits(.isButton)"));
+    assert!(home.contains(".accessibilityAddTraits(.isImage)"));
+    assert!(home.contains(".accessibilityLabel(\"Hero banner\")"));
+
+    // Dynamic image & DatePicker with min/max & shared state
+    assert!(home.contains("RefinelImageView(src: imgSrc, fit: .fit)"));
+    assert!(home.contains("RefinelDatePickerView("));
+    assert!(home.contains("minDate: \"2025-01-01\""));
+    assert!(home.contains("maxDate: \"2025-12-31\""));
+    assert!(home.contains("refinelStore.sharedDate"));
+    assert!(home.contains("refinelStore.sharedSlider"));
+
+    // Scale & rotate keyframes + :scale-in preset
+    assert!(home.contains("scale: 0.92"));
+    assert!(home.contains("scale: 0.8, rotation: -15"));
+
+    swiftc_typecheck_bundle(&bundle.files, "full_parity");
+    swiftc_typecheck_bundle_ios(&bundle.files, "full_parity");
+}
+
+#[test]
+fn compile_swiftui_math_builtins_and_runtime_edge_cases_macos_and_ios() {
+    let source = r##"
+(app MathSwiftApp
+  (fn compute-all [x :float y :float] :string
+    (str (floor x) "," (ceil x) "," (round x) "," (sqrt y) "," (pow x y)))
+  (screen Home
+    (state val :float 2.5)
+    (state exp :float 3.0)
+    (view
+      (vstack :id "root"
+        (text :id "out" :value (compute-all val exp))
+        (text :id "direct" :value (str (floor 3.9) (ceil 3.1) (round -2.5) (sqrt 9) (pow 2 3)))))))
+"##;
+
+    let app = parse_app(source).expect("parse math app");
+    let bundle = compile_swiftui(&app).expect("compile math app");
+    let logic = &bundle.files["RefinelLogic.swift"];
+    assert!(logic.contains("public static func clampToInt32(_ x: Double) -> Int"));
+    assert!(logic.contains("public static func floor(_ x: Double) -> Int"));
+    assert!(logic.contains("public static func ceil(_ x: Double) -> Int"));
+    assert!(logic.contains("public static func round(_ x: Double) -> Int"));
+    assert!(logic.contains("public static func sqrt(_ x: Double) -> Double"));
+    assert!(logic.contains("public static func pow(_ base: Double, _ exp: Double) -> Double"));
+
+    swiftc_typecheck_bundle(&bundle.files, "math_builtins");
+    swiftc_typecheck_bundle_ios(&bundle.files, "math_builtins");
+
+    // Compile and execute RefinelRuntime math edge cases with swiftc on macOS!
+    if std::path::Path::new("/usr/bin/swiftc").exists() {
+        let tmp_dir = std::env::temp_dir().join(format!("refinel_swift_math_exec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let logic_path = tmp_dir.join("RefinelLogic.swift");
+        let main_path = tmp_dir.join("main.swift");
+        let bin_path = tmp_dir.join("math_check");
+        std::fs::write(&logic_path, logic).expect("write RefinelLogic.swift");
+        let driver = r#"
+import Foundation
+
+precondition(RefinelRuntime.round(0.49999999999999994) == 0, "0.49999999999999994 -> 0")
+precondition(RefinelRuntime.round(0.5) == 1, "0.5 -> 1")
+precondition(RefinelRuntime.round(-0.5) == -1, "-0.5 -> -1")
+precondition(RefinelRuntime.round(2.5) == 3, "2.5 -> 3")
+precondition(RefinelRuntime.round(-2.5) == -3, "-2.5 -> -3")
+precondition(RefinelRuntime.round(Double.nan) == 0, "NaN -> 0")
+precondition(RefinelRuntime.round(Double.infinity) == 2_147_483_647, "+Inf -> Int32.max")
+precondition(RefinelRuntime.round(-Double.infinity) == -2_147_483_648, "-Inf -> Int32.min")
+precondition(RefinelRuntime.round(4503599627370497.0) == 2_147_483_647, "2^52+1 -> Int32.max")
+precondition(RefinelRuntime.floor(3.9) == 3)
+precondition(RefinelRuntime.floor(-3.1) == -4)
+precondition(RefinelRuntime.floor(Double.nan) == 0)
+precondition(RefinelRuntime.floor(Double.infinity) == 2_147_483_647)
+precondition(RefinelRuntime.floor(-Double.infinity) == -2_147_483_648)
+precondition(RefinelRuntime.ceil(3.1) == 4)
+precondition(RefinelRuntime.ceil(-3.9) == -3)
+precondition(RefinelRuntime.ceil(Double.nan) == 0)
+precondition(RefinelRuntime.sqrt(9.0) == 3.0)
+precondition(RefinelRuntime.sqrt(-4.0) == 0.0)
+precondition(RefinelRuntime.sqrt(Double.nan) == 0.0)
+precondition(RefinelRuntime.sqrt(Double.infinity) == 0.0)
+precondition(RefinelRuntime.pow(2.0, 3.0) == 8.0)
+precondition(RefinelRuntime.pow(-2.0, 0.5) == 0.0)
+precondition(RefinelRuntime.pow(10.0, 400.0) == 0.0)
+print("MATH_OK")
+"#;
+        std::fs::write(&main_path, driver).expect("write main.swift");
+
+        let compile_out = Command::new("/usr/bin/swiftc")
+            .arg("-warnings-as-errors")
+            .arg(&logic_path)
+            .arg(&main_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .env_remove("DEVELOPER_DIR")
+            .env_remove("SDKROOT")
+            .env_remove("MACOSX_DEPLOYMENT_TARGET")
+            .output()
+            .expect("invoke swiftc");
+        assert!(
+            compile_out.status.success(),
+            "math runtime swiftc failed:\n{}",
+            String::from_utf8_lossy(&compile_out.stderr)
+        );
+        let run_out = Command::new(&bin_path).output().expect("run math_check");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(
+            run_out.status.success() && String::from_utf8_lossy(&run_out.stdout).contains("MATH_OK"),
+            "math_check failed:\nSTDOUT: {}\nSTDERR: {}",
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+    }
+}
+
+#[test]
+fn compile_swiftui_all_7_new_capabilities_macos_and_ios() {
+    let source = r##"
+(app Caps7SwiftApp
+  (capabilities
+    (use http/put-json)
+    (use http/patch-json)
+    (use http/delete)
+    (use storage/get)
+    (use storage/set)
+    (use storage/remove)
+    (use url/open))
+  (screen Home
+    (state status :int 0)
+    (state saved :string "")
+    (state opened :bool false)
+    (action do-put []
+      (match (http/put-json "https://example.com/item/1" "{\"a\":1}")
+        (case (ok res) (set! status (. res status)))
+        (case (err e) (set! status 0))))
+    (action do-patch []
+      (match (http/patch-json "https://example.com/item/1" "{\"a\":2}"
+               [(HttpHeader :name "X-Test" :value "1")])
+        (case (ok res) (set! status (. res status)))
+        (case (err e) (set! status 0))))
+    (action do-delete []
+      (match (http/delete "https://example.com/item/1")
+        (case (ok res) (set! status (. res status)))
+        (case (err e) (set! status 0))))
+    (action do-storage []
+      (do
+        (await (storage/set "token" "abc"))
+        (set! saved (unwrap-or (storage/get "token") "none"))
+        (await (storage/remove "token"))))
+    (action do-open []
+      (do
+        (set! opened (url/open "https://example.com"))
+        (await (url/open "mailto:hi@example.com"))))
+    (view
+      (vstack :id "root"
+        (text :id "st" :value (str status ":" saved ":" opened))
+        (button :id "b1" :label "Put" :on-tap (call do-put))
+        (button :id "b2" :label "Patch" :on-tap (call do-patch))
+        (button :id "b3" :label "Del" :on-tap (call do-delete))
+        (button :id "b4" :label "Store" :on-tap (call do-storage))
+        (button :id "b5" :label "Open" :on-tap (call do-open))))))
+"##;
+
+    let app = parse_app(source).expect("parse caps7 app");
+    let bundle = compile_swiftui(&app).expect("compile caps7 app");
+    assert_eq!(
+        bundle.permissions,
+        vec![
+            "http/put-json".to_string(),
+            "http/patch-json".to_string(),
+            "http/delete".to_string(),
+            "storage/get".to_string(),
+            "storage/set".to_string(),
+            "storage/remove".to_string(),
+            "url/open".to_string(),
+        ]
+    );
+    assert!(bundle.files.contains_key("RefinelLogic.swift"));
+    let caps = &bundle.files["RefinelCapabilities.swift"];
+    assert!(caps.contains("public static func putJson("));
+    assert!(caps.contains("request.httpMethod = \"PUT\""));
+    assert!(caps.contains("public static func patchJson("));
+    assert!(caps.contains("request.httpMethod = \"PATCH\""));
+    assert!(caps.contains("public static func delete("));
+    assert!(caps.contains("request.httpMethod = \"DELETE\""));
+    assert!(caps.contains("public enum RefinelStorage"));
+    assert!(caps.contains("UserDefaults.standard.string(forKey:"));
+    assert!(caps.contains("UserDefaults.standard.set(value, forKey:"));
+    assert!(caps.contains("UserDefaults.standard.removeObject(forKey:"));
+    assert!(caps.contains("public enum RefinelUrl"));
+    assert!(caps.contains("RefinelExternalURL.validated(urlText)"));
+    assert!(caps.contains("#if os(macOS)"));
+    assert!(caps.contains("NSWorkspace.shared.open(url)"));
+    assert!(caps.contains("#elseif canImport(UIKit)"));
+    assert!(caps.contains("await UIApplication.shared.open(url)"));
+
+    swiftc_typecheck_bundle(&bundle.files, "caps7");
+    swiftc_typecheck_bundle_ios(&bundle.files, "caps7");
+}
+
+#[test]
+fn compile_swiftui_phase2_overlays_views_and_hoisting_macos_and_ios() {
+    let source = r##"
+(app Phase2OverlaysApp
+  (tokens
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :card   :light "#F8FAFC" :dark "#1E293B")
+    (color :ink    :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (state sheet-open :bool false)
+    (state plain-sheet-open :bool false)
+    (state dialog-open :bool false)
+    (state fixed-dialog-open :bool false)
+    (state locked-dialog-open :bool false)
+    (state can-dismiss :bool true)
+    (state active-tab :string "")
+    (state bottom-tab :string "home")
+    (state radio-val :string "A")
+    (state expanded :bool false)
+    (state dismiss-count :int 0)
+    (state tab-changes :int 0)
+
+    (action on-closed [] (set! dismiss-count (+ dismiss-count 1)))
+    (action on-tab [] (set! tab-changes (+ tab-changes 1)))
+    (action open-sheet [] (set! sheet-open true))
+    (action open-dialog [] (set! dialog-open true))
+
+    (view
+      (vstack :id "root" :gap 12 :padding 16
+        (button :id "open_s" :label "Sheet" :on-tap (call open-sheet))
+        (button :id "open_d" :label "Dialog" :on-tap (call open-dialog))
+
+        (sheet :id "detail_sheet" :bind sheet-open :on-dismiss (call on-closed) :gap 8 :layout-direction :rtl
+          (text :id "sh_title" :value "Sheet Title"))
+
+        (sheet :id "plain_sheet" :bind plain-sheet-open :bg (radial-gradient (stop :color/card 0%) (stop :color/accent 100%)) :radius 20
+          (text :id "sh2_title" :value "Plain Sheet"))
+
+        (dialog :id "confirm_dialog" :bind dialog-open :on-dismiss (call on-closed) :gap 10 :border 1 :border-style :dashed
+          (text :id "dlg_title" :value "Confirm?"))
+
+        (dialog :id "fixed_dialog" :bind fixed-dialog-open :width 300 :max-width 420 :dismissible can-dismiss :bg :color/card :shadow-color "#00000044" :shadow-y 8 :shadow-blur 20
+          (text :id "fdlg_title" :value "Fixed Width"))
+
+        (dialog :id "locked_dialog" :bind locked-dialog-open :dismissible false
+          (text :id "ldlg_title" :value "Locked"))
+
+        (tabs :id "top_tabs" :bind active-tab :position :top :accent :color/accent :color :color/ink :on-change (call on-tab) :layout-direction :ltr
+          (tab :id "t1" :value "first" :label "First" :icon :icon/star :disabled true
+            (text :id "t1_body" :value "Body 1"))
+          (tab :id "t2" :value "second" :label "Second" :icon :icon/info
+            (text :id "t2_body" :value "Body 2")))
+
+        (tabs :id "bottom_tabs" :bind bottom-tab :position :bottom :height 200
+          (tab :id "bt1" :value "home" :label "Home" :icon :icon/heart
+            (text :id "bt1_body" :value "Home Body"))
+          (tab :id "bt2" :value "settings" :label "Settings" :icon :icon/settings
+            (text :id "bt2_body" :value "Settings Body")))
+
+        (radio-group :id "rg_v" :bind radio-val :options ["A" "B" "A"] :direction :vertical :gap 10 :accent :color/accent :on-change (call on-tab))
+        (radio-group :id "rg_h" :bind radio-val :options ["X" "Y"] :direction :horizontal)
+
+        (disclosure :id "disc" :bind expanded :label "More Info" :icon :icon/info :accent :color/accent :gap 8 :on-change (call on-tab) :layout-direction :rtl
+          (text :id "disc_body" :value "Details here"))))))
+"##;
+
+    let app = parse_app(source).expect("parse phase2 overlays");
+    let bundle = compile_swiftui(&app).expect("compile phase2 overlays");
+    let home = &bundle.files["HomeView.swift"];
+    let layout = &bundle.files["RefinelLayout.swift"];
+
+    // Sheet hoisting: zero layout footprint inside root VStack, hoisted at screen root
+    assert!(home.contains("Color.clear.allowsHitTesting(false).sheet(isPresented: Binding("));
+    assert!(home.contains("#if os(iOS)\n                .presentationDetents([.medium, .large])\n                .presentationDragIndicator(.hidden)\n                #endif"));
+    assert!(home.contains(".presentationBackground(RefinelTokens.dynamicColor(light: \"#FFFFFF\", dark: \"#1C1C1E\"))"));
+    assert!(home.contains("if __wasOpen && !__newVal {"));
+
+    // macOS Escape button attached via .background { ... }, NOT inside VStack children (zero extra gap)
+    assert!(home.contains("#if os(macOS)\n                .background {\n                    Button(\"\") {"));
+    assert!(home.contains(".keyboardShortcut(.cancelAction)"));
+
+    // Dialog hoisting above sheet (A1): dialog overlay emitted inside each sheet AND guarded at root with !(anySheetOpen)
+    assert!(home.contains(".overlay {\n            if !(sheetOpen || plainSheetOpen) {"));
+    assert!(
+        home.matches(".overlay {").count() >= 3,
+        "expected dialog .overlay inside both sheets + guarded root overlay"
+    );
+    assert!(home.contains("if !(dialogOpen || fixedDialogOpen || lockedDialogOpen) {"));
+    assert!(home.contains(".frame(maxWidth: CGFloat(420))"));
+    assert!(home.contains(".frame(width: Swift.min(CGFloat(300), CGFloat(420)))"));
+    assert!(home.contains(".padding(.horizontal, 24)"));
+    assert!(home.contains(".background(RefinelTokens.dynamicColor(light: \"#FFFFFF\", dark: \"#1C1C1E\"))"));
+
+    // Native OS controls: TabView with safeTabBinding, minHeight guard when nested without :height
+    assert!(home.contains("TabView(selection: __refinelTabBinding_"));
+    assert!(home.contains("let __refinelTabBinding_"));
+    assert!(home.contains(".frame(minHeight: 160)"));
+    assert!(home.contains("return \"second\""));
+    assert!(home.contains("if __next == \"first\" { return }"));
+    assert!(home.contains(".pickerStyle(.segmented)"));
+
+    // RadioGroup native macOS Picker(.radioGroup) + horizontal layout + iOS fallback
+    assert!(home.contains("#if os(macOS)"));
+    assert!(home.contains(".pickerStyle(.radioGroup)"));
+    assert!(home.contains(".horizontalRadioGroupLayout()"));
+    assert!(home.contains("ForEach(Array(([\"A\", \"B\", \"A\"]).enumerated()), id: \\.offset)"));
+    assert!(home.contains(".frame(width: 20, height: 20)"));
+    assert!(home.contains(".frame(width: 10, height: 10)"));
+
+    // Disclosure native DisclosureGroup; dead RefinelDisclosureChevron removed
+    assert!(home.contains("DisclosureGroup(isExpanded:"));
+    assert!(!layout.contains("RefinelDisclosureChevron"));
+    assert!(!home.contains("RefinelDisclosureChevron"));
+
+    swiftc_typecheck_bundle(&bundle.files, "phase2_overlays");
+    swiftc_typecheck_bundle_ios(&bundle.files, "phase2_overlays");
+}
+
+#[test]
+fn compile_swiftui_phase2_flex_refresh_styling_input_transitions_rtl_macos_and_ios() {
+    let source = r##"
+(app Phase2LayoutStyleApp
+  (tokens
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :glow   :light "#F59E0B" :dark "#FBBF24")
+    (color :deep   :light "#1E1B4B" :dark "#0F172A"))
+  (screen Home
+    (state weight :float 2.0)
+    (state email :string "")
+    (state notes :string "")
+    (state secret :string "")
+    (state max-len :int 5)
+    (state show-banner :bool true)
+    (state show-card :bool false)
+    (state active :bool false)
+    (state refreshed :int 0)
+
+    (action do-refresh [] (set! refreshed (+ refreshed 1)))
+    (action on-email-change [] (set! refreshed (+ refreshed 1)))
+
+    (view
+      (vstack :id "root" :scroll :vertical :on-refresh (call do-refresh) :gap 12 :padding 16
+        (hstack :id "flex_row" :gap 8 :height 60 :layout-direction :rtl
+          (box :id "f1" :flex 1 :bg (radial-gradient (stop :color/glow 0%) (stop :color/deep 100%))
+               :border 2 :border-style :dashed :border-color :color/accent :radius 12
+            (text :id "f1_t" :value "Flex 1"))
+          (spacer :id "fixed_sp" :width 12)
+          (spacer :id "grow_sp")
+          (box :id "f2" :flex weight :bg "#FFFFFF"
+               :border-top 2 :border-bottom 2 :border-style :dotted :border-color "#334155"
+               :shadow 30 :shadow-color "#2563EB44" :shadow-x 2 :shadow-y 6 :shadow-blur 14
+            (when :active active :bg (radial-gradient "#FF0000" "#0000FF"))
+            (text :id "f2_t" :value "Flex 2")))
+
+        (vstack :id "flex_col" :height 180 :gap 6
+          (box :id "v1" :flex 1 :bg "#E2E8F0" (text :id "v1_t" :value "Top"))
+          (spacer :id "v_fixed_sp" :height 10)
+          (box :id "v2" :flex 2 :bg "#CBD5E1" (text :id "v2_t" :value "Bottom")))
+
+        (box :id "legacy_shadow_card" :shadow 20 :bg "#FFFFFF"
+          (text :id "lsc_t" :value "Legacy"))
+
+        (text-field :id "email_in" :bind email :placeholder "Email"
+                    :keyboard-type :email :max-length 5 :on-change (call on-email-change))
+        (text-field :id "num_in" :bind email :placeholder "Num" :keyboard-type :number)
+        (text-field :id "dec_in" :bind email :placeholder "Dec" :keyboard-type :decimal)
+        (text-field :id "phone_in" :bind email :placeholder "Phone" :keyboard-type :phone)
+        (text-field :id "def_in" :bind email :placeholder "Default" :keyboard-type :default)
+        (text-area :id "notes_in" :bind notes :placeholder "Notes"
+                   :keyboard-type :url :max-length max-len)
+        (password-field :id "pw_in" :bind secret :placeholder "PIN" :max-length 8)
+
+        (toggle :id "tog_in" :label "Active" :bind active)
+        (box :id "motion_target" :animate :fade-in :animate-on :change/tog_in
+          (text :id "mt_t" :value "Ping"))
+
+        (if :id "banner_if" :transition :slide-down :duration 300 show-banner
+          (box :id "banner" :bg :color/accent :padding 8
+            (text :id "banner_t" :value "Banner")))
+
+        (if :id "fade_if" :transition :fade :duration 180 show-banner
+          (text :id "fade_t" :value "Fade"))
+        (if :id "scale_if" :transition :scale show-banner
+          (text :id "scale_t" :value "Scale"))
+        (if :id "up_if" :transition :slide-up show-banner
+          (text :id "up_t" :value "Up"))
+        (if :id "right_if" :transition :slide-right show-banner
+          (text :id "right_t" :value "Right"))
+
+        (zstack :id "z_host"
+          (if :id "card_if" :transition :slide-left :duration 200 show-card
+            (box :id "slide_card" :bg "#FFFFFF" (text :id "sc_t" :value "Slide"))))))))
+"##;
+
+    let app = parse_app(source).expect("parse phase2 layout/style");
+    let bundle = compile_swiftui(&app).expect("compile phase2 layout/style");
+    let home = &bundle.files["HomeView.swift"];
+    let layout = &bundle.files["RefinelLayout.swift"];
+
+    // RefinelFlexStackLayout + explicit-size Spacer guard (M7)
+    assert!(layout.contains("struct RefinelFlexStackLayout: Layout"));
+    assert!(home.contains("RefinelFlexStackLayout(isHorizontal: true"));
+    assert!(home.contains("RefinelFlexStackLayout(isHorizontal: false"));
+    assert!(home.contains(".layoutValue(key: RefinelFlexKey.self, value: 1)"));
+    // fixed_sp has explicit :width 12 -> must NOT get RefinelFlexKey
+    let fixed_sp_idx = home.find(".id(\"fixed_sp\")").expect("fixed_sp missing");
+    let grow_sp_idx = home.find(".id(\"grow_sp\")").expect("grow_sp missing");
+    assert!(
+        !home[fixed_sp_idx..grow_sp_idx].contains("RefinelFlexKey"),
+        "explicit-width Spacer must not get implicit RefinelFlexKey"
+    );
+    let grow_slice_end = (grow_sp_idx + 120).min(home.len());
+    assert!(
+        home[grow_sp_idx..grow_slice_end].contains(".layoutValue(key: RefinelFlexKey.self, value: 1)"),
+        "unsized Spacer in flex stack must get RefinelFlexKey 1"
+    );
+
+    // Pull-to-refresh
+    assert!(home.contains(".refreshable {"));
+
+    // Radial gradient min(w, h) / 2 (M8)
+    assert!(layout.contains("struct RefinelRadialGradientView: View"));
+    assert!(layout.contains("Swift.min(proxy.size.width, proxy.size.height) / 2.0"));
+    assert!(home.contains("RefinelRadialGradientView(stops:"));
+
+    // Border styles (dashed & dotted inset)
+    assert!(home.contains("lineCap: .butt, dash:"));
+    assert!(home.contains("lineCap: .round, dash: [0.01,"));
+
+    // Structured shadow suppresses legacy shadow; legacy-only keeps default
+    assert!(home.contains(".shadow(color: RefinelTokens.hexColor(\"#2563EB44\"), radius: 14, x: 2, y: 6)"));
+    assert!(home.contains(".shadow(color: Color.black.opacity(0.2), radius: 12, x: 0, y: 4)"));
+
+    // iOS-guarded keyboardType (all 6 variants)
+    for kt in [
+        ".emailAddress",
+        ".numberPad",
+        ".decimalPad",
+        ".phonePad",
+        ".default",
+        ".URL",
+    ] {
+        let needle = format!("#if os(iOS)\n                    .keyboardType({kt})\n                    #endif");
+        let needle_ta = format!("#if os(iOS)\n                        .keyboardType({kt})\n                        #endif");
+        assert!(
+            home.contains(&needle) || home.contains(&needle_ta),
+            "missing #if os(iOS)-guarded .keyboardType({kt}) in:\n{home}"
+        );
+    }
+
+    // Unicode-scalar max-length post-write truncation + old-value overflow suppression (M9, A2)
+    assert!(home.contains(".onChange(of: email) { __old, __val in"));
+    assert!(home.contains("let __maxLen = 5"));
+    assert!(home.contains("let __trunc = String(String.UnicodeScalarView(__val.unicodeScalars.prefix(__maxLen)))"));
+    assert!(home.contains("if __trunc != __val {"));
+    assert!(home.contains("if __trunc != __old {"));
+    assert!(home.contains("if __old.unicodeScalars.count > __maxLen {"));
+    assert!(home.contains("onEmailChange()"));
+    assert!(home.contains("__refinelMotionReplay[\"motion_target\", default: 0] += 1"));
+
+    // Bare if :transition (NO ZStack wrapper! M1) + :scale 0.85 parity (A3) + enclosing .animation(.timingCurve(...), value:)
+    assert!(home.contains("if showBanner {\n"));
+    assert!(home.contains(".transition(.scale(scale: 0.85).combined(with: .opacity))"));
+    assert!(home.contains(".transition(.move(edge: .top).combined(with: .opacity))"));
+    assert!(home.contains(".transition(.move(edge: .trailing).combined(with: .opacity))"));
+    assert!(home.contains(".animation(.timingCurve(0.4, 0.0, 0.2, 1.0, duration: 0.3), value: showBanner)"));
+    assert!(home.contains(".animation(.timingCurve(0.4, 0.0, 0.2, 1.0, duration: 0.2), value: showCard)"));
+    assert!(!home.contains("ZStack {\n                if showBanner"));
+
+    // RTL layout direction
+    assert!(home.contains(".environment(\\.layoutDirection, LayoutDirection.rightToLeft)"));
+
+    swiftc_typecheck_bundle(&bundle.files, "phase2_layout_style");
+    swiftc_typecheck_bundle_ios(&bundle.files, "phase2_layout_style");
+}
+
+#[test]
+fn compile_swiftui_phase2_derived_strings_and_caps_runtime_macos_and_ios() {
+    let source = r##"
+(app Phase2DerivedCapsApp
+  (capabilities
+    (use device/uuid)
+    (use clock/now-ms))
+  (state base :int 10)
+  (derived quad :int (* doubled 2))
+  (derived doubled :int (* base 2))
+  (screen Home
+    (state sample :string "a😀b")
+    (state items (list :int) [1 2 3])
+    (state last-id :string "")
+    (state last-ts :float 0.0)
+    (derived summary :string (str label "=" total))
+    (derived total :int (+ quad (len sample) (len items)))
+    (derived label :string (str (substring sample 1 2) "@" (index-of sample "b")))
+    (on-change summary (call bump-id))
+    (action bump-id []
+      (do
+        (set! last-id (device/uuid))
+        (set! last-ts (clock/now-ms))))
+    (action check-shadow []
+      (let [quad 99]
+        (set! sample (str quad ":" doubled))))
+    (view
+      (vstack :id "root" :gap 8
+        (text :id "sum" :value summary)
+        (text :id "meta" :value (str last-id ":" last-ts ":" (index-of sample "") ":" (index-of sample "z")))
+        (button :id "go" :label "Go" :on-tap (call bump-id))
+        (button :id "sh" :label "Shadow" :on-tap (call check-shadow))))))
+"##;
+
+    let app = parse_app(source).expect("parse phase2 derived/caps");
+    let bundle = compile_swiftui(&app).expect("compile phase2 derived/caps");
+
+    assert_eq!(
+        bundle.permissions,
+        vec!["device/uuid".to_string(), "clock/now-ms".to_string()]
+    );
+
+    // RefinelAppStore: topo-sorted (doubled before quad), bare inside store (B3)
+    let store = &bundle.files["RefinelAppStore.swift"];
+    let d_pos = store.find("public var doubled: Int").expect("app derived doubled missing");
+    let q_pos = store.find("public var quad: Int").expect("app derived quad missing");
+    assert!(d_pos < q_pos, "app deriveds must be emitted in topological order");
+    assert!(!store.contains("refinelStore."), "store must not prefix self with refinelStore.");
+
+    // HomeView: refinelStore.quad / refinelStore.doubled, topo-sorted screen deriveds, local shadow intact
+    let home = &bundle.files["HomeView.swift"];
+    assert!(home.contains("refinelStore.quad"));
+    assert!(home.contains("refinelStore.doubled"));
+    let total_pos = home.find("private var total: Int").expect("screen derived total missing");
+    let label_pos = home.find("private var label: String").expect("screen derived label missing");
+    let sum_pos = home.find("private var summary: String").expect("screen derived summary missing");
+    assert!(total_pos < sum_pos && label_pos < sum_pos, "screen deriveds must be topo-sorted");
+    // Local `let quad = 99` must NOT turn into `refinelStore.quad` inside checkShadow
+    assert!(home.contains("let quad = 99"));
+    assert!(home.contains("\"\\(quad):\\(refinelStore.doubled)\""));
+
+    // Unicode-scalar len for String, .count for List
+    assert!(home.contains("(sample).unicodeScalars.count"));
+    assert!(home.contains("items.count"));
+    assert!(home.contains("RefinelRuntime.substring(sample, 1, 2)"));
+    assert!(home.contains("RefinelRuntime.indexOf(sample, \"b\")"));
+
+    // Capabilities
+    let caps = &bundle.files["RefinelCapabilities.swift"];
+    assert!(caps.contains("public enum RefinelDevice"));
+    assert!(caps.contains("UUID().uuidString.lowercased()"));
+    assert!(caps.contains("public enum RefinelClock"));
+    assert!(caps.contains("Date().timeIntervalSince1970 * 1000.0"));
+
+    swiftc_typecheck_bundle(&bundle.files, "phase2_derived_caps");
+    swiftc_typecheck_bundle_ios(&bundle.files, "phase2_derived_caps");
+
+    // Runtime execution check for Unicode-scalar len, substring, indexOf + device/uuid + clock/now-ms
+    if std::path::Path::new("/usr/bin/swiftc").exists() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "refinel_swift_p2_str_exec_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        let logic_path = tmp_dir.join("RefinelLogic.swift");
+        let caps_path = tmp_dir.join("RefinelCapabilities.swift");
+        let main_path = tmp_dir.join("main.swift");
+        let bin_path = tmp_dir.join("str_check");
+        std::fs::write(&logic_path, &bundle.files["RefinelLogic.swift"]).expect("write logic");
+        std::fs::write(&caps_path, caps).expect("write caps");
+        let driver = r#"
+import Foundation
+
+let s = "a😀b"
+precondition((s).unicodeScalars.count == 3, "len emoji")
+precondition(RefinelRuntime.substring(s, 1, 2) == "😀", "substring emoji")
+precondition(RefinelRuntime.substring(s, 0, 1) == "a", "substring start")
+precondition(RefinelRuntime.substring(s, 2, 3) == "b", "substring end")
+precondition(RefinelRuntime.substring(s, -5, 99) == "a😀b", "substring clamp")
+precondition(RefinelRuntime.substring(s, 2, 1) == "", "substring inverted")
+precondition(RefinelRuntime.indexOf(s, "a") == 0, "indexOf a")
+precondition(RefinelRuntime.indexOf(s, "😀") == 1, "indexOf emoji")
+precondition(RefinelRuntime.indexOf(s, "b") == 2, "indexOf b")
+precondition(RefinelRuntime.indexOf(s, "z") == -1, "indexOf missing")
+precondition(RefinelRuntime.indexOf(s, "") == 0, "indexOf empty needle")
+precondition(RefinelRuntime.indexOf("", "") == 0, "indexOf empty both")
+precondition(RefinelRuntime.indexOf("", "a") == -1, "indexOf empty hay")
+
+let sem = DispatchSemaphore(value: 0)
+Task.detached {
+    let id = await RefinelDevice.uuid()
+    precondition(id.count == 36 && id == id.lowercased(), "uuid v4 format")
+    let ts = await RefinelClock.nowMs()
+    precondition(ts > 1_000_000_000_000.0, "clock nowMs epoch")
+    sem.signal()
+}
+sem.wait()
+print("P2_RUNTIME_OK")
+"#;
+        std::fs::write(&main_path, driver).expect("write main.swift");
+
+        let compile_out = Command::new("/usr/bin/swiftc")
+            .arg("-swift-version")
+            .arg("6")
+            .arg("-warnings-as-errors")
+            .arg(&logic_path)
+            .arg(&caps_path)
+            .arg(&main_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .env_remove("DEVELOPER_DIR")
+            .env_remove("SDKROOT")
+            .env_remove("MACOSX_DEPLOYMENT_TARGET")
+            .output()
+            .expect("invoke swiftc");
+        assert!(
+            compile_out.status.success(),
+            "p2 runtime swiftc failed:\n{}",
+            String::from_utf8_lossy(&compile_out.stderr)
+        );
+        let run_out = Command::new(&bin_path).output().expect("run str_check");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(
+            run_out.status.success()
+                && String::from_utf8_lossy(&run_out.stdout).contains("P2_RUNTIME_OK"),
+            "str_check failed:\nSTDOUT: {}\nSTDERR: {}",
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+    }
+}
+
+#[test]
+fn compile_swiftui_hybrid_native_controls_and_primitive_children_macos_and_ios() {
+    let source = r##"
+(app HybridControlsApp
+  (tokens
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :card   :light "#F1F5F9" :dark "#1E293B")
+    (color :ink    :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (state notify :bool true)
+    (state accepted :bool false)
+    (state qty :int 2)
+    (state seg-text :string "day")
+    (state seg-icon :string "list")
+    (state seg-mixed :string "all")
+    (state seg-rich :string "free")
+    (state plan :string "free")
+    (state plan-rich :string "starter")
+    (state sel-plain :string "us")
+    (state sel-icon :string "mail")
+    (state sel-rich :string "dark")
+    (state faq-open :bool false)
+    (state active-tab :string "a")
+    (state lock-pro :bool true)
+    (state changes :int 0)
+
+    (action bumped [] (set! changes (+ changes 1)))
+
+    (view
+      (vstack :id "root" :scroll :vertical :gap 14 :padding 16
+        ;; Rich primitive label children on toggle, checkbox, stepper, link
+        (toggle :id "tog_rich" :bind notify :accent :color/accent :on-change (call bumped)
+          (hstack :id "tog_lbl" :gap 6 :align :center
+            (text :id "tog_title" :value "Push Alerts" :weight :semibold :color :color/ink)
+            (text :id "tog_badge" :value "Beta" :size 11 :color :color/accent)))
+
+        (checkbox :id "cb_plain" :bind accepted :label "Remember me" :accent :color/accent :on-change (call bumped))
+        (checkbox :id "cb_rich" :bind accepted :accent :color/accent
+          (hstack :id "cb_lbl" :gap 6 :align :center
+            (text :id "cb_title" :value "Accept terms" :size 14 :color :color/ink)
+            (text :id "cb_req" :value "*" :color :color/accent)))
+
+        (stepper :id "step_rich" :bind qty :min 0 :max 10 :step 1 :accent :color/accent :on-change (call bumped)
+          (hstack :id "step_lbl" :gap 6 :align :center
+            (text :id "step_title" :value "Guests" :weight :semibold)
+            (text :id "step_hint" :value "max 10" :size 11 :color :color/accent)))
+
+        (link :id "link_rich" :url "https://example.com"
+          (hstack :id "link_row" :gap 4 :align :center
+            (text :id "link_txt" :value "Documentation" :color :color/accent)
+            (text :id "link_arr" :value "->" :color :color/accent)))
+
+        ;; Segmented: text-only native, icon-only native, mixed icon+label hybrid, rich primitive hybrid
+        (segmented :id "seg_t" :bind seg-text :accent :color/accent :on-change (call bumped)
+          (option :id "st_day" :value "day" :label "Day")
+          (option :id "st_wk" :value "week" :label "Week" :disabled lock-pro))
+
+        (segmented :id "seg_i" :bind seg-icon
+          (option :id "si_list" :value "list" :icon :icon/search)
+          (option :id "si_star" :value "star" :icon :icon/star))
+
+        (segmented :id "seg_m" :bind seg-mixed :accent :color/accent :on-change (call bumped)
+          (option :id "sm_all" :value "all" :label "All" :icon :icon/star)
+          (option :id "sm_fav" :value "fav" :label "Fav" :icon :icon/heart :disabled true))
+
+        (segmented :id "seg_r" :bind seg-rich :accent :color/accent
+          (option :id "sr_free" :value "free"
+            (text :id "sr_f_t" :value "Free" :weight :bold))
+          (option :id "sr_pro" :value "pro" :disabled lock-pro
+            (hstack :id "sr_p_row" :gap 4 :align :center
+              (text :id "sr_p_t" :value "Pro")
+              (text :id "sr_p_b" :value "NEW" :size 10 :color :color/accent))))
+
+        ;; RadioGroup: plain option nodes (macOS native .radioGroup) and rich primitive options
+        (radio-group :id "rg_plain" :bind plan :direction :horizontal :accent :color/accent :on-change (call bumped)
+          (option :id "rgp_free" :value "free" :label "Free")
+          (option :id "rgp_team" :value "team" :label "Team" :disabled lock-pro))
+
+        (radio-group :id "rg_rich" :bind plan-rich :direction :vertical :gap 10 :accent :color/accent :on-change (call bumped)
+          (option :id "rgr_s" :value "starter"
+            (hstack :id "rgr_s_row" :gap 6 :align :center
+              (text :id "rgr_s_t" :value "Starter" :weight :semibold)
+              (text :id "rgr_s_p" :value "$9" :size 12 :color :color/accent)))
+          (option :id "rgr_e" :value "enterprise" :disabled true
+            (text :id "rgr_e_t" :value "Enterprise")))
+
+        ;; Select: plain option nodes (Picker .menu), icon options (Menu), rich options (Menu)
+        (select :id "sel_p" :bind sel-plain :placeholder "Region" :on-change (call bumped)
+          (option :id "sp_us" :value "us" :label "US")
+          (option :id "sp_eu" :value "eu" :label "EU" :disabled lock-pro))
+
+        (select :id "sel_i" :bind sel-icon :placeholder "Channel" :on-change (call bumped)
+          (option :id "si_mail" :value "mail" :label "Email" :icon :icon/info)
+          (option :id "si_star2" :value "star" :label "Priority" :icon :icon/star :disabled true))
+
+        (select :id "sel_r" :bind sel-rich :placeholder "Theme" :on-change (call bumped)
+          (option :id "sr_dark" :value "dark"
+            (hstack :id "sr_d_row" :gap 6 :align :center
+              (text :id "sr_d_t" :value "Dark")
+              (text :id "sr_d_tag" :value "OLED" :size 10 :color :color/accent)))
+          (option :id "sr_light" :value "light" :disabled lock-pro
+            (text :id "sr_l_t" :value "Light")))
+
+        ;; Disclosure with custom disclosure-header primitive subtree
+        (disclosure :id "faq" :bind faq-open :gap 8 :on-change (call bumped)
+          (disclosure-header :id "faq_hdr" :gap 8 :padding 8 :bg :color/card :radius 10 :accent :color/accent
+            (text :id "faq_title" :value "Billing FAQ" :weight :semibold)
+            (text :id "faq_count" :value "3" :size 11 :color :color/accent))
+          (text :id "faq_body" :value "Invoices are sent monthly."))
+
+        ;; Tabs with per-tab visual override props (compile-safe under Swift 6)
+        (tabs :id "styled_tabs" :bind active-tab :position :top :accent :color/accent
+          (tab :id "tab_a" :value "a" :label "Alpha" :icon :icon/star :weight :bold :size 15 :color :color/ink :accent :color/accent
+            (text :id "tab_a_body" :value "Alpha panel"))
+          (tab :id "tab_b" :value "b" :label "Beta" :font :rounded
+            (text :id "tab_b_body" :value "Beta panel")))))))
+"##;
+
+    let app = parse_app(source).expect("parse hybrid controls");
+    let bundle = compile_swiftui(&app).expect("compile hybrid controls");
+    let home = &bundle.files["HomeView.swift"];
+    let layout = &bundle.files["RefinelLayout.swift"];
+
+    // Toggle uses native switch style (macOS defaults to checkbox otherwise)
+    assert!(home.contains(".toggleStyle(.switch)"));
+    // Checkbox native macOS style + iOS fallback
+    assert!(home.contains(".toggleStyle(.checkbox)"));
+    assert!(home.contains("checkmark.square.fill"));
+
+    // Stepper rich children keep live value display
+    assert!(home.contains("Text(\"\\(qty)\")"));
+    assert!(home.contains(".monospacedDigit()"));
+
+    // Select uses native Menu with .disabled for icon/rich options, Picker(.menu) for plain
+    assert!(home.contains("Menu {"));
+    assert!(home.contains(".pickerStyle(.menu)"));
+    assert!(home.contains(".disabled(lockPro)"));
+    assert!(home.contains(".disabled(true)"));
+
+    // Segmented uses native Picker(.segmented) for text-only & icon-only, hybrid HStack for mixed/rich
+    assert!(home.contains(".pickerStyle(.segmented)"));
+    assert!(home.contains("accessibilityAddTraits((segMixed == \"all\") ? [.isButton, .isSelected] : .isButton)"));
+    assert!(home.contains("accessibilityAddTraits((segRich == \"free\") ? [.isButton, .isSelected] : .isButton)"));
+
+    // RadioGroup uses native macOS .radioGroup for plain, accessible rows for rich
+    assert!(home.contains(".pickerStyle(.radioGroup)"));
+    assert!(home.contains("accessibilityAddTraits((planRich == \"starter\") ? [.isButton, .isSelected] : .isButton)"));
+
+    // Disclosure uses native DisclosureGroup with custom disclosure-header label
+    assert!(home.contains("DisclosureGroup(isExpanded:"));
+    assert!(home.contains("\"Billing FAQ\""));
+    assert!(!layout.contains("RefinelDisclosureChevron"));
+
+    // Tabs nested without :height get minHeight guard
+    assert!(home.contains(".frame(minHeight: 160)"));
+
+    swiftc_typecheck_bundle(&bundle.files, "hybrid_native_controls");
+    swiftc_typecheck_bundle_ios(&bundle.files, "hybrid_native_controls");
+}
+
+#[test]
+fn compile_swiftui_decomposed_all_ten_widgets_and_spinner_arc_macos_and_ios() {
+    let mut source = r##"
+(app DecomposedSwiftApp
+  (tokens
+    (color :accent :light "#2563EB" :dark "#60A5FA")
+    (color :ink    :light "#0F172A" :dark "#F8FAFC"))
+  (screen Home
+    (state flag :bool false)
+    (state agreed :bool true)
+    (state prog :float 0.45)
+    (state seg :string "a")
+    (state qty :int 3)
+    (state choice :string "x")
+    (state open-faq :bool false)
+    (state tab :string "t1")
+    (state lock :bool false)
+    (state bumps :int 0)
+
+    (action on-bump [] (set! bumps (+ bumps 1)))
+
+    (view
+      (vstack :id "root" :scroll :vertical :gap 12 :padding 16
+        (toggle :id "w_toggle" :label "Alerts" :bind flag :accent :color/accent :on-change (call on-bump))
+        (checkbox :id "w_checkbox" :label "Agree" :bind agreed :accent :color/accent :disabled lock)
+        (progress :id "w_progress" :value prog :max 1.0 :accent :color/accent)
+        (spinner :id "w_spinner" :size 28 :color :color/accent)
+        (segmented :id "w_segmented" :bind seg :accent :color/accent
+          (option :id "seg_a" :value "a" :label "A")
+          (option :id "seg_b" :value "b" :label "B"))
+        (stepper :id "w_stepper" :label "Qty" :bind qty :min 0 :max 10 :step 1 :disabled lock)
+        (radio-group :id "w_radio" :bind choice :direction :vertical :accent :color/accent
+          (option :id "rad_x" :value "x" :label "X")
+          (option :id "rad_y" :value "y" :label "Y"))
+        (disclosure :id "w_disclosure" :label "More" :bind open-faq :accent :color/accent
+          (text :id "disc_txt" :value "Details"))
+        (tabs :id "w_tabs" :bind tab :position :top :accent :color/accent
+          (tab :id "tab_1" :value "t1" :label "One"
+            (text :id "tab_1_t" :value "Body 1"))
+          (tab :id "tab_2" :value "t2" :label "Two"
+            (text :id "tab_2_t" :value "Body 2")))
+        (link :id "w_link" :url "https://example.com" :label "Docs" :color :color/accent)))))
+"##
+    .to_string();
+
+    for id in [
+        "w_toggle",
+        "w_checkbox",
+        "w_progress",
+        "w_spinner",
+        "w_segmented",
+        "w_stepper",
+        "w_radio",
+        "w_disclosure",
+        "w_tabs",
+        "w_link",
+    ] {
+        source = refinel_core::apply_rewrites(
+            &source,
+            &[refinel_core::RewriteOp::DecomposeNode {
+                node_id: id.to_string(),
+            }],
+        )
+        .unwrap_or_else(|e| panic!("decompose {id} failed: {e}"));
+    }
+
+    let app = parse_app(&source).expect("parse decomposed app");
+    let bundle = compile_swiftui(&app).expect("compile decomposed app");
+    let home = &bundle.files["HomeView.swift"];
+    let layout = &bundle.files["RefinelLayout.swift"];
+
+    // Decomposed spinner uses rounded partial-border arc mask instead of flat Rectangle bars
+    assert!(layout.contains("struct RefinelBorderSideMask: Shape"));
+    assert!(
+        home.contains("RefinelBorderSideMask(top: true, right: true, bottom: false, left: false)"),
+        "expected rounded spinner arc mask in:\n{home}"
+    );
+
+    swiftc_typecheck_bundle(&bundle.files, "decomposed_all_ten");
+    swiftc_typecheck_bundle_ios(&bundle.files, "decomposed_all_ten");
 }

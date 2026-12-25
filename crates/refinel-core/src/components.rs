@@ -571,6 +571,21 @@ fn prop_value_spec_to_ast(value: &PropValueSpec) -> Result<PropValue, String> {
                 span: crate::span::Span::new(0, 0),
             },
         )),
+        PropValueSpec::RadialGradient { stops } => Ok(PropValue::RadialGradient(
+            crate::ast::RadialGradient {
+                stops: stops
+                    .iter()
+                    .map(|s| crate::ast::GradientStop {
+                        color: s.color.clone(),
+                        position: s.position,
+                        color_span: crate::span::Span::new(0, 0),
+                        position_span: None,
+                        span: crate::span::Span::new(0, 0),
+                    })
+                    .collect(),
+                span: crate::span::Span::new(0, 0),
+            },
+        )),
         PropValueSpec::ActionCall { .. } => {
             Err("action parameters cannot have default values".to_string())
         }

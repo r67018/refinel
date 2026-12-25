@@ -353,7 +353,10 @@ pub(super) fn resolve_style_prop(
     {
         return value.clone();
     }
-    let is_color_prop = matches!(prop.name.as_str(), "bg" | "color" | "border-color");
+    let is_color_prop = matches!(
+        prop.name.as_str(),
+        "bg" | "color" | "border-color" | "accent" | "shadow-color"
+    );
     match &prop.value {
         PropValue::Literal(lit) => match lit {
             LiteralValue::Str(s) if is_color_prop => ResolvedPropValue::Color {
@@ -367,6 +370,69 @@ pub(super) fn resolve_style_prop(
             LiteralValue::Bool(b) => ResolvedPropValue::Bool { value: *b },
             LiteralValue::Keyword(kw) => ResolvedPropValue::Keyword { value: kw.clone() },
         },
+        PropValue::LinearGradient(grad) => {
+            let positions = grad.resolved_positions();
+            let stops = grad
+                .stops
+                .iter()
+                .zip(positions)
+                .map(|(stop, position)| {
+                    let (light, dark) = match &stop.color {
+                        refinel_core::ast::GradientColor::Hex(hex) => (hex.clone(), hex.clone()),
+                        refinel_core::ast::GradientColor::Token { name, .. } => client
+                            .effective_color_token(name)
+                            .map(|pair| (pair.light, pair.dark))
+                            .or_else(|| {
+                                tokens
+                                    .colors
+                                    .iter()
+                                    .find(|c| c.name == *name)
+                                    .map(|c| (c.light.clone(), c.dark.clone()))
+                            })
+                            .unwrap_or_else(|| ("#2563EB".to_string(), "#60A5FA".to_string())),
+                    };
+                    refinel_core::ResolvedGradientStop {
+                        light,
+                        dark,
+                        position,
+                    }
+                })
+                .collect();
+            ResolvedPropValue::LinearGradient {
+                angle: grad.angle,
+                stops,
+            }
+        }
+        PropValue::RadialGradient(grad) => {
+            let positions = grad.resolved_positions();
+            let stops = grad
+                .stops
+                .iter()
+                .zip(positions)
+                .map(|(stop, position)| {
+                    let (light, dark) = match &stop.color {
+                        refinel_core::ast::GradientColor::Hex(hex) => (hex.clone(), hex.clone()),
+                        refinel_core::ast::GradientColor::Token { name, .. } => client
+                            .effective_color_token(name)
+                            .map(|pair| (pair.light, pair.dark))
+                            .or_else(|| {
+                                tokens
+                                    .colors
+                                    .iter()
+                                    .find(|c| c.name == *name)
+                                    .map(|c| (c.light.clone(), c.dark.clone()))
+                            })
+                            .unwrap_or_else(|| ("#2563EB".to_string(), "#60A5FA".to_string())),
+                    };
+                    refinel_core::ResolvedGradientStop {
+                        light,
+                        dark,
+                        position,
+                    }
+                })
+                .collect();
+            ResolvedPropValue::RadialGradient { stops }
+        }
         PropValue::TokenRef { category, name, .. } => match category {
             TokenCategory::Color => {
                 if let Some(pair) = client.effective_color_token(name) {
@@ -750,7 +816,26 @@ pub(super) fn render_style_property_card(
             card_inner_w,
             callbacks,
         ),
-        "bg" | "color" | "border-color" => render_literal_color_editor(
+        "bg" if matches!(
+            effective,
+            ResolvedPropValue::LinearGradient { .. } | ResolvedPropValue::RadialGradient { .. }
+        ) =>
+        {
+            render_gradient_editor(
+                style_node,
+                None,
+                effective,
+                tokens,
+                ui_state,
+                theme,
+                preview_is_dark,
+                fonts,
+                motion,
+                card_inner_w,
+                callbacks,
+            )
+        }
+        "bg" | "color" | "border-color" | "accent" | "shadow-color" => render_literal_color_editor(
             style_node,
             prop_name,
             effective,
@@ -851,8 +936,11 @@ pub(super) fn render_style_property_card(
             inputs,
             callbacks,
         ),
-        "size" | "padding" | "padding-x" | "padding-y" | "margin" | "margin-x" | "margin-y"
-        | "gap" | "column-gap" | "row-gap" | "columns" | "radius" | "shadow" | "border" => {
+        "size" | "padding" | "padding-x" | "padding-y" | "padding-top" | "padding-right"
+        | "padding-bottom" | "padding-left" | "margin" | "margin-x" | "margin-y"
+        | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "z-index"
+        | "gap" | "column-gap" | "row-gap" | "columns" | "radius" | "shadow" | "shadow-x"
+        | "shadow-y" | "shadow-blur" | "flex" | "border" => {
             render_numeric_editor(
                 style_node,
                 prop_name,

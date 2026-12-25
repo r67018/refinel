@@ -12,6 +12,7 @@ object RefinelAnimationLimits {
     const val MAX_KEYFRAMES = 8
     const val MIN_KEYFRAMES = 2
     const val MAX_OFFSET_PX = 500.0
+    const val MAX_SCALE = 5.0
     const val DEFAULT_DURATION_MS = 340.0
     const val CUSTOM_ANIMATE_KEYWORD = "custom"
 }
@@ -37,6 +38,7 @@ private fun clampDouble(value: Double, low: Double, high: Double): Double =
 
 enum class RefinelAnimationPreset(val keyword: String) {
     FADE_IN("fade-in"),
+    SCALE_IN("scale-in"),
     SLIDE_UP("slide-up"),
     SLIDE_DOWN("slide-down"),
     SLIDE_LEFT("slide-left"),
@@ -237,6 +239,8 @@ data class RefinelAnimationKeyframe(
     val opacity: Double = 1.0,
     val x: Double = 0.0,
     val y: Double = 0.0,
+    val scale: Double = 1.0,
+    val rotate: Double = 0.0,
 )
 
 /** Deterministic frame state for live preview rendering. */
@@ -245,9 +249,11 @@ data class RefinelAnimationFrame(
     val translateX: Double,
     val translateY: Double,
     val finished: Boolean,
+    val scale: Double = 1.0,
+    val rotationDeg: Double = 0.0,
 ) {
     companion object {
-        val IDENTITY = RefinelAnimationFrame(1.0, 0.0, 0.0, true)
+        val IDENTITY = RefinelAnimationFrame(1.0, 0.0, 0.0, true, 1.0, 0.0)
     }
 }
 
@@ -332,6 +338,8 @@ data class RefinelAnimationSpec(
             translateX = from.x + (to.x - from.x) * eased,
             translateY = from.y + (to.y - from.y) * eased,
             finished = finished,
+            scale = from.scale + (to.scale - from.scale) * eased,
+            rotationDeg = from.rotate + (to.rotate - from.rotate) * eased,
         )
     }
 
@@ -343,6 +351,8 @@ data class RefinelAnimationSpec(
         translateX = keyframe.x,
         translateY = keyframe.y,
         finished = finished,
+        scale = keyframe.scale,
+        rotationDeg = keyframe.rotate,
     )
 
     companion object {
@@ -353,6 +363,7 @@ data class RefinelAnimationSpec(
             RefinelAnimationPreset.BOUNCE,
             -> 1400.0
             RefinelAnimationPreset.FADE_IN,
+            RefinelAnimationPreset.SCALE_IN,
             RefinelAnimationPreset.SLIDE_UP,
             RefinelAnimationPreset.SLIDE_DOWN,
             RefinelAnimationPreset.SLIDE_LEFT,
@@ -368,6 +379,10 @@ data class RefinelAnimationSpec(
             RefinelAnimationPreset.FADE_IN -> listOf(
                 RefinelAnimationKeyframe(atPercent = 0.0, opacity = 0.0),
                 RefinelAnimationKeyframe(atPercent = 100.0, opacity = 1.0),
+            )
+            RefinelAnimationPreset.SCALE_IN -> listOf(
+                RefinelAnimationKeyframe(atPercent = 0.0, opacity = 0.0, scale = 0.92),
+                RefinelAnimationKeyframe(atPercent = 100.0, opacity = 1.0, scale = 1.0),
             )
             RefinelAnimationPreset.SLIDE_UP -> listOf(
                 RefinelAnimationKeyframe(atPercent = 0.0, opacity = 0.0, y = 18.0),
@@ -521,7 +536,9 @@ data class RefinelAnimationSpec(
                 var opacity = 1.0
                 var x = 0.0
                 var y = 0.0
-                val seen = BooleanArray(3)
+                var scale = 1.0
+                var rotate = 0.0
+                val seen = BooleanArray(5)
                 var position = 1
                 while (position < tokens.size) {
                     val token = tokens[position]
@@ -543,7 +560,10 @@ data class RefinelAnimationSpec(
                         key = token
                         valueToken = tokens[position]
                     }
-                    val valueRaw = trimmingTrailing(trimmingTrailing(valueToken, "%"), "px").trim()
+                    val valueRaw = trimmingTrailing(
+                        trimmingTrailing(trimmingTrailing(valueToken.trim(), "%"), "px"),
+                        "deg",
+                    ).trim()
                     val value = valueRaw.toDoubleOrNull()
                         ?: throw RefinelAnimationParseException(
                             "keyframe ${index + 1}: '$valueToken' is not a number for '$key'"
@@ -584,13 +604,41 @@ data class RefinelAnimationSpec(
                             }
                             y = value
                         }
+                        "scale" -> {
+                            if (seen[3]) {
+                                throw RefinelAnimationParseException("keyframe ${index + 1}: duplicate scale")
+                            }
+                            seen[3] = true
+                            if (value !in 0.0..RefinelAnimationLimits.MAX_SCALE) {
+                                throw RefinelAnimationParseException(
+                                    "keyframe ${index + 1}: scale must be between 0 and ${RefinelAnimationLimits.MAX_SCALE}"
+                                )
+                            }
+                            scale = value
+                        }
+                        "rotate" -> {
+                            if (seen[4]) {
+                                throw RefinelAnimationParseException("keyframe ${index + 1}: duplicate rotate")
+                            }
+                            seen[4] = true
+                            rotate = value
+                        }
                         else -> throw RefinelAnimationParseException(
-                            "keyframe ${index + 1}: unknown channel '${key.lowercase()}' (use opacity, x, or y)"
+                            "keyframe ${index + 1}: unknown channel '${key.lowercase()}' (use opacity, x, y, scale, or rotate)"
                         )
                     }
                     position += 1
                 }
-                frames.add(RefinelAnimationKeyframe(atPercent = atPercent, opacity = opacity, x = x, y = y))
+                frames.add(
+                    RefinelAnimationKeyframe(
+                        atPercent = atPercent,
+                        opacity = opacity,
+                        x = x,
+                        y = y,
+                        scale = scale,
+                        rotate = rotate,
+                    ),
+                )
             }
             validateKeyframes(frames)
             return frames
@@ -624,7 +672,9 @@ data class RefinelAnimationSpec(
                 if (!keyframe.atPercent.isFinite() ||
                     !keyframe.opacity.isFinite() ||
                     !keyframe.x.isFinite() ||
-                    !keyframe.y.isFinite()
+                    !keyframe.y.isFinite() ||
+                    !keyframe.scale.isFinite() ||
+                    !keyframe.rotate.isFinite()
                 ) {
                     throw RefinelAnimationParseException("keyframe values must be finite numbers")
                 }
@@ -635,6 +685,11 @@ data class RefinelAnimationSpec(
                     keyframe.y !in -RefinelAnimationLimits.MAX_OFFSET_PX..RefinelAnimationLimits.MAX_OFFSET_PX
                 ) {
                     throw RefinelAnimationParseException("keyframe offsets must be between -500 and 500")
+                }
+                if (keyframe.scale !in 0.0..RefinelAnimationLimits.MAX_SCALE) {
+                    throw RefinelAnimationParseException(
+                        "keyframe scale must be between 0 and ${RefinelAnimationLimits.MAX_SCALE}"
+                    )
                 }
             }
         }

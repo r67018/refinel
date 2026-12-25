@@ -127,7 +127,7 @@ impl Icon {
             "vstack" => Self::NodeVStack,
             "hstack" => Self::NodeHStack,
             "box" => Self::NodeBox,
-            "text" => Self::NodeText,
+            "text" | "link" => Self::NodeText,
             "button" => Self::NodeButton,
             "text-field" => Self::NodeTextField,
             "if" => Self::NodeIf,

@@ -719,7 +719,9 @@ fn motion_test_opts<'a>(
         open_select_id: None,
         open_date_picker: None,
         revealed_passwords: None,
+        if_transitions: None,
         is_component_preview: false,
+        is_ui_test_active: false,
     }
 }
 
@@ -1042,4 +1044,1012 @@ fn component_grid_colors_separates_workbench_surface_from_component_surfaces() {
     assert!(dark_bg.r < 0.08 && dark_bg.g < 0.08 && dark_bg.b < 0.10);
     assert!(dark_minor.r > 0.8 && dark_major.r > 0.8);
     assert!(dark_major.a > dark_minor.a);
+}
+
+#[test]
+fn alert_has_zero_layout_footprint_and_only_open_alerts_render_in_overlay() {
+    let src = r##"(app AlertTestApp
+  (screen Home
+    (state show_confirm :bool true)
+    (state show_notice :bool false)
+    (action confirm_delete [] (set! show_confirm false))
+    (action cancel_delete [] (set! show_confirm false))
+    (view
+      (vstack :id "home" :gap 16
+        (text :id "top_text" :value "Top")
+        (alert :id "confirm_alert"
+               :bind show_confirm
+               :title "Delete item?"
+               :message "This cannot be undone."
+               :confirm-label "Delete"
+               :cancel-label "Cancel"
+               :on-confirm (call confirm_delete)
+               :on-dismiss (call cancel_delete))
+        (alert :id "closed_alert"
+               :bind show_notice
+               :title "Closed"
+               :confirm-label "OK")
+        (text :id "bottom_text" :value "Bottom")))))"##;
+
+    let app = refinel_core::parse_app(src).expect("parse");
+    let rt = refinel_core::Runtime::new(app).expect("runtime");
+    let snap = rt.snapshot();
+    let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".into(), true);
+    client.snapshot = Some(snap.clone());
+
+    // Zero layout footprint: both alert nodes are excluded so stack lays out only 2 items (1 gap, not 3!).
+    let visible = layout_visible_children(&snap.tree.children, &client, false);
+    let visible_ids: Vec<&str> = visible.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(visible_ids, vec!["top_text", "bottom_text"]);
+
+    // Dedicated modal overlay pass finds ONLY the open alert (`show_confirm == true`).
+    let open = collect_open_alerts(&snap.tree, &client, false);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, "confirm_alert");
+    assert_eq!(open[0].state_name.as_deref(), Some("show_confirm"));
+    assert_eq!(open[0].title, "Delete item?");
+    assert_eq!(open[0].message.as_deref(), Some("This cannot be undone."));
+    assert_eq!(open[0].confirm_label, "Delete");
+    assert_eq!(open[0].cancel_label.as_deref(), Some("Cancel"));
+    assert_eq!(
+        open[0].on_confirm,
+        Some(("confirm_delete".to_string(), Vec::new()))
+    );
+    assert_eq!(
+        open[0].on_dismiss,
+        Some(("cancel_delete".to_string(), Vec::new()))
+    );
+
+    // Escape dismisses when `:cancel-label` is present and fires ONLY `:on-dismiss`.
+    let esc = open_alert_escape_dismiss_action(&snap.tree, &client, false)
+        .expect("cancelable alert should dismiss on Escape");
+    assert_eq!(esc.state_name.as_deref(), Some("show_confirm"));
+    assert_eq!(
+        esc.on_dismiss,
+        Some(("cancel_delete".to_string(), Vec::new()))
+    );
+
+    // Non-cancelable open alert (no `:cancel-label`) must NOT dismiss on Escape.
+    let src_no_cancel = r##"(app NoCancelAlertApp
+  (screen Home
+    (state open_flag :bool true)
+    (action ack [] (set! open_flag false))
+    (view
+      (vstack :id "home"
+        (alert :id "info_alert" :bind open_flag :title "Info" :on-confirm (call ack))))))"##;
+    let app2 = refinel_core::parse_app(src_no_cancel).expect("parse2");
+    let rt2 = refinel_core::Runtime::new(app2).expect("runtime2");
+    let snap2 = rt2.snapshot();
+    let mut client2 = StudioClientState::new("ws://127.0.0.1:0/ws".into(), true);
+    client2.snapshot = Some(snap2.clone());
+    assert_eq!(collect_open_alerts(&snap2.tree, &client2, false).len(), 1);
+    assert_eq!(
+        open_alert_escape_dismiss_action(&snap2.tree, &client2, false),
+        None
+    );
+}
+
+#[test]
+fn sort_children_by_z_index_sorts_ascending_and_preserves_equal_order() {
+    let make = |id: &str, z: Option<f64>| {
+        let mut props = Vec::new();
+        if let Some(val) = z {
+            props.push(refinel_core::ResolvedProp {
+                name: "z-index".to_string(),
+                value: ResolvedPropValue::Number { value: val },
+                provenance: PropProvenance::Literal {
+                    source: val.to_string(),
+                },
+            });
+        }
+        RenderNode {
+            id: id.to_string(),
+            source_id: None,
+            component_name: None,
+            kind: "box".to_string(),
+            props,
+            base_props: Vec::new(),
+            states: Vec::new(),
+            active_branch: None,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
+            children: Vec::new(),
+        }
+    };
+
+    let nodes = [
+        make("front", Some(10.0)),
+        make("default_a", None),
+        make("back", Some(-5.0)),
+        make("default_b", Some(0.0)),
+        make("mid_first", Some(2.5)),
+        make("mid_second", Some(2.5)),
+    ];
+    let client = StudioClientState::new("ws://127.0.0.1:0/ws".into(), true);
+    let refs: Vec<&RenderNode> = nodes.iter().collect();
+    let sorted = sort_children_by_z_index(refs, &client, false);
+    let ids: Vec<&str> = sorted.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "back",
+            "default_a",
+            "default_b",
+            "mid_first",
+            "mid_second",
+            "front"
+        ]
+    );
+}
+
+#[test]
+fn resolves_four_sided_padding_and_margin_precedence() {
+    // Specific side > axis > uniform > default
+    let pad_props = motion_test_props(vec![
+        ("padding", ResolvedPropValue::Number { value: 8.0 }),
+        ("padding-x", ResolvedPropValue::Number { value: 16.0 }),
+        ("padding-top", ResolvedPropValue::Number { value: 4.0 }),
+        ("padding-right", ResolvedPropValue::Number { value: 24.0 }),
+    ]);
+    let pad = resolved_padding_edges(&pad_props, 12.0, 10.0);
+    assert_eq!(
+        pad,
+        EdgeInsets {
+            top: 4.0,
+            right: 24.0,
+            bottom: 8.0,
+            left: 16.0,
+        }
+    );
+
+    // Falls back to defaults when no padding props exist
+    let empty_pad = resolved_padding_edges(&HashMap::new(), 12.0, 10.0);
+    assert_eq!(
+        empty_pad,
+        EdgeInsets {
+            top: 10.0,
+            right: 12.0,
+            bottom: 10.0,
+            left: 12.0,
+        }
+    );
+
+    let margin_props = motion_test_props(vec![
+        ("margin", ResolvedPropValue::Number { value: 6.0 }),
+        ("margin-y", ResolvedPropValue::Number { value: 14.0 }),
+        ("margin-bottom", ResolvedPropValue::Number { value: 20.0 }),
+        ("margin-left", ResolvedPropValue::Number { value: 2.0 }),
+    ]);
+    let margin = resolved_margin_edges(&margin_props);
+    assert_eq!(
+        margin,
+        EdgeInsets {
+            top: 14.0,
+            right: 6.0,
+            bottom: 20.0,
+            left: 2.0,
+        }
+    );
+}
+
+#[test]
+fn disabled_button_suppresses_interaction() {
+    assert!(is_button_interactive(false, false));
+    assert!(!is_button_interactive(false, true));
+    assert!(!is_button_interactive(true, false));
+    assert!(!is_button_interactive(true, true));
+}
+
+#[test]
+fn run_mode_gestures_only_fire_in_run_mode_and_only_on_allowed_kinds() {
+    for allowed in ["vstack", "hstack", "zstack", "box", "text", "image"] {
+        assert!(supports_run_mode_gestures(allowed), "{allowed} should allow gestures");
+        assert!(should_dispatch_double_tap(allowed, false, 2, true));
+        assert!(!should_dispatch_double_tap(allowed, false, 1, true));
+        assert!(!should_dispatch_double_tap(allowed, true, 2, true));
+        assert!(should_start_long_press(allowed, false, 1, true));
+        assert!(!should_start_long_press(allowed, false, 2, true));
+        assert!(!should_start_long_press(allowed, true, 1, true));
+    }
+
+    for disallowed in ["button", "text-field", "slider", "toggle", "link", "progress"] {
+        assert!(
+            !supports_run_mode_gestures(disallowed),
+            "{disallowed} must not allow long-press/double-tap gestures"
+        );
+        assert!(!should_dispatch_double_tap(disallowed, false, 2, true));
+        assert!(!should_start_long_press(disallowed, false, 1, true));
+    }
+}
+
+#[test]
+fn link_url_guard_checks_scheme_edit_mode_and_ui_test_mode() {
+    assert!(should_open_link_url("https://example.com", false, false));
+    assert!(should_open_link_url("mailto:hi@example.com", false, false));
+    assert!(!should_open_link_url("javascript:alert(1)", false, false));
+    assert!(!should_open_link_url("file:///etc/passwd", false, false));
+    assert!(!should_open_link_url("https://example.com", true, false));
+    assert!(!should_open_link_url("https://example.com", false, true));
+}
+
+#[test]
+fn animation_scale_and_rotation_combine_with_static_props_and_scale_in_preset() {
+    let node = motion_test_node("card");
+    let props = motion_test_props(vec![
+        (
+            "animate",
+            ResolvedPropValue::Keyword {
+                value: "scale-in".to_string(),
+            },
+        ),
+        ("duration", ResolvedPropValue::Number { value: 1000.0 }),
+        (
+            "easing",
+            ResolvedPropValue::Keyword {
+                value: "linear".to_string(),
+            },
+        ),
+        ("scale", ResolvedPropValue::Number { value: 2.0 }),
+        ("rotate", ResolvedPropValue::Number { value: 10.0 }),
+    ]);
+    let mut starts = HashMap::new();
+    starts.insert("card".to_string(), 0.0);
+    let opts = motion_test_opts("main", Some(500.0), Some(&starts));
+    let motion = resolve_motion_and_offset(&node, &props, &opts).expect("scale-in motion");
+    assert!((motion.scale - 0.96).abs() < 1e-3, "scale={}", motion.scale);
+    assert!((motion.opacity - 0.5).abs() < 1e-3, "opacity={}", motion.opacity);
+    assert!(
+        (effective_node_scale(&node, &props, &opts) - 1.92).abs() < 1e-3,
+        "effective_scale"
+    );
+
+    let rot_props = motion_test_props(vec![
+        (
+            "keyframes",
+            ResolvedPropValue::String {
+                value: "0% opacity=100 scale=1.0 rotate=0; 100% opacity=100 scale=1.5 rotate=90"
+                    .to_string(),
+            },
+        ),
+        ("duration", ResolvedPropValue::Number { value: 1000.0 }),
+        (
+            "easing",
+            ResolvedPropValue::Keyword {
+                value: "linear".to_string(),
+            },
+        ),
+        ("rotate", ResolvedPropValue::Number { value: 15.0 }),
+    ]);
+    let rot_motion = resolve_motion_and_offset(&node, &rot_props, &opts).expect("rot motion");
+    assert!((rot_motion.scale - 1.25).abs() < 1e-3);
+    assert!((rot_motion.rotation_deg - 45.0).abs() < 1e-3);
+    assert!((effective_node_rotate_deg(&node, &rot_props, &opts) - 60.0).abs() < 1e-3);
+}
+
+#[test]
+fn stepper_computes_clamped_int_and_float_values() {
+    use crate::canvas_controls::{compute_stepper_next_value, format_stepper_value};
+
+    assert_eq!(
+        compute_stepper_next_value(5.0, 2.0, 0.0, 10.0, true),
+        Some(RuntimeValue::Int(7))
+    );
+    assert_eq!(compute_stepper_next_value(10.0, 1.0, 0.0, 10.0, true), None);
+    assert_eq!(compute_stepper_next_value(0.0, -1.0, 0.0, 10.0, true), None);
+    assert_eq!(
+        compute_stepper_next_value(0.2, 0.1, 0.0, 1.0, false),
+        Some(RuntimeValue::Float(0.3))
+    );
+    assert_eq!(format_stepper_value(3.0, true), "3");
+    assert_eq!(format_stepper_value(0.30000000000000004, false), "0.3");
+}
+
+#[test]
+fn sheet_and_dialog_have_zero_layout_footprint_and_strict_overlay_z_order() {
+    let src = r##"(app OverlayZOrderApp
+  (screen Home
+    (state show_sheet :bool true)
+    (state show_dialog :bool true)
+    (state show_alert :bool true)
+    (state closed_sheet :bool false)
+    (action on_sheet_close [] (set! show_sheet false))
+    (action on_dialog_close [] (set! show_dialog false))
+    (action on_alert_close [] (set! show_alert false))
+    (view
+      (vstack :id "home" :gap 12
+        (text :id "header" :value "Header")
+        (alert :id "top_alert"
+               :bind show_alert
+               :title "Alert"
+               :confirm-label "OK"
+               :cancel-label "Cancel"
+               :on-dismiss (call on_alert_close))
+        (dialog :id "mid_dialog"
+                :bind show_dialog
+                :dismissible true
+                :on-dismiss (call on_dialog_close)
+                (text :id "dlg_title" :value "Dialog Title"))
+        (sheet :id "low_sheet"
+               :bind show_sheet
+               :on-dismiss (call on_sheet_close)
+               (text :id "sheet_title" :value "Sheet Title"))
+        (sheet :id "hidden_sheet"
+               :bind closed_sheet
+               (text :id "hidden_sheet_txt" :value "Hidden"))
+        (text :id "footer" :value "Footer")))))"##;
+
+    let app = refinel_core::parse_app(src).expect("parse");
+    let rt = refinel_core::Runtime::new(app).expect("runtime");
+    let snap = rt.snapshot();
+    let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".into(), true);
+    client.snapshot = Some(snap.clone());
+
+    // Zero layout footprint: alert, dialog, and sheets are ALL excluded from stack layout.
+    let visible = layout_visible_children(&snap.tree.children, &client, false);
+    let visible_ids: Vec<&str> = visible.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(visible_ids, vec!["header", "footer"]);
+
+    // Strict z-order regardless of source declaration order: sheet < dialog < alert.
+    let z_order = collect_open_overlays_z_order(&snap.tree, &client, false);
+    assert_eq!(
+        z_order,
+        vec![
+            ("sheet", "low_sheet".to_string()),
+            ("dialog", "mid_dialog".to_string()),
+            ("alert", "top_alert".to_string()),
+        ]
+    );
+
+    // Escape targets topmost overlay first (`alert`), then `dialog`, then `sheet`.
+    let esc_alert = open_overlay_escape_dismiss_action(&snap.tree, &client, false)
+        .expect("escape should target open cancelable alert");
+    assert_eq!(esc_alert.state_name.as_deref(), Some("show_alert"));
+    assert_eq!(
+        esc_alert.on_dismiss,
+        Some(("on_alert_close".to_string(), Vec::new()))
+    );
+
+    // Close alert -> Escape now targets `dialog`.
+    client
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .state
+        .insert("show_alert".to_string(), RuntimeValue::Bool(false));
+    let esc_dialog = open_overlay_escape_dismiss_action(&snap.tree, &client, false)
+        .expect("escape should target dismissible dialog");
+    assert_eq!(esc_dialog.state_name.as_deref(), Some("show_dialog"));
+    assert_eq!(
+        esc_dialog.on_dismiss,
+        Some(("on_dialog_close".to_string(), Vec::new()))
+    );
+
+    // Close dialog -> Escape now targets `sheet`.
+    client
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .state
+        .insert("show_dialog".to_string(), RuntimeValue::Bool(false));
+    let esc_sheet = open_overlay_escape_dismiss_action(&snap.tree, &client, false)
+        .expect("escape should target open sheet");
+    assert_eq!(esc_sheet.state_name.as_deref(), Some("show_sheet"));
+    assert_eq!(
+        esc_sheet.on_dismiss,
+        Some(("on_sheet_close".to_string(), Vec::new()))
+    );
+
+    // Neutral default overlay background: #FFFFFF (light) / #1C1C1E (dark).
+    let light_bg: gpui::Rgba = overlay_default_bg(&ResolvedTheme::for_dark(false)).into();
+    let dark_bg: gpui::Rgba = overlay_default_bg(&ResolvedTheme::for_dark(true)).into();
+    assert!((light_bg.r - 1.0).abs() < 1e-3 && (light_bg.g - 1.0).abs() < 1e-3 && (light_bg.b - 1.0).abs() < 1e-3);
+    assert!(
+        (dark_bg.r - 28.0 / 255.0).abs() < 1e-2
+            && (dark_bg.g - 28.0 / 255.0).abs() < 1e-2
+            && (dark_bg.b - 30.0 / 255.0).abs() < 1e-2
+    );
+}
+
+#[test]
+fn non_dismissible_dialog_blocks_escape_from_reaching_lower_sheet() {
+    let src = r##"(app NonDismissibleDialogApp
+  (screen Home
+    (state show_sheet :bool true)
+    (state show_dialog :bool true)
+    (view
+      (vstack :id "home"
+        (sheet :id "base_sheet" :bind show_sheet (text :id "st" :value "Sheet"))
+        (dialog :id "locked_dialog" :bind show_dialog :dismissible false (text :id "dt" :value "Locked"))))))"##;
+
+    let app = refinel_core::parse_app(src).expect("parse");
+    let rt = refinel_core::Runtime::new(app).expect("runtime");
+    let snap = rt.snapshot();
+    let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".into(), true);
+    client.snapshot = Some(snap.clone());
+
+    assert_eq!(
+        open_overlay_escape_dismiss_action(&snap.tree, &client, false),
+        None
+    );
+}
+
+#[test]
+fn edit_mode_overlay_selection_resolves_sheet_dialog_and_children_via_flatten_nodes_and_hit_test() {
+    let src = r##"(app EditOverlaySelectApp
+  (screen Home
+    (state show_dialog :bool true)
+    (state show_sheet :bool true)
+    (view
+      (vstack :id "home"
+        (text :id "bg_txt" :value "Behind")
+        (sheet :id "edit_sheet" :bind show_sheet
+          (text :id "sheet_child" :value "Sheet Child"))
+        (dialog :id "edit_dialog" :bind show_dialog
+          (text :id "dialog_child" :value "Dialog Child"))))))"##;
+
+    let app = refinel_core::parse_app(src).expect("parse");
+    let rt = refinel_core::Runtime::new(app).expect("runtime");
+    let snap = rt.snapshot();
+
+    // `flatten_nodes` includes open `sheet`/`dialog` and their children for Edit Mode selection (M12).
+    let mut flat = Vec::new();
+    crate::inspector::flatten_nodes(&snap.tree, &mut flat);
+    let flat_ids: Vec<&str> = flat.iter().map(|n| n.id.as_str()).collect();
+    assert!(flat_ids.contains(&"edit_sheet"));
+    assert!(flat_ids.contains(&"sheet_child"));
+    assert!(flat_ids.contains(&"edit_dialog"));
+    assert!(flat_ids.contains(&"dialog_child"));
+
+    // Overlay paint order places open sheet/dialog & children above base screen nodes in `hit_test_deepest`.
+    let canvas_b = Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(600.0)));
+    let mut reg = NodeBoundsRegistry {
+        canvas_bounds: Some(canvas_b),
+        paint_order: vec![
+            "home".into(),
+            "bg_txt".into(),
+            "edit_sheet".into(),
+            "edit_dialog".into(),
+            "dialog_child".into(),
+        ],
+        ..Default::default()
+    };
+    reg.nodes.insert(
+        "bg_txt".into(),
+        NodeGeometry {
+            id: "bg_txt".into(),
+            kind: "text".into(),
+            parent_id: Some("home".into()),
+            child_ids: Vec::new(),
+            bounds: Bounds::new(point(px(50.0), px(200.0)), size(px(300.0), px(100.0))),
+            radius: 0.0,
+            is_root: false,
+            is_container: false,
+            is_hstack: false,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
+        },
+    );
+    reg.nodes.insert(
+        "edit_dialog".into(),
+        NodeGeometry {
+            id: "edit_dialog".into(),
+            kind: "dialog".into(),
+            parent_id: None,
+            child_ids: vec!["dialog_child".into()],
+            bounds: Bounds::new(point(px(40.0), px(180.0)), size(px(320.0), px(180.0))),
+            radius: 16.0,
+            is_root: false,
+            is_container: true,
+            is_hstack: false,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
+        },
+    );
+    reg.nodes.insert(
+        "dialog_child".into(),
+        NodeGeometry {
+            id: "dialog_child".into(),
+            kind: "text".into(),
+            parent_id: Some("edit_dialog".into()),
+            child_ids: Vec::new(),
+            bounds: Bounds::new(point(px(60.0), px(210.0)), size(px(160.0), px(30.0))),
+            radius: 0.0,
+            is_root: false,
+            is_container: false,
+            is_hstack: false,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
+        },
+    );
+
+    // Clicking inside `dialog_child` selects `dialog_child`; clicking card padding selects `edit_dialog`.
+    assert_eq!(
+        reg.hit_test_deepest(point(px(100.0), px(225.0)))
+            .map(|g| g.id.as_str()),
+        Some("dialog_child")
+    );
+    assert_eq!(
+        reg.hit_test_deepest(point(px(280.0), px(225.0)))
+            .map(|g| g.id.as_str()),
+        Some("edit_dialog")
+    );
+}
+
+#[test]
+fn tabs_active_index_follows_m5_deterministic_fallback() {
+    let src = r##"(app TabsFallbackApp
+  (screen Home
+    (state active_tab :string "unknown")
+    (view
+      (vstack :id "home"
+        (tabs :id "main_tabs" :bind active_tab
+          (tab :id "t0" :value "first" :label "First" :disabled true
+            (text :id "c0" :value "Body 0"))
+          (tab :id "t1" :value "second" :label "Second"
+            (text :id "c1" :value "Body 1"))
+          (tab :id "t2" :value "third" :label "Third"
+            (text :id "c2" :value "Body 2")))))))"##;
+
+    let app = refinel_core::parse_app(src).expect("parse");
+    let rt = refinel_core::Runtime::new(app).expect("runtime");
+    let snap = rt.snapshot();
+    let client = StudioClientState::new("ws://127.0.0.1:0/ws".into(), true);
+    let tabs_node = snap.tree.find_by_id("main_tabs").expect("tabs node");
+    let tabs: Vec<&RenderNode> = tabs_node.children.iter().collect();
+
+    // Unmatched value skips disabled tab 0 and picks first enabled tab (index 1).
+    assert_eq!(resolve_active_tab_index(&tabs, "unknown", &client, false), Some(1));
+    assert_eq!(resolve_active_tab_index(&tabs, "", &client, false), Some(1));
+    // Exact match wins even if disabled.
+    assert_eq!(resolve_active_tab_index(&tabs, "first", &client, false), Some(0));
+    assert_eq!(resolve_active_tab_index(&tabs, "third", &client, false), Some(2));
+    // Empty tab slice returns None safely.
+    assert_eq!(resolve_active_tab_index(&[], "first", &client, false), None);
+
+    // When all tabs are disabled and unmatched, falls back to index 0.
+    let src_all_disabled = r##"(app AllDisabledTabs
+  (screen Home
+    (state active_tab :string "missing")
+    (view
+      (vstack :id "home"
+        (tabs :id "disabled_tabs" :bind active_tab
+          (tab :id "d0" :value "a" :label "A" :disabled true (text :id "x0" :value "A"))
+          (tab :id "d1" :value "b" :label "B" :disabled true (text :id "x1" :value "B")))))))"##;
+    let app2 = refinel_core::parse_app(src_all_disabled).expect("parse2");
+    let rt2 = refinel_core::Runtime::new(app2).expect("runtime2");
+    let snap2 = rt2.snapshot();
+    let tabs2_node = snap2.tree.find_by_id("disabled_tabs").expect("tabs2");
+    let tabs2: Vec<&RenderNode> = tabs2_node.children.iter().collect();
+    assert_eq!(resolve_active_tab_index(&tabs2, "missing", &client, false), Some(0));
+}
+
+#[test]
+fn flex_distribution_matches_pass1_pass2_proportional_sizing() {
+    // Available 340px, 3 items with 20px gap -> totalSpacing = 40px, fixed 60px -> remaining 240px split 1:2 = 80 / 160.
+    let sizes = compute_flex_distribution(340.0, 20.0, &[(60.0, None), (0.0, Some(1.0)), (0.0, Some(2.0))]);
+    assert_eq!(sizes.len(), 3);
+    assert!((sizes[0] - 60.0).abs() < 1e-3);
+    assert!((sizes[1] - 80.0).abs() < 1e-3);
+    assert!((sizes[2] - 160.0).abs() < 1e-3);
+
+    // Zero or negative flex values are ignored; tiny positive weights clamp to >= 0.001.
+    let props_pos = motion_test_props(vec![("flex", ResolvedPropValue::Number { value: 2.5 })]);
+    assert_eq!(flex_val(&props_pos), Some(2.5));
+    let props_zero = motion_test_props(vec![("flex", ResolvedPropValue::Number { value: 0.0 })]);
+    assert_eq!(flex_val(&props_zero), None);
+}
+
+#[test]
+fn max_length_propagates_to_text_inputs_and_enforces_unicode_scalars() {
+    let src = r##"(app MaxLenApp
+  (screen Home
+    (state name :string "")
+    (state bio :string "")
+    (state secret :string "")
+    (view
+      (vstack :id "home"
+        (text-field :id "name_tf" :bind name :max-length 5)
+        (text-area :id "bio_ta" :bind bio :max-length 10)
+        (password-field :id "pw_pf" :bind secret :max-length 8)))))"##;
+
+    let app = refinel_core::parse_app(src).expect("parse");
+    let rt = refinel_core::Runtime::new(app).expect("runtime");
+    let snap = rt.snapshot();
+    let client = StudioClientState::new("ws://127.0.0.1:0/ws".into(), true);
+    let theme = ResolvedTheme::for_dark(false);
+    let fonts = FontCatalog::from_names(Vec::new());
+
+    let mut specs = Vec::new();
+    collect_text_field_specs(&snap.tree, "main", &client, &theme, &fonts, false, &mut specs);
+    assert_eq!(specs.len(), 3);
+    assert_eq!(
+        specs.iter().find(|s| s.node_id == "name_tf").unwrap().style.max_length,
+        Some(5)
+    );
+    assert_eq!(
+        specs.iter().find(|s| s.node_id == "bio_ta").unwrap().style.max_length,
+        Some(10)
+    );
+    assert_eq!(
+        specs.iter().find(|s| s.node_id == "pw_pf").unwrap().style.max_length,
+        Some(8)
+    );
+
+    // Unicode-scalar truncation counts emoji as 1 scalar each ("a😀b" == 3 scalars).
+    assert_eq!(
+        crate::text_input::truncate_unicode_scalars("a😀b🎉c", 3),
+        "a😀b"
+    );
+    let (res, caret) = crate::text_input::replace_text_with_max_length(
+        "a😀b",
+        "a😀b".len(),
+        "a😀b".len(),
+        "🎉z",
+        Some(4),
+    );
+    assert_eq!(res, "a😀b🎉");
+    assert_eq!(caret, "a😀b🎉".len());
+}
+
+#[test]
+fn if_transition_cache_animates_exit_subtree_then_evicts_with_zero_phantom_gap() {
+    let src = r##"(app TransitionApp
+  (screen Home
+    (state show_banner :bool true)
+    (action hide [] (set! show_banner false))
+    (action show [] (set! show_banner true))
+    (view
+      (vstack :id "home" :gap 12
+        (text :id "top" :value "Top")
+        (if :id "banner_if" :transition :slide-left :duration 200 show_banner
+          (box :id "banner_box" (text :id "banner_txt" :value "Hello")))
+        (text :id "bottom" :value "Bottom")))))"##;
+
+    let app = refinel_core::parse_app(src).expect("parse");
+    let mut rt = refinel_core::Runtime::new(app).expect("runtime");
+    let snap_visible = rt.snapshot();
+    let client = StudioClientState::new("ws://127.0.0.1:0/ws".into(), true);
+
+    let mut cache = IfTransitionCache::default();
+    // Initial mount: cached, no active transition animation.
+    assert!(!cache.sync_tree(&snap_visible.tree, 0.0, &client, false));
+    let if_node_vis = snap_visible.tree.find_by_id("banner_if").expect("if node");
+    let (resolved_vis, frame_vis) = cache
+        .resolve_if_child(if_node_vis, Some(0.0), false)
+        .expect("visible child");
+    assert_eq!(resolved_vis.id, "banner_box");
+    assert_eq!(frame_vis, None);
+
+    // Flip `show_banner` to false -> enters exit transition using cached child!
+    rt.set_state("show_banner", RuntimeValue::Bool(false))
+        .expect("hide");
+    let snap_hidden = rt.snapshot();
+    assert!(cache.sync_tree(&snap_hidden.tree, 100.0, &client, false));
+    assert!(cache.has_active(150.0));
+
+    let if_node_hidden = snap_hidden.tree.find_by_id("banner_if").expect("hidden if");
+    // Mid-exit at t=200ms (100ms elapsed of 200ms): cached child is returned with exit frame.
+    let (exiting_ltr, frame_ltr) = cache
+        .resolve_if_child(if_node_hidden, Some(200.0), false)
+        .expect("cached exiting child");
+    assert_eq!(exiting_ltr.id, "banner_box");
+    let f_ltr = frame_ltr.expect("exit frame");
+    assert!(f_ltr.opacity > 0.0 && f_ltr.opacity < 1.0);
+    assert!(f_ltr.translate_x > 0.0, "LTR slide-left moves +x on exit");
+
+    // RTL flips horizontal slide offset direction!
+    let (_, frame_rtl) = cache
+        .resolve_if_child(if_node_hidden, Some(200.0), true)
+        .expect("cached exiting child rtl");
+    assert!(
+        frame_rtl.expect("rtl exit frame").translate_x < 0.0,
+        "RTL slide-left moves -x on exit"
+    );
+
+    // After duration completes (t=350ms, elapsed=250ms >= 200ms): evicted -> None (zero phantom gap!).
+    assert!(!cache.sync_tree(&snap_hidden.tree, 350.0, &client, false));
+    assert!(cache.resolve_if_child(if_node_hidden, Some(350.0), false).is_none());
+    let mut opts = motion_test_opts("main", Some(350.0), None);
+    opts.if_transitions = Some(&cache);
+    let visible_after_exit =
+        layout_visible_children_with_transitions(&snap_hidden.tree.children, &client, false, &opts, false);
+    let ids_after_exit: Vec<&str> = visible_after_exit.iter().map(|(n, _)| n.id.as_str()).collect();
+    assert_eq!(ids_after_exit, vec!["top", "bottom"]);
+}
+
+#[test]
+fn layout_direction_rtl_propagates_and_flips_alignment_and_text_inputs() {
+    let rtl_props = motion_test_props(vec![(
+        "layout-direction",
+        ResolvedPropValue::Keyword {
+            value: "rtl".to_string(),
+        },
+    )]);
+    let ltr_props = motion_test_props(vec![(
+        "layout-direction",
+        ResolvedPropValue::Keyword {
+            value: "ltr".to_string(),
+        },
+    )]);
+    let empty = HashMap::new();
+
+    assert!(resolve_layout_direction(&rtl_props, false));
+    assert!(resolve_layout_direction(&empty, true));
+    assert!(!resolve_layout_direction(&ltr_props, true));
+
+    assert_eq!(flip_axis_align_for_rtl(AxisAlign::Start, false), AxisAlign::Start);
+    assert_eq!(flip_axis_align_for_rtl(AxisAlign::Start, true), AxisAlign::End);
+    assert_eq!(flip_axis_align_for_rtl(AxisAlign::End, true), AxisAlign::Start);
+    assert_eq!(flip_axis_align_for_rtl(AxisAlign::Center, true), AxisAlign::Center);
+
+    assert_eq!(resolve_text_align_for_rtl(Some("leading"), false), TextAlign::Left);
+    assert_eq!(resolve_text_align_for_rtl(Some("leading"), true), TextAlign::Right);
+    assert_eq!(resolve_text_align_for_rtl(Some("trailing"), true), TextAlign::Left);
+    assert_eq!(resolve_text_align_for_rtl(Some("center"), true), TextAlign::Center);
+
+    let src = r##"(app RtlInputApp
+  (screen Home
+    (state val :string "")
+    (view
+      (vstack :id "home" :layout-direction :rtl
+        (text-field :id "rtl_tf" :bind val)
+        (box :id "ltr_override" :layout-direction :ltr
+          (text-field :id "ltr_tf" :bind val))))))"##;
+    let app = refinel_core::parse_app(src).expect("parse");
+    let rt = refinel_core::Runtime::new(app).expect("runtime");
+    let snap = rt.snapshot();
+    let client = StudioClientState::new("ws://127.0.0.1:0/ws".into(), true);
+    let theme = ResolvedTheme::for_dark(false);
+    let fonts = FontCatalog::from_names(Vec::new());
+    let mut specs = Vec::new();
+    collect_text_field_specs(&snap.tree, "main", &client, &theme, &fonts, false, &mut specs);
+    assert_eq!(
+        specs.iter().find(|s| s.node_id == "rtl_tf").unwrap().style.align,
+        TextHorizontalAlign::Trailing
+    );
+    assert_eq!(
+        specs.iter().find(|s| s.node_id == "ltr_tf").unwrap().style.align,
+        TextHorizontalAlign::Leading
+    );
+}
+
+#[test]
+fn radial_gradient_border_style_and_structured_shadow_override_legacy() {
+    // M8 radial gradient radius is min(w, h) / 2.
+    assert!((radial_gradient_radius(200.0, 100.0) - 50.0).abs() < 1e-3);
+    assert!((radial_gradient_radius(80.0, 160.0) - 40.0).abs() < 1e-3);
+
+    // Border style parsing.
+    assert_eq!(border_style_val(&HashMap::new()), "solid");
+    let dashed = motion_test_props(vec![(
+        "border-style",
+        ResolvedPropValue::Keyword {
+            value: "dashed".to_string(),
+        },
+    )]);
+    assert_eq!(border_style_val(&dashed), "dashed");
+    let dotted = motion_test_props(vec![(
+        "border-style",
+        ResolvedPropValue::Keyword {
+            value: "dotted".to_string(),
+        },
+    )]);
+    assert_eq!(border_style_val(&dotted), "dotted");
+
+    // Structured shadow suppresses legacy `:shadow` and applies custom color/offset/blur.
+    let theme = ResolvedTheme::for_dark(false);
+    let structured = motion_test_props(vec![
+        ("shadow", ResolvedPropValue::Number { value: 4.0 }),
+        (
+            "shadow-color",
+            ResolvedPropValue::Color {
+                light: "#FF0000".to_string(),
+                dark: "#00FF00".to_string(),
+            },
+        ),
+        ("shadow-x", ResolvedPropValue::Number { value: 6.0 }),
+        ("shadow-y", ResolvedPropValue::Number { value: 10.0 }),
+        ("shadow-blur", ResolvedPropValue::Number { value: 18.0 }),
+    ]);
+    let shadows = resolve_element_shadows(&structured, &theme);
+    assert_eq!(shadows.len(), 1, "legacy shadow must be suppressed");
+    assert!((f32::from(shadows[0].offset.x) - 6.0).abs() < 1e-3);
+    assert!((f32::from(shadows[0].offset.y) - 10.0).abs() < 1e-3);
+    assert!((f32::from(shadows[0].blur_radius) - 18.0).abs() < 1e-3);
+    let rgba: gpui::Rgba = shadows[0].color.into();
+    assert!(rgba.r > 0.9 && rgba.g < 0.1 && rgba.b < 0.1);
+}
+
+#[test]
+fn styled_border_paints_after_radial_gradient_and_backdrop_blur() {
+    let theme = ResolvedTheme::for_dark(false);
+    let radial = ResolvedPropValue::RadialGradient {
+        stops: vec![
+            refinel_core::ResolvedGradientStop {
+                light: "#FFF8E1".to_string(),
+                dark: "#2C2410".to_string(),
+                position: 0.0,
+            },
+            refinel_core::ResolvedGradientStop {
+                light: "#FFE082".to_string(),
+                dark: "#4A3A14".to_string(),
+                position: 1.0,
+            },
+        ],
+    };
+
+    // Dashed border over radial gradient: RadialGradient MUST precede StyledBorder.
+    let dashed_over_radial = motion_test_props(vec![
+        ("bg", radial.clone()),
+        ("border", ResolvedPropValue::Number { value: 2.0 }),
+        (
+            "border-style",
+            ResolvedPropValue::Keyword {
+                value: "dashed".to_string(),
+            },
+        ),
+    ]);
+    assert_eq!(
+        decoration_overlay_order(&dashed_over_radial, 0.0, &theme),
+        vec![
+            DecorationOverlayLayer::RadialGradient,
+            DecorationOverlayLayer::StyledBorder,
+        ]
+    );
+
+    // Dotted per-side border + radial gradient + backdrop-blur: StyledBorder is painted last.
+    let dotted_with_blur = motion_test_props(vec![
+        ("bg", radial.clone()),
+        ("backdrop-blur", ResolvedPropValue::Number { value: 12.0 }),
+        ("border-top", ResolvedPropValue::Number { value: 2.0 }),
+        (
+            "border-style",
+            ResolvedPropValue::Keyword {
+                value: "dotted".to_string(),
+            },
+        ),
+    ]);
+    assert_eq!(
+        decoration_overlay_order(&dotted_with_blur, 0.0, &theme),
+        vec![
+            DecorationOverlayLayer::RadialGradient,
+            DecorationOverlayLayer::BackdropBlur,
+            DecorationOverlayLayer::StyledBorder,
+        ]
+    );
+
+    // Solid border uses native GPUI border widths, so only RadialGradient canvas is emitted.
+    let solid_over_radial = motion_test_props(vec![
+        ("bg", radial),
+        ("border", ResolvedPropValue::Number { value: 2.0 }),
+    ]);
+    assert_eq!(
+        decoration_overlay_order(&solid_over_radial, 0.0, &theme),
+        vec![DecorationOverlayLayer::RadialGradient]
+    );
+}
+
+#[test]
+fn partial_circular_solid_border_triggers_arc_overlay_at_rest_and_rotated() {
+    let theme = ResolvedTheme::for_dark(false);
+    let spinner_arc = motion_test_props(vec![
+        ("width", ResolvedPropValue::Number { value: 24.0 }),
+        ("height", ResolvedPropValue::Number { value: 24.0 }),
+        ("radius", ResolvedPropValue::Number { value: 999.0 }),
+        ("border", ResolvedPropValue::Number { value: 0.0 }),
+        ("border-top", ResolvedPropValue::Number { value: 3.0 }),
+        ("border-right", ResolvedPropValue::Number { value: 3.0 }),
+    ]);
+    assert_eq!(
+        decoration_overlay_order(&spinner_arc, 0.0, &theme),
+        vec![DecorationOverlayLayer::PartialCircularBorder]
+    );
+    assert_eq!(
+        decoration_overlay_order(&spinner_arc, 120.0, &theme),
+        vec![DecorationOverlayLayer::RotatedFillAndBorder]
+    );
+
+    // Normal rounded card with a bottom hairline keeps native GPUI border rendering.
+    let card_hairline = motion_test_props(vec![
+        ("width", ResolvedPropValue::Number { value: 280.0 }),
+        ("height", ResolvedPropValue::Number { value: 80.0 }),
+        ("radius", ResolvedPropValue::Number { value: 12.0 }),
+        ("border-bottom", ResolvedPropValue::Number { value: 1.0 }),
+    ]);
+    assert!(decoration_overlay_order(&card_hairline, 0.0, &theme).is_empty());
+
+    // Adjacent matching-width sides merge into one continuous arc (including left->top wrap).
+    let top_right = circular_border_arc_segments((3.0, 3.0, 0.0, 0.0));
+    assert_eq!(top_right.len(), 1);
+    assert!((top_right[0].2 - top_right[0].1 - std::f32::consts::PI).abs() < 1e-4);
+
+    let left_top = circular_border_arc_segments((3.0, 0.0, 0.0, 3.0));
+    assert_eq!(left_top.len(), 1);
+    assert!((left_top[0].2 - left_top[0].1 - std::f32::consts::PI).abs() < 1e-4);
+
+    let uniform = circular_border_arc_segments((2.0, 2.0, 2.0, 2.0));
+    assert_eq!(uniform.len(), 1);
+    assert!((uniform[0].2 - uniform[0].1 - std::f32::consts::TAU).abs() < 1e-4);
+
+    let opposite = circular_border_arc_segments((3.0, 0.0, 3.0, 0.0));
+    assert_eq!(opposite.len(), 2);
+}
+
+#[test]
+fn hybrid_option_disclosure_header_and_rich_children_flatten_for_edit_mode() {
+    let make = |id: &str, kind: &str, children: Vec<RenderNode>| RenderNode {
+        id: id.to_string(),
+        source_id: None,
+        component_name: None,
+        kind: kind.to_string(),
+        props: Vec::new(),
+        base_props: Vec::new(),
+        states: Vec::new(),
+        active_branch: None,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
+        children,
+    };
+    let tree = make(
+        "root",
+        "vstack",
+        vec![
+            make(
+                "tabs",
+                "tabs",
+                vec![make(
+                    "tab_home",
+                    "tab",
+                    vec![make("tab_body", "text", vec![])],
+                )],
+            ),
+            make(
+                "seg",
+                "segmented",
+                vec![make(
+                    "opt_pro",
+                    "option",
+                    vec![make("opt_pro_badge", "text", vec![])],
+                )],
+            ),
+            make(
+                "disc",
+                "disclosure",
+                vec![
+                    make(
+                        "disc_hdr",
+                        "disclosure-header",
+                        vec![make("disc_title", "text", vec![])],
+                    ),
+                    make("disc_body", "text", vec![]),
+                ],
+            ),
+            make(
+                "tog",
+                "toggle",
+                vec![make("tog_lbl", "text", vec![])],
+            ),
+        ],
+    );
+
+    let mut flat = Vec::new();
+    crate::inspector::flatten_nodes(&tree, &mut flat);
+    let ids: Vec<&str> = flat.iter().map(|n| n.id.as_str()).collect();
+    for expected in [
+        "tab_home",
+        "tab_body",
+        "opt_pro",
+        "opt_pro_badge",
+        "disc_hdr",
+        "disc_title",
+        "disc_body",
+        "tog_lbl",
+    ] {
+        assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
+    }
 }

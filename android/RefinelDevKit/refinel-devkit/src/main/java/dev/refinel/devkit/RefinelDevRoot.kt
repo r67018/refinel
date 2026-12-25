@@ -33,7 +33,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.refinel.devkit.capabilities.AndroidClipboardCapability
+import dev.refinel.devkit.capabilities.AndroidClockCapability
+import dev.refinel.devkit.capabilities.AndroidDeviceUuidCapability
 import dev.refinel.devkit.capabilities.AndroidHapticsCapability
+import dev.refinel.devkit.capabilities.AndroidStorageCapability
+import dev.refinel.devkit.capabilities.AndroidUrlOpenCapability
 import dev.refinel.devkit.capabilities.CompositeCapabilityExecutor
 import dev.refinel.devkit.renderer.RefinelNodeRenderer
 import dev.refinel.devkit.transport.RefinelConnectionState
@@ -55,6 +59,10 @@ fun RefinelDevRoot(
             listOf(
                 AndroidClipboardCapability(context),
                 AndroidHapticsCapability(context),
+                AndroidStorageCapability(context),
+                AndroidUrlOpenCapability(context),
+                AndroidDeviceUuidCapability(),
+                AndroidClockCapability(),
             )
         )
         RefinelDevClient(wsUrl = wsUrl, capabilityExecutor = realExecutor)
@@ -98,6 +106,12 @@ fun RefinelDevRoot(
             }
         }
         val snapshot = uiState.snapshot
+        val assetBaseUrl = remember(client.wsUrl) {
+            client.wsUrl
+                .replaceFirst("ws://", "http://")
+                .replaceFirst("wss://", "https://")
+                .removeSuffix("/ws")
+        }
         if (snapshot != null) {
             RefinelNodeRenderer(
                 node = snapshot.tree,
@@ -106,6 +120,7 @@ fun RefinelDevRoot(
                 onInvokeAction = { action, args -> client.invokeAction(action, args) },
                 onInvokeEvent = { event, sourceId -> client.invokeEvent(event, sourceId) },
                 onSetState = { name, value -> client.setState(name, value) },
+                assetBaseUrl = assetBaseUrl,
             )
 
             if (!uiState.connectionState.isConnected) {

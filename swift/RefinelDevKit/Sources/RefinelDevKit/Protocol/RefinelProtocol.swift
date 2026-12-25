@@ -314,6 +314,7 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
     case bool(value: Bool)
     case color(light: String, dark: String)
     case linearGradient(angle: Double, stops: [ResolvedGradientStop])
+    case radialGradient(stops: [ResolvedGradientStop])
     case keyword(value: String)
     case action(name: String, args: [RuntimeValue] = [])
     case stateBind(stateName: String, value: String)
@@ -356,6 +357,10 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
         case "linear_gradient":
             self = .linearGradient(
                 angle: try container.decode(Double.self, forKey: .angle),
+                stops: try container.decode([ResolvedGradientStop].self, forKey: .stops)
+            )
+        case "radial_gradient":
+            self = .radialGradient(
                 stops: try container.decode([ResolvedGradientStop].self, forKey: .stops)
             )
         case "keyword":
@@ -411,6 +416,9 @@ public enum ResolvedPropValue: Codable, Sendable, Equatable {
         case .linearGradient(let angle, let stops):
             try container.encode("linear_gradient", forKey: .type)
             try container.encode(angle, forKey: .angle)
+            try container.encode(stops, forKey: .stops)
+        case .radialGradient(let stops):
+            try container.encode("radial_gradient", forKey: .type)
             try container.encode(stops, forKey: .stops)
         case .keyword(let value):
             try container.encode("keyword", forKey: .type)
@@ -624,6 +632,7 @@ public struct RuntimeSnapshot: Codable, Sendable, Equatable {
     public let capabilities: [String]
     public let state: [String: RuntimeValue]
     public let sharedState: [String: RuntimeValue]
+    public let derived: [String: RuntimeValue]
     public let tree: RenderNode
     public let revision: UInt64
 
@@ -636,6 +645,7 @@ public struct RuntimeSnapshot: Codable, Sendable, Equatable {
         case capabilities
         case state
         case sharedState = "shared_state"
+        case derived
         case tree
         case revision
     }
@@ -650,6 +660,7 @@ public struct RuntimeSnapshot: Codable, Sendable, Equatable {
         capabilities = try container.decodeIfPresent([String].self, forKey: .capabilities) ?? []
         state = try container.decodeIfPresent([String: RuntimeValue].self, forKey: .state) ?? [:]
         sharedState = try container.decodeIfPresent([String: RuntimeValue].self, forKey: .sharedState) ?? [:]
+        derived = try container.decodeIfPresent([String: RuntimeValue].self, forKey: .derived) ?? [:]
         tree = try container.decode(RenderNode.self, forKey: .tree)
         revision = try container.decode(UInt64.self, forKey: .revision)
     }
@@ -663,6 +674,7 @@ public struct RuntimeSnapshot: Codable, Sendable, Equatable {
         capabilities: [String],
         state: [String: RuntimeValue],
         sharedState: [String: RuntimeValue] = [:],
+        derived: [String: RuntimeValue] = [:],
         tree: RenderNode,
         revision: UInt64
     ) {
@@ -674,6 +686,7 @@ public struct RuntimeSnapshot: Codable, Sendable, Equatable {
         self.capabilities = capabilities
         self.state = state
         self.sharedState = sharedState
+        self.derived = derived
         self.tree = tree
         self.revision = revision
     }
@@ -706,6 +719,7 @@ public struct RuntimeSnapshot: Codable, Sendable, Equatable {
             capabilities: capabilities,
             state: newState,
             sharedState: newSharedState,
+            derived: derived,
             tree: newTree,
             revision: diff.revision
         )

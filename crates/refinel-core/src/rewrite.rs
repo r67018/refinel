@@ -6,14 +6,16 @@ use crate::ast::{
 use crate::components::{ResolvedApp, normalize_import_path};
 use std::collections::HashSet;
 use crate::document::{
-    ActionSpec, AssetSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, NodeStateSpec, PropValueSpec,
-    RecordSpec, ScreenChangeHookSpec, ScreenHookSpec, ScreenSpec, StateSpec, StyleSpec, TickSpec,
+    ActionSpec, AssetSpec, DerivedSpec, EnumSpec, ExprSpec, FnSpec, NodeSpec, NodeStateSpec,
+    PropValueSpec, RecordSpec, ScreenChangeHookSpec, ScreenHookSpec, ScreenSpec, StateSpec,
+    StyleSpec, TickSpec,
 };
 use crate::printer::{
     render_action, render_asset, render_assets_section, render_capabilities, render_color_token,
-    render_enum, render_expr, render_function, render_node, render_node_state, render_number_token,
-    render_prop_value, render_record, render_screen, render_screen_change_hook, render_screen_hook,
-    render_state, render_style, render_styles_section, render_tick, render_tokens_section,
+    render_derived, render_enum, render_expr, render_function, render_node, render_node_state,
+    render_number_token, render_prop_value, render_record, render_screen,
+    render_screen_change_hook, render_screen_hook, render_state, render_style,
+    render_styles_section, render_tick, render_tokens_section,
 };
 use crate::sexpr::{SExpr, SExprKind, escape_string, format_number, parse_sexpr};
 use crate::span::Span;
@@ -81,6 +83,7 @@ pub enum RenameTarget {
     Style,
     Token,
     State,
+    Derived,
     Action,
     Function,
     Record,
@@ -96,6 +99,7 @@ pub enum RemoveTarget {
     Token,
     Asset,
     State,
+    Derived,
     Action,
     Function,
     Record,
@@ -145,6 +149,13 @@ pub enum UpsertTarget {
         #[serde(default)]
         shared: bool,
         state: StateSpec,
+    },
+    Derived {
+        #[serde(default)]
+        screen_name: Option<String>,
+        #[serde(default)]
+        shared: bool,
+        derived: DerivedSpec,
     },
     Action {
         #[serde(default)]
@@ -356,6 +367,9 @@ pub enum RewriteOp {
     RemoveImport {
         path: String,
     },
+    DecomposeNode {
+        node_id: String,
+    },
 }
 
 pub fn apply_rewrites(source: &str, ops: &[RewriteOp]) -> Result<String, RewriteError> {
@@ -423,7 +437,8 @@ impl RewriteOp {
             | RewriteOp::ToggleStackAxis { node_id }
             | RewriteOp::SetContainerLayout { node_id, .. }
             | RewriteOp::SetNodePropValue { node_id, .. }
-            | RewriteOp::ReplaceNodeTree { node_id, .. } => {
+            | RewriteOp::ReplaceNodeTree { node_id, .. }
+            | RewriteOp::DecomposeNode { node_id } => {
                 *node_id = scope_node_id(screen, node_id);
             }
             RewriteOp::Remove {
@@ -1140,6 +1155,9 @@ pub fn apply_rewrite_with_app_in_screen(
         ),
         RewriteOp::AddImport { path } => apply_add_import(source, app, path),
         RewriteOp::RemoveImport { path } => apply_remove_import(source, app, path),
+        RewriteOp::DecomposeNode { node_id } => {
+            apply_decompose_node_single_file(source, app, node_id)
+        }
     }
 }
 
@@ -1632,6 +1650,15 @@ pub fn apply_rewrite_to_project_scoped(
             })?;
             patcher.delete_node_span(existing.span)?;
         }
+        RewriteOp::DecomposeNode { node_id } => {
+            return apply_decompose_node_project(
+                resolved,
+                main_source,
+                component_files,
+                component_scope,
+                node_id,
+            );
+        }
         other => {
             if let Some(comp_name) = component_scope
                 && is_node_structural_op(other)
@@ -1789,6 +1816,7 @@ fn apply_structural_op_in_component(
         name_span: zero_span,
         params: Vec::new(),
         states: Vec::new(),
+        derived: Vec::new(),
         functions: Vec::new(),
         actions: Vec::new(),
         ticks: Vec::new(),
@@ -2233,9 +2261,14 @@ fn apply_insert_node(
             | ViewKind::ZStack
             | ViewKind::Box
             | ViewKind::Grid
+            | ViewKind::Sheet
+            | ViewKind::Dialog
+            | ViewKind::Tabs
+            | ViewKind::Tab
+            | ViewKind::Disclosure
     ) {
         return Err(RewriteError::InvalidOp(format!(
-            "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, box, or grid)",
+            "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, box, grid, sheet, dialog, tabs, tab, or disclosure)",
             parent.kind.as_str()
         )));
     }
@@ -2306,9 +2339,14 @@ fn apply_move_node(
             | ViewKind::ZStack
             | ViewKind::Box
             | ViewKind::Grid
+            | ViewKind::Sheet
+            | ViewKind::Dialog
+            | ViewKind::Tabs
+            | ViewKind::Tab
+            | ViewKind::Disclosure
     ) {
         return Err(RewriteError::InvalidMove(format!(
-            "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, box, or grid)",
+            "target parent '{target_parent_id}' of kind '{}' is not a container (expected vstack, hstack, zstack, box, grid, sheet, dialog, tabs, tab, or disclosure)",
             target_parent.kind.as_str()
         )));
     }
@@ -3048,19 +3086,43 @@ fn collect_token_ref_spans_in_node(
     expected_ref: &str,
     out: &mut Vec<Span>,
 ) {
-    let mut push_if_matching = |prop: &crate::ast::PropEntry| {
-        if let PropValue::TokenRef {
+    let mut push_if_matching = |prop: &crate::ast::PropEntry| match &prop.value {
+        PropValue::TokenRef {
             category: c,
             name: ref_name,
             ..
-        } = &prop.value
-            && *c == category
-            && ref_name == name
-            && source.get(prop.value_span.start..prop.value_span.end) == Some(expected_ref)
-            && !out.contains(&prop.value_span)
-        {
-            out.push(prop.value_span);
+        } => {
+            if *c == category
+                && ref_name == name
+                && source.get(prop.value_span.start..prop.value_span.end) == Some(expected_ref)
+                && !out.contains(&prop.value_span)
+            {
+                out.push(prop.value_span);
+            }
         }
+        PropValue::LinearGradient(grad) if category == TokenCategory::Color => {
+            for stop in &grad.stops {
+                if let crate::ast::GradientColor::Token { name: ref_name, .. } = &stop.color
+                    && ref_name == name
+                    && source.get(stop.color_span.start..stop.color_span.end) == Some(expected_ref)
+                    && !out.contains(&stop.color_span)
+                {
+                    out.push(stop.color_span);
+                }
+            }
+        }
+        PropValue::RadialGradient(grad) if category == TokenCategory::Color => {
+            for stop in &grad.stops {
+                if let crate::ast::GradientColor::Token { name: ref_name, .. } = &stop.color
+                    && ref_name == name
+                    && source.get(stop.color_span.start..stop.color_span.end) == Some(expected_ref)
+                    && !out.contains(&stop.color_span)
+                {
+                    out.push(stop.color_span);
+                }
+            }
+        }
+        _ => {}
     };
     for prop in &node.props {
         push_if_matching(prop);
@@ -3085,18 +3147,46 @@ fn collect_token_ref_spans(
     let mut spans = Vec::new();
     for style in &app.styles {
         for prop in &style.props {
-            if let PropValue::TokenRef {
-                category: c,
-                name: ref_name,
-                ..
-            } = &prop.value
-                && *c == category
-                && ref_name == name
-                && source.get(prop.value_span.start..prop.value_span.end)
-                    == Some(expected_ref.as_str())
-                && !spans.contains(&prop.value_span)
-            {
-                spans.push(prop.value_span);
+            match &prop.value {
+                PropValue::TokenRef {
+                    category: c,
+                    name: ref_name,
+                    ..
+                } => {
+                    if *c == category
+                        && ref_name == name
+                        && source.get(prop.value_span.start..prop.value_span.end)
+                            == Some(expected_ref.as_str())
+                        && !spans.contains(&prop.value_span)
+                    {
+                        spans.push(prop.value_span);
+                    }
+                }
+                PropValue::LinearGradient(grad) if category == TokenCategory::Color => {
+                    for stop in &grad.stops {
+                        if let crate::ast::GradientColor::Token { name: ref_name, .. } = &stop.color
+                            && ref_name == name
+                            && source.get(stop.color_span.start..stop.color_span.end)
+                                == Some(expected_ref.as_str())
+                            && !spans.contains(&stop.color_span)
+                        {
+                            spans.push(stop.color_span);
+                        }
+                    }
+                }
+                PropValue::RadialGradient(grad) if category == TokenCategory::Color => {
+                    for stop in &grad.stops {
+                        if let crate::ast::GradientColor::Token { name: ref_name, .. } = &stop.color
+                            && ref_name == name
+                            && source.get(stop.color_span.start..stop.color_span.end)
+                                == Some(expected_ref.as_str())
+                            && !spans.contains(&stop.color_span)
+                        {
+                            spans.push(stop.color_span);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -3500,6 +3590,56 @@ fn apply_remove_state(
     Ok(remove_prop_span_cleanly(source, existing.span))
 }
 
+fn apply_upsert_derived(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    shared: bool,
+    derived: &DerivedSpec,
+) -> Result<String, RewriteError> {
+    let rendered = render_derived(derived).map_err(invalid_op)?;
+    if shared {
+        if let Some(existing) = app.derived.iter().find(|item| item.name == derived.name) {
+            return Ok(replace_existing_form(source, existing.span, &rendered));
+        }
+        return append_app_form(source, app, &rendered);
+    }
+    let screen = find_screen(app, screen_name)?;
+    if let Some(existing) = screen.derived.iter().find(|item| item.name == derived.name) {
+        return Ok(replace_existing_form(source, existing.span, &rendered));
+    }
+    append_screen_form(source, screen, &rendered)
+}
+
+fn apply_remove_derived(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    shared: bool,
+    name: &str,
+) -> Result<String, RewriteError> {
+    if shared {
+        let existing = app
+            .derived
+            .iter()
+            .find(|item| item.name == name)
+            .ok_or_else(|| invalid_op(format!("shared derived state '{name}' not found")))?;
+        return Ok(remove_prop_span_cleanly(source, existing.span));
+    }
+    let screen = find_screen(app, screen_name)?;
+    let existing = screen
+        .derived
+        .iter()
+        .find(|item| item.name == name)
+        .ok_or_else(|| {
+            invalid_op(format!(
+                "derived state '{name}' not found in screen '{}'",
+                screen.name
+            ))
+        })?;
+    Ok(remove_prop_span_cleanly(source, existing.span))
+}
+
 fn apply_upsert_action(
     source: &str,
     app: &App,
@@ -3685,6 +3825,11 @@ fn apply_upsert(source: &str, app: &App, spec: &UpsertTarget) -> Result<String, 
             shared,
             state,
         } => apply_upsert_state(source, app, screen_name.as_deref(), *shared, state),
+        UpsertTarget::Derived {
+            screen_name,
+            shared,
+            derived,
+        } => apply_upsert_derived(source, app, screen_name.as_deref(), *shared, derived),
         UpsertTarget::Action {
             screen_name,
             shared,
@@ -3740,6 +3885,7 @@ fn apply_remove(
         }
         RemoveTarget::Asset => apply_remove_asset(source, app, name),
         RemoveTarget::State => apply_remove_state(source, app, screen_name, shared, name),
+        RemoveTarget::Derived => apply_remove_derived(source, app, screen_name, shared, name),
         RemoveTarget::Action => apply_remove_action(source, app, screen_name, shared, name),
         RemoveTarget::Function => apply_remove_function(source, app, screen_name, name),
         RemoveTarget::Record => apply_remove_record(source, app, name),
@@ -3799,6 +3945,10 @@ fn apply_rename(
         RenameTarget::State => {
             let old_name = require_rename_from(from, "state")?;
             apply_rename_state(source, app, screen_name, old_name, to)
+        }
+        RenameTarget::Derived => {
+            let old_name = require_rename_from(from, "derived")?;
+            apply_rename_derived(source, app, screen_name, old_name, to)
         }
         RenameTarget::Action => {
             let old_name = require_rename_from(from, "action")?;
@@ -4160,6 +4310,69 @@ fn apply_rename_state(
     new_raw: &str,
 ) -> Result<String, RewriteError> {
     let new_name = validate_symbol_ident(new_raw, "state name")?;
+    if screen_name.is_none()
+        && let Some(state) = app.states.iter().find(|item| item.name == old_name)
+    {
+        if old_name == new_name {
+            return Ok(source.to_string());
+        }
+        if app.states.iter().any(|item| item.name == new_name)
+            || app.derived.iter().any(|item| item.name == new_name)
+        {
+            return Err(invalid_op(format!(
+                "shared state or derived '{new_name}' already exists"
+            )));
+        }
+        let mut edits = vec![(state.name_span, new_name.to_string())];
+        let empty_shadow = HashSet::new();
+        for d in &app.derived {
+            collect_expr_var_renames(&d.expr, old_name, new_name, &empty_shadow, &mut edits);
+        }
+        for action in &app.actions {
+            let mut shadowed = HashSet::new();
+            for param in &action.params {
+                shadowed.insert(param.name.as_str());
+            }
+            collect_stmt_var_renames(&action.body, old_name, new_name, &shadowed, &mut edits);
+        }
+        for scr in &app.screens {
+            for st in &scr.states {
+                collect_expr_var_renames(&st.init, old_name, new_name, &empty_shadow, &mut edits);
+            }
+            for d in &scr.derived {
+                collect_expr_var_renames(&d.expr, old_name, new_name, &empty_shadow, &mut edits);
+            }
+            for action in &scr.actions {
+                let mut shadowed = HashSet::new();
+                for param in &action.params {
+                    shadowed.insert(param.name.as_str());
+                }
+                collect_stmt_var_renames(&action.body, old_name, new_name, &shadowed, &mut edits);
+            }
+            for tick in &scr.ticks {
+                if let Some(when) = &tick.when {
+                    collect_expr_var_renames(when, old_name, new_name, &empty_shadow, &mut edits);
+                }
+                for arg in &tick.args {
+                    collect_expr_var_renames(arg, old_name, new_name, &empty_shadow, &mut edits);
+                }
+            }
+            for hook in scr.on_appear.iter().chain(scr.on_disappear.iter()) {
+                for arg in &hook.args {
+                    collect_expr_var_renames(arg, old_name, new_name, &empty_shadow, &mut edits);
+                }
+            }
+            for hook in &scr.on_change {
+                collect_expr_var_renames(&hook.watch, old_name, new_name, &empty_shadow, &mut edits);
+                for arg in &hook.args {
+                    collect_expr_var_renames(arg, old_name, new_name, &empty_shadow, &mut edits);
+                }
+            }
+            collect_view_state_renames(&scr.view, old_name, new_name, &empty_shadow, &mut edits);
+        }
+        return Ok(apply_span_edits(source, edits));
+    }
+
     let screen = find_screen(app, screen_name)?;
     let state = screen
         .states
@@ -4174,15 +4387,149 @@ fn apply_rename_state(
     if old_name == new_name {
         return Ok(source.to_string());
     }
-    if screen.states.iter().any(|item| item.name == new_name) {
+    if screen.states.iter().any(|item| item.name == new_name)
+        || screen.derived.iter().any(|item| item.name == new_name)
+    {
         return Err(invalid_op(format!(
-            "state '{new_name}' already exists in screen '{}'",
+            "state or derived '{new_name}' already exists in screen '{}'",
             screen.name
         )));
     }
 
     let mut edits = vec![(state.name_span, new_name.to_string())];
     let empty_shadow = HashSet::new();
+    for d in &screen.derived {
+        collect_expr_var_renames(&d.expr, old_name, new_name, &empty_shadow, &mut edits);
+    }
+    for action in &screen.actions {
+        let mut shadowed = HashSet::new();
+        for param in &action.params {
+            shadowed.insert(param.name.as_str());
+        }
+        collect_stmt_var_renames(&action.body, old_name, new_name, &shadowed, &mut edits);
+    }
+    for tick in &screen.ticks {
+        if let Some(when) = &tick.when {
+            collect_expr_var_renames(when, old_name, new_name, &empty_shadow, &mut edits);
+        }
+        for arg in &tick.args {
+            collect_expr_var_renames(arg, old_name, new_name, &empty_shadow, &mut edits);
+        }
+    }
+    for hook in screen.on_appear.iter().chain(screen.on_disappear.iter()) {
+        for arg in &hook.args {
+            collect_expr_var_renames(arg, old_name, new_name, &empty_shadow, &mut edits);
+        }
+    }
+    for hook in &screen.on_change {
+        collect_expr_var_renames(&hook.watch, old_name, new_name, &empty_shadow, &mut edits);
+        for arg in &hook.args {
+            collect_expr_var_renames(arg, old_name, new_name, &empty_shadow, &mut edits);
+        }
+    }
+    collect_view_state_renames(&screen.view, old_name, new_name, &empty_shadow, &mut edits);
+    Ok(apply_span_edits(source, edits))
+}
+
+fn apply_rename_derived(
+    source: &str,
+    app: &App,
+    screen_name: Option<&str>,
+    old_name: &str,
+    new_raw: &str,
+) -> Result<String, RewriteError> {
+    let new_name = validate_symbol_ident(new_raw, "derived name")?;
+    if screen_name.is_none()
+        && let Some(derived) = app.derived.iter().find(|item| item.name == old_name)
+    {
+        if old_name == new_name {
+            return Ok(source.to_string());
+        }
+        if app.states.iter().any(|item| item.name == new_name)
+            || app.derived.iter().any(|item| item.name == new_name)
+        {
+            return Err(invalid_op(format!(
+                "shared state or derived '{new_name}' already exists"
+            )));
+        }
+        let mut edits = vec![(derived.name_span, new_name.to_string())];
+        let empty_shadow = HashSet::new();
+        for d in &app.derived {
+            collect_expr_var_renames(&d.expr, old_name, new_name, &empty_shadow, &mut edits);
+        }
+        for action in &app.actions {
+            let mut shadowed = HashSet::new();
+            for param in &action.params {
+                shadowed.insert(param.name.as_str());
+            }
+            collect_stmt_var_renames(&action.body, old_name, new_name, &shadowed, &mut edits);
+        }
+        for scr in &app.screens {
+            for st in &scr.states {
+                collect_expr_var_renames(&st.init, old_name, new_name, &empty_shadow, &mut edits);
+            }
+            for d in &scr.derived {
+                collect_expr_var_renames(&d.expr, old_name, new_name, &empty_shadow, &mut edits);
+            }
+            for action in &scr.actions {
+                let mut shadowed = HashSet::new();
+                for param in &action.params {
+                    shadowed.insert(param.name.as_str());
+                }
+                collect_stmt_var_renames(&action.body, old_name, new_name, &shadowed, &mut edits);
+            }
+            for tick in &scr.ticks {
+                if let Some(when) = &tick.when {
+                    collect_expr_var_renames(when, old_name, new_name, &empty_shadow, &mut edits);
+                }
+                for arg in &tick.args {
+                    collect_expr_var_renames(arg, old_name, new_name, &empty_shadow, &mut edits);
+                }
+            }
+            for hook in scr.on_appear.iter().chain(scr.on_disappear.iter()) {
+                for arg in &hook.args {
+                    collect_expr_var_renames(arg, old_name, new_name, &empty_shadow, &mut edits);
+                }
+            }
+            for hook in &scr.on_change {
+                collect_expr_var_renames(&hook.watch, old_name, new_name, &empty_shadow, &mut edits);
+                for arg in &hook.args {
+                    collect_expr_var_renames(arg, old_name, new_name, &empty_shadow, &mut edits);
+                }
+            }
+            collect_view_state_renames(&scr.view, old_name, new_name, &empty_shadow, &mut edits);
+        }
+        return Ok(apply_span_edits(source, edits));
+    }
+
+    let screen = find_screen(app, screen_name)?;
+    let derived = screen
+        .derived
+        .iter()
+        .find(|item| item.name == old_name)
+        .ok_or_else(|| {
+            invalid_op(format!(
+                "derived state '{old_name}' not found in screen '{}'",
+                screen.name
+            ))
+        })?;
+    if old_name == new_name {
+        return Ok(source.to_string());
+    }
+    if screen.states.iter().any(|item| item.name == new_name)
+        || screen.derived.iter().any(|item| item.name == new_name)
+    {
+        return Err(invalid_op(format!(
+            "state or derived '{new_name}' already exists in screen '{}'",
+            screen.name
+        )));
+    }
+
+    let mut edits = vec![(derived.name_span, new_name.to_string())];
+    let empty_shadow = HashSet::new();
+    for d in &screen.derived {
+        collect_expr_var_renames(&d.expr, old_name, new_name, &empty_shadow, &mut edits);
+    }
     for action in &screen.actions {
         let mut shadowed = HashSet::new();
         for param in &action.params {
@@ -4417,6 +4764,22 @@ fn collect_view_state_renames<'a>(
             _ => {}
         }
     }
+    for st in &node.states {
+        collect_expr_var_renames(&st.condition, old_name, new_name, shadowed, edits);
+        for prop in &st.props {
+            match &prop.value {
+                PropValue::Expr { expr, .. } => {
+                    collect_expr_var_renames(expr, old_name, new_name, shadowed, edits);
+                }
+                PropValue::ActionCall { args, .. } => {
+                    for arg in args {
+                        collect_expr_var_renames(arg, old_name, new_name, shadowed, edits);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     if let Some(cond) = &node.condition {
         collect_expr_var_renames(cond, old_name, new_name, shadowed, edits);
     }
@@ -4598,6 +4961,9 @@ fn apply_rename_function(
     for f in &app.functions {
         collect_expr_fn_call_renames(source, &f.body, old_name, new_name, &mut edits);
     }
+    for d in &app.derived {
+        collect_expr_fn_call_renames(source, &d.expr, old_name, new_name, &mut edits);
+    }
     for screen in &app.screens {
         collect_screen_fn_call_renames(source, screen, old_name, new_name, &mut edits);
     }
@@ -4613,6 +4979,9 @@ fn collect_screen_fn_call_renames(
 ) {
     for state in &screen.states {
         collect_expr_fn_call_renames(source, &state.init, old_name, new_name, edits);
+    }
+    for derived in &screen.derived {
+        collect_expr_fn_call_renames(source, &derived.expr, old_name, new_name, edits);
     }
     for func in &screen.functions {
         collect_expr_fn_call_renames(source, &func.body, old_name, new_name, edits);
@@ -4811,6 +5180,22 @@ fn collect_view_fn_call_renames(
             _ => {}
         }
     }
+    for st in &node.states {
+        collect_expr_fn_call_renames(source, &st.condition, old_name, new_name, edits);
+        for prop in &st.props {
+            match &prop.value {
+                PropValue::Expr { expr, .. } => {
+                    collect_expr_fn_call_renames(source, expr, old_name, new_name, edits);
+                }
+                PropValue::ActionCall { args, .. } => {
+                    for arg in args {
+                        collect_expr_fn_call_renames(source, arg, old_name, new_name, edits);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     if let Some(cond) = &node.condition {
         collect_expr_fn_call_renames(source, cond, old_name, new_name, edits);
     }
@@ -4994,6 +5379,38 @@ fn collect_app_type_renames(
             source, &func.body, old_name, new_name, is_record, is_enum, edits,
         );
     }
+    for state in &app.states {
+        if let Ok(sexpr) = parse_sexpr(state.span.slice(source))
+            && let Some(ty_expr) = sexpr.as_list().and_then(|items| items.get(2))
+        {
+            collect_type_sexpr_renames(ty_expr, state.span.start, old_name, new_name, edits);
+        }
+        collect_expr_type_renames(
+            source,
+            &state.init,
+            old_name,
+            new_name,
+            is_record,
+            is_enum,
+            edits,
+        );
+    }
+    for derived in &app.derived {
+        if let Ok(sexpr) = parse_sexpr(derived.span.slice(source))
+            && let Some(ty_expr) = sexpr.as_list().and_then(|items| items.get(2))
+        {
+            collect_type_sexpr_renames(ty_expr, derived.span.start, old_name, new_name, edits);
+        }
+        collect_expr_type_renames(
+            source,
+            &derived.expr,
+            old_name,
+            new_name,
+            is_record,
+            is_enum,
+            edits,
+        );
+    }
     for screen in &app.screens {
         for state in &screen.states {
             if let Ok(sexpr) = parse_sexpr(state.span.slice(source))
@@ -5004,6 +5421,22 @@ fn collect_app_type_renames(
             collect_expr_type_renames(
                 source,
                 &state.init,
+                old_name,
+                new_name,
+                is_record,
+                is_enum,
+                edits,
+            );
+        }
+        for derived in &screen.derived {
+            if let Ok(sexpr) = parse_sexpr(derived.span.slice(source))
+                && let Some(ty_expr) = sexpr.as_list().and_then(|items| items.get(2))
+            {
+                collect_type_sexpr_renames(ty_expr, derived.span.start, old_name, new_name, edits);
+            }
+            collect_expr_type_renames(
+                source,
+                &derived.expr,
                 old_name,
                 new_name,
                 is_record,
@@ -5389,6 +5822,34 @@ fn collect_view_type_renames(
             _ => {}
         }
     }
+    for st in &node.states {
+        collect_expr_type_renames(
+            source,
+            &st.condition,
+            old_name,
+            new_name,
+            is_record,
+            is_enum,
+            edits,
+        );
+        for prop in &st.props {
+            match &prop.value {
+                PropValue::Expr { expr, .. } => {
+                    collect_expr_type_renames(
+                        source, expr, old_name, new_name, is_record, is_enum, edits,
+                    );
+                }
+                PropValue::ActionCall { args, .. } => {
+                    for arg in args {
+                        collect_expr_type_renames(
+                            source, arg, old_name, new_name, is_record, is_enum, edits,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     if let Some(cond) = &node.condition {
         collect_expr_type_renames(source, cond, old_name, new_name, is_record, is_enum, edits);
     }
@@ -5669,4 +6130,2218 @@ fn compute_container_layout_edits(
 
 fn remove_prop_span_cleanly(source: &str, span: Span) -> String {
     replace_span(source, compute_prop_delete_span(source, span), "")
+}
+
+// ===========================================================================
+// Explicit Primitive Decomposition (decompose_node)
+// ===========================================================================
+
+pub const DECOMPOSABLE_VIEW_KINDS: &[ViewKind] = &[
+    ViewKind::Toggle,
+    ViewKind::Checkbox,
+    ViewKind::Progress,
+    ViewKind::Segmented,
+    ViewKind::Stepper,
+    ViewKind::RadioGroup,
+    ViewKind::Disclosure,
+    ViewKind::Tabs,
+    ViewKind::Link,
+    ViewKind::Spinner,
+];
+
+pub fn is_decomposable_view_kind(kind: ViewKind) -> bool {
+    DECOMPOSABLE_VIEW_KINDS.contains(&kind)
+}
+
+const DECOMPOSE_WRAPPER_PROPS: &[&str] = &[
+    "margin",
+    "margin-x",
+    "margin-y",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "padding",
+    "padding-x",
+    "padding-y",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "bg",
+    "radius",
+    "radius-top",
+    "radius-bottom",
+    "radius-top-left",
+    "radius-top-right",
+    "radius-bottom-right",
+    "radius-bottom-left",
+    "border",
+    "border-top",
+    "border-right",
+    "border-bottom",
+    "border-left",
+    "border-color",
+    "border-style",
+    "shadow",
+    "shadow-color",
+    "shadow-x",
+    "shadow-y",
+    "shadow-blur",
+    "opacity",
+    "scale",
+    "rotate",
+    "visible",
+    "flex",
+    "width",
+    "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "aspect-ratio",
+    "offset-x",
+    "offset-y",
+    "z-index",
+    "a11y-label",
+    "a11y-hidden",
+    "a11y-role",
+    "layout-direction",
+];
+
+struct DecomposeCtx<'a> {
+    app: &'a App,
+    screen: Option<&'a Screen>,
+    source_slice: &'a dyn Fn(Span) -> Result<String, RewriteError>,
+    used_ids: HashSet<String>,
+    used_actions: HashSet<String>,
+    used_vars: HashSet<String>,
+    synthesized_actions: Vec<String>,
+    needs_url_open: bool,
+    loop_var_types: BTreeMap<String, crate::ast::ValueType>,
+    loop_var_order: Vec<String>,
+    rename_counter: usize,
+}
+
+impl<'a> DecomposeCtx<'a> {
+    fn fresh_id(&mut self, preferred: &str) -> String {
+        if self.used_ids.insert(preferred.to_string()) {
+            return preferred.to_string();
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{preferred}_{n}");
+            if self.used_ids.insert(cand.clone()) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    fn fresh_action(&mut self, preferred: &str) -> String {
+        if self.used_actions.insert(preferred.to_string()) {
+            return preferred.to_string();
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{preferred}_{n}");
+            if self.used_actions.insert(cand.clone()) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    fn fresh_var(&mut self, preferred: &str) -> String {
+        if self.used_vars.insert(preferred.to_string()) {
+            return preferred.to_string();
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{preferred}_{n}");
+            if self.used_vars.insert(cand.clone()) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    fn fresh_alpha(&mut self, prefix: &str) -> String {
+        loop {
+            self.rename_counter += 1;
+            let cand = format!("{prefix}_{}", self.rename_counter);
+            if self.used_vars.insert(cand.clone()) {
+                return cand;
+            }
+        }
+    }
+
+    fn slice(&self, span: Span) -> Result<String, RewriteError> {
+        (self.source_slice)(span)
+    }
+
+    fn collect_used_ids(node: &ViewNode, out: &mut HashSet<String>) {
+        if let Some(id) = &node.id {
+            out.insert(id.clone());
+        }
+        for child in &node.children {
+            Self::collect_used_ids(child, out);
+        }
+    }
+
+    fn fmt_prop_value(&self, pv: &PropValue, renames: &BTreeMap<String, String>) -> String {
+        match pv {
+            PropValue::Literal(lit) => lit.to_sexpr_string(),
+            PropValue::TokenRef { raw, .. }
+            | PropValue::StyleRef { raw, .. }
+            | PropValue::IconRef { raw, .. }
+            | PropValue::AssetRef { raw, .. } => raw.clone(),
+            PropValue::LinearGradient(g) => g.to_sexpr_string(),
+            PropValue::RadialGradient(g) => g.to_sexpr_string(),
+            PropValue::ActionCall { name, args } => {
+                if args.is_empty() {
+                    format!("(call {name})")
+                } else {
+                    let rendered = args
+                        .iter()
+                        .map(|a| self.fmt_expr(a, renames))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("(call {name} {rendered})")
+                }
+            }
+            PropValue::StateBind { name } => renames.get(name).cloned().unwrap_or_else(|| name.clone()),
+            PropValue::Expr { expr, .. } => self.fmt_expr(expr, renames),
+        }
+    }
+
+    fn fmt_expr(&self, expr: &Expr, renames: &BTreeMap<String, String>) -> String {
+        use crate::ast::{BinaryOp, UnaryOp};
+        match expr {
+            Expr::Int(v, _) => v.to_string(),
+            Expr::Float(v, _) => crate::printer::render_float(*v),
+            Expr::Bool(v, _) => v.to_string(),
+            Expr::Str(s, _) => escape_string(s),
+            Expr::Var(name, _) => renames.get(name).cloned().unwrap_or_else(|| name.clone()),
+            Expr::ListLiteral { items, elem_ty, .. } => {
+                if items.is_empty() {
+                    if let Some(ty) = elem_ty {
+                        format!("(empty-list {})", ty.display_name())
+                    } else {
+                        "[]".to_string()
+                    }
+                } else {
+                    let inner = items
+                        .iter()
+                        .map(|i| self.fmt_expr(i, renames))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("[{inner}]")
+                }
+            }
+            Expr::RecordConstruct {
+                type_name, fields, ..
+            } => {
+                let inner = fields
+                    .iter()
+                    .map(|f| format!(":{} {}", f.name, self.fmt_expr(&f.value, renames)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("({type_name} {inner})")
+            }
+            Expr::FieldAccess { target, field, .. } => {
+                format!("(. {} {field})", self.fmt_expr(target, renames))
+            }
+            Expr::RecordUpdate { base, updates, .. } => {
+                let inner = updates
+                    .iter()
+                    .map(|f| format!(":{} {}", f.name, self.fmt_expr(&f.value, renames)))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("(with {} {inner})", self.fmt_expr(base, renames))
+            }
+            Expr::EnumConstruct {
+                enum_name,
+                variant,
+                payload,
+                ..
+            } => {
+                if let Some(p) = payload {
+                    format!("({enum_name}/{variant} {})", self.fmt_expr(p, renames))
+                } else {
+                    format!("{enum_name}/{variant}")
+                }
+            }
+            Expr::Some(inner, _) => format!("(some {})", self.fmt_expr(inner, renames)),
+            Expr::None { ty, .. } => {
+                if let Some(ty) = ty {
+                    format!("(none {})", ty.display_name())
+                } else {
+                    "none".to_string()
+                }
+            }
+            Expr::Ok(inner, _) => format!("(ok {})", self.fmt_expr(inner, renames)),
+            Expr::Err(inner, _) => format!("(err {})", self.fmt_expr(inner, renames)),
+            Expr::Let { bindings, body, .. } => {
+                let mut inner_renames = renames.clone();
+                let mut parts = Vec::new();
+                for b in bindings {
+                    let val = self.fmt_expr(&b.value, &inner_renames);
+                    inner_renames.remove(&b.name);
+                    parts.push(format!("{} {val}", b.name));
+                }
+                format!("(let [{}] {})", parts.join(" "), self.fmt_expr(body, &inner_renames))
+            }
+            Expr::Match {
+                scrutinee, arms, ..
+            } => {
+                let arms_s = arms
+                    .iter()
+                    .map(|arm| {
+                        let mut arm_renames = renames.clone();
+                        remove_pattern_shadow(&arm.pattern, &mut arm_renames);
+                        format!(
+                            "({} {})",
+                            fmt_pattern(&arm.pattern),
+                            self.fmt_expr(&arm.body, &arm_renames)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("(match {} {arms_s})", self.fmt_expr(scrutinee, renames))
+            }
+            Expr::Lambda { params, body, .. } => {
+                let mut inner_renames = renames.clone();
+                let mut ps = Vec::new();
+                for p in params {
+                    inner_renames.remove(&p.name);
+                    if let Some(ty) = &p.ty {
+                        ps.push(format!("{} {}", p.name, ty.display_name()));
+                    } else {
+                        ps.push(p.name.clone());
+                    }
+                }
+                format!("(fn [{}] {})", ps.join(" "), self.fmt_expr(body, &inner_renames))
+            }
+            Expr::Binary {
+                op, left, right, ..
+            } => {
+                let sym = match op {
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    BinaryOp::Mul => "*",
+                    BinaryOp::Div => "/",
+                    BinaryOp::Mod => "mod",
+                    BinaryOp::Eq => "=",
+                    BinaryOp::Neq => "!=",
+                    BinaryOp::Lt => "<",
+                    BinaryOp::Lte => "<=",
+                    BinaryOp::Gt => ">",
+                    BinaryOp::Gte => ">=",
+                    BinaryOp::And => "and",
+                    BinaryOp::Or => "or",
+                };
+                format!(
+                    "({sym} {} {})",
+                    self.fmt_expr(left, renames),
+                    self.fmt_expr(right, renames)
+                )
+            }
+            Expr::Unary { op, expr, .. } => {
+                let sym = match op {
+                    UnaryOp::Not => "not",
+                    UnaryOp::Neg => "-",
+                };
+                format!("({sym} {})", self.fmt_expr(expr, renames))
+            }
+            Expr::StrConcat { args, .. } => {
+                let inner = args
+                    .iter()
+                    .map(|a| self.fmt_expr(a, renames))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("(str {inner})")
+            }
+            Expr::CallCapability {
+                capability, args, ..
+            } => {
+                if args.is_empty() {
+                    format!("({capability})")
+                } else {
+                    let inner = args
+                        .iter()
+                        .map(|a| self.fmt_expr(a, renames))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("({capability} {inner})")
+                }
+            }
+            Expr::Call { name, args, .. } => {
+                if args.is_empty() {
+                    format!("({name})")
+                } else {
+                    let inner = args
+                        .iter()
+                        .map(|a| self.fmt_expr(a, renames))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("({name} {inner})")
+                }
+            }
+            Expr::InteractionQuery {
+                kind, target_id, ..
+            } => {
+                if let Some(tid) = target_id {
+                    format!("({} {})", kind.as_fn_name(), escape_string(tid))
+                } else {
+                    format!("({})", kind.as_fn_name())
+                }
+            }
+            Expr::If {
+                cond,
+                then_expr,
+                else_expr,
+                ..
+            } => format!(
+                "(if {} {} {})",
+                self.fmt_expr(cond, renames),
+                self.fmt_expr(then_expr, renames),
+                self.fmt_expr(else_expr, renames)
+            ),
+        }
+    }
+
+    fn fmt_stmt_alpha(
+        &mut self,
+        stmt: &Stmt,
+        renames: &BTreeMap<String, String>,
+        forbidden: &HashSet<String>,
+    ) -> String {
+        match stmt {
+            Stmt::Do { stmts, .. } => {
+                if stmts.is_empty() {
+                    "(do)".to_string()
+                } else {
+                    let inner = stmts
+                        .iter()
+                        .map(|s| self.fmt_stmt_alpha(s, renames, forbidden))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("(do {inner})")
+                }
+            }
+            Stmt::Set { target, value, .. } => {
+                format!("(set! {target} {})", self.fmt_expr(value, renames))
+            }
+            Stmt::Await { expr, .. } => format!("(await {})", self.fmt_expr(expr, renames)),
+            Stmt::Animate { node_id, .. } => format!("(animate {})", escape_string(node_id)),
+            Stmt::Navigate { screen, args, .. } => {
+                if args.is_empty() {
+                    format!("(navigate {screen})")
+                } else {
+                    let inner = args
+                        .iter()
+                        .map(|a| self.fmt_expr(a, renames))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("(navigate {screen} {inner})")
+                }
+            }
+            Stmt::Replace { screen, args, .. } => {
+                if args.is_empty() {
+                    format!("(replace {screen})")
+                } else {
+                    let inner = args
+                        .iter()
+                        .map(|a| self.fmt_expr(a, renames))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("(replace {screen} {inner})")
+                }
+            }
+            Stmt::Back { .. } => "(back)".to_string(),
+            Stmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let c = self.fmt_expr(cond, renames);
+                let t = self.fmt_stmt_alpha(then_branch, renames, forbidden);
+                if let Some(e) = else_branch {
+                    format!("(if {c} {t} {})", self.fmt_stmt_alpha(e, renames, forbidden))
+                } else {
+                    format!("(if {c} {t})")
+                }
+            }
+            Stmt::Let { bindings, body, .. } => {
+                let mut inner_renames = renames.clone();
+                let mut parts = Vec::new();
+                for b in bindings {
+                    let val = self.fmt_expr(&b.value, &inner_renames);
+                    if forbidden.contains(&b.name) {
+                        let fresh = self.fresh_alpha("__refinel_let");
+                        inner_renames.insert(b.name.clone(), fresh.clone());
+                        parts.push(format!("{fresh} {val}"));
+                    } else {
+                        inner_renames.remove(&b.name);
+                        parts.push(format!("{} {val}", b.name));
+                    }
+                }
+                format!(
+                    "(let [{}] {})",
+                    parts.join(" "),
+                    self.fmt_stmt_alpha(body, &inner_renames, forbidden)
+                )
+            }
+            Stmt::Match {
+                scrutinee, arms, ..
+            } => {
+                let arms_s = arms
+                    .iter()
+                    .map(|arm| {
+                        let mut arm_renames = renames.clone();
+                        let pat = self.alpha_pattern(&arm.pattern, forbidden, &mut arm_renames);
+                        format!(
+                            "({pat} {})",
+                            self.fmt_stmt_alpha(&arm.body, &arm_renames, forbidden)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("(match {} {arms_s})", self.fmt_expr(scrutinee, renames))
+            }
+            Stmt::Expr(expr) => self.fmt_expr(expr, renames),
+        }
+    }
+
+    fn alpha_pattern(
+        &mut self,
+        pat: &crate::ast::Pattern,
+        forbidden: &HashSet<String>,
+        renames: &mut BTreeMap<String, String>,
+    ) -> String {
+        use crate::ast::{Pattern, PayloadPattern};
+        let mut rename_payload = |pp: &PayloadPattern| -> String {
+            match pp {
+                PayloadPattern::Wildcard(_) => "_".to_string(),
+                PayloadPattern::Binding(name, _) => {
+                    if forbidden.contains(name) {
+                        let fresh = self.fresh_alpha("__refinel_pat");
+                        renames.insert(name.clone(), fresh.clone());
+                        fresh
+                    } else {
+                        renames.remove(name);
+                        name.clone()
+                    }
+                }
+            }
+        };
+        match pat {
+            Pattern::Wildcard(_) => "_".to_string(),
+            Pattern::Binding(name, _) => {
+                if forbidden.contains(name) {
+                    let fresh = self.fresh_alpha("__refinel_pat");
+                    renames.insert(name.clone(), fresh.clone());
+                    fresh
+                } else {
+                    renames.remove(name);
+                    name.clone()
+                }
+            }
+            Pattern::Int(v, _) => v.to_string(),
+            Pattern::Bool(v, _) => v.to_string(),
+            Pattern::Str(s, _) => escape_string(s),
+            Pattern::None(_) => "none".to_string(),
+            Pattern::Some { inner, .. } => format!("(some {})", rename_payload(inner)),
+            Pattern::Ok { inner, .. } => format!("(ok {})", rename_payload(inner)),
+            Pattern::Err { inner, .. } => format!("(err {})", rename_payload(inner)),
+            Pattern::EnumVariant {
+                enum_name,
+                variant,
+                payload,
+                ..
+            } => {
+                if let Some(p) = payload {
+                    format!("({enum_name}/{variant} {})", rename_payload(p))
+                } else {
+                    format!("{enum_name}/{variant}")
+                }
+            }
+        }
+    }
+
+    fn captured_loop_vars(
+        &self,
+        node: &ViewNode,
+        include_url: bool,
+    ) -> Result<CapturedLoopInfo, RewriteError> {
+        let mut free: Vec<String> = Vec::new();
+        if let Some(dis) = node.prop("disabled")
+            && let PropValue::Expr { expr, .. } = &dis.value
+        {
+            collect_free_expr_vars(expr, &HashSet::new(), &mut free);
+        }
+        if let Some(oc) = node.prop("on-change")
+            && let PropValue::ActionCall { args, .. } = &oc.value
+        {
+            for arg in args {
+                collect_free_expr_vars(arg, &HashSet::new(), &mut free);
+            }
+        }
+        if include_url
+            && let Some(url) = node.prop("url")
+            && let PropValue::Expr { expr, .. } = &url.value
+        {
+            collect_free_expr_vars(expr, &HashSet::new(), &mut free);
+        }
+        if node.kind == ViewKind::Stepper {
+            for pn in ["min", "max", "step"] {
+                if let Some(p) = node.prop(pn)
+                    && let PropValue::Expr { expr, .. } = &p.value
+                {
+                    collect_free_expr_vars(expr, &HashSet::new(), &mut free);
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut params: Vec<(String, String, String)> = Vec::new(); // (orig_var, param_name, type_sexpr)
+        let mut renames: BTreeMap<String, String> = BTreeMap::new();
+        for name in &self.loop_var_order {
+            if free.iter().any(|v| v == name) && seen.insert(name.clone()) {
+                let Some(ty) = self.loop_var_types.get(name) else {
+                    return Err(invalid_op(format!(
+                        "cannot decompose '{}' inside a loop because loop variable '{name}' has unknown type",
+                        node.kind.as_str()
+                    )));
+                };
+                let param_name = format!("__refinel_loop_{name}");
+                renames.insert(name.clone(), param_name.clone());
+                params.push((name.clone(), param_name, ty.display_name()));
+            }
+        }
+        Ok(CapturedLoopInfo { params, renames })
+    }
+
+    fn build_on_change_stmt(
+        &mut self,
+        node: &ViewNode,
+        renames: &BTreeMap<String, String>,
+        forbidden: &HashSet<String>,
+    ) -> Result<Option<String>, RewriteError> {
+        let Some(oc) = node.prop("on-change") else {
+            return Ok(None);
+        };
+        let PropValue::ActionCall { name, args } = &oc.value else {
+            return Ok(None);
+        };
+        let Some(screen) = self.screen else {
+            return Ok(None);
+        };
+        let Some((_scope, action)) = self.app.resolve_action(Some(screen), name) else {
+            return Err(invalid_op(format!(
+                "action '{name}' referenced by ':on-change' was not found"
+            )));
+        };
+        if action.params.is_empty() {
+            return Ok(Some(self.fmt_stmt_alpha(&action.body, renames, forbidden)));
+        }
+        let mut inner_renames = renames.clone();
+        let mut inner_forbidden = forbidden.clone();
+        let mut bindings = Vec::new();
+        for (idx, (param, arg)) in action.params.iter().zip(args.iter()).enumerate() {
+            let arg_s = self.fmt_expr(arg, renames);
+            let temp_name = format!("__refinel_arg_{idx}");
+            inner_renames.insert(param.name.clone(), temp_name.clone());
+            inner_forbidden.insert(temp_name.clone());
+            bindings.push(format!("{temp_name} {arg_s}"));
+        }
+        let body_s = self.fmt_stmt_alpha(&action.body, &inner_renames, &inner_forbidden);
+        Ok(Some(format!("(let [{}] {body_s})", bindings.join(" "))))
+    }
+
+    fn build_animate_stmts(&self, base_id: &str) -> Vec<String> {
+        let Some(screen) = self.screen else {
+            return Vec::new();
+        };
+        crate::ast::collect_animation_trigger_targets(&screen.view, "change", base_id)
+            .into_iter()
+            .map(|target| format!("(animate {})", escape_string(&target)))
+            .collect()
+    }
+
+    fn wrapper_props(&self, node: &ViewNode, skip: &[&str]) -> String {
+        let mut out = String::new();
+        for prop in &node.props {
+            if prop.style_origin.is_some() {
+                continue;
+            }
+            if !DECOMPOSE_WRAPPER_PROPS.contains(&prop.name.as_str()) {
+                continue;
+            }
+            if skip.contains(&prop.name.as_str()) {
+                continue;
+            }
+            let val = self.fmt_prop_value(&prop.value, &BTreeMap::new());
+            out.push_str(&format!(" :{} {val}", prop.name));
+        }
+        out
+    }
+
+    fn disabled_mode(&self, node: &ViewNode, renames: &BTreeMap<String, String>) -> DisabledMode {
+        let Some(prop) = node.prop("disabled") else {
+            return DisabledMode::Enabled;
+        };
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Bool(true)) => DisabledMode::StaticTrue,
+            PropValue::Literal(LiteralValue::Bool(false)) => DisabledMode::Enabled,
+            PropValue::Expr { expr, .. } => DisabledMode::Dynamic(self.fmt_expr(expr, renames)),
+            other => DisabledMode::Dynamic(self.fmt_prop_value(other, renames)),
+        }
+    }
+
+    fn wrap_action_body(&self, dis: &DisabledMode, core_stmts: Vec<String>) -> String {
+        let do_body = if core_stmts.len() == 1 {
+            core_stmts[0].clone()
+        } else {
+            format!("(do {})", core_stmts.join(" "))
+        };
+        match dis {
+            DisabledMode::Dynamic(cond) => format!("(if (not {cond}) {do_body})"),
+            _ => do_body,
+        }
+    }
+
+    fn render_children_slices(&self, children: &[ViewNode]) -> Result<Vec<String>, RewriteError> {
+        children.iter().map(|c| self.slice(c.span)).collect()
+    }
+
+    fn emit_label_or_children(
+        &mut self,
+        node: &ViewNode,
+        base_id: &str,
+        fallback_color: Option<&str>,
+    ) -> Result<String, RewriteError> {
+        if !node.children.is_empty() {
+            return Ok(self.render_children_slices(&node.children)?.join(" "));
+        }
+        let mut parts = Vec::new();
+        if let Some(icon) = node.prop("icon") {
+            let icon_id = self.fresh_id(&format!("{base_id}_icon"));
+            let mut extra = String::new();
+            if let Some(size) = node.prop("size") {
+                extra.push_str(&format!(" :size {}", self.fmt_prop_value(&size.value, &BTreeMap::new())));
+            }
+            if let Some(color) = node.prop("color") {
+                extra.push_str(&format!(" :color {}", self.fmt_prop_value(&color.value, &BTreeMap::new())));
+            } else if let Some(fc) = fallback_color {
+                extra.push_str(&format!(" :color {fc}"));
+            }
+            parts.push(format!(
+                "(text :id {} :value \"\" :icon {}{extra})",
+                escape_string(&icon_id),
+                self.fmt_prop_value(&icon.value, &BTreeMap::new())
+            ));
+        }
+        if let Some(label) = node.prop("label") {
+            let lbl_id = self.fresh_id(&format!("{base_id}_label"));
+            let mut extra = String::new();
+            for pn in ["size", "weight", "font", "color", "italic", "underline", "strikethrough"] {
+                if let Some(p) = node.prop(pn) {
+                    extra.push_str(&format!(" :{pn} {}", self.fmt_prop_value(&p.value, &BTreeMap::new())));
+                }
+            }
+            if node.prop("color").is_none()
+                && let Some(fc) = fallback_color
+            {
+                extra.push_str(&format!(" :color {fc}"));
+            }
+            parts.push(format!(
+                "(text :id {} :value {}{extra})",
+                escape_string(&lbl_id),
+                self.fmt_prop_value(&label.value, &BTreeMap::new())
+            ));
+        }
+        Ok(parts.join(" "))
+    }
+
+    fn bound_state_type(&self, bind_name: &str) -> Option<&crate::ast::ValueType> {
+        if let Some(screen) = self.screen
+            && let Some(st) = screen.states.iter().find(|s| s.name == bind_name)
+        {
+            return Some(&st.ty);
+        }
+        self.app
+            .states
+            .iter()
+            .find(|s| s.name == bind_name)
+            .map(|s| &s.ty)
+    }
+
+    fn decompose(&mut self, node: &ViewNode) -> Result<String, RewriteError> {
+        let base_id = node
+            .id
+            .clone()
+            .unwrap_or_else(|| self.fresh_id(node.kind.as_str()));
+        match node.kind {
+            ViewKind::Toggle => self.decompose_toggle(node, &base_id),
+            ViewKind::Checkbox => self.decompose_checkbox(node, &base_id),
+            ViewKind::Progress => self.decompose_progress(node, &base_id),
+            ViewKind::Spinner => self.decompose_spinner(node, &base_id),
+            ViewKind::Segmented => self.decompose_segmented(node, &base_id),
+            ViewKind::RadioGroup => self.decompose_radio_group(node, &base_id),
+            ViewKind::Stepper => self.decompose_stepper(node, &base_id),
+            ViewKind::Disclosure => self.decompose_disclosure(node, &base_id),
+            ViewKind::Tabs => self.decompose_tabs(node, &base_id),
+            ViewKind::Link => self.decompose_link(node, &base_id),
+            _ => Err(invalid_op(format!(
+                "widget '{}' cannot be decomposed into primitives",
+                node.kind.as_str()
+            ))),
+        }
+    }
+
+    fn accent_expr(&self, node: &ViewNode, default_hex: &str) -> String {
+        node.prop("accent")
+            .or_else(|| node.prop("color"))
+            .map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new()))
+            .unwrap_or_else(|| escape_string(default_hex))
+    }
+
+    fn bind_name(node: &ViewNode) -> Result<&str, RewriteError> {
+        match node.prop("bind").map(|p| &p.value) {
+            Some(PropValue::StateBind { name }) => Ok(name.as_str()),
+            _ => Err(invalid_op(format!(
+                "'{}' node is missing a valid ':bind' state reference",
+                node.kind.as_str()
+            ))),
+        }
+    }
+
+    fn decompose_toggle(&mut self, node: &ViewNode, base_id: &str) -> Result<String, RewriteError> {
+        let bind = Self::bind_name(node)?.to_string();
+        let accent = self.accent_expr(node, "#2563EB");
+        let loop_info = self.captured_loop_vars(node, false)?;
+        let (loop_params, renames) = (&loop_info.params, &loop_info.renames);
+        let dis = self.disabled_mode(node, renames);
+        let wrapper = self.wrapper_props(node, &[]);
+        let mut forbidden: HashSet<String> = renames.values().cloned().collect();
+        forbidden.insert(bind.clone());
+
+        let on_tap_attr = if matches!(dis, DisabledMode::StaticTrue) {
+            String::new()
+        } else {
+            let act_name = self.fresh_action(&format!("{base_id}_toggle"));
+            let mut stmts = vec![format!("(set! {bind} (not {bind}))")];
+            if let Some(oc) = self.build_on_change_stmt(node, renames, &forbidden)? {
+                stmts.push(oc);
+            }
+            stmts.extend(self.build_animate_stmts(base_id));
+            let body = self.wrap_action_body(&dis, stmts);
+            let params_s = fmt_action_params(&[], loop_params);
+            self.synthesized_actions
+                .push(format!("(action {act_name} [{params_s}] {body})"));
+            fmt_on_tap_call(&act_name, &[], loop_params)
+        };
+
+        let label_s = self.emit_label_or_children(node, base_id, None)?;
+        let spacer_id = self.fresh_id(&format!("{base_id}_spacer"));
+        let track_id = self.fresh_id(&format!("{base_id}_track"));
+        let thumb_id = self.fresh_id(&format!("{base_id}_thumb"));
+        let mut parts = Vec::new();
+        if !label_s.is_empty() {
+            parts.push(label_s);
+        }
+        parts.push(format!("(spacer :id {})", escape_string(&spacer_id)));
+        parts.push(format!(
+            "(box :id {} :width 44 :height 26 :radius 999 :padding 2 :bg \"#D1D5DB\" :align :leading (when :on {bind} :bg {accent} :align :trailing) (box :id {} :width 22 :height 22 :radius 999 :bg \"#FFFFFF\"))",
+            escape_string(&track_id),
+            escape_string(&thumb_id)
+        ));
+        let width_attr = if node.prop("width").is_none() {
+            " :width :fill"
+        } else {
+            ""
+        };
+        Ok(format!(
+            "(hstack :id {} :align :center :gap 10{width_attr}{on_tap_attr}{wrapper} {})",
+            escape_string(base_id),
+            parts.join(" ")
+        ))
+    }
+
+    fn decompose_checkbox(&mut self, node: &ViewNode, base_id: &str) -> Result<String, RewriteError> {
+        let bind = Self::bind_name(node)?.to_string();
+        let accent = self.accent_expr(node, "#2563EB");
+        let loop_info = self.captured_loop_vars(node, false)?;
+        let (loop_params, renames) = (&loop_info.params, &loop_info.renames);
+        let dis = self.disabled_mode(node, renames);
+        let wrapper = self.wrapper_props(node, &[]);
+        let mut forbidden: HashSet<String> = renames.values().cloned().collect();
+        forbidden.insert(bind.clone());
+
+        let on_tap_attr = if matches!(dis, DisabledMode::StaticTrue) {
+            String::new()
+        } else {
+            let act_name = self.fresh_action(&format!("{base_id}_toggle"));
+            let mut stmts = vec![format!("(set! {bind} (not {bind}))")];
+            if let Some(oc) = self.build_on_change_stmt(node, renames, &forbidden)? {
+                stmts.push(oc);
+            }
+            stmts.extend(self.build_animate_stmts(base_id));
+            let body = self.wrap_action_body(&dis, stmts);
+            let params_s = fmt_action_params(&[], loop_params);
+            self.synthesized_actions
+                .push(format!("(action {act_name} [{params_s}] {body})"));
+            fmt_on_tap_call(&act_name, &[], loop_params)
+        };
+
+        let box_id = self.fresh_id(&format!("{base_id}_box"));
+        let check_if_id = self.fresh_id(&format!("{base_id}_check_if"));
+        let check_id = self.fresh_id(&format!("{base_id}_check"));
+        let label_s = self.emit_label_or_children(node, base_id, None)?;
+        let mut parts = vec![format!(
+            "(box :id {} :width 20 :height 20 :radius 5 :border 2 :border-color \"#6B7280\" :align :center (when :checked {bind} :bg {accent} :border-color {accent}) (if :id {} {bind} (text :id {} :value \"✓\" :size 13 :weight :bold :color \"#FFFFFF\")))",
+            escape_string(&box_id),
+            escape_string(&check_if_id),
+            escape_string(&check_id)
+        )];
+        if !label_s.is_empty() {
+            parts.push(label_s);
+        }
+        Ok(format!(
+            "(hstack :id {} :align :center :gap 8{on_tap_attr}{wrapper} {})",
+            escape_string(base_id),
+            parts.join(" ")
+        ))
+    }
+
+    fn decompose_progress(&mut self, node: &ViewNode, base_id: &str) -> Result<String, RewriteError> {
+        let val_prop = node
+            .prop("value")
+            .ok_or_else(|| invalid_op("'progress' node is missing ':value'"))?;
+        let val_expr = self.fmt_prop_value(&val_prop.value, &BTreeMap::new());
+        let max_prop = node.prop("max");
+        let static_max = match max_prop.map(|p| &p.value) {
+            None => Some(1.0),
+            Some(PropValue::Literal(LiteralValue::Int(n))) => Some(*n as f64),
+            Some(PropValue::Literal(LiteralValue::Float(f))) => Some(*f),
+            _ => None,
+        };
+        let accent = self.accent_expr(node, "#2563EB");
+        let ratio = match static_max {
+            Some(m) if !m.is_finite() || m <= 0.0 => "0.0".to_string(),
+            Some(m) => {
+                let m_lit = crate::printer::render_float(m);
+                format!("(clamp (/ (to-float {val_expr}) {m_lit}) 0.0 1.0)")
+            }
+            None => {
+                let max_expr = max_prop
+                    .map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new()))
+                    .unwrap_or_else(|| "1.0".to_string());
+                format!(
+                    "(if (<= (to-float {max_expr}) 0.0) 0.0 (clamp (/ (to-float {val_expr}) (to-float {max_expr})) 0.0 1.0))"
+                )
+            }
+        };
+        let fill_id = self.fresh_id(&format!("{base_id}_fill"));
+        let height_s = node
+            .prop("height")
+            .map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new()))
+            .unwrap_or_else(|| "6".to_string());
+        let bg_s = node
+            .prop("bg")
+            .map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new()))
+            .unwrap_or_else(|| escape_string("#E5E7EB"));
+        let radius_s = node
+            .prop("radius")
+            .map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new()))
+            .unwrap_or_else(|| "999".to_string());
+        let wrapper = self.wrapper_props(node, &["width", "height", "bg", "radius"]);
+
+        let fixed_width = node.prop("width").and_then(|p| match &p.value {
+            PropValue::Literal(LiteralValue::Int(w)) => Some(*w as f64),
+            PropValue::Literal(LiteralValue::Float(w)) if w.is_finite() => Some(*w),
+            _ => None,
+        });
+        if let Some(w) = fixed_width {
+            let w_lit = crate::printer::render_float(w);
+            Ok(format!(
+                "(box :id {} :width {w_lit} :height {height_s} :radius {radius_s} :bg {bg_s} :align :leading{wrapper} (box :id {} :width (* {ratio} {w_lit}) :height :fill :radius {radius_s} :bg {accent}))",
+                escape_string(base_id),
+                escape_string(&fill_id)
+            ))
+        } else {
+            let width_s = node
+                .prop("width")
+                .map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new()))
+                .unwrap_or_else(|| ":fill".to_string());
+            let fill_if_id = self.fresh_id(&format!("{base_id}_fill_if"));
+            let rem_if_id = self.fresh_id(&format!("{base_id}_rem_if"));
+            let rem_id = self.fresh_id(&format!("{base_id}_rem"));
+            Ok(format!(
+                "(hstack :id {} :width {width_s} :height {height_s} :radius {radius_s} :bg {bg_s} :gap 0{wrapper} (if :id {} (> {ratio} 0.0) (box :id {} :flex (max 0.001 {ratio}) :height :fill :radius {radius_s} :bg {accent})) (if :id {} (< {ratio} 1.0) (box :id {} :flex (max 0.001 (- 1.0 {ratio})) :height :fill)))",
+                escape_string(base_id),
+                escape_string(&fill_if_id),
+                escape_string(&fill_id),
+                escape_string(&rem_if_id),
+                escape_string(&rem_id)
+            ))
+        }
+    }
+
+    fn decompose_spinner(&mut self, node: &ViewNode, base_id: &str) -> Result<String, RewriteError> {
+        let size_s = node
+            .prop("size")
+            .map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new()))
+            .unwrap_or_else(|| "24".to_string());
+        let arc_color = self.accent_expr(node, "#2563EB");
+        let track_id = self.fresh_id(&format!("{base_id}_track"));
+        let arc_id = self.fresh_id(&format!("{base_id}_arc"));
+        let wrapper = self.wrapper_props(node, &["width", "height"]);
+        Ok(format!(
+            "(zstack :id {}{wrapper} (box :id {} :width {size_s} :height {size_s} :radius 999 :border 3 :border-color \"#E5E7EB\") (box :id {} :width {size_s} :height {size_s} :radius 999 :border 0 :border-top 3 :border-right 3 :border-color {arc_color} :animate :custom :keyframes \"0% opacity=100 x=0 y=0; 100% opacity=100 x=0 y=0 rotate=360\" :duration 900 :loop :infinite :easing :linear))",
+            escape_string(base_id),
+            escape_string(&track_id),
+            escape_string(&arc_id)
+        ))
+    }
+
+    fn emit_choice_set_action(
+        &mut self,
+        node: &ViewNode,
+        base_id: &str,
+        bind: &str,
+        loop_params: &[(String, String, String)],
+        renames: &BTreeMap<String, String>,
+        dis: &DisabledMode,
+    ) -> Result<String, RewriteError> {
+        let act_name = self.fresh_action(&format!("{base_id}_select"));
+        let mut forbidden: HashSet<String> = renames.values().cloned().collect();
+        forbidden.insert("__refinel_val".to_string());
+        forbidden.insert(bind.to_string());
+        let mut stmts = vec![format!("(set! {bind} __refinel_val)")];
+        if let Some(oc) = self.build_on_change_stmt(node, renames, &forbidden)? {
+            stmts.push(oc);
+        }
+        stmts.extend(self.build_animate_stmts(base_id));
+        let body = self.wrap_action_body(dis, stmts);
+        let params_s = fmt_action_params(&[("__refinel_val", ":string")], loop_params);
+        self.synthesized_actions
+            .push(format!("(action {act_name} [{params_s}] {body})"));
+        Ok(act_name)
+    }
+
+    fn emit_guarded_option_action(
+        &mut self,
+        node: &ViewNode,
+        spec: &GuardedOptionSpec<'_>,
+        loop_info: &CapturedLoopInfo,
+    ) -> Result<String, RewriteError> {
+        let act_name = self.fresh_action(&format!("{}_select", spec.opt_id));
+        let mut forbidden: HashSet<String> = loop_info.renames.values().cloned().collect();
+        forbidden.insert(spec.bind.to_string());
+        let mut stmts = vec![format!("(set! {} {})", spec.bind, escape_string(spec.opt_value))];
+        if let Some(oc) = self.build_on_change_stmt(node, &loop_info.renames, &forbidden)? {
+            stmts.push(oc);
+        }
+        stmts.extend(self.build_animate_stmts(spec.opt_id));
+        let do_body = if stmts.len() == 1 {
+            stmts[0].clone()
+        } else {
+            format!("(do {})", stmts.join(" "))
+        };
+        let guarded = format!("(if (not {}) {do_body})", spec.opt_dis_expr);
+        let body = match spec.parent_dis {
+            DisabledMode::Dynamic(cond) => format!("(if (not {cond}) {guarded})"),
+            _ => guarded,
+        };
+        let params_s = fmt_action_params(&[], &loop_info.params);
+        self.synthesized_actions
+            .push(format!("(action {act_name} [{params_s}] {body})"));
+        Ok(act_name)
+    }
+
+    fn decompose_segmented(&mut self, node: &ViewNode, base_id: &str) -> Result<String, RewriteError> {
+        let bind = Self::bind_name(node)?.to_string();
+        let loop_info = self.captured_loop_vars(node, false)?;
+        let (loop_params, renames) = (&loop_info.params, &loop_info.renames);
+        let parent_dis = self.disabled_mode(node, renames);
+        let wrapper = self.wrapper_props(node, &["gap", "padding", "radius", "bg"]);
+        let gap_s = node.prop("gap").map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new())).unwrap_or_else(|| "4".to_string());
+        let pad_s = node.prop("padding").map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new())).unwrap_or_else(|| "3".to_string());
+        let rad_s = node.prop("radius").map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new())).unwrap_or_else(|| "10".to_string());
+        let bg_s = node.prop("bg").map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new())).unwrap_or_else(|| escape_string("#F3F4F6"));
+        let seg_fg = node
+            .prop("color")
+            .map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new()))
+            .unwrap_or_else(|| escape_string("#111827"));
+
+        let act_name = if matches!(parent_dis, DisabledMode::StaticTrue) {
+            None
+        } else {
+            Some(self.emit_choice_set_action(node, base_id, &bind, loop_params, renames, &parent_dis)?)
+        };
+
+        let body_items = if !node.children.is_empty() {
+            let mut items = Vec::new();
+            for (idx, opt) in node.children.iter().enumerate() {
+                let opt_val = match opt.prop("value").map(|p| &p.value) {
+                    Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+                    _ => return Err(invalid_op("'option' node is missing string ':value'")),
+                };
+                let opt_id = opt
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| self.fresh_id(&format!("{base_id}_opt_{idx}")));
+                let opt_dis = self.disabled_mode(opt, renames);
+                let on_tap_attr = match (&parent_dis, &opt_dis, &act_name) {
+                    (DisabledMode::StaticTrue, _, _) | (_, DisabledMode::StaticTrue, _) => String::new(),
+                    (_, DisabledMode::Dynamic(opt_cond), Some(_)) => {
+                        let opt_act = self.emit_guarded_option_action(
+                            node,
+                            &GuardedOptionSpec {
+                                opt_id: &opt_id,
+                                bind: &bind,
+                                opt_value: &opt_val,
+                                opt_dis_expr: opt_cond,
+                                parent_dis: &parent_dis,
+                            },
+                            &loop_info,
+                        )?;
+                        fmt_on_tap_call(&opt_act, &[], loop_params)
+                    }
+                    (_, DisabledMode::Enabled, Some(act)) => {
+                        fmt_on_tap_call(act, &[escape_string(&opt_val)], loop_params)
+                    }
+                    (_, _, None) => String::new(),
+                };
+                let content = self.emit_label_or_children(opt, &opt_id, Some(&seg_fg))?;
+                items.push(format!(
+                    "(box :id {} :flex 1 :padding-x 10 :padding-y 6 :radius 8 :align :center{on_tap_attr} (when :selected (= {bind} {}) :bg \"#FFFFFF\") {content})",
+                    escape_string(&opt_id),
+                    escape_string(&opt_val)
+                ));
+            }
+            items.join(" ")
+        } else if let Some(opts_prop) = node.prop("options") {
+            let opts_expr = self.fmt_prop_value(&opts_prop.value, &BTreeMap::new());
+            let fresh_opt = self.fresh_var("__refinel_opt");
+            let for_id = self.fresh_id(&format!("{base_id}_for"));
+            let opt_id = self.fresh_id(&format!("{base_id}_opt"));
+            let txt_id = self.fresh_id(&format!("{base_id}_opt_t"));
+            let on_tap_attr = act_name
+                .as_ref()
+                .map(|act| fmt_on_tap_call(act, std::slice::from_ref(&fresh_opt), loop_params))
+                .unwrap_or_default();
+            format!(
+                "(for :id {} [{fresh_opt} {opts_expr}] (box :id {} :flex 1 :padding-x 10 :padding-y 6 :radius 8 :align :center{on_tap_attr} (when :selected (= {bind} {fresh_opt}) :bg \"#FFFFFF\") (text :id {} :value {fresh_opt} :size 13 :color {seg_fg})))",
+                escape_string(&for_id),
+                escape_string(&opt_id),
+                escape_string(&txt_id)
+            )
+        } else {
+            return Err(invalid_op("'segmented' node has neither ':options' nor 'option' children"));
+        };
+
+        let width_attr = if node.prop("width").is_none() {
+            " :width :fill"
+        } else {
+            ""
+        };
+        Ok(format!(
+            "(hstack :id {}{width_attr} :gap {gap_s} :padding {pad_s} :radius {rad_s} :bg {bg_s}{wrapper} {body_items})",
+            escape_string(base_id)
+        ))
+    }
+
+    fn decompose_radio_group(&mut self, node: &ViewNode, base_id: &str) -> Result<String, RewriteError> {
+        let bind = Self::bind_name(node)?.to_string();
+        let accent = self.accent_expr(node, "#2563EB");
+        let loop_info = self.captured_loop_vars(node, false)?;
+        let (loop_params, renames) = (&loop_info.params, &loop_info.renames);
+        let parent_dis = self.disabled_mode(node, renames);
+        let gap_s = node.prop("gap").map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new())).unwrap_or_else(|| "8".to_string());
+        let is_horizontal = matches!(
+            node.prop("direction").map(|p| &p.value),
+            Some(PropValue::Literal(LiteralValue::Keyword(kw))) if kw == "horizontal"
+        );
+        let stack_tag = if is_horizontal { "hstack" } else { "vstack" };
+        let wrapper = self.wrapper_props(node, &["gap"]);
+
+        let act_name = if matches!(parent_dis, DisabledMode::StaticTrue) {
+            None
+        } else {
+            Some(self.emit_choice_set_action(node, base_id, &bind, loop_params, renames, &parent_dis)?)
+        };
+
+        let body_items = if !node.children.is_empty() {
+            let mut items = Vec::new();
+            for (idx, opt) in node.children.iter().enumerate() {
+                let opt_val = match opt.prop("value").map(|p| &p.value) {
+                    Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+                    _ => return Err(invalid_op("'option' node is missing string ':value'")),
+                };
+                let opt_id = opt
+                    .id
+                    .clone()
+                    .unwrap_or_else(|| self.fresh_id(&format!("{base_id}_opt_{idx}")));
+                let ring_id = self.fresh_id(&format!("{opt_id}_ring"));
+                let dot_if_id = self.fresh_id(&format!("{opt_id}_dot_if"));
+                let dot_id = self.fresh_id(&format!("{opt_id}_dot"));
+                let opt_accent = opt
+                    .prop("accent")
+                    .map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new()))
+                    .unwrap_or_else(|| accent.clone());
+                let opt_dis = self.disabled_mode(opt, renames);
+                let on_tap_attr = match (&parent_dis, &opt_dis, &act_name) {
+                    (DisabledMode::StaticTrue, _, _) | (_, DisabledMode::StaticTrue, _) => String::new(),
+                    (_, DisabledMode::Dynamic(opt_cond), Some(_)) => {
+                        let opt_act = self.emit_guarded_option_action(
+                            node,
+                            &GuardedOptionSpec {
+                                opt_id: &opt_id,
+                                bind: &bind,
+                                opt_value: &opt_val,
+                                opt_dis_expr: opt_cond,
+                                parent_dis: &parent_dis,
+                            },
+                            &loop_info,
+                        )?;
+                        fmt_on_tap_call(&opt_act, &[], loop_params)
+                    }
+                    (_, DisabledMode::Enabled, Some(act)) => {
+                        fmt_on_tap_call(act, &[escape_string(&opt_val)], loop_params)
+                    }
+                    (_, _, None) => String::new(),
+                };
+                let content = self.emit_label_or_children(opt, &opt_id, None)?;
+                let val_lit = escape_string(&opt_val);
+                items.push(format!(
+                    "(hstack :id {} :align :center :gap 8{on_tap_attr} (box :id {} :width 20 :height 20 :radius 999 :border 2 :border-color \"#9CA3AF\" :align :center (when :selected (= {bind} {val_lit}) :border-color {opt_accent}) (if :id {} (= {bind} {val_lit}) (box :id {} :width 10 :height 10 :radius 999 :bg {opt_accent}))) {content})",
+                    escape_string(&opt_id),
+                    escape_string(&ring_id),
+                    escape_string(&dot_if_id),
+                    escape_string(&dot_id)
+                ));
+            }
+            items.join(" ")
+        } else if let Some(opts_prop) = node.prop("options") {
+            let opts_expr = self.fmt_prop_value(&opts_prop.value, &BTreeMap::new());
+            let fresh_opt = self.fresh_var("__refinel_opt");
+            let for_id = self.fresh_id(&format!("{base_id}_for"));
+            let opt_id = self.fresh_id(&format!("{base_id}_opt"));
+            let ring_id = self.fresh_id(&format!("{base_id}_opt_ring"));
+            let dot_if_id = self.fresh_id(&format!("{base_id}_opt_dot_if"));
+            let dot_id = self.fresh_id(&format!("{base_id}_opt_dot"));
+            let txt_id = self.fresh_id(&format!("{base_id}_opt_t"));
+            let on_tap_attr = act_name
+                .as_ref()
+                .map(|act| fmt_on_tap_call(act, std::slice::from_ref(&fresh_opt), loop_params))
+                .unwrap_or_default();
+            format!(
+                "(for :id {} [{fresh_opt} {opts_expr}] (hstack :id {} :align :center :gap 8{on_tap_attr} (box :id {} :width 20 :height 20 :radius 999 :border 2 :border-color \"#9CA3AF\" :align :center (when :selected (= {bind} {fresh_opt}) :border-color {accent}) (if :id {} (= {bind} {fresh_opt}) (box :id {} :width 10 :height 10 :radius 999 :bg {accent}))) (text :id {} :value {fresh_opt} :size 14)))",
+                escape_string(&for_id),
+                escape_string(&opt_id),
+                escape_string(&ring_id),
+                escape_string(&dot_if_id),
+                escape_string(&dot_id),
+                escape_string(&txt_id)
+            )
+        } else {
+            return Err(invalid_op("'radio-group' node has neither ':options' nor 'option' children"));
+        };
+
+        Ok(format!(
+            "({stack_tag} :id {} :gap {gap_s}{wrapper} {body_items})",
+            escape_string(base_id)
+        ))
+    }
+
+    fn coerce_stepper_num(
+        &self,
+        node: &ViewNode,
+        prop_name: &str,
+        is_float: bool,
+        default_int: &str,
+        default_float: &str,
+        renames: &BTreeMap<String, String>,
+    ) -> String {
+        let Some(p) = node.prop(prop_name) else {
+            return if is_float {
+                default_float.to_string()
+            } else {
+                default_int.to_string()
+            };
+        };
+        match &p.value {
+            PropValue::Literal(LiteralValue::Int(n)) => {
+                if is_float {
+                    crate::printer::render_float(*n as f64)
+                } else {
+                    n.to_string()
+                }
+            }
+            PropValue::Literal(LiteralValue::Float(f)) => crate::printer::render_float(*f),
+            PropValue::Expr { expr, .. } => {
+                let s = self.fmt_expr(expr, renames);
+                if is_float {
+                    format!("(to-float {s})")
+                } else {
+                    s
+                }
+            }
+            other => {
+                let s = self.fmt_prop_value(other, renames);
+                if is_float {
+                    format!("(to-float {s})")
+                } else {
+                    s
+                }
+            }
+        }
+    }
+
+    fn decompose_stepper(&mut self, node: &ViewNode, base_id: &str) -> Result<String, RewriteError> {
+        let bind = Self::bind_name(node)?.to_string();
+        let is_float = matches!(
+            self.bound_state_type(&bind),
+            Some(crate::ast::ValueType::Float)
+        );
+        let loop_info = self.captured_loop_vars(node, false)?;
+        let (loop_params, renames) = (&loop_info.params, &loop_info.renames);
+        let dis = self.disabled_mode(node, renames);
+        let min_s = self.coerce_stepper_num(node, "min", is_float, "0", "0.0", renames);
+        let max_s = self.coerce_stepper_num(node, "max", is_float, "100", "100.0", renames);
+        let step_s = self.coerce_stepper_num(node, "step", is_float, "1", "1.0", renames);
+        let wrapper = self.wrapper_props(node, &[]);
+        let mut forbidden: HashSet<String> = renames.values().cloned().collect();
+        forbidden.insert(bind.clone());
+
+        let (dec_attrs, inc_attrs) = match &dis {
+            DisabledMode::StaticTrue => (" :disabled true".to_string(), " :disabled true".to_string()),
+            DisabledMode::Enabled | DisabledMode::Dynamic(_) => {
+                let dec_act = self.fresh_action(&format!("{base_id}_dec"));
+                let inc_act = self.fresh_action(&format!("{base_id}_inc"));
+                let on_change = self.build_on_change_stmt(node, renames, &forbidden)?;
+                let animates = self.build_animate_stmts(base_id);
+                let params_s = fmt_action_params(&[], loop_params);
+
+                let mut dec_stmts = vec![format!("(set! {bind} (clamp (- {bind} {step_s}) {min_s} {max_s}))")];
+                if let Some(oc) = &on_change {
+                    dec_stmts.push(oc.clone());
+                }
+                dec_stmts.extend(animates.iter().cloned());
+                let dec_body = self.wrap_action_body(&dis, dec_stmts);
+                self.synthesized_actions
+                    .push(format!("(action {dec_act} [{params_s}] {dec_body})"));
+
+                let mut inc_stmts = vec![format!("(set! {bind} (clamp (+ {bind} {step_s}) {min_s} {max_s}))")];
+                if let Some(oc) = &on_change {
+                    inc_stmts.push(oc.clone());
+                }
+                inc_stmts.extend(animates);
+                let inc_body = self.wrap_action_body(&dis, inc_stmts);
+                self.synthesized_actions
+                    .push(format!("(action {inc_act} [{params_s}] {inc_body})"));
+
+                let dis_attr = if let DisabledMode::Dynamic(cond) = &dis {
+                    // Use original unrenamed expr for view-level :disabled prop
+                    let orig_cond = node
+                        .prop("disabled")
+                        .map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new()))
+                        .unwrap_or_else(|| cond.clone());
+                    format!(" :disabled {orig_cond}")
+                } else {
+                    String::new()
+                };
+                (
+                    format!("{dis_attr}{}", fmt_on_tap_call(&dec_act, &[], loop_params)),
+                    format!("{dis_attr}{}", fmt_on_tap_call(&inc_act, &[], loop_params)),
+                )
+            }
+        };
+
+        let label_s = self.emit_label_or_children(node, base_id, None)?;
+        let spacer_id = self.fresh_id(&format!("{base_id}_spacer"));
+        let dec_id = self.fresh_id(&format!("{base_id}_dec"));
+        let val_id = self.fresh_id(&format!("{base_id}_val"));
+        let inc_id = self.fresh_id(&format!("{base_id}_inc"));
+        let mut parts = Vec::new();
+        if !label_s.is_empty() {
+            parts.push(label_s);
+            parts.push(format!("(spacer :id {})", escape_string(&spacer_id)));
+        }
+        parts.push(format!("(button :id {} :label \"−\"{dec_attrs})", escape_string(&dec_id)));
+        parts.push(format!(
+            "(text :id {} :value (str {bind}) :tabular-nums true)",
+            escape_string(&val_id)
+        ));
+        parts.push(format!("(button :id {} :label \"+\"{inc_attrs})", escape_string(&inc_id)));
+        let width_attr = if node.prop("width").is_none() {
+            " :width :fill"
+        } else {
+            ""
+        };
+        Ok(format!(
+            "(hstack :id {} :align :center :gap 10{width_attr}{wrapper} {})",
+            escape_string(base_id),
+            parts.join(" ")
+        ))
+    }
+
+    fn decompose_disclosure(&mut self, node: &ViewNode, base_id: &str) -> Result<String, RewriteError> {
+        let bind = Self::bind_name(node)?.to_string();
+        let loop_info = self.captured_loop_vars(node, false)?;
+        let (loop_params, renames) = (&loop_info.params, &loop_info.renames);
+        let dis = self.disabled_mode(node, renames);
+        let gap_s = node.prop("gap").map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new())).unwrap_or_else(|| "8".to_string());
+        let wrapper = self.wrapper_props(node, &["gap"]);
+        let mut forbidden: HashSet<String> = renames.values().cloned().collect();
+        forbidden.insert(bind.clone());
+
+        let on_tap_attr = if matches!(dis, DisabledMode::StaticTrue) {
+            String::new()
+        } else {
+            let act_name = self.fresh_action(&format!("{base_id}_toggle"));
+            let mut stmts = vec![format!("(set! {bind} (not {bind}))")];
+            if let Some(oc) = self.build_on_change_stmt(node, renames, &forbidden)? {
+                stmts.push(oc);
+            }
+            stmts.extend(self.build_animate_stmts(base_id));
+            let body = self.wrap_action_body(&dis, stmts);
+            let params_s = fmt_action_params(&[], loop_params);
+            self.synthesized_actions
+                .push(format!("(action {act_name} [{params_s}] {body})"));
+            fmt_on_tap_call(&act_name, &[], loop_params)
+        };
+
+        let hdr_id = self.fresh_id(&format!("{base_id}_hdr"));
+        let chevron_id = self.fresh_id(&format!("{base_id}_chevron"));
+        let body_id = self.fresh_id(&format!("{base_id}_body"));
+
+        let header_node = node
+            .children
+            .iter()
+            .find(|c| c.kind == ViewKind::DisclosureHeader);
+        let body_nodes: Vec<&ViewNode> = node
+            .children
+            .iter()
+            .filter(|c| c.kind != ViewKind::DisclosureHeader)
+            .collect();
+
+        let header_content = if let Some(dh) = header_node {
+            let dh_id = dh
+                .id
+                .clone()
+                .unwrap_or_else(|| self.fresh_id(&format!("{base_id}_hdr_content")));
+            let mut dh_props = String::new();
+            for prop in &dh.props {
+                if prop.style_origin.is_some() {
+                    continue;
+                }
+                // Preserve every disclosure-header prop on the inner hstack; typography props
+                // that are invalid on hstack are kept only if supported by hstack.
+                if matches!(
+                    prop.name.as_str(),
+                    "gap"
+                        | "align"
+                        | "padding"
+                        | "padding-x"
+                        | "padding-y"
+                        | "padding-top"
+                        | "padding-right"
+                        | "padding-bottom"
+                        | "padding-left"
+                        | "bg"
+                        | "radius"
+                        | "layout-direction"
+                ) {
+                    dh_props.push_str(&format!(
+                        " :{} {}",
+                        prop.name,
+                        self.fmt_prop_value(&prop.value, &BTreeMap::new())
+                    ));
+                }
+            }
+            let dh_children = self.render_children_slices(&dh.children)?.join(" ");
+            format!(
+                "(hstack :id {} :flex 1{dh_props} {dh_children})",
+                escape_string(&dh_id)
+            )
+        } else {
+            let spacer_id = self.fresh_id(&format!("{base_id}_spacer"));
+            let mut h_parts = Vec::new();
+            if let Some(icon) = node.prop("icon") {
+                let icon_id = self.fresh_id(&format!("{base_id}_icon"));
+                h_parts.push(format!(
+                    "(text :id {} :value \"\" :icon {})",
+                    escape_string(&icon_id),
+                    self.fmt_prop_value(&icon.value, &BTreeMap::new())
+                ));
+            }
+            if let Some(label) = node.prop("label") {
+                let lbl_id = self.fresh_id(&format!("{base_id}_label"));
+                let mut extra = String::new();
+                for pn in ["size", "weight", "font", "color"] {
+                    if let Some(p) = node.prop(pn) {
+                        extra.push_str(&format!(
+                            " :{pn} {}",
+                            self.fmt_prop_value(&p.value, &BTreeMap::new())
+                        ));
+                    }
+                }
+                h_parts.push(format!(
+                    "(text :id {} :value {}{extra})",
+                    escape_string(&lbl_id),
+                    self.fmt_prop_value(&label.value, &BTreeMap::new())
+                ));
+            }
+            h_parts.push(format!("(spacer :id {})", escape_string(&spacer_id)));
+            h_parts.join(" ")
+        };
+
+        let body_slices: Vec<String> = body_nodes
+            .iter()
+            .map(|c| self.slice(c.span))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let body_if_id = self.fresh_id(&format!("{base_id}_body_if"));
+        Ok(format!(
+            "(vstack :id {} :gap 0{wrapper} (hstack :id {} :align :center :gap 8{on_tap_attr} {header_content} (text :id {} :value \"›\" :rotate 0 (when :expanded {bind} :rotate 90))) (if :id {} {bind} (vstack :id {} :gap {gap_s} :padding-top {gap_s} {})))",
+            escape_string(base_id),
+            escape_string(&hdr_id),
+            escape_string(&chevron_id),
+            escape_string(&body_if_id),
+            escape_string(&body_id),
+            body_slices.join(" ")
+        ))
+    }
+
+    fn decompose_tabs(&mut self, node: &ViewNode, base_id: &str) -> Result<String, RewriteError> {
+        let bind = Self::bind_name(node)?.to_string();
+        let default_accent = self.accent_expr(node, "#2563EB");
+        let loop_info = self.captured_loop_vars(node, false)?;
+        let (loop_params, renames) = (&loop_info.params, &loop_info.renames);
+        let parent_dis = self.disabled_mode(node, renames);
+        let is_bottom = matches!(
+            node.prop("position").map(|p| &p.value),
+            Some(PropValue::Literal(LiteralValue::Keyword(kw))) if kw == "bottom"
+        );
+        let wrapper = self.wrapper_props(node, &["gap"]);
+
+        let act_name = if matches!(parent_dis, DisabledMode::StaticTrue) {
+            None
+        } else {
+            Some(self.emit_choice_set_action(node, base_id, &bind, loop_params, renames, &parent_dis)?)
+        };
+
+        let bar_id = self.fresh_id(&format!("{base_id}_bar"));
+        let mut tab_buttons = Vec::new();
+        let mut tab_entries: Vec<(String, String, bool)> = Vec::new(); // (value, panel_sexpr, static_disabled)
+
+        for (idx, tab) in node.children.iter().enumerate() {
+            let tab_val = match tab.prop("value").map(|p| &p.value) {
+                Some(PropValue::Literal(LiteralValue::Str(s))) => s.clone(),
+                _ => return Err(invalid_op("'tab' node is missing string ':value'")),
+            };
+            let tab_id = tab
+                .id
+                .clone()
+                .unwrap_or_else(|| self.fresh_id(&format!("{base_id}_tab_{idx}")));
+            let col_id = self.fresh_id(&format!("{tab_id}_col"));
+            let ind_id = self.fresh_id(&format!("{tab_id}_ind"));
+            let tab_dis = self.disabled_mode(tab, renames);
+            let is_static_disabled = matches!(tab_dis, DisabledMode::StaticTrue);
+
+            let tab_accent = tab
+                .prop("accent")
+                .map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new()))
+                .unwrap_or_else(|| default_accent.clone());
+            let mut txt_extra = String::new();
+            for pn in ["font", "weight", "size", "color"] {
+                if let Some(p) = tab.prop(pn).or_else(|| node.prop(pn)) {
+                    txt_extra.push_str(&format!(
+                        " :{pn} {}",
+                        self.fmt_prop_value(&p.value, &BTreeMap::new())
+                    ));
+                }
+            }
+            let mut tab_inner = Vec::new();
+            if let Some(icon) = tab.prop("icon") {
+                let icon_id = self.fresh_id(&format!("{tab_id}_icon"));
+                tab_inner.push(format!(
+                    "(text :id {} :value \"\" :icon {})",
+                    escape_string(&icon_id),
+                    self.fmt_prop_value(&icon.value, &BTreeMap::new())
+                ));
+            }
+            if let Some(label) = tab.prop("label") {
+                let lbl_id = self.fresh_id(&format!("{tab_id}_label"));
+                tab_inner.push(format!(
+                    "(text :id {} :value {}{txt_extra})",
+                    escape_string(&lbl_id),
+                    self.fmt_prop_value(&label.value, &BTreeMap::new())
+                ));
+            }
+            let val_lit = escape_string(&tab_val);
+            tab_inner.push(format!(
+                "(box :id {} :height 2 :width :fill :bg \"#00000000\" (when :selected (= {bind} {val_lit}) :bg {tab_accent}))",
+                escape_string(&ind_id)
+            ));
+
+            let on_tap_attr = match (&parent_dis, &tab_dis, &act_name) {
+                (DisabledMode::StaticTrue, _, _) | (_, DisabledMode::StaticTrue, _) => String::new(),
+                (_, DisabledMode::Dynamic(tab_cond), Some(_)) => {
+                    let tab_act = self.emit_guarded_option_action(
+                        node,
+                        &GuardedOptionSpec {
+                            opt_id: &tab_id,
+                            bind: &bind,
+                            opt_value: &tab_val,
+                            opt_dis_expr: tab_cond,
+                            parent_dis: &parent_dis,
+                        },
+                        &loop_info,
+                    )?;
+                    fmt_on_tap_call(&tab_act, &[], loop_params)
+                }
+                (_, DisabledMode::Enabled, Some(act)) => {
+                    fmt_on_tap_call(act, std::slice::from_ref(&val_lit), loop_params)
+                }
+                (_, _, None) => String::new(),
+            };
+            tab_buttons.push(format!(
+                "(box :id {} :flex 1 :align :center :padding-y 10{on_tap_attr} (vstack :id {} :gap 4 :align :center {}))",
+                escape_string(&tab_id),
+                escape_string(&col_id),
+                tab_inner.join(" ")
+            ));
+
+            let panel_children = self.render_children_slices(&tab.children)?;
+            let panel = if panel_children.len() == 1 {
+                panel_children[0].clone()
+            } else {
+                let panel_id = self.fresh_id(&format!("{base_id}_panel_{idx}"));
+                format!(
+                    "(vstack :id {} :gap 0 {})",
+                    escape_string(&panel_id),
+                    panel_children.join(" ")
+                )
+            };
+            tab_entries.push((tab_val, panel, is_static_disabled));
+        }
+
+        if tab_entries.is_empty() {
+            return Err(invalid_op("'tabs' node requires at least one 'tab' child"));
+        }
+
+        // M5 fallback: final else branch is ALWAYS the first non-disabled tab (fallback to index 0).
+        let fallback_idx = tab_entries
+            .iter()
+            .position(|(_, _, dis)| !*dis)
+            .unwrap_or(0);
+        let mut switcher = tab_entries[fallback_idx].1.clone();
+        for (idx, (val, panel, _)) in tab_entries.iter().enumerate().rev() {
+            if idx == fallback_idx {
+                continue;
+            }
+            let sw_id = self.fresh_id(&format!("{base_id}_switch_{idx}"));
+            switcher = format!(
+                "(if :id {} (= {bind} {}) {panel} {switcher})",
+                escape_string(&sw_id),
+                escape_string(val)
+            );
+        }
+
+        let bar = format!(
+            "(hstack :id {} :gap 0 {})",
+            escape_string(&bar_id),
+            tab_buttons.join(" ")
+        );
+        if is_bottom {
+            let slot_id = self.fresh_id(&format!("{base_id}_content"));
+            Ok(format!(
+                "(vstack :id {} :gap 0{wrapper} (vstack :id {} :flex 1 :gap 0 {switcher}) {bar})",
+                escape_string(base_id),
+                escape_string(&slot_id)
+            ))
+        } else {
+            Ok(format!(
+                "(vstack :id {} :gap 0{wrapper} {bar} {switcher})",
+                escape_string(base_id)
+            ))
+        }
+    }
+
+    fn decompose_link(&mut self, node: &ViewNode, base_id: &str) -> Result<String, RewriteError> {
+        let url_prop = node
+            .prop("url")
+            .ok_or_else(|| invalid_op("'link' node is missing ':url'"))?;
+        let loop_info = self.captured_loop_vars(node, true)?;
+        let (loop_params, renames) = (&loop_info.params, &loop_info.renames);
+        let url_expr = self.fmt_prop_value(&url_prop.value, renames);
+        let act_name = self.fresh_action(&format!("{base_id}_open"));
+        let params_s = fmt_action_params(&[], loop_params);
+        self.synthesized_actions.push(format!(
+            "(action {act_name} [{params_s}] (await (url/open {url_expr})))"
+        ));
+        self.needs_url_open = true;
+
+        let link_color = node
+            .prop("color")
+            .or_else(|| node.prop("accent"))
+            .map(|p| self.fmt_prop_value(&p.value, &BTreeMap::new()))
+            .unwrap_or_else(|| escape_string("#2563EB"));
+        let content = if !node.children.is_empty() {
+            self.render_children_slices(&node.children)?.join(" ")
+        } else {
+            let mut parts = Vec::new();
+            if let Some(icon) = node.prop("icon") {
+                let icon_id = self.fresh_id(&format!("{base_id}_icon"));
+                parts.push(format!(
+                    "(text :id {} :value \"\" :icon {} :color {link_color})",
+                    escape_string(&icon_id),
+                    self.fmt_prop_value(&icon.value, &BTreeMap::new())
+                ));
+            }
+            if let Some(label) = node.prop("label") {
+                let lbl_id = self.fresh_id(&format!("{base_id}_label"));
+                let mut extra = String::new();
+                for pn in ["size", "weight", "font", "italic", "strikethrough"] {
+                    if let Some(p) = node.prop(pn) {
+                        extra.push_str(&format!(
+                            " :{pn} {}",
+                            self.fmt_prop_value(&p.value, &BTreeMap::new())
+                        ));
+                    }
+                }
+                parts.push(format!(
+                    "(text :id {} :value {} :underline true :color {link_color}{extra})",
+                    escape_string(&lbl_id),
+                    self.fmt_prop_value(&label.value, &BTreeMap::new())
+                ));
+            }
+            parts.join(" ")
+        };
+        let wrapper = self.wrapper_props(node, &[]);
+        let on_tap_attr = fmt_on_tap_call(&act_name, &[], loop_params);
+        Ok(format!(
+            "(hstack :id {} :align :center :gap 6{on_tap_attr}{wrapper} {content})",
+            escape_string(base_id)
+        ))
+    }
+}
+
+enum DisabledMode {
+    Enabled,
+    StaticTrue,
+    Dynamic(String),
+}
+
+struct CapturedLoopInfo {
+    params: Vec<(String, String, String)>,
+    renames: BTreeMap<String, String>,
+}
+
+struct GuardedOptionSpec<'a> {
+    opt_id: &'a str,
+    bind: &'a str,
+    opt_value: &'a str,
+    opt_dis_expr: &'a str,
+    parent_dis: &'a DisabledMode,
+}
+
+fn fmt_action_params(fixed: &[(&str, &str)], loop_params: &[(String, String, String)]) -> String {
+    let mut parts: Vec<String> = fixed.iter().map(|(n, ty)| format!("{n} {ty}")).collect();
+    for (_, pname, ty) in loop_params {
+        parts.push(format!("{pname} {ty}"));
+    }
+    parts.join(" ")
+}
+
+fn fmt_on_tap_call(
+    act_name: &str,
+    fixed_args: &[String],
+    loop_params: &[(String, String, String)],
+) -> String {
+    let mut args: Vec<String> = fixed_args.to_vec();
+    for (orig, _, _) in loop_params {
+        args.push(orig.clone());
+    }
+    if args.is_empty() {
+        format!(" :on-tap (call {act_name})")
+    } else {
+        format!(" :on-tap (call {act_name} {})", args.join(" "))
+    }
+}
+
+fn fmt_pattern(pat: &crate::ast::Pattern) -> String {
+    use crate::ast::{Pattern, PayloadPattern};
+    let pp = |p: &PayloadPattern| match p {
+        PayloadPattern::Wildcard(_) => "_".to_string(),
+        PayloadPattern::Binding(n, _) => n.clone(),
+    };
+    match pat {
+        Pattern::Wildcard(_) => "_".to_string(),
+        Pattern::Binding(n, _) => n.clone(),
+        Pattern::Int(v, _) => v.to_string(),
+        Pattern::Bool(v, _) => v.to_string(),
+        Pattern::Str(s, _) => escape_string(s),
+        Pattern::None(_) => "none".to_string(),
+        Pattern::Some { inner, .. } => format!("(some {})", pp(inner)),
+        Pattern::Ok { inner, .. } => format!("(ok {})", pp(inner)),
+        Pattern::Err { inner, .. } => format!("(err {})", pp(inner)),
+        Pattern::EnumVariant {
+            enum_name,
+            variant,
+            payload,
+            ..
+        } => {
+            if let Some(p) = payload {
+                format!("({enum_name}/{variant} {})", pp(p))
+            } else {
+                format!("{enum_name}/{variant}")
+            }
+        }
+    }
+}
+
+fn remove_pattern_shadow(pat: &crate::ast::Pattern, renames: &mut BTreeMap<String, String>) {
+    use crate::ast::Pattern;
+    match pat {
+        Pattern::Binding(n, _) => {
+            renames.remove(n);
+        }
+        Pattern::Some { inner, .. } | Pattern::Ok { inner, .. } | Pattern::Err { inner, .. } => {
+            if let Some(n) = inner.binding_name() {
+                renames.remove(n);
+            }
+        }
+        Pattern::EnumVariant {
+            payload: Some(inner),
+            ..
+        } => {
+            if let Some(n) = inner.binding_name() {
+                renames.remove(n);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_free_expr_vars(expr: &Expr, shadowed: &HashSet<String>, out: &mut Vec<String>) {
+    match expr {
+        Expr::Var(name, _) => {
+            if !shadowed.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::None { .. }
+        | Expr::InteractionQuery { .. } => {}
+        Expr::Unary { expr, .. }
+        | Expr::Some(expr, _)
+        | Expr::Ok(expr, _)
+        | Expr::Err(expr, _)
+        | Expr::FieldAccess { target: expr, .. } => collect_free_expr_vars(expr, shadowed, out),
+        Expr::Binary { left, right, .. } => {
+            collect_free_expr_vars(left, shadowed, out);
+            collect_free_expr_vars(right, shadowed, out);
+        }
+        Expr::ListLiteral { items, .. }
+        | Expr::StrConcat { args: items, .. }
+        | Expr::CallCapability { args: items, .. }
+        | Expr::Call { args: items, .. } => {
+            for item in items {
+                collect_free_expr_vars(item, shadowed, out);
+            }
+        }
+        Expr::RecordConstruct { fields, .. } => {
+            for f in fields {
+                collect_free_expr_vars(&f.value, shadowed, out);
+            }
+        }
+        Expr::RecordUpdate { base, updates, .. } => {
+            collect_free_expr_vars(base, shadowed, out);
+            for f in updates {
+                collect_free_expr_vars(&f.value, shadowed, out);
+            }
+        }
+        Expr::EnumConstruct { payload, .. } => {
+            if let Some(p) = payload {
+                collect_free_expr_vars(p, shadowed, out);
+            }
+        }
+        Expr::Let { bindings, body, .. } => {
+            let mut inner = shadowed.clone();
+            for b in bindings {
+                collect_free_expr_vars(&b.value, &inner, out);
+                inner.insert(b.name.clone());
+            }
+            collect_free_expr_vars(body, &inner, out);
+        }
+        Expr::Lambda { params, body, .. } => {
+            let mut inner = shadowed.clone();
+            for p in params {
+                inner.insert(p.name.clone());
+            }
+            collect_free_expr_vars(body, &inner, out);
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_free_expr_vars(scrutinee, shadowed, out);
+            for arm in arms {
+                let mut inner = shadowed.clone();
+                match &arm.pattern {
+                    crate::ast::Pattern::Binding(n, _) => {
+                        inner.insert(n.clone());
+                    }
+                    crate::ast::Pattern::Some { inner: p, .. }
+                    | crate::ast::Pattern::Ok { inner: p, .. }
+                    | crate::ast::Pattern::Err { inner: p, .. } => {
+                        if let Some(n) = p.binding_name() {
+                            inner.insert(n.to_string());
+                        }
+                    }
+                    crate::ast::Pattern::EnumVariant {
+                        payload: Some(p), ..
+                    } => {
+                        if let Some(n) = p.binding_name() {
+                            inner.insert(n.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+                collect_free_expr_vars(&arm.body, &inner, out);
+            }
+        }
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_free_expr_vars(cond, shadowed, out);
+            collect_free_expr_vars(then_expr, shadowed, out);
+            collect_free_expr_vars(else_expr, shadowed, out);
+        }
+    }
+}
+
+fn collect_enclosing_for_loops<'a>(
+    cur: &'a ViewNode,
+    target_span: Span,
+    stack: &mut Vec<&'a crate::ast::ForLoop>,
+) -> bool {
+    if cur.span == target_span {
+        return true;
+    }
+    let pushed = if cur.kind == ViewKind::For
+        && let Some(fl) = &cur.for_loop
+    {
+        stack.push(fl);
+        true
+    } else {
+        false
+    };
+    for child in &cur.children {
+        if collect_enclosing_for_loops(child, target_span, stack) {
+            return true;
+        }
+    }
+    if pushed {
+        stack.pop();
+    }
+    false
+}
+
+fn build_decompose_ctx<'a>(
+    app: &'a App,
+    screen: Option<&'a Screen>,
+    target_node: &ViewNode,
+    source_slice: &'a dyn Fn(Span) -> Result<String, RewriteError>,
+) -> DecomposeCtx<'a> {
+    let mut used_ids = HashSet::new();
+    let mut used_actions = HashSet::new();
+    let mut used_vars = HashSet::new();
+    for s in &app.states {
+        used_vars.insert(s.name.clone());
+    }
+    for d in &app.derived {
+        used_vars.insert(d.name.clone());
+    }
+    for a in &app.actions {
+        used_actions.insert(a.name.clone());
+    }
+    let mut loop_var_types = BTreeMap::new();
+    let mut loop_var_order = Vec::new();
+    if let Some(scr) = screen {
+        DecomposeCtx::collect_used_ids(&scr.view, &mut used_ids);
+        for s in &scr.states {
+            used_vars.insert(s.name.clone());
+        }
+        for d in &scr.derived {
+            used_vars.insert(d.name.clone());
+        }
+        for p in &scr.params {
+            used_vars.insert(p.name.clone());
+        }
+        for a in &scr.actions {
+            used_actions.insert(a.name.clone());
+        }
+        let mut for_stack = Vec::new();
+        collect_enclosing_for_loops(&scr.view, target_node.span, &mut for_stack);
+        let mut env: std::collections::HashMap<&str, crate::ast::ValueType> =
+            std::collections::HashMap::new();
+        for s in &app.states {
+            env.insert(s.name.as_str(), s.ty.clone());
+        }
+        for d in &app.derived {
+            env.insert(d.name.as_str(), d.ty.clone());
+        }
+        for s in &scr.states {
+            env.insert(s.name.as_str(), s.ty.clone());
+        }
+        for d in &scr.derived {
+            env.insert(d.name.as_str(), d.ty.clone());
+        }
+        for p in &scr.params {
+            env.insert(p.name.as_str(), p.ty.clone());
+        }
+        for fl in for_stack {
+            used_vars.insert(fl.item_name.clone());
+            loop_var_order.push(fl.item_name.clone());
+            if let Some(crate::ast::ValueType::List(elem)) =
+                crate::verify::infer_expr_type(app, Some(scr), &fl.items, &env, None)
+            {
+                env.insert(fl.item_name.as_str(), (*elem).clone());
+                loop_var_types.insert(fl.item_name.clone(), *elem);
+            }
+        }
+    }
+    DecomposeCtx {
+        app,
+        screen,
+        source_slice,
+        used_ids,
+        used_actions,
+        used_vars,
+        synthesized_actions: Vec::new(),
+        needs_url_open: false,
+        loop_var_types,
+        loop_var_order,
+        rename_counter: 0,
+    }
+}
+
+fn apply_decompose_node_single_file(
+    source: &str,
+    app: &App,
+    node_id: &str,
+) -> Result<String, RewriteError> {
+    let loc = find_node_location(app, node_id)?;
+    let node = loc.node;
+    ensure_not_imported_internal(source, node, node_id)?;
+    if node.is_component_internal() {
+        return Err(invalid_op(format!(
+            "cannot decompose node '{node_id}' inside an expanded component instance; edit the component definition instead"
+        )));
+    }
+    if !is_decomposable_view_kind(node.kind) {
+        return Err(invalid_op(format!(
+            "widget '{}' cannot be decomposed into primitives",
+            node.kind.as_str()
+        )));
+    }
+    let screen = &app.screens[loc.screen_idx];
+    let slicer = |span: Span| -> Result<String, RewriteError> {
+        source
+            .get(span.start..span.end)
+            .map(str::to_string)
+            .ok_or_else(|| invalid_op("invalid source span while decomposing node"))
+    };
+    let mut ctx = build_decompose_ctx(app, Some(screen), node, &slicer);
+    let replacement = ctx.decompose(node)?;
+    let actions = ctx.synthesized_actions;
+    let needs_url_open = ctx.needs_url_open;
+
+    let mut updated = source.to_string();
+    // Apply strictly from larger byte offset to smaller byte offset.
+    if !actions.is_empty() {
+        let indent = child_indent_for(&updated, screen.span, &screen_decl_spans(screen));
+        let close = screen
+            .span
+            .end
+            .checked_sub(1)
+            .ok_or_else(|| invalid_op("invalid screen span"))?;
+        let combined = actions
+            .iter()
+            .map(|a| indent_every_line(a, &indent))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let insertion = format!("\n{combined}\n");
+        updated = insert_at(&updated, close, &insertion);
+    }
+    updated = replace_span(&updated, node.span, &replacement);
+
+    if needs_url_open && !app.capabilities.iter().any(|c| c.name == "url/open") {
+        let mut caps: Vec<String> = app.capabilities.iter().map(|c| c.name.clone()).collect();
+        caps.push("url/open".to_string());
+        let reparsed = parse_app(&updated)?;
+        updated = apply_set_capabilities(&updated, &reparsed, &caps)?;
+    }
+    Ok(updated)
+}
+
+fn apply_decompose_node_project(
+    resolved: &ResolvedApp,
+    main_source: &str,
+    component_files: &BTreeMap<String, String>,
+    component_scope: Option<&str>,
+    node_id: &str,
+) -> Result<ProjectRewriteResult, RewriteError> {
+    let mut patcher = ProjectPatcher {
+        resolved,
+        main_len: main_source.len(),
+        main_source: main_source.to_string(),
+        component_files: component_files.clone(),
+    };
+    let app = &resolved.app;
+    let slice_virtual = |span: Span| -> Result<String, RewriteError> {
+        let (file, local) = patcher.locate_span(span)?;
+        let src = match file.as_deref() {
+            None => patcher.main_source.as_str(),
+            Some(key) => patcher
+                .component_files
+                .get(key)
+                .map(String::as_str)
+                .ok_or_else(|| invalid_op(format!("component file '{key}' is not loaded")))?,
+        };
+        src.get(local.start..local.end)
+            .map(str::to_string)
+            .ok_or_else(|| invalid_op("invalid span while decomposing node"))
+    };
+
+    if let Some(comp_name) = component_scope {
+        let node = find_node_scoped(app, Some(comp_name), node_id)?;
+        if !is_decomposable_view_kind(node.kind) {
+            return Err(invalid_op(format!(
+                "widget '{}' cannot be decomposed into primitives",
+                node.kind.as_str()
+            )));
+        }
+        if !matches!(node.kind, ViewKind::Progress | ViewKind::Spinner) {
+            return Err(invalid_op(format!(
+                "cannot decompose stateful widget '{}' inside a component definition; decompose it inside a screen",
+                node.kind.as_str()
+            )));
+        }
+        let comp = app
+            .components
+            .iter()
+            .find(|c| c.name == comp_name)
+            .ok_or_else(|| RewriteError::NodeNotFound(node_id.to_string()))?;
+        let mut ctx = build_decompose_ctx(app, None, node, &slice_virtual);
+        DecomposeCtx::collect_used_ids(&comp.view, &mut ctx.used_ids);
+        let replacement = ctx.decompose(node)?;
+        patcher.replace_span(node.span, &replacement)?;
+        return Ok(patcher.finish());
+    }
+
+    let loc = find_node_location(app, node_id)?;
+    let node = loc.node;
+    if node.is_component_internal() {
+        return Err(invalid_op(format!(
+            "cannot decompose node '{node_id}' inside an expanded component instance; edit the component definition instead"
+        )));
+    }
+    if !is_decomposable_view_kind(node.kind) {
+        return Err(invalid_op(format!(
+            "widget '{}' cannot be decomposed into primitives",
+            node.kind.as_str()
+        )));
+    }
+    let screen = &app.screens[loc.screen_idx];
+    let (node_file, local_node_span) = patcher.locate_span(node.span)?;
+    let (screen_file, local_screen_span) = patcher.locate_span(screen.span)?;
+    if node_file != screen_file {
+        return Err(invalid_op(
+            "cannot decompose node whose span lies outside its owning screen file".to_string(),
+        ));
+    }
+
+    let replacement;
+    let actions;
+    let needs_url_open;
+    {
+        let mut ctx = build_decompose_ctx(app, Some(screen), node, &slice_virtual);
+        replacement = ctx.decompose(node)?;
+        actions = ctx.synthesized_actions;
+        needs_url_open = ctx.needs_url_open;
+    }
+
+    let screen_src = patcher.target_source(screen_file.as_deref())?;
+    // Strictly descending offsets in screen file: screen close > node span.
+    if !actions.is_empty() {
+        let local_decl_spans: Vec<Span> = screen_decl_spans(screen)
+            .into_iter()
+            .filter_map(|sp| {
+                let offset = screen.span.start.saturating_sub(local_screen_span.start);
+                if sp.start >= offset {
+                    Some(Span::new(sp.start - offset, sp.end - offset))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let indent = child_indent_for(screen_src, local_screen_span, &local_decl_spans);
+        let close = local_screen_span
+            .end
+            .checked_sub(1)
+            .ok_or_else(|| invalid_op("invalid screen span"))?;
+        let combined = actions
+            .iter()
+            .map(|a| indent_every_line(a, &indent))
+            .collect::<Vec<_>>()
+            .join("\n");
+        *screen_src = insert_at(screen_src, close, &format!("\n{combined}\n"));
+    }
+    *screen_src = replace_span(screen_src, local_node_span, &replacement);
+
+    if needs_url_open && !app.capabilities.iter().any(|c| c.name == "url/open") {
+        let mut caps: Vec<String> = app.capabilities.iter().map(|c| c.name.clone()).collect();
+        caps.push("url/open".to_string());
+        patcher.main_source = ensure_capabilities_in_main_source(&patcher.main_source, &caps)?;
+    }
+    Ok(patcher.finish())
+}
+
+fn ensure_capabilities_in_main_source(
+    source: &str,
+    capabilities: &[String],
+) -> Result<String, RewriteError> {
+    let rendered = render_capabilities(capabilities).map_err(invalid_op)?;
+    let root = parse_root(source)?;
+    if let Some(section_span) = find_root_section_span(&root, "capabilities") {
+        return Ok(replace_existing_form(source, section_span, &rendered));
+    }
+    if capabilities.is_empty() {
+        return Ok(source.to_string());
+    }
+    let items = root
+        .as_list()
+        .ok_or_else(|| invalid_op("top-level form must be a list"))?;
+    let child_spans: Vec<Span> = items.iter().skip(2).map(|item| item.span).collect();
+    let indent = child_indent_for(source, root.span, &child_spans);
+    let close = root
+        .span
+        .end
+        .checked_sub(1)
+        .ok_or_else(|| invalid_op("invalid app span"))?;
+    Ok(insert_form_into_container(source, close, &indent, &rendered))
 }

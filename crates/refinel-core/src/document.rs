@@ -5,10 +5,10 @@
 //! rendered to canonical S-expressions by the printer module.
 
 use crate::ast::{
-    ActionDecl, App, AssetDecl, ComponentDecl, ComponentParamKind, EnumDecl, Expr, FnDecl,
-    Pattern, PayloadPattern, PropValue, RecordDecl, Screen, ScreenChangeHookDecl, ScreenHookDecl,
-    StateDecl, Stmt, StyleDef, TickDecl,
-    Tokens, ValueType, ViewNode, ViewStateOverride,
+    ActionDecl, App, AssetDecl, ComponentDecl, ComponentParamKind, DerivedDecl, EnumDecl, Expr,
+    FnDecl, Pattern, PayloadPattern, PropValue, RecordDecl, Screen, ScreenChangeHookDecl,
+    ScreenHookDecl, StateDecl, Stmt, StyleDef, TickDecl, Tokens, ValueType, ViewNode,
+    ViewStateOverride,
 };
 use crate::sexpr::format_number;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1529,6 +1529,9 @@ pub enum PropValueSpec {
         angle: f64,
         stops: Vec<GradientStopSpec>,
     },
+    RadialGradient {
+        stops: Vec<GradientStopSpec>,
+    },
     ActionCall {
         name: String,
         args: Vec<ExprSpec>,
@@ -1558,6 +1561,16 @@ impl PropValueSpec {
             PropValue::AssetRef { name, .. } => PropValueSpec::AssetRef(name.clone()),
             PropValue::LinearGradient(grad) => PropValueSpec::LinearGradient {
                 angle: grad.angle,
+                stops: grad
+                    .stops
+                    .iter()
+                    .map(|s| GradientStopSpec {
+                        color: s.color.clone(),
+                        position: s.position,
+                    })
+                    .collect(),
+            },
+            PropValue::RadialGradient(grad) => PropValueSpec::RadialGradient {
                 stops: grad
                     .stops
                     .iter()
@@ -1627,6 +1640,32 @@ impl PropValueSpec {
                     Value::String("linear_gradient".to_string()),
                 );
                 map.insert("angle".to_string(), number_value(*angle));
+                let stop_vals: Vec<Value> = stops
+                    .iter()
+                    .map(|s| {
+                        let color_str = match &s.color {
+                            crate::ast::GradientColor::Hex(hex) => hex.clone(),
+                            crate::ast::GradientColor::Token { raw, .. } => raw.clone(),
+                        };
+                        if let Some(pos) = s.position {
+                            let mut sm = Map::new();
+                            sm.insert("color".to_string(), Value::String(color_str));
+                            sm.insert("position".to_string(), number_value(pos));
+                            Value::Object(sm)
+                        } else {
+                            Value::String(color_str)
+                        }
+                    })
+                    .collect();
+                map.insert("stops".to_string(), Value::Array(stop_vals));
+                Value::Object(map)
+            }
+            PropValueSpec::RadialGradient { stops } => {
+                let mut map = Map::new();
+                map.insert(
+                    "kind".to_string(),
+                    Value::String("radial_gradient".to_string()),
+                );
                 let stop_vals: Vec<Value> = stops
                     .iter()
                     .map(|s| {
@@ -1770,6 +1809,44 @@ impl PropValueSpec {
                     }
                     return Ok(PropValueSpec::LinearGradient { angle, stops });
                 }
+                if map.get("kind").and_then(Value::as_str) == Some("radial_gradient") {
+                    let stops_arr = map
+                        .get("stops")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| "'radial_gradient' requires 'stops' array".to_string())?;
+                    let mut stops = Vec::with_capacity(stops_arr.len());
+                    for item in stops_arr {
+                        let (color_str, position) = match item {
+                            Value::String(s) => (s.as_str(), None),
+                            Value::Object(sm) => {
+                                let c = sm
+                                    .get("color")
+                                    .and_then(Value::as_str)
+                                    .ok_or_else(|| {
+                                        "gradient stop object requires string 'color'".to_string()
+                                    })?;
+                                let p = sm.get("position").and_then(Value::as_f64);
+                                (c, p)
+                            }
+                            _ => {
+                                return Err(
+                                    "gradient stop must be a color string or {color, position} object"
+                                        .to_string(),
+                                );
+                            }
+                        };
+                        let color = if let Some(rest) = color_str.strip_prefix(":color/") {
+                            crate::ast::GradientColor::Token {
+                                name: rest.to_string(),
+                                raw: color_str.to_string(),
+                            }
+                        } else {
+                            crate::ast::GradientColor::Hex(color_str.to_string())
+                        };
+                        stops.push(GradientStopSpec { color, position });
+                    }
+                    return Ok(PropValueSpec::RadialGradient { stops });
+                }
                 if let Some(bind) = map.get("bind") {
                     let name = bind
                         .as_str()
@@ -1885,6 +1962,24 @@ impl StateSpec {
             name: decl.name.clone(),
             ty: TypeSpec::from_ast(&decl.ty),
             initial: ExprSpec::from_ast(&decl.init),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DerivedSpec {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: TypeSpec,
+    pub expr: ExprSpec,
+}
+
+impl DerivedSpec {
+    pub fn from_ast(decl: &DerivedDecl) -> Self {
+        DerivedSpec {
+            name: decl.name.clone(),
+            ty: TypeSpec::from_ast(&decl.ty),
+            expr: ExprSpec::from_ast(&decl.expr),
         }
     }
 }
@@ -2273,6 +2368,8 @@ pub struct ScreenSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<StateSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived: Vec<DerivedSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<FnSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ActionSpec>,
@@ -2312,6 +2409,7 @@ impl ScreenSpec {
                 })
                 .collect(),
             states: screen.states.iter().map(StateSpec::from_ast).collect(),
+            derived: screen.derived.iter().map(DerivedSpec::from_ast).collect(),
             functions: screen.functions.iter().map(FnSpec::from_ast).collect(),
             actions: screen.actions.iter().map(ActionSpec::from_ast).collect(),
             ticks: screen.ticks.iter().map(TickSpec::from_ast).collect(),
@@ -2480,6 +2578,8 @@ pub struct DocumentSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<StateSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived: Vec<DerivedSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ActionSpec>,
     pub screens: Vec<ScreenSpec>,
 }
@@ -2512,6 +2612,7 @@ impl DocumentSpec {
                 .collect(),
             functions: app.functions.iter().map(FnSpec::from_ast).collect(),
             states: app.states.iter().map(StateSpec::from_ast).collect(),
+            derived: app.derived.iter().map(DerivedSpec::from_ast).collect(),
             actions: app.actions.iter().map(ActionSpec::from_ast).collect(),
             screens: app.screens.iter().map(ScreenSpec::from_ast).collect(),
         }

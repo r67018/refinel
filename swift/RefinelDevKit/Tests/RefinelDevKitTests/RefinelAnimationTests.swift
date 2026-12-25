@@ -101,6 +101,7 @@ final class RefinelAnimationTests: XCTestCase {
     func testPresetDefaultsAndResolvedPropsParsing() {
         let expected: [(RefinelAnimationPreset, Double, RefinelAnimationLoop)] = [
             (.fadeIn, 340, .once),
+            (.scaleIn, 340, .once),
             (.slideUp, 340, .once),
             (.slideDown, 340, .once),
             (.slideLeft, 340, .once),
@@ -135,7 +136,7 @@ final class RefinelAnimationTests: XCTestCase {
                 XCTAssertEqual(unwrapped?.timingFunction(), "cubic-bezier(0.33, 1, 0.68, 1)")
             }
         }
-        XCTAssertEqual(RefinelAnimationPreset.allCases.count, 9)
+        XCTAssertEqual(RefinelAnimationPreset.allCases.count, 10)
         XCTAssertEqual(RefinelAnimationLoop.allCases, [.once, .infinite, .alternate])
         XCTAssertEqual(RefinelAnimationEasing.allCases, [.linear, .easeIn, .easeOut, .easeInOut, .spring])
     }
@@ -289,7 +290,9 @@ final class RefinelAnimationTests: XCTestCase {
             "0% y=-600; 100% y=0",
             "0% opacity=0; ; 100% opacity=100",
             "0% opacity=0; 101% opacity=100",
-            "0% rotate=10; 100%",
+            "0% skew=10; 100%",
+            "0% scale=6; 100%",
+            "0% scale=-0.5; 100%",
             "0% opacity=0 opacity=100; 100%",
             "0% opacity=0; 100% opacity=abc",
             "0% y; 100%",

@@ -1,10 +1,11 @@
 use crate::modes::{DecodeFailure, FailureStage};
 use refinel_core::ast::{LiteralValue, TokenCategory};
 use refinel_core::document::{
-    ActionSpec, BindingSpec, ColorTokenSpec, DocumentSpec, EnumSpec, EnumVariantSpec,
-    ExprMatchArmSpec, ExprSpec, FnSpec, ForSpec, NodeSpec, NodeStateSpec, NumberTokenSpec,
-    ParamSpec, PatternSpec, PayloadPatternSpec, PropValueSpec, RecordFieldSpec, RecordSpec,
-    ScreenSpec, StateSpec, StmtMatchArmSpec, StmtSpec, StyleSpec, TickSpec, TokensSpec, TypeSpec,
+    ActionSpec, BindingSpec, ColorTokenSpec, DerivedSpec, DocumentSpec, EnumSpec, EnumVariantSpec,
+    ExprMatchArmSpec, ExprSpec, FnSpec, ForSpec, GradientStopSpec, NodeSpec, NodeStateSpec,
+    NumberTokenSpec, ParamSpec, PatternSpec, PayloadPatternSpec, PropValueSpec, RecordFieldSpec,
+    RecordSpec, ScreenSpec, StateSpec, StmtMatchArmSpec, StmtSpec, StyleSpec, TickSpec, TokensSpec,
+    TypeSpec,
 };
 use refinel_core::sexpr::format_number;
 use std::collections::{BTreeMap, HashSet};
@@ -252,6 +253,18 @@ pub fn encode_document(doc: &DocumentSpec) -> Result<String, String> {
         out.push('\n');
     }
 
+    for d in &doc.derived {
+        out.push_str(&format!(
+            "  derived {}: {} = {};\n",
+            to_camel_case(&d.name),
+            fmt_type(&d.ty),
+            fmt_expr(&d.expr, 0)
+        ));
+    }
+    if !doc.derived.is_empty() {
+        out.push('\n');
+    }
+
     for (idx, screen) in doc.screens.iter().enumerate() {
         if idx > 0 {
             out.push('\n');
@@ -265,7 +278,15 @@ pub fn encode_document(doc: &DocumentSpec) -> Result<String, String> {
                 fmt_expr(&st.initial, 0)
             ));
         }
-        if !screen.states.is_empty() {
+        for d in &screen.derived {
+            out.push_str(&format!(
+                "    derived {}: {} = {};\n",
+                to_camel_case(&d.name),
+                fmt_type(&d.ty),
+                fmt_expr(&d.expr, 0)
+            ));
+        }
+        if !screen.states.is_empty() || !screen.derived.is_empty() {
             out.push('\n');
         }
 
@@ -925,6 +946,24 @@ fn fmt_prop_expr_value(prop_kebab: &str, prop: &PropValueSpec) -> String {
                 format_number(*angle),
                 rendered_stops.join(", ")
             )
+        }
+        PropValueSpec::RadialGradient { stops } => {
+            let rendered_stops: Vec<String> = stops
+                .iter()
+                .map(|s| {
+                    let c = match &s.color {
+                        refinel_core::ast::GradientColor::Token { name, .. } => {
+                            format!("color.{}", to_camel_case(name))
+                        }
+                        refinel_core::ast::GradientColor::Hex(hex) => escape_double_quoted(hex),
+                    };
+                    match s.position {
+                        Some(p) => format!("[{c}, {}]", format_number(p)),
+                        None => c,
+                    }
+                })
+                .collect();
+            format!("radialGradient([{}])", rendered_stops.join(", "))
         }
     }
 }
@@ -1674,6 +1713,7 @@ impl Parser {
         let mut records = Vec::new();
         let mut enums = Vec::new();
         let mut functions = Vec::new();
+        let mut app_derived = Vec::new();
         let mut screens = Vec::new();
 
         while !matches!(self.cur(), Tok::RBrace | Tok::Eof) {
@@ -1705,6 +1745,18 @@ impl Parser {
             } else if self.is_kw("function") || self.is_kw("fn") {
                 functions.push(self.parse_fn()?);
                 self.eat_opt_sep();
+            } else if self.eat_kw("derived") {
+                let d_name = ident_to_kebab(&self.expect_ident("derived name")?);
+                self.expect_tok(&Tok::Colon, "':'")?;
+                let ty = self.parse_type()?;
+                self.expect_tok(&Tok::Eq, "'='")?;
+                let expr = self.parse_expr()?;
+                self.eat_opt_sep();
+                app_derived.push(DerivedSpec {
+                    name: d_name,
+                    ty,
+                    expr,
+                });
             } else if self.is_kw("screen") {
                 screens.push(self.parse_screen()?);
                 self.eat_opt_sep();
@@ -1738,6 +1790,7 @@ impl Parser {
             enums,
             functions,
             states: Vec::new(),
+            derived: app_derived,
             actions: Vec::new(),
             screens,
         })
@@ -2006,6 +2059,7 @@ impl Parser {
         self.expect_tok(&Tok::LBrace, "'{'")?;
 
         let mut states = Vec::new();
+        let mut derived = Vec::new();
         let mut functions = Vec::new();
         let mut actions = Vec::new();
         let mut ticks = Vec::new();
@@ -2023,6 +2077,18 @@ impl Parser {
                     name: st_name,
                     ty,
                     initial,
+                });
+            } else if self.eat_kw("derived") {
+                let d_name = ident_to_kebab(&self.expect_ident("derived name")?);
+                self.expect_tok(&Tok::Colon, "':'")?;
+                let ty = self.parse_type()?;
+                self.expect_tok(&Tok::Eq, "'='")?;
+                let expr = self.parse_expr()?;
+                self.eat_opt_sep();
+                derived.push(DerivedSpec {
+                    name: d_name,
+                    ty,
+                    expr,
                 });
             } else if self.is_kw("function") || self.is_kw("fn") {
                 functions.push(self.parse_fn()?);
@@ -2056,6 +2122,7 @@ impl Parser {
             name,
             params: Vec::new(),
             states,
+            derived,
             functions,
             actions,
             ticks,
@@ -3198,6 +3265,73 @@ impl Parser {
                     PropValueSpec::Literal(LiteralValue::Str(s))
                 }
             }
+            ExprSpec::Call { name, args }
+                if matches!(name.as_str(), "linear-gradient" | "radial-gradient") =>
+            {
+                let parse_stops = |expr: &ExprSpec| -> Option<Vec<GradientStopSpec>> {
+                    let ExprSpec::List { items, .. } = expr else {
+                        return None;
+                    };
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        let (color_expr, pos) = match item {
+                            ExprSpec::List { items: pair, .. } if pair.len() == 2 => {
+                                let p = match &pair[1] {
+                                    ExprSpec::Float(f) => Some(*f),
+                                    ExprSpec::Int(i) => Some(*i as f64),
+                                    _ => return None,
+                                };
+                                (&pair[0], p)
+                            }
+                            other => (other, None),
+                        };
+                        let color = match color_expr {
+                            ExprSpec::Str(s) => {
+                                if let Some(rest) = s.strip_prefix(":color/") {
+                                    refinel_core::ast::GradientColor::Token {
+                                        name: rest.to_string(),
+                                        raw: s.clone(),
+                                    }
+                                } else {
+                                    refinel_core::ast::GradientColor::Hex(s.clone())
+                                }
+                            }
+                            ExprSpec::Field { target, field }
+                                if matches!(target.as_ref(), ExprSpec::Var(v) if v == "color") =>
+                            {
+                                refinel_core::ast::GradientColor::Token {
+                                    name: field.clone(),
+                                    raw: format!(":color/{field}"),
+                                }
+                            }
+                            _ => return None,
+                        };
+                        out.push(GradientStopSpec {
+                            color,
+                            position: pos,
+                        });
+                    }
+                    Some(out)
+                };
+                if name == "radial-gradient"
+                    && args.len() == 1
+                    && let Some(stops) = parse_stops(&args[0])
+                {
+                    return PropValueSpec::RadialGradient { stops };
+                }
+                if name == "linear-gradient"
+                    && args.len() == 2
+                    && let Some(angle) = match &args[0] {
+                        ExprSpec::Float(f) => Some(*f),
+                        ExprSpec::Int(i) => Some(*i as f64),
+                        _ => None,
+                    }
+                    && let Some(stops) = parse_stops(&args[1])
+                {
+                    return PropValueSpec::LinearGradient { angle, stops };
+                }
+                PropValueSpec::Expr(ExprSpec::Call { name, args })
+            }
             other => PropValueSpec::Expr(other),
         }
     }
@@ -3673,5 +3807,37 @@ mod tests {
         let doc = decode_document(src).expect("decode nested template");
         let rfl = render_document(&doc).expect("render rfl");
         let _app = parse_app(&rfl).expect("parse rendered rfl");
+    }
+
+    #[test]
+    fn phase2_derived_and_radial_gradient_roundtrip_ts_and_hybrid() {
+        let rfl_src = r##"
+(app Phase2Bench
+  (tokens
+    (color :accent :light "#2563EB" :dark "#60A5FA"))
+  (screen Home
+    (state count :int 2)
+    (derived doubled :int (* count 2))
+    (view
+      (vstack :id "root"
+        (box :id "hero" :bg (radial-gradient :color/accent (stop "#112233" 75%))
+          (text :id "lbl" :value (str doubled)))))))
+"##;
+        let app = parse_app(rfl_src).expect("parse rfl");
+
+        // TS-DSL roundtrip
+        let ts_encoded = encode_document(&DocumentSpec::from_app(&app)).expect("encode ts-dsl");
+        assert!(ts_encoded.contains("derived doubled: int ="));
+        assert!(ts_encoded.contains("radialGradient("));
+        let ts_doc = decode_document(&ts_encoded).expect("decode ts-dsl");
+        let ts_rfl = render_document(&ts_doc).expect("render ts-dsl rfl");
+        assert!(refinel_core::verify_source(&ts_rfl).valid);
+
+        // Hybrid JSON roundtrip
+        let hybrid = crate::modes::HybridDocumentSpec::from_document(&DocumentSpec::from_app(&app))
+            .expect("to hybrid");
+        let hybrid_doc = hybrid.to_document().expect("from hybrid");
+        let hybrid_rfl = render_document(&hybrid_doc).expect("render hybrid rfl");
+        assert!(refinel_core::verify_source(&hybrid_rfl).valid);
     }
 }

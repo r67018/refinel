@@ -33,6 +33,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -934,6 +935,101 @@ class RefinelProtocolTest {
         assertFalse(client.state.value.hasAnimationTrigger("submit", "press_btn"))
         client.invokeEvent("tap", "press_btn")
         assertEquals(ClientMessage.InvokeEvent("tap", "press_btn"), sent.last())
+    }
+
+    @Test
+    fun phase2RadialGradientDerivedSnapshotAndIfTransitionWireDecoding() {
+        // 1. Verbatim Rust serde JSON for `radial_gradient`
+        val rustRadialJson = """
+            {
+                "type": "radial_gradient",
+                "stops": [
+                    { "light": "#FFFFFF", "dark": "#1E293B", "position": 0.0 },
+                    { "light": "#2563EB", "dark": "#60A5FA", "position": 1.0 }
+                ]
+            }
+        """.trimIndent()
+        val decodedRadial = RefinelJson.decodeFromString<ResolvedPropValue>(rustRadialJson)
+        val expectedRadial = ResolvedPropValue.RadialGradient(
+            stops = listOf(
+                ResolvedPropValue.GradientStop(light = "#FFFFFF", dark = "#1E293B", position = 0.0),
+                ResolvedPropValue.GradientStop(light = "#2563EB", dark = "#60A5FA", position = 1.0),
+            ),
+        )
+        assertEquals(expectedRadial, decodedRadial)
+        val reencodedRadial = RefinelJson.encodeToString<ResolvedPropValue>(expectedRadial)
+        val radialObj = RefinelJson.parseToJsonElement(reencodedRadial).jsonObject
+        assertEquals("radial_gradient", radialObj["type"]?.jsonPrimitive?.content)
+        assertEquals(2, radialObj["stops"]?.jsonArray?.size)
+        assertEquals(expectedRadial, RefinelJson.decodeFromString<ResolvedPropValue>(reencodedRadial))
+
+        // 2. RuntimeSnapshot with `derived` map and `if` node `:transition`/`:duration` props
+        val snapshotJson = """
+            {
+                "app_name": "Phase2App",
+                "screen": "Home",
+                "screens": ["Home"],
+                "can_go_back": false,
+                "tokens": { "colors": [], "spaces": [], "radii": [] },
+                "capabilities": ["device/uuid", "clock/now-ms"],
+                "state": { "count": { "type": "int", "value": 3 } },
+                "derived": {
+                    "doubled": { "type": "int", "value": 6 },
+                    "label": { "type": "string", "value": "Total: 6" }
+                },
+                "tree": {
+                    "id": "root",
+                    "kind": "vstack",
+                    "props": [],
+                    "children": [
+                        {
+                            "id": "banner_if",
+                            "kind": "if",
+                            "active_branch": true,
+                            "props": [
+                                {
+                                    "name": "transition",
+                                    "value": { "type": "keyword", "value": ":slide-down" },
+                                    "provenance": { "kind": "literal", "source": ":slide-down" }
+                                },
+                                {
+                                    "name": "duration",
+                                    "value": { "type": "number", "value": 250 },
+                                    "provenance": { "kind": "literal", "source": "250" }
+                                }
+                            ],
+                            "children": [
+                                { "id": "banner", "kind": "text", "props": [], "children": [] }
+                            ]
+                        }
+                    ]
+                },
+                "revision": 5
+            }
+        """.trimIndent()
+        val snap = RefinelJson.decodeFromString<RuntimeSnapshot>(snapshotJson)
+        assertEquals(RuntimeValue.IntVal(6), snap.derived["doubled"])
+        assertEquals(RuntimeValue.StringVal("Total: 6"), snap.derived["label"])
+        val ifNode = snap.tree.findNode("banner_if")
+        assertNotNull(ifNode)
+        assertEquals(true, ifNode!!.activeBranch)
+        assertEquals(ResolvedPropValue.Keyword(":slide-down"), ifNode.prop("transition")?.value)
+        assertEquals(ResolvedPropValue.Number(250.0), ifNode.prop("duration")?.value)
+
+        // 3. Legacy RuntimeSnapshot without `derived` still decodes cleanly
+        val legacySnapJson = """
+            {
+                "app_name": "LegacyApp",
+                "screen": "Home",
+                "tokens": { "colors": [], "spaces": [], "radii": [] },
+                "capabilities": [],
+                "state": {},
+                "tree": { "id": "root", "kind": "vstack", "props": [], "children": [] },
+                "revision": 1
+            }
+        """.trimIndent()
+        val legacySnap = RefinelJson.decodeFromString<RuntimeSnapshot>(legacySnapJson)
+        assertTrue(legacySnap.derived.isEmpty())
     }
 
 }

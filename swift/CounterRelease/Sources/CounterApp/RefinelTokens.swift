@@ -51,15 +51,15 @@ public enum RefinelTokens {
         )
     }
 
-    public static let colorBg: Color = dynamicColor(light: "#F8FAFC", dark: "#0F172A")
+    public static let colorBackground: Color = dynamicColor(light: "#F8FAFC", dark: "#0F172A")
     public static let colorSurface: Color = dynamicColor(light: "#FFFFFF", dark: "#1E293B")
     public static let colorText: Color = dynamicColor(light: "#0F172A", dark: "#F8FAFC")
     public static let colorPrimary: Color = dynamicColor(light: "#2563EB", dark: "#60A5FA")
     public static let colorOnAccent: Color = dynamicColor(light: "#FFFFFF", dark: "#0F172A")
 
-    public static let spaceSm: CGFloat = 8
-    public static let spaceMd: CGFloat = 16
-    public static let spaceLg: CGFloat = 24
+    public static let spaceCompact: CGFloat = 8
+    public static let spaceNormal: CGFloat = 16
+    public static let spaceRelaxed: CGFloat = 24
 
-    public static let radiusMd: CGFloat = 12
+    public static let radiusMedium: CGFloat = 10
 }

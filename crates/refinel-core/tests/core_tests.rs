@@ -816,14 +816,27 @@ fn verify_for_target_enforces_capability_support_matrix() {
             "biometrics/authenticate",
             "http/get",
             "http/post",
-            "http/post-json"
+            "http/post-json",
+            "http/put-json",
+            "http/patch-json",
+            "http/delete",
+            "storage/get",
+            "storage/set",
+            "storage/remove",
+            "url/open",
+            "device/uuid",
+            "clock/now-ms"
         ]
     );
 
     for &target in TargetId::all() {
-        assert!(capability_supported_on("clipboard/copy", target));
-        assert!(capability_supported_on("haptics/impact", target));
-        assert!(capability_supported_on("biometrics/authenticate", target));
+        for &cap in known_capabilities() {
+            assert!(
+                capability_supported_on(cap, target),
+                "expected capability '{cap}' to be supported on {}",
+                target
+            );
+        }
         assert!(!capability_supported_on("foo/bar", target));
     }
 
@@ -5079,6 +5092,7 @@ mod structured_editing_tests {
                 ty: TypeSpec::Bool,
                 initial: ExprSpec::Bool(false),
             }],
+            derived: Vec::new(),
             functions: Vec::new(),
             actions: Vec::new(),
             ticks: Vec::new(),
@@ -9229,4 +9243,2046 @@ fn detached_node_resolver_inspects_inactive_responsive_branch_and_detects_enclos
         )
         .is_none()
     );
+}
+
+#[tokio::test]
+async fn wave1_new_views_parse_verify_roundtrip_rewrite_and_runtime() {
+    use refinel_core::document::DocumentSpec;
+    use refinel_core::printer::render_document;
+
+    let src = r##"
+(app Wave1Views
+  (tokens
+    (color :accent :light "#007AFF" :dark "#0A84FF")
+    (color :surface :light "#F5F5F7" :dark "#1C1C1E")
+    (color :text :light "#111111" :dark "#FFFFFF")
+    (space :sm 8)
+    (space :md 16)
+    (radius :md 10))
+  (styles
+    (style :card
+      :padding-top :space/sm
+      :padding-right :space/md
+      :padding-bottom :space/sm
+      :padding-left :space/md
+      :margin-top 4
+      :margin-right 6
+      :margin-bottom 8
+      :margin-left 10
+      :z-index 2
+      :italic true
+      :tabular-nums true))
+  (screen Home
+    (state progress-val :float 0.65)
+    (state tab :string "Day")
+    (state qty :int 2)
+    (state ratio :float 1.5)
+    (state show-alert :bool false)
+    (state confirmed :int 0)
+    (state dismissed :int 0)
+    (state query :string "")
+    (state secret :string "")
+    (state is-disabled :bool true)
+    (state gesture-count :int 0)
+    (action on-tab-change [] (set! gesture-count (+ gesture-count 1)))
+    (action open-alert [] (set! show-alert true))
+    (action handle-confirm [] (set! confirmed (+ confirmed 1)))
+    (action handle-dismiss [] (set! dismissed (+ dismissed 1)))
+    (action on-gesture [] (set! gesture-count (+ gesture-count 1)))
+    (action noop [] (do))
+    (view
+      (vstack :id "root" :padding-top :space/md :padding-right 12 :padding-bottom 16 :padding-left 8 :gap 12
+        :on-long-press (call on-gesture)
+        :on-double-tap (call on-gesture)
+        :a11y-label "Main container"
+        (text :id "heading" :value "Wave 1" :italic true :tabular-nums true :z-index 5
+          :on-long-press (call on-gesture)
+          :on-double-tap (call on-gesture)
+          :a11y-role :header
+          :a11y-hidden false)
+        (progress :id "bar" :value progress-val :max 1.0 :color :color/accent :width :fill :a11y-label "Download progress")
+        (segmented :id "seg" :bind tab :options ["Day" "Week" "Month"] :on-change (call on-tab-change) :accent :color/accent :disabled false)
+        (stepper :id "qty_step" :bind qty :label "Qty" :min 0 :max 10 :step 1 :on-change (call on-tab-change))
+        (stepper :id "ratio_step" :bind ratio :label "Ratio" :min 0 :max 5.0 :step 0.5)
+        (link :id "docs_link" :url "https://example.com" :label "Docs" :icon :icon/globe :italic true :tabular-nums true :color :color/accent)
+        (link :id "icon_only_link" :url "https://example.com/icon" :icon :icon/external-link)
+        (button :id "open_btn" :label "Delete" :disabled is-disabled :italic true :tabular-nums true :on-tap (call open-alert) :a11y-role :button)
+        (text-field :id "search_input" :bind query :placeholder "Search" :ime-action :search :italic false :tabular-nums true :on-submit (call noop))
+        (password-field :id "pw_input" :bind secret :placeholder "Secret" :ime-action :next :on-submit (call noop))
+        (image :id "hero" :src "https://example.com/hero.png" :alt "Hero" :a11y-role :image :on-long-press (call on-gesture) :on-double-tap (call on-gesture))
+        (box :id "anim_box" :animate :scale-in :width 40 :height 40 :bg :color/surface :z-index 3)
+        (box :id "custom_anim" :animate :custom :keyframes "0% opacity=0 scale=0.85 rotate=-12; 100% opacity=100 scale=1 rotate=0" :width 40 :height 40 :bg :color/surface)
+        (alert :id "confirm_delete"
+          :bind show-alert
+          :title "Delete item?"
+          :message "This cannot be undone."
+          :confirm-label "Delete"
+          :cancel-label "Cancel"
+          :on-confirm (call handle-confirm)
+          :on-dismiss (call handle-dismiss))))))
+"##;
+
+    let report = verify_source(src);
+    assert!(
+        report.valid,
+        "expected Wave 1 showcase to verify cleanly, got: {:?}",
+        report.diagnostics
+    );
+
+    // Document JSON & printer roundtrip
+    let app = parse_app(src).expect("parse");
+    let doc = DocumentSpec::from_app(&app);
+    let json = serde_json::to_value(&doc).expect("serialize doc");
+    let doc2: DocumentSpec = serde_json::from_value(json).expect("deserialize doc");
+    assert_eq!(doc, doc2);
+    let rendered = render_document(&doc2).expect("render doc");
+    let re_report = verify_source(&rendered);
+    assert!(
+        re_report.valid,
+        "roundtripped document should verify cleanly: {:?}",
+        re_report.diagnostics
+    );
+
+    // Rewrite ops: edit props and rename action referenced by on-long-press/on-double-tap/on-confirm/on-dismiss
+    let rewritten = refinel_core::apply_rewrites(
+        src,
+        &[
+            refinel_core::RewriteOp::SetNodePropLiteral {
+                node_id: "docs_link".to_string(),
+                prop: "label".to_string(),
+                value: LiteralValue::Str("Documentation".to_string()),
+            },
+            refinel_core::RewriteOp::Rename {
+                target: refinel_core::RenameTarget::Action,
+                from: Some("on-gesture".to_string()),
+                to: "on-any-gesture".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+        ],
+    )
+    .expect("rewrite");
+    assert!(rewritten.contains("\"Documentation\""));
+    assert!(rewritten.contains("(call on-any-gesture)"));
+    assert!(verify_source(&rewritten).valid);
+
+    // Runtime evaluation + alert single-callback & state reset contract
+    let mut rt = Runtime::new(app).expect("runtime");
+    let host = MockCapabilityHost::new();
+
+    let alert_node = rt.tree().find_by_id("confirm_delete").expect("alert rendered");
+    assert_eq!(alert_node.kind, "alert");
+    assert_eq!(
+        alert_node.props.iter().find(|p| p.name == "bind").unwrap().value,
+        ResolvedPropValue::StateBind {
+            state_name: "show-alert".to_string(),
+            value: "false".to_string(),
+        }
+    );
+
+    // Open alert
+    rt.dispatch_action("open-alert", &[], &host).await.expect("open alert");
+    let alert_open = rt.tree().find_by_id("confirm_delete").unwrap();
+    assert_eq!(
+        alert_open.props.iter().find(|p| p.name == "bind").unwrap().value,
+        ResolvedPropValue::StateBind {
+            state_name: "show-alert".to_string(),
+            value: "true".to_string(),
+        }
+    );
+    let confirm_action = match &alert_open.props.iter().find(|p| p.name == "on-confirm").unwrap().value {
+        ResolvedPropValue::Action { name, args } => (name.clone(), args.clone()),
+        other => panic!("expected Action, got {other:?}"),
+    };
+    let dismiss_action = match &alert_open.props.iter().find(|p| p.name == "on-dismiss").unwrap().value {
+        ResolvedPropValue::Action { name, args } => (name.clone(), args.clone()),
+        other => panic!("expected Action, got {other:?}"),
+    };
+
+    // Confirm path: resets bound bool state to false and invokes ONLY on-confirm
+    rt.set_state("show-alert", RuntimeValue::Bool(false)).expect("reset state");
+    rt.dispatch_action(&confirm_action.0, &confirm_action.1, &host)
+        .await
+        .expect("confirm");
+    assert_eq!(rt.state().get("show-alert"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(rt.state().get("confirmed"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(rt.state().get("dismissed"), Some(&RuntimeValue::Int(0)));
+
+    // Re-open and dismiss path: resets bound bool state to false and invokes ONLY on-dismiss
+    rt.dispatch_action("open-alert", &[], &host).await.expect("re-open");
+    rt.set_state("show-alert", RuntimeValue::Bool(false)).expect("reset state");
+    rt.dispatch_action(&dismiss_action.0, &dismiss_action.1, &host)
+        .await
+        .expect("dismiss");
+    assert_eq!(rt.state().get("show-alert"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(rt.state().get("confirmed"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(rt.state().get("dismissed"), Some(&RuntimeValue::Int(1)));
+
+    // Schema docs checks: for :key uniqueness & ime-action :next label-only
+    let views_ref = refinel_core::schema::language_reference_json(Some("views")).unwrap();
+    let for_desc = views_ref["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["kind"] == "for")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        for_desc.contains("unique"),
+        "expected for description to document unique :key requirement, got: {for_desc}"
+    );
+    let ime_desc = refinel_core::schema::prop_description("ime-action");
+    assert!(
+        ime_desc.contains("label only") || ime_desc.contains("does not automatically"),
+        "expected ime-action description to document :next as label-only, got: {ime_desc}"
+    );
+}
+
+#[test]
+fn wave1_verify_rejects_invalid_views_alert_placement_stepper_types_and_props() {
+    // 1. progress rejects :bg, :max <= 0, missing :value, and children
+    let bad_progress = r##"
+(app BadProgress
+  (screen Home
+    (view
+      (vstack :id "root"
+        (progress :id "p1" :value 0.5 :bg "#EEEEEE" :max 0)
+        (progress :id "p2" (text :id "c" :value "no"))))))
+"##;
+    let r = verify_source(bad_progress);
+    assert!(!r.valid);
+    let codes: Vec<&str> = r.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"invalid_prop"), "progress must reject :bg: {codes:?}");
+    assert!(codes.contains(&"invalid_prop_value"), "progress must reject :max 0: {codes:?}");
+    assert!(codes.contains(&"missing_required_prop"), "progress must require :value: {codes:?}");
+    assert!(codes.contains(&"unexpected_children"), "progress must reject children: {codes:?}");
+
+    // 2. stepper rejects float min/max/step when bound to :int state, and min >= max
+    let bad_stepper = r##"
+(app BadStepper
+  (screen Home
+    (state count :int 0)
+    (state fstep :float 0.5)
+    (view
+      (vstack :id "root"
+        (stepper :id "s1" :bind count :min 0.5 :max 10.5 :step 0.5)
+        (stepper :id "s2" :bind count :step fstep)
+        (stepper :id "s3" :bind count :min 10 :max 5 :step 0)))))
+"##;
+    let r = verify_source(bad_stepper);
+    assert!(!r.valid);
+    let msgs: Vec<&str> = r.diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert!(
+        msgs.iter().any(|m| m.contains("stepper ':min' must be :int")),
+        "expected int mismatch for min: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("stepper ':max' must be :int")),
+        "expected int mismatch for max: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("stepper ':step' must be :int")),
+        "expected int mismatch for step: {msgs:?}"
+    );
+    assert!(
+        msgs.iter().any(|m| m.contains("must be less than ':max'")),
+        "expected min < max error: {msgs:?}"
+    );
+
+    // 3. alert placement: rejected as screen root, component root, inside if, inside for, inside button
+    let alert_screen_root = r##"
+(app AlertRoot
+  (screen Home
+    (state open :bool false)
+    (view
+      (alert :id "a" :bind open :title "Root"))))
+"##;
+    let r = verify_source(alert_screen_root);
+    assert!(!r.valid);
+    assert!(
+        r.diagnostics.iter().any(|d| d.code == "invalid_alert_parent"),
+        "expected invalid_alert_parent for screen root: {:?}",
+        r.diagnostics
+    );
+
+    let alert_comp_root = r##"
+(app AlertCompRoot
+  (component MyAlert [open :bool]
+    (view
+      (alert :id "a" :bind open :title "Comp")))
+  (screen Home
+    (view (vstack :id "root" (text :id "t" :value "ok")))))
+"##;
+    let r = verify_source(alert_comp_root);
+    assert!(!r.valid);
+    assert!(
+        r.diagnostics.iter().any(|d| d.code == "invalid_alert_parent"),
+        "expected invalid_alert_parent for component root: {:?}",
+        r.diagnostics
+    );
+
+    let alert_in_if_and_for = r##"
+(app AlertInControlFlow
+  (screen Home
+    (state open :bool false)
+    (state items (list :string) ["a"])
+    (view
+      (vstack :id "root"
+        (if :id "cond" open
+          (alert :id "a1" :bind open :title "In If"))
+        (for :id "loop" [it items]
+          (alert :id "a2" :bind open :title it))
+        (button :id "b" :label "Btn"
+          (alert :id "a3" :bind open :title "In Button"))))))
+"##;
+    let r = verify_source(alert_in_if_and_for);
+    assert!(!r.valid);
+    let alert_errs: Vec<_> = r
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "invalid_alert_parent")
+        .collect();
+    assert_eq!(
+        alert_errs.len(),
+        3,
+        "expected 3 invalid_alert_parent diagnostics (if, for, button), got: {:?}",
+        r.diagnostics
+    );
+
+    // 4. link requires at least one of :label, :icon, or child view nodes; rich children are valid
+    let bad_link = r##"
+(app BadLink
+  (screen Home
+    (view
+      (vstack :id "root"
+        (link :id "l1" :url "https://example.com")))))
+"##;
+    let r = verify_source(bad_link);
+    assert!(!r.valid);
+    let codes: Vec<&str> = r.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"missing_required_prop"), "codes: {codes:?}");
+
+    let good_link_children = r##"
+(app GoodLinkChildren
+  (screen Home
+    (view
+      (vstack :id "root"
+        (link :id "l2" :url "https://example.com"
+          (text :id "child" :value "Read docs"))))))
+"##;
+    let r = verify_source(good_link_children);
+    assert!(r.valid, "expected valid link with children, got: {:?}", r.diagnostics);
+
+    // 5. on-long-press / on-double-tap rejected on button; invalid ime-action / a11y-role rejected
+    let bad_props = r##"
+(app BadProps
+  (screen Home
+    (state s :string "")
+    (action ping [] (do))
+    (view
+      (vstack :id "root"
+        (button :id "b" :label "Nope" :on-long-press (call ping) :on-double-tap (call ping))
+        (text-field :id "tf" :bind s :ime-action :unknown)
+        (text :id "t" :value "Hi" :a11y-role :checkbox)))))
+"##;
+    let r = verify_source(bad_props);
+    assert!(!r.valid);
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop" && d.message.contains("on-long-press")),
+        "button must reject :on-long-press: {:?}",
+        r.diagnostics
+    );
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop" && d.message.contains("on-double-tap")),
+        "button must reject :on-double-tap: {:?}",
+        r.diagnostics
+    );
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value" && d.message.contains(":ime-action")),
+        "invalid :ime-action must be rejected: {:?}",
+        r.diagnostics
+    );
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_prop_value" && d.message.contains(":a11y-role")),
+        "invalid :a11y-role must be rejected: {:?}",
+        r.diagnostics
+    );
+}
+
+#[test]
+fn math_builtins_verify_and_evaluate_edge_cases() {
+    use refinel_core::{clamp_to_int32, eval_pure_function, refinel_round};
+
+    // Direct helper edge-case checks (plan v3 §3.8)
+    assert_eq!(refinel_round(0.49999999999999994), 0);
+    assert_eq!(refinel_round(-0.49999999999999994), 0);
+    assert_eq!(refinel_round(0.5), 1);
+    assert_eq!(refinel_round(-0.5), -1);
+    assert_eq!(refinel_round(2.5), 3);
+    assert_eq!(refinel_round(-2.5), -3);
+    let two_52_plus_1 = (1_u64 << 52) as f64 + 1.0;
+    assert_eq!(refinel_round(two_52_plus_1), 2_147_483_647);
+    assert_eq!(refinel_round(-two_52_plus_1), -2_147_483_648);
+    assert_eq!(refinel_round(f64::NAN), 0);
+    assert_eq!(refinel_round(f64::INFINITY), 2_147_483_647);
+    assert_eq!(refinel_round(f64::NEG_INFINITY), -2_147_483_648);
+    assert_eq!(clamp_to_int32(f64::NAN), 0);
+    assert_eq!(clamp_to_int32(f64::INFINITY), 2_147_483_647);
+    assert_eq!(clamp_to_int32(f64::NEG_INFINITY), -2_147_483_648);
+    assert_eq!(clamp_to_int32(3_000_000_000.0), 2_147_483_647);
+    assert_eq!(clamp_to_int32(-3_000_000_000.0), -2_147_483_648);
+
+    // End-to-end pure function verification & runtime evaluation
+    let src = r##"
+(app MathApp
+  (fn f-floor [x :float] :int (floor x))
+  (fn f-ceil [x :float] :int (ceil x))
+  (fn f-round [x :float] :int (round x))
+  (fn f-sqrt [x :float] :float (sqrt x))
+  (fn f-pow [b :float e :float] :float (pow b e))
+  (fn f-int-math [n :int] :int (+ (floor n) (+ (ceil n) (round n))))
+  (screen Home
+    (view (text :id "root" :value "math"))))
+"##;
+    let rep = verify_source(src);
+    assert!(rep.valid, "math builtins should verify: {:?}", rep.diagnostics);
+    let app = parse_app(src).expect("parse");
+
+    assert_eq!(
+        eval_pure_function(&app, None, "f-floor", &[RuntimeValue::Float(2.9)]).unwrap(),
+        RuntimeValue::Int(2)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-floor", &[RuntimeValue::Float(-2.1)]).unwrap(),
+        RuntimeValue::Int(-3)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-floor", &[RuntimeValue::Float(f64::NAN)]).unwrap(),
+        RuntimeValue::Int(0)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-floor", &[RuntimeValue::Float(f64::INFINITY)]).unwrap(),
+        RuntimeValue::Int(2_147_483_647)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-floor", &[RuntimeValue::Float(f64::NEG_INFINITY)]).unwrap(),
+        RuntimeValue::Int(-2_147_483_648)
+    );
+
+    assert_eq!(
+        eval_pure_function(&app, None, "f-ceil", &[RuntimeValue::Float(2.1)]).unwrap(),
+        RuntimeValue::Int(3)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-ceil", &[RuntimeValue::Float(-2.9)]).unwrap(),
+        RuntimeValue::Int(-2)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-ceil", &[RuntimeValue::Float(f64::NAN)]).unwrap(),
+        RuntimeValue::Int(0)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-ceil", &[RuntimeValue::Float(f64::INFINITY)]).unwrap(),
+        RuntimeValue::Int(2_147_483_647)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-ceil", &[RuntimeValue::Float(f64::NEG_INFINITY)]).unwrap(),
+        RuntimeValue::Int(-2_147_483_648)
+    );
+
+    for (input, expected) in [
+        (0.49999999999999994, 0),
+        (-0.49999999999999994, 0),
+        (0.5, 1),
+        (-0.5, -1),
+        (2.5, 3),
+        (-2.5, -3),
+        (two_52_plus_1, 2_147_483_647),
+        (-two_52_plus_1, -2_147_483_648),
+        (f64::NAN, 0),
+        (f64::INFINITY, 2_147_483_647),
+        (f64::NEG_INFINITY, -2_147_483_648),
+    ] {
+        assert_eq!(
+            eval_pure_function(&app, None, "f-round", &[RuntimeValue::Float(input)]).unwrap(),
+            RuntimeValue::Int(expected),
+            "round({input}) mismatch"
+        );
+    }
+
+    assert_eq!(
+        eval_pure_function(&app, None, "f-sqrt", &[RuntimeValue::Float(9.0)]).unwrap(),
+        RuntimeValue::Float(3.0)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-sqrt", &[RuntimeValue::Float(-4.0)]).unwrap(),
+        RuntimeValue::Float(0.0)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-sqrt", &[RuntimeValue::Float(f64::NAN)]).unwrap(),
+        RuntimeValue::Float(0.0)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-sqrt", &[RuntimeValue::Float(f64::INFINITY)]).unwrap(),
+        RuntimeValue::Float(0.0)
+    );
+
+    assert_eq!(
+        eval_pure_function(&app, None, "f-pow", &[RuntimeValue::Float(2.0), RuntimeValue::Float(10.0)]).unwrap(),
+        RuntimeValue::Float(1024.0)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-pow", &[RuntimeValue::Float(-1.0), RuntimeValue::Float(0.5)]).unwrap(),
+        RuntimeValue::Float(0.0)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-pow", &[RuntimeValue::Float(1e300), RuntimeValue::Float(2.0)]).unwrap(),
+        RuntimeValue::Float(0.0)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-pow", &[RuntimeValue::Float(0.0), RuntimeValue::Float(-1.0)]).unwrap(),
+        RuntimeValue::Float(0.0)
+    );
+    assert_eq!(
+        eval_pure_function(&app, None, "f-int-math", &[RuntimeValue::Int(7)]).unwrap(),
+        RuntimeValue::Int(21)
+    );
+
+    // Negative type check
+    let bad_math = r##"
+(app BadMath
+  (fn f1 [] :int (floor "abc"))
+  (fn f2 [] :float (pow 2.0 "x"))
+  (screen Home (view (text :id "root" :value "x"))))
+"##;
+    let bad_rep = verify_source(bad_math);
+    assert!(!bad_rep.valid);
+    assert!(bad_rep.diagnostics.iter().all(|d| d.code == "type_mismatch"));
+}
+
+#[tokio::test]
+async fn wave1_new_capabilities_verify_needs_logic_and_execute_in_mock_host() {
+    let src = r##"
+(app CapTest
+  (capabilities
+    (use http/put-json)
+    (use http/patch-json)
+    (use http/delete)
+    (use storage/get)
+    (use storage/set)
+    (use storage/remove)
+    (use url/open))
+  (screen Home
+    (state last-status :int 0)
+    (state stored :string "missing")
+    (state opened :bool false)
+    (action test-http []
+      (let [r1 (http/put-json "https://example.com/item" "{\"a\":1}")
+            r2 (http/patch-json "https://example.com/item" "{\"a\":2}")
+            r3 (http/delete "https://example.com/item")]
+        (match r1
+          (case (ok resp) (set! last-status (. resp status)))
+          (case (err _) (set! last-status -1)))))
+    (action test-storage []
+      (do
+        (await (storage/set "token" "abc123"))
+        (let [v (storage/get "token")]
+          (match v
+            (case (some s) (set! stored s))
+            (case none (set! stored "missing"))))))
+    (action test-storage-remove []
+      (do
+        (await (storage/remove "token"))
+        (let [v (storage/get "token")]
+          (match v
+            (case (some s) (set! stored s))
+            (case none (set! stored "removed"))))))
+    (action test-url [target :string]
+      (set! opened (url/open target)))
+    (view
+      (vstack :id "root"
+        (text :id "status" :value (str last-status))))))
+"##;
+
+    let report = verify_source(src);
+    assert!(
+        report.valid,
+        "new capabilities should verify cleanly: {:?}",
+        report.diagnostics
+    );
+
+    // needs_logic_support() must return true for storage/get and http/* capabilities
+    let storage_only = r##"
+(app StorageOnly
+  (capabilities (use storage/get))
+  (screen Home (view (text :id "root" :value "ok"))))
+"##;
+    assert!(parse_app(storage_only).unwrap().needs_logic_support());
+
+    let http_delete_only = r##"
+(app HttpDelOnly
+  (capabilities (use http/delete))
+  (screen Home (view (text :id "root" :value "ok"))))
+"##;
+    assert!(parse_app(http_delete_only).unwrap().needs_logic_support());
+
+    let app = parse_app(src).expect("parse");
+    let mut rt = Runtime::new(app).expect("runtime");
+    let host = MockCapabilityHost::new();
+
+    rt.dispatch_action("test-http", &[], &host).await.expect("http");
+    assert_eq!(rt.state().get("last-status"), Some(&RuntimeValue::Int(200)));
+
+    rt.dispatch_action("test-storage", &[], &host).await.expect("storage set/get");
+    assert_eq!(
+        rt.state().get("stored"),
+        Some(&RuntimeValue::Str("abc123".to_string()))
+    );
+
+    rt.dispatch_action("test-storage-remove", &[], &host)
+        .await
+        .expect("storage remove");
+    assert_eq!(
+        rt.state().get("stored"),
+        Some(&RuntimeValue::Str("removed".to_string()))
+    );
+
+    rt.dispatch_action(
+        "test-url",
+        &[RuntimeValue::Str("https://example.com".to_string())],
+        &host,
+    )
+    .await
+    .expect("url valid");
+    assert_eq!(rt.state().get("opened"), Some(&RuntimeValue::Bool(true)));
+
+    rt.dispatch_action(
+        "test-url",
+        &[RuntimeValue::Str("mailto:test@example.com".to_string())],
+        &host,
+    )
+    .await
+    .expect("mailto valid");
+    assert_eq!(rt.state().get("opened"), Some(&RuntimeValue::Bool(true)));
+
+    rt.dispatch_action(
+        "test-url",
+        &[RuntimeValue::Str("javascript:alert(1)".to_string())],
+        &host,
+    )
+    .await
+    .expect("js rejected");
+    assert_eq!(rt.state().get("opened"), Some(&RuntimeValue::Bool(false)));
+
+    rt.dispatch_action(
+        "test-url",
+        &[RuntimeValue::Str("file:///etc/passwd".to_string())],
+        &host,
+    )
+    .await
+    .expect("file rejected");
+    assert_eq!(rt.state().get("opened"), Some(&RuntimeValue::Bool(false)));
+
+    let calls = host.calls();
+    let recorded: Vec<&str> = calls.iter().map(|c| c.capability.as_str()).collect();
+    assert!(recorded.contains(&"http/put-json"));
+    assert!(recorded.contains(&"http/patch-json"));
+    assert!(recorded.contains(&"http/delete"));
+    assert!(recorded.contains(&"storage/set"));
+    assert!(recorded.contains(&"storage/get"));
+    assert!(recorded.contains(&"storage/remove"));
+    assert!(recorded.contains(&"url/open"));
+}
+
+#[test]
+fn phase2_new_views_parse_verify_and_runtime_contracts() {
+    use refinel_core::document::DocumentSpec;
+    use refinel_core::printer::render_document;
+    let src = r##"
+(app Phase2Views
+  (screen Home
+    (state open-sheet :bool false)
+    (state open-dialog :bool false)
+    (state active-tab :string "unknown")
+    (state choice :string "Small")
+    (state expanded :bool false)
+    (action on-close [] (set! open-sheet false))
+    (action on-pick [] (set! choice "Large"))
+    (view
+      (vstack :id "root" :gap 12
+        (tabs :id "main_tabs" :bind active-tab :position :top :on-change (call on-pick)
+          (tab :id "tab_dis" :value "disabled-tab" :label "Off" :disabled true
+            (text :id "t_dis_body" :value "Disabled body"))
+          (tab :id "tab_a" :value "a" :label "First" :icon :icon/home
+            (text :id "t_a_body" :value "Tab A body"))
+          (tab :id "tab_b" :value "b" :label "Second"
+            (text :id "t_b_body" :value "Tab B body")))
+        (radio-group :id "sizes" :bind choice :options ["Small" "Medium" "Large"] :direction :horizontal :gap 8)
+        (disclosure :id "more" :bind expanded :label "Details" :icon :icon/info :gap 6
+          (text :id "disc_body" :value "Inside disclosure"))
+        (sheet :id "my_sheet" :bind open-sheet :on-dismiss (call on-close) :radius 20 :bg "#FFFFFF"
+          (text :id "sheet_body" :value "Sheet content"))
+        (dialog :id "my_dialog" :bind open-dialog :dismissible true :max-width 360 :border 1 :border-color "#CCCCCC" :border-style :dashed
+          (text :id "dialog_body" :value "Dialog content"))))))
+"##;
+    let report = verify_source(src);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let app = parse_app(src).expect("parse");
+    let mut rt = Runtime::new(app).expect("runtime");
+
+    // M5 fallback: active-tab is "unknown", tab 0 is disabled -> tab 1 ("a") is active
+    // M11: tabs emits all tab children; only active tab has children evaluated
+    let tabs_node = rt.find_rendered_node("main_tabs").expect("tabs node");
+    assert_eq!(tabs_node.children.len(), 3);
+    assert_eq!(tabs_node.children[0].active_branch, Some(false));
+    assert!(tabs_node.children[0].children.is_empty());
+    assert_eq!(tabs_node.children[1].active_branch, Some(true));
+    assert_eq!(tabs_node.children[1].children.len(), 1);
+    assert_eq!(tabs_node.children[1].children[0].id, "t_a_body");
+    assert_eq!(tabs_node.children[2].active_branch, Some(false));
+    assert!(tabs_node.children[2].children.is_empty());
+
+    // Switch active-tab to "b" and verify active tab switches cleanly
+    rt.set_state("active-tab", RuntimeValue::Str("b".to_string()))
+        .expect("set active-tab");
+    let tabs_node = rt.find_rendered_node("main_tabs").expect("tabs node");
+    assert_eq!(tabs_node.children[1].active_branch, Some(false));
+    assert!(tabs_node.children[1].children.is_empty());
+    assert_eq!(tabs_node.children[2].active_branch, Some(true));
+    assert_eq!(tabs_node.children[2].children.len(), 1);
+
+    // M11: disclosure, sheet, and dialog ALWAYS evaluate and emit children even when bind == false
+    let disc = rt.find_rendered_node("more").expect("disclosure");
+    assert_eq!(disc.children.len(), 1);
+    assert_eq!(disc.children[0].id, "disc_body");
+
+    let sheet = rt.find_rendered_node("my_sheet").expect("sheet");
+    assert_eq!(sheet.children.len(), 1);
+    assert_eq!(sheet.children[0].id, "sheet_body");
+
+    let dialog = rt.find_rendered_node("my_dialog").expect("dialog");
+    assert_eq!(dialog.children.len(), 1);
+    assert_eq!(dialog.children[0].id, "dialog_body");
+
+    // Document + printer roundtrip
+    let doc = DocumentSpec::from_app(rt.app());
+    let rendered = render_document(&doc).expect("render document");
+    let roundtrip = verify_source(&rendered);
+    assert!(roundtrip.valid, "roundtrip errors: {:?}", roundtrip.diagnostics);
+}
+
+#[test]
+fn phase2_overlay_and_view_placement_errors() {
+    // 1. sheet as screen root
+    let root_sheet = r#"
+(app Bad
+  (screen Home
+    (state open :bool false)
+    (view (sheet :id "s" :bind open (text :id "t" :value "hi")))))
+"#;
+    let r = verify_source(root_sheet);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_parent"));
+
+    // 2. dialog inside if
+    let dialog_in_if = r#"
+(app Bad
+  (screen Home
+    (state show :bool true)
+    (state open :bool false)
+    (view
+      (vstack :id "root"
+        (if :id "cond" show
+          (vstack :id "inner"
+            (dialog :id "d" :bind open (text :id "t" :value "hi"))))))))
+"#;
+    let r = verify_source(dialog_in_if);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_ancestor"));
+
+    // 3. sheet inside for
+    let sheet_in_for = r#"
+(app Bad
+  (screen Home
+    (state items (list :string) ["a"])
+    (state open :bool false)
+    (view
+      (vstack :id "root"
+        (for :id "loop" [item items]
+          (box :id "row"
+            (sheet :id "s" :bind open (text :id "t" :value item))))))))
+"#;
+    let r = verify_source(sheet_in_for);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_ancestor"));
+
+    // 4. dialog inside tab
+    let dialog_in_tab = r#"
+(app Bad
+  (screen Home
+    (state cur :string "a")
+    (state open :bool false)
+    (view
+      (vstack :id "root"
+        (tabs :id "ts" :bind cur
+          (tab :id "t1" :value "a" :label "A"
+            (box :id "b"
+              (dialog :id "d" :bind open (text :id "x" :value "hi")))))))))
+"#;
+    let r = verify_source(dialog_in_tab);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_ancestor"));
+
+    // 5. sheet inside disclosure
+    let sheet_in_disc = r#"
+(app Bad
+  (screen Home
+    (state exp :bool true)
+    (state open :bool false)
+    (view
+      (vstack :id "root"
+        (disclosure :id "disc" :bind exp :label "More"
+          (box :id "b"
+            (sheet :id "s" :bind open (text :id "x" :value "hi"))))))))
+"#;
+    let r = verify_source(sheet_in_disc);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_ancestor"));
+
+    // 6. nested sheet inside dialog
+    let sheet_in_dialog = r#"
+(app Bad
+  (screen Home
+    (state a :bool false)
+    (state b :bool false)
+    (view
+      (vstack :id "root"
+        (dialog :id "d" :bind a
+          (box :id "inner"
+            (sheet :id "s" :bind b (text :id "x" :value "hi"))))))))
+"#;
+    let r = verify_source(sheet_in_dialog);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_ancestor"));
+
+    // 7. sheet as component root
+    let sheet_comp_root = r#"
+(app Bad
+  (state open :bool false)
+  (component MySheet
+    (view (sheet :id "s" :bind open (text :id "t" :value "hi"))))
+  (screen Home
+    (view (vstack :id "root" (text :id "ok" :value "ok")))))
+"#;
+    let r = verify_source(sheet_comp_root);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_parent"));
+
+    // 8. duplicate tab :value & non-tab child in tabs
+    let bad_tabs = r#"
+(app Bad
+  (screen Home
+    (state cur :string "a")
+    (view
+      (vstack :id "root"
+        (tabs :id "ts" :bind cur
+          (tab :id "t1" :value "a" :label "A" (text :id "x1" :value "1"))
+          (tab :id "t2" :value "a" :label "A2" (text :id "x2" :value "2"))
+          (text :id "stray" :value "nope"))))))
+"#;
+    let r = verify_source(bad_tabs);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "duplicate_tab_value"));
+    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_tabs_child"));
+}
+
+#[test]
+fn phase2_flex_scroll_and_on_refresh_rules() {
+    // Valid flex + fixed-height intermediate scroll + pull-to-refresh
+    let ok = r#"
+(app FlexOk
+  (screen Home
+    (state cur :string "a")
+    (action reload [] (set! cur "a"))
+    (view
+      (vstack :id "root" :scroll :vertical :on-refresh (call reload)
+        (hstack :id "row" :width :fill
+          (box :id "left" :flex 1 (text :id "l" :value "L"))
+          (box :id "right" :flex 2 (text :id "r" :value "R")))
+        (box :id "fixed_box" :height 300
+          (vstack :id "inner_v" :height :fill
+            (box :id "top" :flex 1 (text :id "t" :value "Top"))))
+        (box :id "fixed_tabs" :height 320
+          (tabs :id "bt" :bind cur :position :bottom
+            (tab :id "t1" :value "a" :label "A" (text :id "tb" :value "Body"))))))))
+"#;
+    let report = verify_source(ok);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    // Reject non-:start :justify on flex stack
+    let bad_justify = r#"
+(app Bad
+  (screen Home
+    (view
+      (hstack :id "root" :justify :space-between
+        (box :id "a" :flex 1 (text :id "t" :value "x"))))))
+"#;
+    let r = verify_source(bad_justify);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "flex_in_justified_stack"));
+
+    // Reject vertical :flex under unbounded vertical scroll (even through :height :fill)
+    let bad_scroll_flex = r#"
+(app Bad
+  (screen Home
+    (view
+      (vstack :id "root" :scroll :vertical
+        (box :id "mid" :height :fill
+          (vstack :id "inner"
+            (box :id "a" :flex 1 (text :id "t" :value "x"))))))))
+"#;
+    let r = verify_source(bad_scroll_flex);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "flex_in_unbounded_scroll"));
+
+    // Reject tabs :position :bottom under unbounded vertical scroll
+    let bad_tabs_bottom = r#"
+(app Bad
+  (screen Home
+    (state cur :string "a")
+    (view
+      (vstack :id "root" :scroll :vertical
+        (tabs :id "bt" :bind cur :position :bottom
+          (tab :id "t1" :value "a" :label "A" (text :id "tb" :value "Body")))))))
+"#;
+    let r = verify_source(bad_tabs_bottom);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "tabs_bottom_in_unbounded_scroll"));
+
+    // Reject :on-refresh without vertical scroll
+    let bad_refresh = r#"
+(app Bad
+  (screen Home
+    (state n :int 0)
+    (action reload [] (set! n 1))
+    (view
+      (vstack :id "root" :on-refresh (call reload)
+        (text :id "t" :value "hi")))))
+"#;
+    let r = verify_source(bad_refresh);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_on_refresh"));
+}
+
+#[test]
+fn phase2_styling_input_transitions_and_rtl() {
+    use refinel_core::document::DocumentSpec;
+    use refinel_core::printer::render_document;
+    let src = r##"
+(app StyledApp
+  (tokens
+    (color :accent :light "#2563EB" :dark "#60A5FA"))
+  (styles
+    (style :card :border-style :dotted :shadow-color :color/accent :shadow-x 2 :shadow-y 6 :shadow-blur 14 :layout-direction :rtl))
+  (screen Home
+    (state show :bool true)
+    (state email :string "")
+    (state pass :string "")
+    (view
+      (vstack :id "root" :layout-direction :rtl :gap 8
+        (box :id "rad" :style :style/card :bg (radial-gradient :color/accent (stop "#112233" 80%)) :border 2 :border-color "#000000" :border-style :dashed :shadow-color "#FF000080" :shadow-x -2 :shadow-y 4 :shadow-blur 10
+          (text :id "lbl" :value "Radial"))
+        (text-field :id "tf" :bind email :keyboard-type :email :max-length 20)
+        (password-field :id "pf" :bind pass :max-length 12)
+        (if :id "banner_if" :transition :slide-down :duration 300 show
+          (text :id "banner" :value "Hello"))))))
+"##;
+    let report = verify_source(src);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let app = parse_app(src).expect("parse");
+    let rt = Runtime::new(app).expect("runtime");
+
+    let rad = rt.find_rendered_node("rad").expect("rad");
+    let bg = rad.props.iter().find(|p| p.name == "bg").expect("bg prop");
+    match &bg.value {
+        ResolvedPropValue::RadialGradient { stops } => {
+            assert_eq!(stops.len(), 2);
+            assert_eq!(stops[0].light, "#2563EB");
+            assert_eq!(stops[0].dark, "#60A5FA");
+            assert!((stops[0].position - 0.0).abs() < 1e-6);
+            assert_eq!(stops[1].light, "#112233");
+            assert!((stops[1].position - 0.8).abs() < 1e-6);
+        }
+        other => panic!("expected RadialGradient, got {other:?}"),
+    }
+    let shadow_color = rad
+        .props
+        .iter()
+        .find(|p| p.name == "shadow-color")
+        .expect("shadow-color");
+    assert_eq!(
+        shadow_color.value,
+        ResolvedPropValue::Color {
+            light: "#FF000080".to_string(),
+            dark: "#FF000080".to_string(),
+        }
+    );
+
+    // M2: if :transition and :duration preserved in RenderNode.props
+    let if_node = rt.find_rendered_node("banner_if").expect("banner_if");
+    assert_eq!(if_node.active_branch, Some(true));
+    assert!(if_node.props.iter().any(|p| p.name == "transition"));
+    assert!(if_node.props.iter().any(|p| p.name == "duration"));
+
+    // Document + printer roundtrip preserves radial-gradient & if :transition
+    let doc = DocumentSpec::from_app(rt.app());
+    let rendered = render_document(&doc).expect("render doc");
+    assert!(rendered.contains("(radial-gradient"));
+    assert!(rendered.contains(":transition :slide-down"));
+    assert!(verify_source(&rendered).valid);
+
+    // Reject 2-branch if/else with :transition
+    let bad_if = r#"
+(app Bad
+  (screen Home
+    (state show :bool true)
+    (view
+      (vstack :id "root"
+        (if :id "c" :transition :fade show
+          (text :id "a" :value "A")
+          (text :id "b" :value "B"))))))
+"#;
+    let r = verify_source(bad_if);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_if_transition"));
+}
+
+#[tokio::test]
+async fn phase2_derived_topo_sort_verify_runtime_and_rewrite() {
+    use refinel_core::document::{DerivedSpec, ExprSpec, TypeSpec};
+    use refinel_core::{RemoveTarget, RenameTarget, UpsertTarget, topo_sort_deriveds};
+    let src = r#"
+(app DerivedApp
+  (state price :int 100)
+  (derived total-with-tax :float (* doubled-price 1.1))
+  (derived doubled-price :int (* price 2))
+  (screen Home
+    (state qty :int 3)
+    (state log :string "")
+    (state change-hits :int 0)
+    (derived summary :string (str "Total: " grand-total))
+    (derived grand-total :float (* total-with-tax qty))
+    (on-change grand-total (call on-total-changed))
+    (action on-total-changed []
+      (set! change-hits (+ change-hits 1)))
+    (action bump-and-log []
+      (do
+        (set! qty (+ qty 1))
+        (set! log summary)))
+    (view
+      (vstack :id "root"
+        (text :id "out" :value summary)))))
+"#;
+    let report = verify_source(src);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+
+    let app = parse_app(src).expect("parse");
+    // Check topo_sort_deriveds order (dependencies before dependents)
+    let app_order = topo_sort_deriveds(&app.derived).expect("app topo");
+    assert_eq!(app.derived[app_order[0]].name, "doubled-price");
+    assert_eq!(app.derived[app_order[1]].name, "total-with-tax");
+
+    let scr_order = topo_sort_deriveds(&app.screens[0].derived).expect("screen topo");
+    assert_eq!(app.screens[0].derived[scr_order[0]].name, "grand-total");
+    assert_eq!(app.screens[0].derived[scr_order[1]].name, "summary");
+
+    // Runtime evaluation & snapshot.derived (never polluting mutable state!)
+    let mut rt = Runtime::new(app).expect("runtime");
+    let snap = rt.snapshot();
+    assert!(!snap.state.contains_key("summary"));
+    assert!(!snap.state.contains_key("doubled-price"));
+    assert_eq!(snap.derived.get("doubled-price"), Some(&RuntimeValue::Int(200)));
+    assert_eq!(
+        snap.derived.get("summary"),
+        Some(&RuntimeValue::Str("Total: 660".to_string()))
+    );
+
+    // Mid-action (set! qty 4) must immediately update subsequent read of summary AND trigger on-change
+    let host = MockCapabilityHost::new();
+    rt.dispatch_action("bump-and-log", &[], &host)
+        .await
+        .expect("dispatch");
+    assert_eq!(
+        rt.state().get("log"),
+        Some(&RuntimeValue::Str("Total: 880".to_string()))
+    );
+    assert_eq!(rt.state().get("change-hits"), Some(&RuntimeValue::Int(1)));
+
+    // Verify cycle detection, viewport rejection, and read-only set!/:bind rejection
+    let bad_derived = r#"
+(app BadDerived
+  (state x :int 1)
+  (derived a :int (+ b 1))
+  (derived b :int (+ a 1))
+  (derived bad-vp :float viewport-width)
+  (screen Home
+    (state flag :bool false)
+    (derived d-flag :bool flag)
+    (action mutate [] (set! d-flag true))
+    (view
+      (vstack :id "root"
+        (toggle :id "t" :bind d-flag)))))
+"#;
+    let r = verify_source(bad_derived);
+    assert!(!r.valid);
+    assert!(r.diagnostics.iter().any(|d| d.code == "derived_cycle"));
+    assert!(r.diagnostics.iter().any(|d| d.code == "derived_viewport_var"));
+    assert!(
+        r.diagnostics
+            .iter()
+            .filter(|d| d.code == "immutable_derived")
+            .count()
+            >= 2
+    );
+
+    // Rewrite ops: upsert, rename (with propagation), remove derived
+    let (after_upsert, app) = apply_and_verify(
+        src,
+        &[RewriteOp::Upsert {
+            spec: UpsertTarget::Derived {
+                screen_name: Some("Home".to_string()),
+                shared: false,
+                derived: DerivedSpec {
+                    name: "badge".to_string(),
+                    ty: TypeSpec::String,
+                    expr: ExprSpec::Var("summary".to_string()),
+                },
+            },
+        }],
+    )
+    .expect("upsert derived");
+    assert!(app.screens[0].find_derived("badge").is_some());
+
+    let (after_rename, app) = apply_and_verify(
+        &after_upsert,
+        &[
+            RewriteOp::Rename {
+                target: RenameTarget::State,
+                from: Some("qty".to_string()),
+                to: "quantity".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+            RewriteOp::Rename {
+                target: RenameTarget::Derived,
+                from: Some("summary".to_string()),
+                to: "summary-label".to_string(),
+                screen_name: Some("Home".to_string()),
+                category: None,
+            },
+        ],
+    )
+    .expect("rename state & derived");
+    assert!(app.screens[0].find_derived("summary-label").is_some());
+    assert!(after_rename.contains("(* total-with-tax quantity)"));
+
+    let (_, app) = apply_and_verify(
+        &after_rename,
+        &[RewriteOp::Remove {
+            target: RemoveTarget::Derived,
+            name: "badge".to_string(),
+            screen_name: Some("Home".to_string()),
+            category: None,
+            shared: false,
+        }],
+    )
+    .expect("remove derived");
+    assert!(app.screens[0].find_derived("badge").is_none());
+}
+
+#[tokio::test]
+async fn phase2_unicode_scalar_builtins_and_new_capabilities() {
+    use refinel_core::generate_uuid_v4;
+    let src = r#"
+(app StrAndCaps
+  (capabilities
+    (use device/uuid)
+    (use clock/now-ms))
+  (screen Home
+    (state sample :string "a😀b")
+    (state last-id :string "")
+    (state last-ts :float 0.0)
+    (derived sample-len :int (len sample))
+    (derived emoji-slice :string (substring sample 1 2))
+    (derived clamped-slice :string (substring sample -10 99))
+    (derived empty-slice :string (substring sample 2 1))
+    (derived idx-b :int (index-of sample "b"))
+    (derived idx-emoji :int (index-of sample "😀"))
+    (derived idx-missing :int (index-of sample "z"))
+    (derived idx-empty :int (index-of sample ""))
+    (action stamp []
+      (do
+        (set! last-id (device/uuid))
+        (set! last-ts (clock/now-ms))))
+    (view
+      (vstack :id "root"
+        (text :id "out" :value emoji-slice)))))
+"#;
+    let report = verify_source(src);
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
+    assert!(verify_source_for_target(src, Some(TargetId::SwiftUi)).valid);
+    assert!(verify_source_for_target(src, Some(TargetId::Compose)).valid);
+
+    let app = parse_app(src).expect("parse");
+    let mut rt = Runtime::new(app).expect("runtime");
+    let derived = rt.derived_state();
+    assert_eq!(derived.get("sample-len"), Some(&RuntimeValue::Int(3)));
+    assert_eq!(
+        derived.get("emoji-slice"),
+        Some(&RuntimeValue::Str("😀".to_string()))
+    );
+    assert_eq!(
+        derived.get("clamped-slice"),
+        Some(&RuntimeValue::Str("a😀b".to_string()))
+    );
+    assert_eq!(
+        derived.get("empty-slice"),
+        Some(&RuntimeValue::Str(String::new()))
+    );
+    assert_eq!(derived.get("idx-b"), Some(&RuntimeValue::Int(2)));
+    assert_eq!(derived.get("idx-emoji"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(derived.get("idx-missing"), Some(&RuntimeValue::Int(-1)));
+    assert_eq!(derived.get("idx-empty"), Some(&RuntimeValue::Int(0)));
+
+    let host = MockCapabilityHost::new().with_fixed_now_ms(1_712_345_678_901.0);
+    rt.dispatch_action("stamp", &[], &host)
+        .await
+        .expect("stamp");
+    assert_eq!(
+        rt.state().get("last-id"),
+        Some(&RuntimeValue::Str(
+            "00000000-0000-4000-8000-000000000001".to_string()
+        ))
+    );
+    assert_eq!(
+        rt.state().get("last-ts"),
+        Some(&RuntimeValue::Float(1_712_345_678_901.0))
+    );
+
+    // Real RFC 4122 v4 UUID generator sanity check
+    let u1 = generate_uuid_v4();
+    let u2 = generate_uuid_v4();
+    assert_eq!(u1.len(), 36);
+    assert_ne!(u1, u2);
+    assert_eq!(&u1[14..15], "4");
+    assert!(matches!(&u1[19..20], "8" | "9" | "a" | "b"));
+    assert_eq!(u1, u1.to_ascii_lowercase());
+}
+
+// ===========================================================================
+// Hybrid Native-Container + Primitive-Children + Decompose Tests
+// ===========================================================================
+
+#[test]
+fn hybrid_option_disclosure_header_rich_children_and_tab_visual_props_verify_and_render() {
+    let source = r##"
+(app HybridContainers
+  (screen Home
+    (state plan :string "pro")
+    (state seg :string "a")
+    (state sel :string "x")
+    (state tab :string "overview")
+    (state alerts :bool true)
+    (state tos :bool false)
+    (state qty :int 2)
+    (state faq :bool true)
+    (view
+      (vstack :id "root" :gap 12
+        (radio-group :id "plan_rg" :bind plan :direction :vertical
+          (option :id "opt_free" :value "free" :label "Free" :icon :icon/circle)
+          (option :id "opt_pro" :value "pro" :accent "#16A34A" :weight :bold
+            (hstack :id "opt_pro_row" :gap 6 :align :center
+              (text :id "opt_pro_name" :value "Pro" :weight :bold)
+              (text :id "opt_pro_badge" :value "POPULAR" :size 10 :color "#16A34A"))))
+        (segmented :id "seg_ctrl" :bind seg
+          (option :id "seg_a" :value "a" :label "List" :icon :icon/list)
+          (option :id "seg_b" :value "b"
+            (text :id "seg_b_t" :value "Grid" :weight :semibold)))
+        (select :id "sel_ctrl" :bind sel
+          (option :id "sel_x" :value "x" :label "Option X")
+          (option :id "sel_y" :value "y" :disabled true :label "Option Y"))
+        (toggle :id "alerts_tg" :bind alerts
+          (hstack :id "alerts_lbl" :gap 6 :align :center
+            (text :id "alerts_t" :value "Push alerts" :weight :medium)))
+        (checkbox :id "tos_cb" :bind tos
+          (text :id "tos_t" :value "I accept terms" :size 14))
+        (stepper :id "qty_st" :bind qty :min 0 :max 10 :step 1
+          (text :id "qty_t" :value "Guests" :weight :semibold))
+        (link :id "docs_lk" :url "https://example.com"
+          (text :id "docs_t" :value "Read docs" :color "#2563EB"))
+        (disclosure :id "faq_disc" :bind faq
+          (disclosure-header :id "faq_hdr" :gap 8 :padding 4 :bg "#F3F4F6" :radius 6
+            (text :id "faq_title" :value "Billing FAQ" :weight :semibold)
+            (text :id "faq_count" :value "3" :size 11 :color "#2563EB"))
+          (text :id "faq_body" :value "Invoices are sent monthly."))
+        (tabs :id "main_tabs" :bind tab :position :top
+          (tab :id "tab_overview" :value "overview" :label "Overview" :font "Inter" :weight :bold :size 15 :color "#111827" :accent "#DC2626"
+            (text :id "tab_ov_body" :value "Overview body"))
+          (tab :id "tab_billing" :value "billing" :label "Billing" :size 13 :color "#6B7280"
+            (text :id "tab_bi_body" :value "Billing body")))))))
+"##;
+    let report = verify_source(source);
+    assert!(report.valid, "expected valid hybrid app, got: {:?}", report.diagnostics);
+
+    // Schema reflects container flags and new ViewKinds
+    let schema = refinel_core::schema::language_reference_json(None).expect("schema json");
+    assert!(schema.is_object());
+    assert!(refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::Option).is_container);
+    assert!(refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::DisclosureHeader).is_container);
+    assert!(refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::Toggle).is_container);
+    assert!(refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::Checkbox).is_container);
+    assert!(refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::Stepper).is_container);
+    assert!(refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::Link).is_container);
+
+    // Document JSON roundtrip via printer preserves option + disclosure-header + per-tab visual props
+    let spec = refinel_core::document::NodeSpec {
+        id: Some("tab_a".to_string()),
+        kind: "option".to_string(),
+        props: {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert(
+                "value".to_string(),
+                refinel_core::document::PropValueSpec::Literal(
+                    refinel_core::ast::LiteralValue::Str("a".to_string()),
+                ),
+            );
+            m.insert(
+                "label".to_string(),
+                refinel_core::document::PropValueSpec::Literal(
+                    refinel_core::ast::LiteralValue::Str("Alpha".to_string()),
+                ),
+            );
+            m
+        },
+        states: Vec::new(),
+        condition: None,
+        for_loop: None,
+        children: Vec::new(),
+    };
+    let rendered = refinel_core::printer::render_node(&spec, 0).expect("render option node");
+    assert!(rendered.contains("(option"), "rendered: {rendered}");
+
+    // Runtime resolves per-tab visual props and renders option & disclosure-header children
+    let app = parse_app(source).expect("parse hybrid app");
+    let rt = Runtime::new(app).expect("runtime");
+    let snap = rt.snapshot();
+    let tabs = find_render_node(&snap.tree, "main_tabs").expect("tabs");
+    let ov = &tabs.children[0];
+    assert!(ov.props.iter().any(|p| p.name == "accent"));
+    assert!(ov.props.iter().any(|p| p.name == "font"));
+    assert!(ov.props.iter().any(|p| p.name == "weight"));
+    assert!(ov.props.iter().any(|p| p.name == "size"));
+    assert!(ov.props.iter().any(|p| p.name == "color"));
+    assert!(find_render_node(&snap.tree, "opt_pro_badge").is_some());
+    assert!(find_render_node(&snap.tree, "faq_hdr").is_some());
+    assert!(find_render_node(&snap.tree, "alerts_lbl").is_some());
+    assert!(find_render_node(&snap.tree, "docs_t").is_some());
+}
+
+#[test]
+fn hybrid_option_and_disclosure_header_reject_invalid_placement_and_mixing() {
+    let source = r##"
+(app BadHybrid
+  (screen Home
+    (state s :string "a")
+    (state b :bool false)
+    (view
+      (vstack :id "root"
+        (option :id "orphan_opt" :value "a" :label "Orphan")
+        (disclosure-header :id "orphan_dh"
+          (text :id "odht" :value "Orphan"))
+        (segmented :id "mixed_seg" :bind s :options ["a" "b"]
+          (option :id "ms_opt" :value "a" :label "A"))
+        (radio-group :id "dup_rg" :bind s
+          (option :id "d1" :value "same" :label "One")
+          (option :id "d2" :value "same" :label "Two"))
+        (select :id "bad_child_sel" :bind s
+          (text :id "bc_txt" :value "Not an option"))
+        (disclosure :id "dup_dh" :bind b
+          (disclosure-header :id "dh1" (text :id "dh1t" :value "H1"))
+          (disclosure-header :id "dh2" (text :id "dh2t" :value "H2")))
+        (disclosure :id "no_hdr_disc" :bind b
+          (text :id "nh_body" :value "Body"))
+        (radio-group :id "state_opt_rg" :bind s
+          (option :id "so_opt" :value "a" :label "A"
+            (when :sel (= s "a") :color "#FF0000")))))))
+"##;
+    let r = verify_source(source);
+    assert!(!r.valid);
+    let codes: Vec<&str> = r.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    for expected in [
+        "invalid_option_parent",
+        "invalid_disclosure_header_parent",
+        "conflicting_options_source",
+        "duplicate_option_value",
+        "invalid_option_child",
+        "duplicate_disclosure_header",
+        "missing_children",
+        "missing_required_prop",
+        "invalid_view_state",
+    ] {
+        assert!(codes.contains(&expected), "missing {expected} in {codes:?}");
+    }
+}
+
+fn find_render_node<'a>(
+    node: &'a refinel_core::RenderNode,
+    id: &str,
+) -> Option<&'a refinel_core::RenderNode> {
+    if node.id == id {
+        return Some(node);
+    }
+    for child in &node.children {
+        if let Some(found) = find_render_node(child, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn node_on_tap_call(node: &refinel_core::RenderNode) -> Option<(String, Vec<RuntimeValue>)> {
+    node.props
+        .iter()
+        .find(|p| p.name == "on-tap")
+        .and_then(|p| match &p.value {
+            refinel_core::ResolvedPropValue::Action { name, args } => {
+                Some((name.clone(), args.clone()))
+            }
+            _ => None,
+        })
+}
+
+#[tokio::test]
+async fn decompose_node_all_ten_widgets_verify_and_interact() {
+    // 1. toggle + :on-change shadowing + dynamic :disabled
+    let src_toggle = r##"
+(app DecompToggle
+  (screen Home
+    (state on :bool false)
+    (state locked :bool false)
+    (state count :int 0)
+    (action changed [__refinel_val :int]
+      (let [__refinel_val (+ __refinel_val 1)]
+        (set! count (+ count __refinel_val))))
+    (view
+      (vstack :id "root"
+        (toggle :id "tg" :bind on :disabled locked :accent "#16A34A" :on-change (call changed 10)
+          (text :id "tg_lbl" :value "Alerts"))))))
+"##;
+    let (out, app) = apply_and_verify(
+        src_toggle,
+        &[RewriteOp::DecomposeNode {
+            node_id: "tg".to_string(),
+        }],
+    )
+    .expect("decompose toggle");
+    assert!(!out.contains("(toggle "), "toggle should be replaced: {out}");
+    let mut rt = Runtime::new(app).expect("rt");
+    let host = MockCapabilityHost::new();
+    let snap = rt.snapshot();
+    let (act, args) = node_on_tap_call(find_render_node(&snap.tree, "tg").unwrap()).unwrap();
+    rt.dispatch_action(&act, &args, &host).await.unwrap();
+    assert_eq!(rt.state().get("on"), Some(&RuntimeValue::Bool(true)));
+    assert_eq!(rt.state().get("count"), Some(&RuntimeValue::Int(11)));
+    // Dynamic :disabled blocks mutation
+    rt.set_state("locked", RuntimeValue::Bool(true)).unwrap();
+    rt.dispatch_action(&act, &args, &host).await.unwrap();
+    assert_eq!(rt.state().get("on"), Some(&RuntimeValue::Bool(true)));
+
+    // 2. checkbox
+    let src_cb = r##"
+(app DecompCb
+  (screen Home
+    (state agreed :bool false)
+    (view
+      (vstack :id "root"
+        (checkbox :id "cb" :bind agreed :label "I agree")))))
+"##;
+    let (out, app) = apply_and_verify(
+        src_cb,
+        &[RewriteOp::DecomposeNode {
+            node_id: "cb".to_string(),
+        }],
+    )
+    .expect("decompose checkbox");
+    assert!(!out.contains("(checkbox "));
+    let mut rt = Runtime::new(app).unwrap();
+    let snap = rt.snapshot();
+    let (act, args) = node_on_tap_call(find_render_node(&snap.tree, "cb").unwrap()).unwrap();
+    rt.dispatch_action(&act, &args, &host).await.unwrap();
+    assert_eq!(rt.state().get("agreed"), Some(&RuntimeValue::Bool(true)));
+
+    // 3. progress: fixed width, :fill width, and max=0 guard
+    let src_prog = r##"
+(app DecompProg
+  (screen Home
+    (state val :float 0.5)
+    (state mx :float 1.0)
+    (view
+      (vstack :id "root"
+        (progress :id "p_fixed" :value val :max mx :width 200)
+        (progress :id "p_fill" :value val :max mx :width :fill)))))
+"##;
+    let (out, app) = apply_and_verify(
+        src_prog,
+        &[
+            RewriteOp::DecomposeNode {
+                node_id: "p_fixed".to_string(),
+            },
+            RewriteOp::DecomposeNode {
+                node_id: "p_fill".to_string(),
+            },
+        ],
+    )
+    .expect("decompose progress");
+    assert!(!out.contains("(progress "));
+    let mut rt = Runtime::new(app).unwrap();
+    // 50% shows both fill and rem branches
+    let snap = rt.snapshot();
+    assert!(find_render_node(&snap.tree, "p_fill_fill").is_some());
+    assert!(find_render_node(&snap.tree, "p_fill_rem").is_some());
+    // 0% and max=0 guard: no NaN, fill omitted, rem present
+    rt.set_state("mx", RuntimeValue::Float(0.0)).unwrap();
+    let snap = rt.snapshot();
+    assert!(find_render_node(&snap.tree, "p_fill_fill").is_none());
+    assert!(find_render_node(&snap.tree, "p_fill_rem").is_some());
+    // 100%: fill present, rem omitted
+    rt.set_state("mx", RuntimeValue::Float(1.0)).unwrap();
+    rt.set_state("val", RuntimeValue::Float(1.0)).unwrap();
+    let snap = rt.snapshot();
+    assert!(find_render_node(&snap.tree, "p_fill_fill").is_some());
+    assert!(find_render_node(&snap.tree, "p_fill_rem").is_none());
+
+    // 4. spinner (zstack base ring + rotating partial-border arc)
+    let src_spin = r##"
+(app DecompSpin
+  (screen Home
+    (view
+      (vstack :id "root"
+        (spinner :id "sp" :size 32 :color "#DC2626")))))
+"##;
+    let (out, app) = apply_and_verify(
+        src_spin,
+        &[RewriteOp::DecomposeNode {
+            node_id: "sp".to_string(),
+        }],
+    )
+    .expect("decompose spinner");
+    assert!(!out.contains("(spinner "));
+    assert!(out.contains(":border-top 3"));
+    assert!(out.contains(":border-right 3"));
+    assert!(out.contains("rotate=360"));
+    let rt = Runtime::new(app).unwrap();
+    let snap = rt.snapshot();
+    assert_eq!(find_render_node(&snap.tree, "sp").unwrap().kind, "zstack");
+    assert!(find_render_node(&snap.tree, "sp_track").is_some());
+    assert!(find_render_node(&snap.tree, "sp_arc").is_some());
+
+    // 5. segmented: option children + dynamic :options
+    let src_seg = r##"
+(app DecompSeg
+  (screen Home
+    (state choice :string "a")
+    (state opts : (list :string) ["x" "y"])
+    (view
+      (vstack :id "root"
+        (segmented :id "seg_static" :bind choice
+          (option :id "sa" :value "a" :label "A")
+          (option :id "sb" :value "b" :label "B"))
+        (segmented :id "seg_dyn" :bind choice :options opts)))))
+"##
+    .replace(": (list :string)", "(list :string)");
+    let (out, app) = apply_and_verify(
+        &src_seg,
+        &[
+            RewriteOp::DecomposeNode {
+                node_id: "seg_static".to_string(),
+            },
+            RewriteOp::DecomposeNode {
+                node_id: "seg_dyn".to_string(),
+            },
+        ],
+    )
+    .expect("decompose segmented");
+    assert!(!out.contains("(segmented "));
+    let mut rt = Runtime::new(app).unwrap();
+    let snap = rt.snapshot();
+    let (act, args) = node_on_tap_call(find_render_node(&snap.tree, "sb").unwrap()).unwrap();
+    rt.dispatch_action(&act, &args, &host).await.unwrap();
+    assert_eq!(rt.state().get("choice"), Some(&RuntimeValue::Str("b".to_string())));
+
+    // 6. radio-group (option children + dynamic :options)
+    let src_rg = r##"
+(app DecompRg
+  (screen Home
+    (state plan :string "free")
+    (state opts (list :string) ["free" "pro"])
+    (view
+      (vstack :id "root"
+        (radio-group :id "rg_static" :bind plan
+          (option :id "r_free" :value "free" :label "Free")
+          (option :id "r_pro" :value "pro" :label "Pro"))
+        (radio-group :id "rg_dyn" :bind plan :options opts)))))
+"##;
+    let (out, app) = apply_and_verify(
+        src_rg,
+        &[
+            RewriteOp::DecomposeNode {
+                node_id: "rg_static".to_string(),
+            },
+            RewriteOp::DecomposeNode {
+                node_id: "rg_dyn".to_string(),
+            },
+        ],
+    )
+    .expect("decompose radio-group");
+    assert!(!out.contains("(radio-group "));
+    let mut rt = Runtime::new(app).unwrap();
+    let snap = rt.snapshot();
+    let (act, args) = node_on_tap_call(find_render_node(&snap.tree, "r_pro").unwrap()).unwrap();
+    rt.dispatch_action(&act, &args, &host).await.unwrap();
+    assert_eq!(rt.state().get("plan"), Some(&RuntimeValue::Str("pro".to_string())));
+
+    // 7. stepper (:int and :float clamp coercion + dynamic :disabled + :on-change)
+    let src_step = r##"
+(app DecompStep
+  (screen Home
+    (state qty :int 5)
+    (state ratio :float 0.5)
+    (state locked :bool false)
+    (state ticks :int 0)
+    (action bump [] (set! ticks (+ ticks 1)))
+    (view
+      (vstack :id "root"
+        (stepper :id "st_int" :bind qty :min 0 :max 6 :step 2 :disabled locked :on-change (call bump) :label "Qty")
+        (stepper :id "st_flt" :bind ratio :min 0 :max 1.0 :step 0.25 :label "Ratio")))))
+"##;
+    let (out, app) = apply_and_verify(
+        src_step,
+        &[
+            RewriteOp::DecomposeNode {
+                node_id: "st_int".to_string(),
+            },
+            RewriteOp::DecomposeNode {
+                node_id: "st_flt".to_string(),
+            },
+        ],
+    )
+    .expect("decompose stepper");
+    assert!(!out.contains("(stepper "));
+    let mut rt = Runtime::new(app).unwrap();
+    let snap = rt.snapshot();
+    let (inc_act, inc_args) =
+        node_on_tap_call(find_render_node(&snap.tree, "st_int_inc").unwrap()).unwrap();
+    rt.dispatch_action(&inc_act, &inc_args, &host).await.unwrap();
+    assert_eq!(rt.state().get("qty"), Some(&RuntimeValue::Int(6)));
+    assert_eq!(rt.state().get("ticks"), Some(&RuntimeValue::Int(1)));
+    let (flt_inc, flt_args) =
+        node_on_tap_call(find_render_node(&snap.tree, "st_flt_inc").unwrap()).unwrap();
+    rt.dispatch_action(&flt_inc, &flt_args, &host).await.unwrap();
+    assert_eq!(rt.state().get("ratio"), Some(&RuntimeValue::Float(0.75)));
+    rt.set_state("locked", RuntimeValue::Bool(true)).unwrap();
+    let (dec_act, dec_args) =
+        node_on_tap_call(find_render_node(&snap.tree, "st_int_dec").unwrap()).unwrap();
+    rt.dispatch_action(&dec_act, &dec_args, &host).await.unwrap();
+    assert_eq!(rt.state().get("qty"), Some(&RuntimeValue::Int(6)));
+
+    // 8. disclosure (:label and disclosure-header preserving props)
+    let src_disc = r##"
+(app DecompDisc
+  (screen Home
+    (state open1 :bool false)
+    (state open2 :bool false)
+    (view
+      (vstack :id "root"
+        (disclosure :id "d_lbl" :bind open1 :label "Details"
+          (text :id "d_lbl_b" :value "More info"))
+        (disclosure :id "d_rich" :bind open2
+          (disclosure-header :id "d_rich_h" :gap 12 :padding 6 :bg "#F3F4F6" :radius 8
+            (text :id "d_rich_t" :value "Rich header"))
+          (text :id "d_rich_b" :value "Rich body"))))))
+"##;
+    let (out, app) = apply_and_verify(
+        src_disc,
+        &[
+            RewriteOp::DecomposeNode {
+                node_id: "d_lbl".to_string(),
+            },
+            RewriteOp::DecomposeNode {
+                node_id: "d_rich".to_string(),
+            },
+        ],
+    )
+    .expect("decompose disclosure");
+    assert!(!out.contains("(disclosure "));
+    assert!(!out.contains("(disclosure-header "));
+    assert!(out.contains(":padding 6"));
+    assert!(out.contains(":bg \"#F3F4F6\""));
+    let mut rt = Runtime::new(app).unwrap();
+    let snap = rt.snapshot();
+    assert!(find_render_node(&snap.tree, "d_rich_b").is_none());
+    let (act, args) = node_on_tap_call(find_render_node(&snap.tree, "d_rich_hdr").unwrap()).unwrap();
+    rt.dispatch_action(&act, &args, &host).await.unwrap();
+    let snap = rt.snapshot();
+    assert!(find_render_node(&snap.tree, "d_rich_b").is_some());
+
+    // 9. tabs with M5 first-non-disabled fallback
+    let src_tabs = r##"
+(app DecompTabs
+  (screen Home
+    (state cur :string "nonexistent")
+    (view
+      (vstack :id "root"
+        (tabs :id "tb" :bind cur :position :bottom
+          (tab :id "t0" :value "disabled_first" :label "Off" :disabled true
+            (text :id "t0_b" :value "Disabled body"))
+          (tab :id "t1" :value "active_fallback" :label "Fallback" :size 16 :color "#111827" :accent "#DC2626"
+            (text :id "t1_b" :value "Fallback body"))
+          (tab :id "t2" :value "third" :label "Third"
+            (text :id "t2_b" :value "Third body")))))))
+"##;
+    let (out, app) = apply_and_verify(
+        src_tabs,
+        &[RewriteOp::DecomposeNode {
+            node_id: "tb".to_string(),
+        }],
+    )
+    .expect("decompose tabs");
+    assert!(!out.contains("(tabs "));
+    assert!(!out.contains("(tab "));
+    let mut rt = Runtime::new(app).unwrap();
+    let snap = rt.snapshot();
+    // Unmatched state falls back to first non-disabled tab (t1, NOT t0!)
+    assert!(find_render_node(&snap.tree, "t1_b").is_some());
+    assert!(find_render_node(&snap.tree, "t0_b").is_none());
+    let (act, args) = node_on_tap_call(find_render_node(&snap.tree, "t2").unwrap()).unwrap();
+    rt.dispatch_action(&act, &args, &host).await.unwrap();
+    let snap = rt.snapshot();
+    assert!(find_render_node(&snap.tree, "t2_b").is_some());
+
+    // 10. link (single-file automatically adds url/open capability)
+    let src_link = r##"
+(app DecompLink
+  (screen Home
+    (view
+      (vstack :id "root"
+        (link :id "lk" :url "https://example.com" :label "Docs")))))
+"##;
+    let (out, app) = apply_and_verify(
+        src_link,
+        &[RewriteOp::DecomposeNode {
+            node_id: "lk".to_string(),
+        }],
+    )
+    .expect("decompose link");
+    assert!(!out.contains("(link "));
+    assert!(out.contains("url/open"));
+    let mut rt = Runtime::new(app).unwrap();
+    let snap = rt.snapshot();
+    let (act, args) = node_on_tap_call(find_render_node(&snap.tree, "lk").unwrap()).unwrap();
+    let host = MockCapabilityHost::new();
+    rt.dispatch_action(&act, &args, &host).await.unwrap();
+    assert_eq!(host.calls().len(), 1);
+    assert_eq!(host.calls()[0].capability, "url/open");
+}
+
+#[test]
+fn decompose_node_multi_screen_scoping_component_rules_and_multifile_link() {
+    // with_default_screen qualifies unscoped node_id
+    let scoped = RewriteOp::DecomposeNode {
+        node_id: "sp".to_string(),
+    }
+    .with_default_screen("Details");
+    assert_eq!(
+        scoped,
+        RewriteOp::DecomposeNode {
+            node_id: "Details::sp".to_string(),
+        }
+    );
+
+    // Component scope: progress & spinner allowed; toggle rejected
+    let comp_src = r##"
+(app CompDecomp
+  (component Badge [pct :float]
+    (view
+      (vstack :id "c_root"
+        (progress :id "c_prog" :value pct :max 1.0)
+        (spinner :id "c_spin" :size 20))))
+  (component ToggleCard [flag :bool]
+    (view
+      (vstack :id "tc_root"
+        (toggle :id "tc_tg" :bind flag))))
+  (screen Home
+    (state on :bool false)
+    (view
+      (vstack :id "root"
+        (Badge :id "b1" :pct 0.5)))))
+"##;
+    let resolved =
+        refinel_core::resolve_app(comp_src, None, |_| Err("no imports".to_string()))
+            .expect("resolve comp app");
+    let res = refinel_core::apply_rewrite_to_project_scoped(
+        &resolved,
+        comp_src,
+        &std::collections::BTreeMap::new(),
+        Some("Badge"),
+        &RewriteOp::DecomposeNode {
+            node_id: "c_prog".to_string(),
+        },
+    )
+    .expect("progress inside component");
+    assert!(!res.main_source.contains("(progress "));
+    assert!(verify_source(&res.main_source).valid);
+
+    let res_spin = refinel_core::apply_rewrite_to_project_scoped(
+        &resolved,
+        comp_src,
+        &std::collections::BTreeMap::new(),
+        Some("Badge"),
+        &RewriteOp::DecomposeNode {
+            node_id: "c_spin".to_string(),
+        },
+    )
+    .expect("spinner inside component");
+    assert!(!res_spin.main_source.contains("(spinner "));
+    assert!(verify_source(&res_spin.main_source).valid);
+
+    let err = refinel_core::apply_rewrite_to_project_scoped(
+        &resolved,
+        comp_src,
+        &std::collections::BTreeMap::new(),
+        Some("ToggleCard"),
+        &RewriteOp::DecomposeNode {
+            node_id: "tc_tg".to_string(),
+        },
+    )
+    .expect_err("stateful toggle inside component must fail");
+    assert!(
+        err.to_string().contains("stateful widget"),
+        "unexpected error: {err}"
+    );
+
+    // Multi-file imported component: decomposing progress patches the component file atomically
+    let dir = std::env::temp_dir().join(format!(
+        "refinel_decomp_multifile_{}",
+        refinel_core::generate_uuid_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let comp_file = dir.join("meter.rfl");
+    let main_file = dir.join("app.rfl");
+    let comp_src_file = r##"(component Meter [v :float]
+  (view
+    (vstack :id "meter_root"
+      (progress :id "meter_bar" :value v :max 1.0 :width :fill))))
+"##;
+    let main_src = r##"(app MultiFileDecomp
+  (import "meter.rfl")
+  (screen Home
+    (view
+      (vstack :id "home_root"
+        (Meter :id "m1" :v 0.4)
+        (link :id "home_link" :url "https://refinel.dev" :label "Website"))))
+  (screen About
+    (view
+      (vstack :id "about_root"
+        (link :id "about_link" :url "https://example.com" :label "About")))))
+"##;
+    std::fs::write(&comp_file, comp_src_file).unwrap();
+    std::fs::write(&main_file, main_src).unwrap();
+    let resolved = refinel_core::resolve_app_from_path(main_src, &main_file)
+        .expect("resolve multifile app");
+    let mut comp_files = std::collections::BTreeMap::new();
+    let comp_key = resolved
+        .segments
+        .iter()
+        .find_map(|s| s.file.clone())
+        .expect("imported component segment");
+    comp_files.insert(comp_key.clone(), comp_src_file.to_string());
+    let proj_res = refinel_core::apply_rewrite_to_project_scoped(
+        &resolved,
+        main_src,
+        &comp_files,
+        Some("Meter"),
+        &RewriteOp::DecomposeNode {
+            node_id: "meter_bar".to_string(),
+        },
+    )
+    .expect("decompose progress in imported component");
+    assert_eq!(proj_res.main_source, main_src);
+    let updated_comp = proj_res.component_files.get(&comp_key).unwrap();
+    assert!(!updated_comp.contains("(progress "));
+    assert!(updated_comp.contains(":flex"));
+    std::fs::write(&comp_file, updated_comp).unwrap();
+    let re_resolved = refinel_core::resolve_app_from_path(&proj_res.main_source, &main_file)
+        .expect("re-resolve");
+    let report = refinel_core::verify_app(&re_resolved.virtual_source, &re_resolved.app);
+    assert!(report.valid, "re-resolved multifile app invalid: {:?}", report.diagnostics);
+
+    // Multi-screen link decompose adds url/open to main file and targets only the scoped screen
+    let proj_link = refinel_core::apply_rewrite_to_project_in_screen(
+        &re_resolved,
+        main_src,
+        &proj_res.component_files,
+        &RewriteOp::DecomposeNode {
+            node_id: "about_link".to_string(),
+        },
+        Some("About"),
+    )
+    .expect("decompose link in About screen");
+    assert!(proj_link.main_source.contains("url/open"));
+    assert!(proj_link.main_source.contains("(link :id \"home_link\""));
+    assert!(!proj_link.main_source.contains("(link :id \"about_link\""));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Screen-root decomposable widget is allowed
+    let root_widget = r##"
+(app RootToggle
+  (screen Home
+    (state on :bool false)
+    (view
+      (toggle :id "root_tg" :bind on :label "Enabled"))))
+"##;
+    let (out, _app) = apply_and_verify(
+        root_widget,
+        &[RewriteOp::DecomposeNode {
+            node_id: "root_tg".to_string(),
+        }],
+    )
+    .expect("decompose screen-root toggle");
+    assert!(!out.contains("(toggle "));
+
+    // Collision-free loop variable when __refinel_opt is already in scope
+    let loop_src = r##"
+(app LoopCollision
+  (screen Home
+    (state choice :string "a")
+    (state rows (list :string) ["row1"])
+    (state opts (list :string) ["a" "b"])
+    (view
+      (vstack :id "root"
+        (for :id "rows_for" [__refinel_opt rows]
+          (segmented :id "seg_in_loop" :bind choice :options opts))))))
+"##;
+    let (out, _app) = apply_and_verify(
+        loop_src,
+        &[RewriteOp::DecomposeNode {
+            node_id: "seg_in_loop".to_string(),
+        }],
+    )
+    .expect("decompose segmented inside colliding for loop");
+    assert!(
+        out.contains("__refinel_opt_2"),
+        "expected collision-free loop var __refinel_opt_2 in: {out}"
+    );
+}
+
+#[test]
+fn decompose_progress_static_max_and_hstack_default_fill_width() {
+    // 1. Literal positive :max omits dead (<= (to-float ...) 0.0) guard for Swift 6 -warnings-as-errors;
+    //    literal non-positive :max emits 0.0; dynamic :max keeps runtime guard.
+    let src = r##"
+(app ProgMax
+  (screen Home
+    (state mx :float 2.0)
+    (view
+      (vstack :id "root"
+        (progress :id "p_pos" :value 0.5 :max 1.0 :width :fill)
+        (progress :id "p_zero" :value 0.5 :max 0.0 :width :fill)
+        (progress :id "p_dyn" :value 0.5 :max mx :width :fill)))))
+"##;
+    let (out, _app) = apply_and_verify(
+        src,
+        &[
+            RewriteOp::DecomposeNode {
+                node_id: "p_pos".to_string(),
+            },
+            RewriteOp::DecomposeNode {
+                node_id: "p_zero".to_string(),
+            },
+            RewriteOp::DecomposeNode {
+                node_id: "p_dyn".to_string(),
+            },
+        ],
+    )
+    .expect("decompose progress variants");
+    let pos_line = out.lines().find(|l| l.contains("\"p_pos\"")).expect("p_pos");
+    assert!(!pos_line.contains("<= (to-float"), "dead guard emitted for positive literal max: {pos_line}");
+    assert!(pos_line.contains("(clamp (/ (to-float 0.5) 1.0) 0.0 1.0)"), "unexpected p_pos: {pos_line}");
+
+    let zero_line = out.lines().find(|l| l.contains("\"p_zero\"")).expect("p_zero");
+    assert!(zero_line.contains("(> 0.0 0.0)"), "non-positive literal max should use 0.0 ratio: {zero_line}");
+    assert!(!zero_line.contains("/ (to-float 0.5)"), "non-positive literal max should not divide: {zero_line}");
+
+    let dyn_line = out.lines().find(|l| l.contains("\"p_dyn\"")).expect("p_dyn");
+    assert!(dyn_line.contains("(<= (to-float mx) 0.0)"), "dynamic max must keep guard: {dyn_line}");
+
+    // 2. Decomposed segmented, toggle, stepper emit :width :fill when width is omitted, and keep explicit width
+    let layout_src = r##"
+(app HStackFill
+  (screen Home
+    (state on :bool false)
+    (state choice :string "a")
+    (state qty :int 1)
+    (view
+      (vstack :id "root"
+        (segmented :id "seg_auto" :bind choice
+          (option :id "sa" :value "a" :label "Day")
+          (option :id "sb" :value "b" :label "Week"))
+        (segmented :id "seg_fixed" :bind choice :width 240
+          (option :id "sc" :value "a" :label "Day")
+          (option :id "sd" :value "b" :label "Week"))
+        (toggle :id "tg_auto" :bind on :label "Alerts")
+        (stepper :id "st_auto" :bind qty :min 0 :max 10 :step 1 :label "Qty")))))
+"##;
+    let (out, _app) = apply_and_verify(
+        layout_src,
+        &[
+            RewriteOp::DecomposeNode {
+                node_id: "seg_auto".to_string(),
+            },
+            RewriteOp::DecomposeNode {
+                node_id: "seg_fixed".to_string(),
+            },
+            RewriteOp::DecomposeNode {
+                node_id: "tg_auto".to_string(),
+            },
+            RewriteOp::DecomposeNode {
+                node_id: "st_auto".to_string(),
+            },
+        ],
+    )
+    .expect("decompose layout widgets");
+    for id in ["seg_auto", "tg_auto", "st_auto"] {
+        let line = out.lines().find(|l| l.contains(&format!("\"{id}\""))).expect(id);
+        assert!(line.contains(":width :fill"), "{id} must default to :width :fill: {line}");
+    }
+    let seg_line = out.lines().find(|l| l.contains("\"seg_auto\"")).expect("seg_auto");
+    assert!(
+        seg_line.contains(":color \"#111827\""),
+        "decomposed segmented with hardcoded light pill bg must emit dark fallback text color: {seg_line}"
+    );
+    let fixed_line = out.lines().find(|l| l.contains("\"seg_fixed\"")).expect("seg_fixed");
+    assert!(fixed_line.contains(":width 240"), "explicit width must be preserved: {fixed_line}");
+    assert!(!fixed_line.contains(":width :fill"), "explicit width must not also emit :width :fill: {fixed_line}");
 }

@@ -86,6 +86,8 @@ pub struct TextInputStyle {
     pub font_family: SharedString,
     pub font_weight: FontWeight,
     pub font_size: f32,
+    pub italic: bool,
+    pub tabular_nums: bool,
     pub text_color: Hsla,
     pub placeholder_color: Hsla,
     pub selection_bg: Hsla,
@@ -94,11 +96,16 @@ pub struct TextInputStyle {
     pub radius: f32,
     pub pad_x: f32,
     pub pad_y: f32,
+    pub pad_top: Option<f32>,
+    pub pad_right: Option<f32>,
+    pub pad_bottom: Option<f32>,
+    pub pad_left: Option<f32>,
     pub align: TextHorizontalAlign,
     pub masked: bool,
     pub multiline: bool,
     pub enter_inserts_newline: bool,
     pub max_lines: usize,
+    pub max_length: Option<usize>,
     pub line_height: Option<f32>,
     pub intrinsic_content_width: Option<f32>,
 }
@@ -109,6 +116,8 @@ impl Default for TextInputStyle {
             font_family: crate::fonts::ui_font_family(),
             font_weight: FontWeight::NORMAL,
             font_size: 12.5,
+            italic: false,
+            tabular_nums: false,
             text_color: gpui::white(),
             placeholder_color: gpui::white().opacity(0.38),
             selection_bg: gpui::hsla(0.58, 0.9, 0.55, 0.30),
@@ -117,11 +126,16 @@ impl Default for TextInputStyle {
             radius: 8.0,
             pad_x: 9.0,
             pad_y: 5.0,
+            pad_top: None,
+            pad_right: None,
+            pad_bottom: None,
+            pad_left: None,
             align: TextHorizontalAlign::Leading,
             masked: false,
             multiline: false,
             enter_inserts_newline: false,
             max_lines: 1,
+            max_length: None,
             line_height: None,
             intrinsic_content_width: None,
         }
@@ -231,7 +245,11 @@ impl StudioTextInput {
     /// `sync_external` reconciliation matches interactive typing and emits `Changed`).
     pub fn set_user_text(&mut self, next: impl Into<String>, cx: &mut Context<Self>) {
         let raw: String = next.into();
-        let sanitized = sanitize_inserted_text(&raw, self.style.multiline, true);
+        let mut sanitized = sanitize_inserted_text(&raw, self.style.multiline, true);
+        if let Some(max_len) = self.style.max_length {
+            sanitized = truncate_unicode_scalars(&sanitized, max_len);
+        }
+        let changed = self.content.as_ref() != sanitized.as_str();
         self.content = SharedString::from(sanitized);
         let len = self.content.len();
         self.selected_range = len..len;
@@ -245,7 +263,11 @@ impl StudioTextInput {
         } else {
             self.scroll_follow_caret = true;
         }
-        self.emit_change(cx);
+        if changed {
+            self.emit_change(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// Echo-reconciling sync from external runtime state (never stutters during fast typing!).
@@ -787,20 +809,26 @@ impl EntityInputHandler for StudioTextInput {
         let end = range.end.min(self.content.len());
 
         let sanitized = sanitize_inserted_text(new_text, self.style.multiline, false);
-        let updated = format!(
-            "{}{}{}",
-            &self.content[..start],
-            sanitized,
-            &self.content[end..]
+        let (updated, new_pos) = replace_text_with_max_length(
+            self.content.as_ref(),
+            start,
+            end,
+            &sanitized,
+            self.style.max_length,
         );
+        let had_marked = self.marked_range.is_some();
+        let changed = updated != self.content.as_ref();
         self.content = SharedString::from(updated);
-        let new_pos = start + sanitized.len();
         self.selected_range = new_pos..new_pos;
         self.selection_reversed = false;
         self.marked_range = None;
         self.preferred_x = None;
         self.scroll_follow_caret = true;
-        self.emit_change(cx);
+        if changed || had_marked {
+            self.emit_change(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -1366,6 +1394,10 @@ impl Focusable for StudioTextInput {
 
 impl Render for StudioTextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pad_top = self.style.pad_top.unwrap_or(self.style.pad_y);
+        let pad_right = self.style.pad_right.unwrap_or(self.style.pad_x);
+        let pad_bottom = self.style.pad_bottom.unwrap_or(self.style.pad_y);
+        let pad_left = self.style.pad_left.unwrap_or(self.style.pad_x);
         let mut container = div()
             .flex()
             .w_full()
@@ -1374,8 +1406,10 @@ impl Render for StudioTextInput {
             .key_context("StudioTextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
-            .px(px(self.style.pad_x))
-            .py(px(self.style.pad_y))
+            .pt(px(pad_top))
+            .pr(px(pad_right))
+            .pb(px(pad_bottom))
+            .pl(px(pad_left))
             .rounded(px(self.style.radius))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
@@ -1457,6 +1491,12 @@ fn build_display_text_and_runs(
     };
     let mut font = gpui::font(family);
     font.weight = st.font_weight;
+    if st.italic {
+        font.style = gpui::FontStyle::Italic;
+    }
+    if st.tabular_nums {
+        font.features = gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".to_string(), 1)]));
+    }
 
     let run = TextRun {
         len: display_text.len(),
@@ -1702,6 +1742,40 @@ fn compute_vertical_scroll_y(
     (sy, max_scroll)
 }
 
+/// Truncates `text` to at most `max_len` Unicode scalar values (`char`s).
+pub fn truncate_unicode_scalars(text: &str, max_len: usize) -> String {
+    text.chars().take(max_len).collect()
+}
+
+/// Replaces `content[start..end]` with `inserted`, enforcing an optional Unicode-scalar
+/// `max_length` limit and returning `(updated_string, new_caret_byte_offset)`.
+pub fn replace_text_with_max_length(
+    content: &str,
+    start: usize,
+    end: usize,
+    inserted: &str,
+    max_length: Option<usize>,
+) -> (String, usize) {
+    let start = start.min(content.len());
+    let end = end.clamp(start, content.len());
+    let prefix = &content[..start];
+    let suffix = &content[end..];
+    let Some(max_len) = max_length else {
+        let updated = format!("{prefix}{inserted}{suffix}");
+        return (updated, start + inserted.len());
+    };
+    let kept_scalars = prefix.chars().count() + suffix.chars().count();
+    let remaining_capacity = max_len.saturating_sub(kept_scalars);
+    let clipped_insert: String = inserted.chars().take(remaining_capacity).collect();
+    let candidate = format!("{prefix}{clipped_insert}{suffix}");
+    let updated = truncate_unicode_scalars(&candidate, max_len);
+    let mut new_pos = (start + clipped_insert.len()).min(updated.len());
+    while new_pos > 0 && !updated.is_char_boundary(new_pos) {
+        new_pos -= 1;
+    }
+    (updated, new_pos)
+}
+
 fn sanitize_inserted_text(text: &str, multiline: bool, replace_newlines_with_space: bool) -> String {
     if multiline {
         text.replace("\r\n", "\n").replace('\r', "\n")
@@ -1846,5 +1920,22 @@ mod tests {
         ));
         assert_eq!(content.as_ref(), "");
         assert_eq!(last_external, "");
+    }
+
+    #[test]
+    fn max_length_enforces_unicode_scalar_limit_with_emoji_and_cjk() {
+        assert_eq!(truncate_unicode_scalars("a😀b🎉c", 3), "a😀b");
+        assert_eq!(truncate_unicode_scalars("こんにちは世界", 5), "こんにちは");
+
+        // Appending past limit rejects overflow cleanly and keeps valid UTF-8 caret.
+        let (updated, caret) = replace_text_with_max_length("a😀b", "a😀b".len(), "a😀b".len(), "cd", Some(3));
+        assert_eq!(updated, "a😀b");
+        assert_eq!(caret, "a😀b".len());
+
+        // Inserting into middle consumes only remaining capacity.
+        let (mid, mid_caret) = replace_text_with_max_length("ab", 1, 1, "😀🎉x", Some(4));
+        assert_eq!(mid, "a😀🎉b");
+        assert_eq!(mid_caret, "a😀🎉".len());
+        assert!(mid.is_char_boundary(mid_caret));
     }
 }

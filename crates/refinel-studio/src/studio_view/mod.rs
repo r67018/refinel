@@ -11,8 +11,8 @@ use crate::backend::{
     StudioClientState, StudioLaunchMode, editable_node_id,
 };
 use crate::canvas_view::{
-    self, CanvasCallbacks, CanvasRenderOptions, DropTargetPreview, NodeBoundsRegistry,
-    SpacingHandleKind,
+    self, CanvasCallbacks, CanvasRenderOptions, DropTargetPreview, LongPressStart,
+    NodeBoundsRegistry, SpacingHandleKind,
 };
 use crate::chat_panel::{self, ChatPanelCallbacks, ChatPanelInputs};
 use crate::comparison::{self, ComparisonCallbacks};
@@ -264,6 +264,17 @@ struct CanvasTextInputMeta {
     variant_id: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct PendingLongPress {
+    node_id: String,
+    action: String,
+    args: Vec<RuntimeValue>,
+    start_pos: Point<Pixels>,
+    started_at: Instant,
+    tap_fallback: Option<(String, Vec<RuntimeValue>)>,
+    tap_event_source: Option<String>,
+}
+
 struct InlineTextEditState {
     node_id: String,
     edit_node_id: String,
@@ -346,6 +357,7 @@ pub struct StudioView {
     runtime_interaction: refinel_core::InteractionState,
     sent_runtime_interaction: refinel_core::InteractionState,
     active_drag: Option<ActivePointerDrag>,
+    pending_long_press: Option<PendingLongPress>,
     open_select_id: Option<String>,
     open_date_picker: Option<(String, i32, u32)>,
     revealed_passwords: std::collections::HashSet<String>,
@@ -366,6 +378,7 @@ pub struct StudioView {
     animation_clock_start: Instant,
     animation_now_ms: f64,
     animation_node_starts: HashMap<String, f64>,
+    if_transitions: canvas_view::IfTransitionCache,
     animation_paused: bool,
     animation_paused_at_raw_ms: Option<f64>,
     animation_paused_total_ms: f64,
@@ -758,6 +771,7 @@ impl StudioView {
         // matching SwiftUI `RefinelDevRootView` macOS behavior.
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                this.pending_long_press = None;
                 if !this.is_ui_test_active() {
                     this.set_option_held_state(false, cx);
                 }
@@ -849,6 +863,9 @@ impl StudioView {
                             view.persist_studio_state_now();
                         }
                         if view.poll_pending_hover_preview(now) {
+                            dirty = true;
+                        }
+                        if view.poll_pending_long_press(now) {
                             dirty = true;
                         }
                         if view.ui_test.as_ref().is_some_and(UiTestDriver::is_active) {
@@ -945,6 +962,7 @@ impl StudioView {
             runtime_interaction: refinel_core::InteractionState::default(),
             sent_runtime_interaction: refinel_core::InteractionState::default(),
             active_drag: None,
+            pending_long_press: None,
             open_select_id: None,
             open_date_picker: None,
             revealed_passwords: std::collections::HashSet::new(),
@@ -965,6 +983,7 @@ impl StudioView {
             animation_clock_start: Instant::now(),
             animation_now_ms: 0.0,
             animation_node_starts: HashMap::new(),
+            if_transitions: canvas_view::IfTransitionCache::default(),
             animation_paused: false,
             animation_paused_at_raw_ms: None,
             animation_paused_total_ms: 0.0,
@@ -2016,6 +2035,42 @@ impl StudioView {
         self.hovered_drawer_row = Some(row.clone());
         self.hover_preview_dwell.schedule(row, Instant::now());
         cx.notify();
+    }
+
+    pub(super) fn poll_pending_long_press(&mut self, now: Instant) -> bool {
+        if self.client.is_edit_mode() || self.client.is_comparing_variants() {
+            return self.pending_long_press.take().is_some();
+        }
+        let ready = self
+            .pending_long_press
+            .as_ref()
+            .is_some_and(|lp| now.saturating_duration_since(lp.started_at) >= Duration::from_millis(500));
+        if !ready {
+            return false;
+        }
+        if let Some(lp) = self.pending_long_press.take() {
+            self.backend.send(ClientMessage::InvokeAction {
+                action: lp.action,
+                args: lp.args,
+            });
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn start_pending_long_press(&mut self, start: LongPressStart) {
+        if self.client.is_edit_mode() || self.client.is_comparing_variants() {
+            return;
+        }
+        self.pending_long_press = Some(PendingLongPress {
+            node_id: start.node_id,
+            action: start.action,
+            args: start.args,
+            start_pos: start.start_pos,
+            started_at: Instant::now(),
+            tap_fallback: start.tap_fallback,
+            tap_event_source: start.tap_event_source,
+        });
     }
 
     pub(super) fn poll_pending_hover_preview(&mut self, now: Instant) -> bool {
