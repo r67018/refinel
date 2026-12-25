@@ -1,3 +1,9 @@
+## Development Philosophy
+
+- Refinel is developed by AI without humans reading the code, so prioritize mechanisms that let AI modify code safely.
+- Enforce correctness and invariants through the compiler, type system, and static checks in code rather than relying on human review or informal conventions.
+- When introducing new constraints or preventing recurring mistakes, codify them as compiler-enforced types, lints, or automated static checks whenever possible.
+
 ## UI Design
 
 - AI handles structure generation, data, and logic, while humans handle spatial, temporal, and visual tuning.
