@@ -139,15 +139,10 @@ impl StudioView {
                             requested_right_w,
                         );
                         let canvas_w = layout.canvas_width;
-                        let layout = self.context_menu_layout(
-                            &menu,
-                            canvas_origin_x,
-                            canvas_w,
-                            win_h,
-                        );
+                        let layout =
+                            self.context_menu_layout(&menu, canvas_origin_x, canvas_w, win_h);
                         if layout.can_delete {
-                            let click_x =
-                                (canvas_origin_x + layout.x + layout.menu_w * 0.5) as f64;
+                            let click_x = (canvas_origin_x + layout.x + layout.menu_w * 0.5) as f64;
                             let click_y = (layout.y + layout.delete_offset_y()) as f64;
                             let win_h_f64 = win_h as f64;
                             cx.spawn(async move |_, cx| {
@@ -155,10 +150,7 @@ impl StudioView {
                                     .timer(Duration::from_millis(1))
                                     .await;
                                 theme::dispatch_ui_test_left_click(
-                                    click_x,
-                                    click_y,
-                                    win_h_f64,
-                                    false,
+                                    click_x, click_y, win_h_f64, false,
                                 );
                             })
                             .detach();
@@ -196,15 +188,10 @@ impl StudioView {
                             requested_right_w,
                         );
                         let canvas_w = ws_layout.canvas_width;
-                        let layout = self.context_menu_layout(
-                            &menu,
-                            canvas_origin_x,
-                            canvas_w,
-                            win_h,
-                        );
+                        let layout =
+                            self.context_menu_layout(&menu, canvas_origin_x, canvas_w, win_h);
                         if layout.can_decompose {
-                            let click_x =
-                                (canvas_origin_x + layout.x + layout.menu_w * 0.5) as f64;
+                            let click_x = (canvas_origin_x + layout.x + layout.menu_w * 0.5) as f64;
                             let click_y = (layout.y + layout.decompose_offset_y()) as f64;
                             let win_h_f64 = win_h as f64;
                             cx.spawn(async move |_, cx| {
@@ -212,10 +199,7 @@ impl StudioView {
                                     .timer(Duration::from_millis(1))
                                     .await;
                                 theme::dispatch_ui_test_left_click(
-                                    click_x,
-                                    click_y,
-                                    win_h_f64,
-                                    false,
+                                    click_x, click_y, win_h_f64, false,
                                 );
                             })
                             .detach();
@@ -506,8 +490,7 @@ impl StudioView {
                             ));
                         }
                     }
-                    if let (Some(target), Some(expected_text)) = (&input_target, &input_text)
-                    {
+                    if let (Some(target), Some(expected_text)) = (&input_target, &input_text) {
                         let actual_text = match target.as_str() {
                             "chat" => Some(self.chat_input.read(cx).text().to_string()),
                             "node_ai" => Some(self.node_ai_input.read(cx).text().to_string()),
@@ -634,16 +617,16 @@ impl StudioView {
                         }
                     }
                     if let Some(expected) = motion_animate {
-                        let actual_animate = selected_props.as_ref().and_then(|props| {
-                            match props.get("animate") {
-                                Some(ResolvedPropValue::Keyword { value }) => {
-                                    Some(value.trim().trim_start_matches(':').to_ascii_lowercase())
-                                }
-                                Some(ResolvedPropValue::String { value }) => {
-                                    Some(value.trim().trim_start_matches(':').to_ascii_lowercase())
-                                }
-                                _ => None,
+                        let actual_animate = selected_props.as_ref().and_then(|props| match props
+                            .get("animate")
+                        {
+                            Some(ResolvedPropValue::Keyword { value }) => {
+                                Some(value.trim().trim_start_matches(':').to_ascii_lowercase())
                             }
+                            Some(ResolvedPropValue::String { value }) => {
+                                Some(value.trim().trim_start_matches(':').to_ascii_lowercase())
+                            }
+                            _ => None,
                         });
                         if actual_animate != expected {
                             failures.push(format!(
@@ -659,15 +642,18 @@ impl StudioView {
                         ));
                     }
                     if let Some(ref expected) = motion_easing {
-                        let actual_easing = selected_props.as_ref().and_then(|props| {
-                            match props.get("easing") {
-                                Some(ResolvedPropValue::Keyword { value }) => {
-                                    Some(value.trim().trim_start_matches(':').to_string())
-                                }
-                                Some(ResolvedPropValue::String { value }) => Some(value.clone()),
-                                _ => None,
-                            }
-                        });
+                        let actual_easing =
+                            selected_props
+                                .as_ref()
+                                .and_then(|props| match props.get("easing") {
+                                    Some(ResolvedPropValue::Keyword { value }) => {
+                                        Some(value.trim().trim_start_matches(':').to_string())
+                                    }
+                                    Some(ResolvedPropValue::String { value }) => {
+                                        Some(value.clone())
+                                    }
+                                    _ => None,
+                                });
                         if actual_easing.as_deref() != Some(expected.as_str()) {
                             failures.push(format!(
                                 "motion_easing expected Some({expected:?}), got {actual_easing:?}"
@@ -686,15 +672,9 @@ impl StudioView {
                         }
                     }
                     if let Some(expected) = can_go_back {
-                        let actual = self
-                            .client
-                            .snapshot
-                            .as_ref()
-                            .is_some_and(|s| s.can_go_back);
+                        let actual = self.client.snapshot.as_ref().is_some_and(|s| s.can_go_back);
                         if actual != expected {
-                            failures.push(format!(
-                                "can_go_back expected {expected}, got {actual}"
-                            ));
+                            failures.push(format!("can_go_back expected {expected}, got {actual}"));
                         }
                     }
                     if let Some(ref expected_id) = node_exists {
@@ -750,7 +730,9 @@ impl StudioView {
                         .get(&node_id)
                         .map(|g| g.bounds);
                     let Some(bounds) = bounds else {
-                        eprintln!("[ui-test] ASSERTION FAILED: node '{node_id}' missing from bounds registry");
+                        eprintln!(
+                            "[ui-test] ASSERTION FAILED: node '{node_id}' missing from bounds registry"
+                        );
                         std::process::exit(1);
                     };
                     let actual_w = f32::from(bounds.size.width);
@@ -849,10 +831,12 @@ impl StudioView {
                     self.inspector_ui.on_selection_changed(node.as_ref(), None);
                     self.icon_search_draft.clear();
                     self.icon_search_query.clear();
-                    self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                    self.icon_search_input
+                        .update(cx, |inp, cx| inp.set_text("", cx));
                     self.style_search_draft.clear();
                     self.style_search_query.clear();
-                    self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                    self.style_search_input
+                        .update(cx, |inp, cx| inp.set_text("", cx));
                     self.close_trigger_target_menu(cx);
                     self.inspector_scroll.set_offset(point(px(0.0), px(0.0)));
                     driver.advance();
@@ -917,10 +901,8 @@ impl StudioView {
                 TestStep::ExpandColorPicker { prop } => {
                     if let Some(raw_node) = self.client.selected_node() {
                         let selected_state = self.inspector_ui.active_node_state(raw_node);
-                        let (node, _) = inspector::resolve_editing_node(
-                            raw_node,
-                            selected_state.as_deref(),
-                        );
+                        let (node, _) =
+                            inspector::resolve_editing_node(raw_node, selected_state.as_deref());
                         let picker_key = match node.props.iter().find(|p| p.name == prop) {
                             Some(resolved_prop) => match &resolved_prop.provenance {
                                 PropProvenance::Token { category, .. } if category == "color" => {
@@ -944,7 +926,8 @@ impl StudioView {
                     driver.advance();
                 }
                 TestStep::ExpandThemeMenu { category, open } => {
-                    self.inspector_ui.theme_token_menu_open = if open { Some(category) } else { None };
+                    self.inspector_ui.theme_token_menu_open =
+                        if open { Some(category) } else { None };
                     self.inspector_ui
                         .theme_token_drawer_scroll
                         .set_offset(point(px(0.0), px(0.0)));
@@ -974,7 +957,8 @@ impl StudioView {
                         self.inspector_ui.icon_menu_open_key = None;
                         self.icon_search_draft.clear();
                         self.icon_search_query.clear();
-                        self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+                        self.icon_search_input
+                            .update(cx, |inp, cx| inp.set_text("", cx));
                     }
                     self.inspector_ui
                         .icon_drawer_scroll
@@ -1032,9 +1016,7 @@ impl StudioView {
                     let insp_scroll_y = -f32::from(self.inspector_scroll.offset().y);
                     eprintln!(
                         "[ui-test] assert_font_drawer_scroll: node={:?} font_scroll_y={:.1} insp_scroll_y={:.1}",
-                        self.client.selected_node_id,
-                        font_scroll_y,
-                        insp_scroll_y,
+                        self.client.selected_node_id, font_scroll_y, insp_scroll_y,
                     );
                     let mut failures = Vec::new();
                     if let Some(min_f) = min_font_scroll_y
@@ -1073,7 +1055,8 @@ impl StudioView {
                 }
                 TestStep::ScrollInspector { offset_y } => {
                     // GPUI ScrollHandle uses negative y offset to scroll down.
-                    self.inspector_scroll.set_offset(point(px(0.0), px(-offset_y)));
+                    self.inspector_scroll
+                        .set_offset(point(px(0.0), px(-offset_y)));
                     driver.advance();
                 }
                 TestStep::MotionSelectKeyframe { index } => {
@@ -1106,9 +1089,7 @@ impl StudioView {
                         .selected_node()
                         .map(|n| self.inspector_ui.selected_keyframe(&n.id, keyframes.len()))
                         .unwrap_or(0);
-                    if let Some((next, next_selected)) =
-                        remove_keyframe_at(&keyframes, selected)
-                    {
+                    if let Some((next, next_selected)) = remove_keyframe_at(&keyframes, selected) {
                         self.update_selected_node_keyframes(next, Some(next_selected));
                     }
                     driver.advance();
@@ -1234,17 +1215,11 @@ impl StudioView {
                     driver.advance();
                 }
                 TestStep::OpenComponentTab { name } => {
-                    self.open_workspace_tab(
-                        refinel_server::EditTarget::Component { name },
-                        cx,
-                    );
+                    self.open_workspace_tab(refinel_server::EditTarget::Component { name }, cx);
                     driver.advance();
                 }
                 TestStep::OpenScreenTab { name } => {
-                    self.open_workspace_tab(
-                        refinel_server::EditTarget::Screen { name },
-                        cx,
-                    );
+                    self.open_workspace_tab(refinel_server::EditTarget::Screen { name }, cx);
                     driver.advance();
                 }
                 TestStep::SwitchTab { index } => {
@@ -1314,12 +1289,13 @@ impl StudioView {
                         "style_search" => Some(self.style_search_input.clone()),
                         "drawer_search" => Some(self.left_drawer_search_input.clone()),
                         "new_component" => Some(self.new_component_input.clone()),
-                        "trigger_target_search" => {
-                            Some(self.trigger_target_search_input.clone())
-                        }
+                        "trigger_target_search" => Some(self.trigger_target_search_input.clone()),
                         "viewport_width" => Some(self.viewport_width_input.clone()),
                         "viewport_height" => Some(self.viewport_height_input.clone()),
-                        "inline" => self.inline_text_edit.as_ref().map(|edit| edit.input.clone()),
+                        "inline" => self
+                            .inline_text_edit
+                            .as_ref()
+                            .map(|edit| edit.input.clone()),
                         other if other.starts_with("tf:") => {
                             self.canvas_text_inputs.get(other).cloned()
                         }
@@ -1331,9 +1307,11 @@ impl StudioView {
                     if target.starts_with("icon_search:") && entity.is_none() {
                         self.icon_search_draft = text.clone();
                         self.icon_search_query = text.trim().to_string();
-                        self.icon_search_input.update(cx, |inp, cx| inp.set_text(text.clone(), cx));
+                        self.icon_search_input
+                            .update(cx, |inp, cx| inp.set_text(text.clone(), cx));
                         if let Some(node) = self.client.selected_node() {
-                            self.inspector_ui.icon_menu_open_key = Some(format!("{}:icon", node.id));
+                            self.inspector_ui.icon_menu_open_key =
+                                Some(format!("{}:icon", node.id));
                         }
                         driver.advance();
                         return;
@@ -1391,5 +1369,4 @@ impl StudioView {
         }
         self.ui_test = Some(driver);
     }
-
 }

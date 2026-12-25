@@ -1768,10 +1768,7 @@ impl PropValueSpec {
             }
             Value::Object(map) => {
                 if map.get("kind").and_then(Value::as_str) == Some("linear_gradient") {
-                    let angle = map
-                        .get("angle")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(180.0);
+                    let angle = map.get("angle").and_then(Value::as_f64).unwrap_or(180.0);
                     let stops_arr = map
                         .get("stops")
                         .and_then(Value::as_array)
@@ -1781,10 +1778,8 @@ impl PropValueSpec {
                         let (color_str, position) = match item {
                             Value::String(s) => (s.as_str(), None),
                             Value::Object(sm) => {
-                                let c = sm
-                                    .get("color")
-                                    .and_then(Value::as_str)
-                                    .ok_or_else(|| {
+                                let c =
+                                    sm.get("color").and_then(Value::as_str).ok_or_else(|| {
                                         "gradient stop object requires string 'color'".to_string()
                                     })?;
                                 let p = sm.get("position").and_then(Value::as_f64);
@@ -1819,10 +1814,8 @@ impl PropValueSpec {
                         let (color_str, position) = match item {
                             Value::String(s) => (s.as_str(), None),
                             Value::Object(sm) => {
-                                let c = sm
-                                    .get("color")
-                                    .and_then(Value::as_str)
-                                    .ok_or_else(|| {
+                                let c =
+                                    sm.get("color").and_then(Value::as_str).ok_or_else(|| {
                                         "gradient stop object requires string 'color'".to_string()
                                     })?;
                                 let p = sm.get("position").and_then(Value::as_f64);
@@ -2474,9 +2467,7 @@ where
     component_param_kind_to_json(kind).serialize(serializer)
 }
 
-fn deserialize_component_param_kind<'de, D>(
-    deserializer: D,
-) -> Result<ComponentParamKind, D::Error>
+fn deserialize_component_param_kind<'de, D>(deserializer: D) -> Result<ComponentParamKind, D::Error>
 where
     D: Deserializer<'de>,
 {

@@ -1,5 +1,5 @@
+use refinel_codegen::{SwiftUiCompiler, compile_swiftui};
 use refinel_core::{CompileError, CompilerRegistry, TargetCompiler, TargetId, parse_app};
-use refinel_target_swiftui::{SwiftUiCompiler, compile_swiftui};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -673,7 +673,9 @@ fn root_node_ignores_explicit_width_and_height_and_fills_viewport() {
     let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
     let home = &bundle.files["HomeView.swift"];
 
-    assert!(home.contains(".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)"));
+    assert!(
+        home.contains(".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)")
+    );
     assert!(!home.contains(".frame(width: 420"));
     assert!(!home.contains("height: 800"));
     assert!(home.contains(".frame(width: 388, height: 120, alignment: .topLeading)"));
@@ -704,9 +706,15 @@ fn compile_swiftui_maps_fill_to_infinite_frame_axes() {
 
     assert!(home.contains(".frame(maxWidth: .infinity, alignment: .topLeading)"));
     assert!(home.contains(".frame(maxHeight: .infinity, alignment: .topLeading)"));
-    assert!(home.contains(".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)"));
-    assert!(home.contains(".frame(minWidth: 120, maxWidth: 120, maxHeight: .infinity, alignment: .topLeading)"));
-    assert!(home.contains(".frame(maxWidth: .infinity, minHeight: 80, maxHeight: 80, alignment: .topLeading)"));
+    assert!(
+        home.contains(".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)")
+    );
+    assert!(home.contains(
+        ".frame(minWidth: 120, maxWidth: 120, maxHeight: .infinity, alignment: .topLeading)"
+    ));
+    assert!(home.contains(
+        ".frame(maxWidth: .infinity, minHeight: 80, maxHeight: 80, alignment: .topLeading)"
+    ));
     assert!(!home.contains("width: :fill"));
     assert!(!home.contains("height: :fill"));
 
@@ -1183,7 +1191,10 @@ fn compiles_shadow_strength_to_swiftui_shadow_modifier() {
         home.contains(".shadow(color: Color.black.opacity(Swift.min(Swift.max(Double(depth + 10) / 100.0, 0.0), 1.0)), radius: 12, x: 0, y: 4)"),
         "swiftui missing dynamic shadow:\n{home}"
     );
-    assert!(!home.contains("Color.black.opacity(0), radius: 12"), "zero shadow should be omitted");
+    assert!(
+        !home.contains("Color.black.opacity(0), radius: 12"),
+        "zero shadow should be omitted"
+    );
 }
 
 #[test]
@@ -1219,7 +1230,10 @@ fn compile_swiftui_declarative_animation_triggers_and_typecheck() {
     );
     assert!(home.contains("__refinelMotionReplay[\"card\", default: 0] += 1"));
     assert!(home.contains("__refinelMotionReplay[\"result\", default: 0] += 1"));
-    assert!(home.contains(".onSubmit {"), "trigger-only text field should wire onSubmit:\n{home}");
+    assert!(
+        home.contains(".onSubmit {"),
+        "trigger-only text field should wire onSubmit:\n{home}"
+    );
 
     swiftc_typecheck_bundle(&bundle.files, "animate_triggers");
 }
@@ -1271,12 +1285,16 @@ fn compile_swiftui_emits_percent_size_modifier_and_helper() {
     let bundle = compile_swiftui(&app).expect("compile_swiftui succeeds");
     let home = &bundle.files["HomeView.swift"];
     assert!(
-        home.contains(".refinelPercentSize(widthPercent: 50, heightPercent: 25, alignment: .topLeading)"),
+        home.contains(
+            ".refinelPercentSize(widthPercent: 50, heightPercent: 25, alignment: .topLeading)"
+        ),
         "percent helper call missing:\n{home}"
     );
     assert!(
         home.contains(".frame(width: 120, alignment: .topLeading)")
-            && home.contains(".refinelPercentSize(widthPercent: nil, heightPercent: 40, alignment: .topLeading)"),
+            && home.contains(
+                ".refinelPercentSize(widthPercent: nil, heightPercent: 40, alignment: .topLeading)"
+            ),
         "mixed fixed/percent frame missing:\n{home}"
     );
     assert!(!home.contains("width: 50"));
@@ -1416,18 +1434,51 @@ fn compile_swiftui_visual_and_interaction_expression_and_typecheck() {
     let bundle = compile_swiftui(&app).expect("compile_swiftui");
     let home = &bundle.files["HomeView.swift"];
 
-    assert!(home.contains("LinearGradient("), "missing LinearGradient:\n{home}");
-    assert!(home.contains(".regularMaterial") || home.contains(".thinMaterial"), "missing backdrop blur:\n{home}");
+    assert!(
+        home.contains("LinearGradient("),
+        "missing LinearGradient:\n{home}"
+    );
+    assert!(
+        home.contains(".regularMaterial") || home.contains(".thinMaterial"),
+        "missing backdrop blur:\n{home}"
+    );
     assert!(home.contains(".blur(radius: 3)"), "missing blur:\n{home}");
-    assert!(home.contains(".rotationEffect(.degrees(15))"), "missing rotationEffect:\n{home}");
-    assert!(home.contains(".scaleEffect(1.15)"), "missing scaleEffect:\n{home}");
-    assert!(home.contains("AttributedString"), "missing rich text AttributedString:\n{home}");
-    assert!(home.contains(".tracking(CGFloat(0.8))"), "missing letter-spacing tracking:\n{home}");
-    assert!(home.contains(".lineLimit(Swift.max(1, Int(3)))"), "missing max-lines lineLimit:\n{home}");
-    assert!(home.contains("UnevenRoundedRectangle("), "missing per-corner UnevenRoundedRectangle:\n{home}");
-    assert!(home.contains("__refinelHovered"), "missing hover tracking:\n{home}");
-    assert!(home.contains("__refinelPressed"), "missing press tracking:\n{home}");
-    assert!(home.contains("__refinelFocused"), "missing focus tracking:\n{home}");
+    assert!(
+        home.contains(".rotationEffect(.degrees(15))"),
+        "missing rotationEffect:\n{home}"
+    );
+    assert!(
+        home.contains(".scaleEffect(1.15)"),
+        "missing scaleEffect:\n{home}"
+    );
+    assert!(
+        home.contains("AttributedString"),
+        "missing rich text AttributedString:\n{home}"
+    );
+    assert!(
+        home.contains(".tracking(CGFloat(0.8))"),
+        "missing letter-spacing tracking:\n{home}"
+    );
+    assert!(
+        home.contains(".lineLimit(Swift.max(1, Int(3)))"),
+        "missing max-lines lineLimit:\n{home}"
+    );
+    assert!(
+        home.contains("UnevenRoundedRectangle("),
+        "missing per-corner UnevenRoundedRectangle:\n{home}"
+    );
+    assert!(
+        home.contains("__refinelHovered"),
+        "missing hover tracking:\n{home}"
+    );
+    assert!(
+        home.contains("__refinelPressed"),
+        "missing press tracking:\n{home}"
+    );
+    assert!(
+        home.contains("__refinelFocused"),
+        "missing focus tracking:\n{home}"
+    );
 
     swiftc_typecheck_bundle(&bundle.files, "visual_and_interaction_expression");
 }
@@ -1719,23 +1770,44 @@ fn compile_swiftui_alert_hoisting_zero_footprint_and_single_callback_macos_and_i
     let home = &bundle.files["HomeView.swift"];
 
     // Hoisted out of VStack/HStack/ZStack bodies: ZERO Color.clear and ZERO alert child inside stack
-    assert!(!home.contains("Color.clear"), "alert must not emit Color.clear:\n{home}");
-    assert!(!home.contains(".id(\"delete_alert\")"), "hoisted alert must not emit child node:\n{home}");
-    assert!(!home.contains(".id(\"info_alert\")"), "hoisted alert must not emit child node:\n{home}");
-    assert!(!home.contains(".id(\"global_dlg\")"), "hoisted alert must not emit child node:\n{home}");
+    assert!(
+        !home.contains("Color.clear"),
+        "alert must not emit Color.clear:\n{home}"
+    );
+    assert!(
+        !home.contains(".id(\"delete_alert\")"),
+        "hoisted alert must not emit child node:\n{home}"
+    );
+    assert!(
+        !home.contains(".id(\"info_alert\")"),
+        "hoisted alert must not emit child node:\n{home}"
+    );
+    assert!(
+        !home.contains(".id(\"global_dlg\")"),
+        "hoisted alert must not emit child node:\n{home}"
+    );
 
     // Confirm sets state false + fires ONLY on-confirm; cancel sets state false + fires ONLY on-dismiss
     assert!(home.contains(".alert(\"Delete item?\", isPresented: $showConfirm)"));
     assert!(home.contains("Button(\"Delete\") {\n                showConfirm = false\n                didConfirm()\n            }"));
     assert!(home.contains("Button(\"Cancel\", role: .cancel) {\n                showConfirm = false\n                didDismiss()\n            }"));
-    assert!(home.contains("} message: {\n            Text(\"This action cannot be undone.\")\n        }"));
+    assert!(
+        home.contains(
+            "} message: {\n            Text(\"This action cannot be undone.\")\n        }"
+        )
+    );
 
     // Alert without cancel-label has only confirm button
-    let info_start = home.find(".alert(\"Notice\", isPresented: $showInfo)").expect("info alert");
+    let info_start = home
+        .find(".alert(\"Notice\", isPresented: $showInfo)")
+        .expect("info alert");
     let info_slice = &home[info_start..info_start + 220.min(home.len() - info_start)];
     assert!(info_slice.contains("Button(\"OK\")"));
     assert!(info_slice.contains("showInfo = false"));
-    assert!(!info_slice.contains("role: .cancel"), "alert without :cancel-label must not emit cancel button:\n{info_slice}");
+    assert!(
+        !info_slice.contains("role: .cancel"),
+        "alert without :cancel-label must not emit cancel button:\n{info_slice}"
+    );
 
     // Shared state alert bind
     assert!(home.contains(".alert(\"Global\", isPresented: $refinelStore.globalAlert)"));
@@ -1780,16 +1852,25 @@ fn compile_swiftui_lazy_stacks_and_nested_scroll_eager_fallback_macos_and_ios() 
     let home = &bundle.files["HomeView.swift"];
 
     // Top-level vertical scroll with `for` -> LazyVStack (only 1 LazyVStack in the file!)
-    assert_eq!(home.matches("LazyVStack(").count(), 1, "expected exactly 1 LazyVStack (nested_v and both_scroll must stay eager):\n{home}");
+    assert_eq!(
+        home.matches("LazyVStack(").count(),
+        1,
+        "expected exactly 1 LazyVStack (nested_v and both_scroll must stay eager):\n{home}"
+    );
     // Top-level horizontal scroll + cross-axis horizontal scroll inside vertical scroll -> 2 LazyHStack (nested_h must stay eager!)
-    assert_eq!(home.matches("LazyHStack(").count(), 2, "expected exactly 2 LazyHStack (lazy_h + cross_h; nested_h must stay eager):\n{home}");
+    assert_eq!(
+        home.matches("LazyHStack(").count(),
+        2,
+        "expected exactly 2 LazyHStack (lazy_h + cross_h; nested_h must stay eager):\n{home}"
+    );
 
     swiftc_typecheck_bundle(&bundle.files, "lazy_stacks_and_nested_fallback");
     swiftc_typecheck_bundle_ios(&bundle.files, "lazy_stacks_and_nested_fallback");
 }
 
 #[test]
-fn compile_swiftui_cat10_controls_parity_4sided_spacing_zindex_typography_gestures_ime_a11y_and_scale_rotate_anim() {
+fn compile_swiftui_cat10_controls_parity_4sided_spacing_zindex_typography_gestures_ime_a11y_and_scale_rotate_anim()
+ {
     let source = r##"
 (app FullParitySwiftApp
   (tokens
@@ -1850,9 +1931,15 @@ fn compile_swiftui_cat10_controls_parity_4sided_spacing_zindex_typography_gestur
 
     // 4-sided padding & margin precedence:
     // root: padding=10, padding-x=16, padding-top=24 -> top:24, leading:16, bottom:10, trailing:16
-    assert!(home.contains(".padding(EdgeInsets(top: 24, leading: 16, bottom: 10, trailing: 16))"), "wrong 4-sided padding precedence:\n{home}");
+    assert!(
+        home.contains(".padding(EdgeInsets(top: 24, leading: 16, bottom: 10, trailing: 16))"),
+        "wrong 4-sided padding precedence:\n{home}"
+    );
     // root: margin=4, margin-y=12, margin-bottom=20 -> top:12, leading:4, bottom:20, trailing:4
-    assert!(home.contains(".padding(EdgeInsets(top: 12, leading: 4, bottom: 20, trailing: 4))"), "wrong 4-sided margin precedence:\n{home}");
+    assert!(
+        home.contains(".padding(EdgeInsets(top: 12, leading: 4, bottom: 20, trailing: 4))"),
+        "wrong 4-sided margin precedence:\n{home}"
+    );
 
     // z-index, italic, tabular-nums
     assert!(home.contains(".zIndex(5)"));
@@ -1864,9 +1951,14 @@ fn compile_swiftui_cat10_controls_parity_4sided_spacing_zindex_typography_gestur
     assert!(home.contains("__segFont = __segFont.monospacedDigit()"));
 
     // Gestures: double-tap BEFORE single tap
-    let dt_idx = home.find(".onTapGesture(count: 2)").expect("double tap missing");
+    let dt_idx = home
+        .find(".onTapGesture(count: 2)")
+        .expect("double tap missing");
     let st_idx = home.find(".onTapGesture {").expect("single tap missing");
-    assert!(dt_idx < st_idx, "double-tap gesture should precede single-tap gesture");
+    assert!(
+        dt_idx < st_idx,
+        "double-tap gesture should precede single-tap gesture"
+    );
     assert!(home.contains(".onLongPressGesture {"));
 
     // IME actions
@@ -1927,7 +2019,8 @@ fn compile_swiftui_math_builtins_and_runtime_edge_cases_macos_and_ios() {
 
     // Compile and execute RefinelRuntime math edge cases with swiftc on macOS!
     if std::path::Path::new("/usr/bin/swiftc").exists() {
-        let tmp_dir = std::env::temp_dir().join(format!("refinel_swift_math_exec_{}", std::process::id()));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("refinel_swift_math_exec_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
         let logic_path = tmp_dir.join("RefinelLogic.swift");
@@ -1984,7 +2077,8 @@ print("MATH_OK")
         let run_out = Command::new(&bin_path).output().expect("run math_check");
         let _ = std::fs::remove_dir_all(&tmp_dir);
         assert!(
-            run_out.status.success() && String::from_utf8_lossy(&run_out.stdout).contains("MATH_OK"),
+            run_out.status.success()
+                && String::from_utf8_lossy(&run_out.stdout).contains("MATH_OK"),
             "math_check failed:\nSTDOUT: {}\nSTDERR: {}",
             String::from_utf8_lossy(&run_out.stdout),
             String::from_utf8_lossy(&run_out.stderr)
@@ -2151,11 +2245,15 @@ fn compile_swiftui_phase2_overlays_views_and_hoisting_macos_and_ios() {
     // Sheet hoisting: zero layout footprint inside root VStack, hoisted at screen root
     assert!(home.contains("Color.clear.allowsHitTesting(false).sheet(isPresented: Binding("));
     assert!(home.contains("#if os(iOS)\n                .presentationDetents([.medium, .large])\n                .presentationDragIndicator(.hidden)\n                #endif"));
-    assert!(home.contains(".presentationBackground(RefinelTokens.dynamicColor(light: \"#FFFFFF\", dark: \"#1C1C1E\"))"));
+    assert!(home.contains(
+        ".presentationBackground(RefinelTokens.dynamicColor(light: \"#FFFFFF\", dark: \"#1C1C1E\"))"
+    ));
     assert!(home.contains("if __wasOpen && !__newVal {"));
 
     // macOS Escape button attached via .background { ... }, NOT inside VStack children (zero extra gap)
-    assert!(home.contains("#if os(macOS)\n                .background {\n                    Button(\"\") {"));
+    assert!(home.contains(
+        "#if os(macOS)\n                .background {\n                    Button(\"\") {"
+    ));
     assert!(home.contains(".keyboardShortcut(.cancelAction)"));
 
     // Dialog hoisting above sheet (A1): dialog overlay emitted inside each sheet AND guarded at root with !(anySheetOpen)
@@ -2168,7 +2266,9 @@ fn compile_swiftui_phase2_overlays_views_and_hoisting_macos_and_ios() {
     assert!(home.contains(".frame(maxWidth: CGFloat(420))"));
     assert!(home.contains(".frame(width: Swift.min(CGFloat(300), CGFloat(420)))"));
     assert!(home.contains(".padding(.horizontal, 24)"));
-    assert!(home.contains(".background(RefinelTokens.dynamicColor(light: \"#FFFFFF\", dark: \"#1C1C1E\"))"));
+    assert!(home.contains(
+        ".background(RefinelTokens.dynamicColor(light: \"#FFFFFF\", dark: \"#1C1C1E\"))"
+    ));
 
     // Native OS controls: TabView with safeTabBinding, minHeight guard when nested without :height
     assert!(home.contains("TabView(selection: __refinelTabBinding_"));
@@ -2290,7 +2390,8 @@ fn compile_swiftui_phase2_flex_refresh_styling_input_transitions_rtl_macos_and_i
     );
     let grow_slice_end = (grow_sp_idx + 120).min(home.len());
     assert!(
-        home[grow_sp_idx..grow_slice_end].contains(".layoutValue(key: RefinelFlexKey.self, value: 1)"),
+        home[grow_sp_idx..grow_slice_end]
+            .contains(".layoutValue(key: RefinelFlexKey.self, value: 1)"),
         "unsized Spacer in flex stack must get RefinelFlexKey 1"
     );
 
@@ -2307,7 +2408,11 @@ fn compile_swiftui_phase2_flex_refresh_styling_input_transitions_rtl_macos_and_i
     assert!(home.contains("lineCap: .round, dash: [0.01,"));
 
     // Structured shadow suppresses legacy shadow; legacy-only keeps default
-    assert!(home.contains(".shadow(color: RefinelTokens.hexColor(\"#2563EB44\"), radius: 14, x: 2, y: 6)"));
+    assert!(
+        home.contains(
+            ".shadow(color: RefinelTokens.hexColor(\"#2563EB44\"), radius: 14, x: 2, y: 6)"
+        )
+    );
     assert!(home.contains(".shadow(color: Color.black.opacity(0.2), radius: 12, x: 0, y: 4)"));
 
     // iOS-guarded keyboardType (all 6 variants)
@@ -2319,8 +2424,12 @@ fn compile_swiftui_phase2_flex_refresh_styling_input_transitions_rtl_macos_and_i
         ".default",
         ".URL",
     ] {
-        let needle = format!("#if os(iOS)\n                    .keyboardType({kt})\n                    #endif");
-        let needle_ta = format!("#if os(iOS)\n                        .keyboardType({kt})\n                        #endif");
+        let needle = format!(
+            "#if os(iOS)\n                    .keyboardType({kt})\n                    #endif"
+        );
+        let needle_ta = format!(
+            "#if os(iOS)\n                        .keyboardType({kt})\n                        #endif"
+        );
         assert!(
             home.contains(&needle) || home.contains(&needle_ta),
             "missing #if os(iOS)-guarded .keyboardType({kt}) in:\n{home}"
@@ -2330,7 +2439,9 @@ fn compile_swiftui_phase2_flex_refresh_styling_input_transitions_rtl_macos_and_i
     // Unicode-scalar max-length post-write truncation + old-value overflow suppression (M9, A2)
     assert!(home.contains(".onChange(of: email) { __old, __val in"));
     assert!(home.contains("let __maxLen = 5"));
-    assert!(home.contains("let __trunc = String(String.UnicodeScalarView(__val.unicodeScalars.prefix(__maxLen)))"));
+    assert!(home.contains(
+        "let __trunc = String(String.UnicodeScalarView(__val.unicodeScalars.prefix(__maxLen)))"
+    ));
     assert!(home.contains("if __trunc != __val {"));
     assert!(home.contains("if __trunc != __old {"));
     assert!(home.contains("if __old.unicodeScalars.count > __maxLen {"));
@@ -2342,8 +2453,14 @@ fn compile_swiftui_phase2_flex_refresh_styling_input_transitions_rtl_macos_and_i
     assert!(home.contains(".transition(.scale(scale: 0.85).combined(with: .opacity))"));
     assert!(home.contains(".transition(.move(edge: .top).combined(with: .opacity))"));
     assert!(home.contains(".transition(.move(edge: .trailing).combined(with: .opacity))"));
-    assert!(home.contains(".animation(.timingCurve(0.4, 0.0, 0.2, 1.0, duration: 0.3), value: showBanner)"));
-    assert!(home.contains(".animation(.timingCurve(0.4, 0.0, 0.2, 1.0, duration: 0.2), value: showCard)"));
+    assert!(home.contains(
+        ".animation(.timingCurve(0.4, 0.0, 0.2, 1.0, duration: 0.3), value: showBanner)"
+    ));
+    assert!(
+        home.contains(
+            ".animation(.timingCurve(0.4, 0.0, 0.2, 1.0, duration: 0.2), value: showCard)"
+        )
+    );
     assert!(!home.contains("ZStack {\n                if showBanner"));
 
     // RTL layout direction
@@ -2397,19 +2514,38 @@ fn compile_swiftui_phase2_derived_strings_and_caps_runtime_macos_and_ios() {
 
     // RefinelAppStore: topo-sorted (doubled before quad), bare inside store (B3)
     let store = &bundle.files["RefinelAppStore.swift"];
-    let d_pos = store.find("public var doubled: Int").expect("app derived doubled missing");
-    let q_pos = store.find("public var quad: Int").expect("app derived quad missing");
-    assert!(d_pos < q_pos, "app deriveds must be emitted in topological order");
-    assert!(!store.contains("refinelStore."), "store must not prefix self with refinelStore.");
+    let d_pos = store
+        .find("public var doubled: Int")
+        .expect("app derived doubled missing");
+    let q_pos = store
+        .find("public var quad: Int")
+        .expect("app derived quad missing");
+    assert!(
+        d_pos < q_pos,
+        "app deriveds must be emitted in topological order"
+    );
+    assert!(
+        !store.contains("refinelStore."),
+        "store must not prefix self with refinelStore."
+    );
 
     // HomeView: refinelStore.quad / refinelStore.doubled, topo-sorted screen deriveds, local shadow intact
     let home = &bundle.files["HomeView.swift"];
     assert!(home.contains("refinelStore.quad"));
     assert!(home.contains("refinelStore.doubled"));
-    let total_pos = home.find("private var total: Int").expect("screen derived total missing");
-    let label_pos = home.find("private var label: String").expect("screen derived label missing");
-    let sum_pos = home.find("private var summary: String").expect("screen derived summary missing");
-    assert!(total_pos < sum_pos && label_pos < sum_pos, "screen deriveds must be topo-sorted");
+    let total_pos = home
+        .find("private var total: Int")
+        .expect("screen derived total missing");
+    let label_pos = home
+        .find("private var label: String")
+        .expect("screen derived label missing");
+    let sum_pos = home
+        .find("private var summary: String")
+        .expect("screen derived summary missing");
+    assert!(
+        total_pos < sum_pos && label_pos < sum_pos,
+        "screen deriveds must be topo-sorted"
+    );
     // Local `let quad = 99` must NOT turn into `refinelStore.quad` inside checkShadow
     assert!(home.contains("let quad = 99"));
     assert!(home.contains("\"\\(quad):\\(refinelStore.doubled)\""));
@@ -2432,10 +2568,8 @@ fn compile_swiftui_phase2_derived_strings_and_caps_runtime_macos_and_ios() {
 
     // Runtime execution check for Unicode-scalar len, substring, indexOf + device/uuid + clock/now-ms
     if std::path::Path::new("/usr/bin/swiftc").exists() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "refinel_swift_p2_str_exec_{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("refinel_swift_p2_str_exec_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
         let logic_path = tmp_dir.join("RefinelLogic.swift");
@@ -2647,12 +2781,18 @@ fn compile_swiftui_hybrid_native_controls_and_primitive_children_macos_and_ios()
 
     // Segmented uses native Picker(.segmented) for text-only & icon-only, hybrid HStack for mixed/rich
     assert!(home.contains(".pickerStyle(.segmented)"));
-    assert!(home.contains("accessibilityAddTraits((segMixed == \"all\") ? [.isButton, .isSelected] : .isButton)"));
-    assert!(home.contains("accessibilityAddTraits((segRich == \"free\") ? [.isButton, .isSelected] : .isButton)"));
+    assert!(home.contains(
+        "accessibilityAddTraits((segMixed == \"all\") ? [.isButton, .isSelected] : .isButton)"
+    ));
+    assert!(home.contains(
+        "accessibilityAddTraits((segRich == \"free\") ? [.isButton, .isSelected] : .isButton)"
+    ));
 
     // RadioGroup uses native macOS .radioGroup for plain, accessible rows for rich
     assert!(home.contains(".pickerStyle(.radioGroup)"));
-    assert!(home.contains("accessibilityAddTraits((planRich == \"starter\") ? [.isButton, .isSelected] : .isButton)"));
+    assert!(home.contains(
+        "accessibilityAddTraits((planRich == \"starter\") ? [.isButton, .isSelected] : .isButton)"
+    ));
 
     // Disclosure uses native DisclosureGroup with custom disclosure-header label
     assert!(home.contains("DisclosureGroup(isExpanded:"));
@@ -2807,10 +2947,18 @@ fn compiles_phase_2b_expressiveness_features_and_typechecks() {
 
     // 1. clip (even at radius 0, before shadow) & offset after rotationEffect
     assert!(layout.contains("struct RefinelConditionalClipModifier"));
-    let rot_pos = home.find(".rotationEffect(.degrees(5))").expect("rotate emitted");
-    let off_pos = home[rot_pos..].find(".offset(x: 20, y: -6)").map(|i| rot_pos + i).expect("active branch offset emitted");
+    let rot_pos = home
+        .find(".rotationEffect(.degrees(5))")
+        .expect("rotate emitted");
+    let off_pos = home[rot_pos..]
+        .find(".offset(x: 20, y: -6)")
+        .map(|i| rot_pos + i)
+        .expect("active branch offset emitted");
     assert!(off_pos > rot_pos, "offset must come after rotationEffect");
-    assert!(home.contains(".offset(x: 10, y: -6)"), "base branch offset emitted");
+    assert!(
+        home.contains(".offset(x: 10, y: -6)"),
+        "base branch offset emitted"
+    );
     assert!(home.contains("RefinelConditionalClipModifier(enabled: clipped"));
 
     // 2. Standalone icon node & RefinelVectorIcon filled/color support
@@ -2819,19 +2967,33 @@ fn compiles_phase_2b_expressiveness_features_and_typechecks() {
     assert!(icons.contains("context.fill(scaled, with: .color(color))"));
     assert!(icons.contains("lineCap: .round"));
     assert!(icons.contains("lineJoin: .round"));
-    assert!(home.contains("RefinelVectorIcon(name: \"star\", size: 28, color: RefinelTokens.colorAccent"));
+    assert!(
+        home.contains(
+            "RefinelVectorIcon(name: \"star\", size: 28, color: RefinelTokens.colorAccent"
+        )
+    );
 
     // 3. shadow-spread (negative/positive/dynamic)
-    assert!(home.contains(".padding(-CGFloat(-2))"), "active branch negative spread");
-    assert!(home.contains(".padding(-CGFloat(4))"), "base branch positive spread");
+    assert!(
+        home.contains(".padding(-CGFloat(-2))"),
+        "active branch negative spread"
+    );
+    assert!(
+        home.contains(".padding(-CGFloat(4))"),
+        "base branch positive spread"
+    );
     assert!(home.contains(".blur(radius: CGFloat(8))"));
 
     // 4. when state transition interpolation
-    assert!(home.contains(".animation(Animation.timingCurve(0.65, 0, 0.35, 1, duration: 0.25), value: active)"));
+    assert!(home.contains(
+        ".animation(Animation.timingCurve(0.65, 0, 0.35, 1, duration: 0.25), value: active)"
+    ));
 
     // 5. 2-branch if transition
     let if_pos = home.find("if showA {").expect("if branch emitted");
-    let else_pos = home[if_pos..].find("} else {").expect("else branch emitted");
+    let else_pos = home[if_pos..]
+        .find("} else {")
+        .expect("else branch emitted");
     assert!(home[if_pos..if_pos + else_pos].contains(".transition(.opacity)"));
     assert!(home[if_pos + else_pos..].contains(".transition(.opacity)"));
 
@@ -2850,9 +3012,16 @@ fn compiles_phase_2b_expressiveness_features_and_typechecks() {
     assert!(home.contains(".ignoresSafeArea(.all, edges: .top)"));
     let dlg_pos = home.find("\"dlg1\"").expect("dialog emitted");
     let dlg_clip = home[..dlg_pos].rfind(".clipShape(").expect("dialog clip");
-    let dlg_shadow = home[dlg_clip..dlg_pos].find(".padding(-CGFloat(6))").expect("dialog shadow spread");
-    let dlg_border = home[dlg_clip..dlg_pos].find(".strokeBorder(").expect("dialog border");
-    assert!(dlg_shadow < dlg_border, "dialog shadow must come before border");
+    let dlg_shadow = home[dlg_clip..dlg_pos]
+        .find(".padding(-CGFloat(6))")
+        .expect("dialog shadow spread");
+    let dlg_border = home[dlg_clip..dlg_pos]
+        .find(".strokeBorder(")
+        .expect("dialog border");
+    assert!(
+        dlg_shadow < dlg_border,
+        "dialog shadow must come before border"
+    );
     assert!(home.contains(".onTapGesture {"));
 
     swiftc_typecheck_bundle(&bundle.files, "phase_2b_expressiveness");
@@ -2880,7 +3049,10 @@ fn compiles_ignores_safe_area_variants_and_icon_only_defaults() {
         let app = parse_app(&source).expect("parse safe area app");
         let bundle = compile_swiftui(&app).expect("compile safe area app");
         let home = &bundle.files["HomeView.swift"];
-        assert!(home.contains(expected), "expected `{expected}` for `{kw}` in:\n{home}");
+        assert!(
+            home.contains(expected),
+            "expected `{expected}` for `{kw}` in:\n{home}"
+        );
         // Default icon size is 24 and default color is .primary.
         assert!(home.contains("RefinelVectorIcon(name: \"heart\", size: 24, color: .primary"));
     }
@@ -2935,7 +3107,10 @@ fn swiftui_clip_dialog_blur_and_nested_when_animation_regressions() {
     let dlg_pos = home.find("\"blur_dlg\"").expect("blur_dlg emitted");
     let dlg_start = home[..dlg_pos].rfind("if showDlg").unwrap_or(0);
     let dlg_slice = &home[dlg_start..dlg_pos];
-    assert!(dlg_slice.contains(".thinMaterial"), "expected blur material in dialog:\n{dlg_slice}");
+    assert!(
+        dlg_slice.contains(".thinMaterial"),
+        "expected blur material in dialog:\n{dlg_slice}"
+    );
     assert!(
         !dlg_slice.contains("dynamicColor(light: \"#FFFFFF\", dark: \"#1C1C1E\")"),
         "opaque default bg must not overwrite dialog blur material:\n{dlg_slice}"
@@ -2955,4 +3130,3 @@ fn swiftui_clip_dialog_blur_and_nested_when_animation_regressions() {
 
     swiftc_typecheck_bundle(&bundle.files, "swiftui_review_fixes");
 }
-

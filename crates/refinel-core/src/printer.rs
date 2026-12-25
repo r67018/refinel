@@ -741,7 +741,10 @@ pub fn render_node(node: &NodeSpec, indent: usize) -> Result<String, String> {
             || node.condition.is_some()
             || node.for_loop.is_some()
         {
-            return Err("(slot) takes no id, properties, states, conditions, loops, or children".to_string());
+            return Err(
+                "(slot) takes no id, properties, states, conditions, loops, or children"
+                    .to_string(),
+            );
         }
         return Ok("(slot)".to_string());
     }
@@ -1152,7 +1155,11 @@ fn render_component_param_kind(kind: &crate::ast::ComponentParamKind) -> Result<
             ValueType::List(inner) => format!("(list {})", render_value_type(inner)),
             ValueType::Option(inner) => format!("(option {})", render_value_type(inner)),
             ValueType::Result { ok, err } => {
-                format!("(result {} {})", render_value_type(ok), render_value_type(err))
+                format!(
+                    "(result {} {})",
+                    render_value_type(ok),
+                    render_value_type(err)
+                )
             }
         }
     }
@@ -1167,10 +1174,7 @@ fn render_component_param_kind(kind: &crate::ast::ComponentParamKind) -> Result<
 
 fn render_component_param(param: &ComponentParamSpec) -> Result<String, String> {
     let name = validate_atom(&param.name, "component param name")?;
-    let mut out = format!(
-        "({name} {}",
-        render_component_param_kind(&param.kind)?
-    );
+    let mut out = format!("({name} {}", render_component_param_kind(&param.kind)?);
     if let Some(default) = &param.default {
         out.push(' ');
         out.push_str(&render_prop_value("value", default)?);
@@ -1191,7 +1195,9 @@ pub fn render_component(component: &ComponentSpec, indent: usize) -> Result<Stri
         ));
     }
     if ViewKind::from_tag(&name).is_some() || name == "slot" {
-        return Err(format!("component name '{name}' is reserved for a built-in node"));
+        return Err(format!(
+            "component name '{name}' is reserved for a built-in node"
+        ));
     }
     let mut out = format!("(component {name}");
     if !component.params.is_empty() {
@@ -1233,7 +1239,10 @@ pub fn render_document(doc: &DocumentSpec) -> Result<String, String> {
     let mut sections: Vec<String> = Vec::new();
 
     if !doc.capabilities.is_empty() {
-        sections.push(indent_multiline(&render_capabilities(&doc.capabilities)?, 2));
+        sections.push(indent_multiline(
+            &render_capabilities(&doc.capabilities)?,
+            2,
+        ));
     }
 
     if !doc.assets.is_empty() {

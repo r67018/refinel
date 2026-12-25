@@ -41,14 +41,14 @@ pub(crate) struct ViewportStagePalette {
 pub(crate) fn viewport_stage_palette(chrome_is_dark: bool) -> ViewportStagePalette {
     if chrome_is_dark {
         ViewportStagePalette {
-            backdrop: theme::rgb_u8(50, 56, 70),        // #323846
+            backdrop: theme::rgb_u8(50, 56, 70), // #323846
             dot: theme::rgba_u8(226, 232, 240, 30),
             handle: theme::rgb_u8(122, 130, 148),
             handle_hover: theme::rgba_u8(255, 255, 255, 22),
         }
     } else {
         ViewportStagePalette {
-            backdrop: theme::rgb_u8(216, 222, 233),     // #D8DEE9
+            backdrop: theme::rgb_u8(216, 222, 233), // #D8DEE9
             dot: theme::rgba_u8(15, 23, 42, 34),
             handle: theme::rgb_u8(136, 146, 164),
             handle_hover: theme::rgba_u8(15, 23, 42, 16),
@@ -90,7 +90,11 @@ fn viewport_frame_shadows(chrome_is_dark: bool) -> Vec<BoxShadow> {
     }
 }
 
-fn paint_stage_backdrop(window: &mut Window, bounds: Bounds<Pixels>, palette: ViewportStagePalette) {
+fn paint_stage_backdrop(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    palette: ViewportStagePalette,
+) {
     let x0 = f32::from(bounds.origin.x);
     let y0 = f32::from(bounds.origin.y);
     let w = f32::from(bounds.size.width);
@@ -363,8 +367,7 @@ pub struct ViewportStageLayout {
 impl ViewportStageLayout {
     pub fn compute(canvas_w: f32, vp_w: u32) -> Self {
         let toolbar_on_second_row = canvas_w < TOOLBAR_SINGLE_ROW_MIN_CANVAS_W;
-        let show_toolbar_label =
-            toolbar_on_second_row || canvas_w >= TOOLBAR_LABEL_MIN_CANVAS_W;
+        let show_toolbar_label = toolbar_on_second_row || canvas_w >= TOOLBAR_LABEL_MIN_CANVAS_W;
         let stage_top_pad = if toolbar_on_second_row { 100.0 } else { 58.0 };
         let frame_w = vp_w as f32;
         let inner_avail_w = (canvas_w - STAGE_PAD_X * 2.0).max(0.0);
@@ -471,13 +474,16 @@ pub fn render_viewport_stage(
         .cursor_col_resize()
         .rounded(px(6.0))
         .hover(move |s| s.bg(handle_hover))
-        .on_mouse_down(
-            MouseButton::Left,
-            move |ev: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                on_resize_right(ViewportResizeAxis::Width, ev.position, centered_x, window, cx);
-            },
-        )
+        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            on_resize_right(
+                ViewportResizeAxis::Width,
+                ev.position,
+                centered_x,
+                window,
+                cx,
+            );
+        })
         .child(
             div()
                 .w(px(4.0))
@@ -497,19 +503,16 @@ pub fn render_viewport_stage(
         .cursor_row_resize()
         .rounded(px(6.0))
         .hover(move |s| s.bg(handle_hover))
-        .on_mouse_down(
-            MouseButton::Left,
-            move |ev: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                on_resize_bottom(
-                    ViewportResizeAxis::Height,
-                    ev.position,
-                    centered_x,
-                    window,
-                    cx,
-                );
-            },
-        )
+        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            on_resize_bottom(
+                ViewportResizeAxis::Height,
+                ev.position,
+                centered_x,
+                window,
+                cx,
+            );
+        })
         .child(
             div()
                 .w(px(42.0))
@@ -529,13 +532,16 @@ pub fn render_viewport_stage(
         .cursor_nwse_resize()
         .rounded(px(6.0))
         .hover(move |s| s.bg(handle_hover))
-        .on_mouse_down(
-            MouseButton::Left,
-            move |ev: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                on_resize_corner(ViewportResizeAxis::Both, ev.position, centered_x, window, cx);
-            },
-        )
+        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            on_resize_corner(
+                ViewportResizeAxis::Both,
+                ev.position,
+                centered_x,
+                window,
+                cx,
+            );
+        })
         .child(
             div()
                 .w(px(6.0))
@@ -817,10 +823,9 @@ pub fn render_viewport_menu(
     };
 
     let (resp_w, resp_h) = match current {
-        ViewportConfig::Responsive { width, height } => (
-            clamp_viewport_width(*width),
-            clamp_viewport_height(*height),
-        ),
+        ViewportConfig::Responsive { width, height } => {
+            (clamp_viewport_width(*width), clamp_viewport_height(*height))
+        }
         _ => (
             clamp_viewport_width(last_responsive_size.0),
             clamp_viewport_height(last_responsive_size.1),
@@ -867,10 +872,7 @@ pub fn render_viewport_menu(
                 .text_color(theme.text_tertiary)
                 .child(category.label()),
         );
-        for preset in VIEWPORT_PRESETS
-            .iter()
-            .filter(|p| p.category == category)
-        {
+        for preset in VIEWPORT_PRESETS.iter().filter(|p| p.category == category) {
             let selected = matches!(current, ViewportConfig::Preset { id, .. } if id == preset.id);
             let icon = if preset.id == "desktop_hd" {
                 Icon::Laptop

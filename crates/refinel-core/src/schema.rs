@@ -31,46 +31,246 @@ pub struct StandardNodeStateSpec {
 /// and Studio UI localization. Custom ASCII identifiers are still allowed; using these
 /// canonical IDs guarantees automatic localization across Studio display languages.
 pub const STANDARD_NODE_STATES: &[StandardNodeStateSpec] = &[
-    StandardNodeStateSpec { id: "selected", aliases: &["active", "current"], label_ja: "選択中", label_en: "Selected" },
-    StandardNodeStateSpec { id: "unselected", aliases: &["inactive"], label_ja: "未選択", label_en: "Unselected" },
-    StandardNodeStateSpec { id: "on", aliases: &[], label_ja: "オン", label_en: "On" },
-    StandardNodeStateSpec { id: "off", aliases: &[], label_ja: "オフ", label_en: "Off" },
-    StandardNodeStateSpec { id: "checked", aliases: &[], label_ja: "チェック済", label_en: "Checked" },
-    StandardNodeStateSpec { id: "unchecked", aliases: &[], label_ja: "未チェック", label_en: "Unchecked" },
-    StandardNodeStateSpec { id: "disabled", aliases: &[], label_ja: "無効", label_en: "Disabled" },
-    StandardNodeStateSpec { id: "enabled", aliases: &[], label_ja: "有効", label_en: "Enabled" },
-    StandardNodeStateSpec { id: "hover", aliases: &["hovered"], label_ja: "ホバー", label_en: "Hover" },
-    StandardNodeStateSpec { id: "pressed", aliases: &[], label_ja: "押下中", label_en: "Pressed" },
-    StandardNodeStateSpec { id: "focused", aliases: &["focus"], label_ja: "フォーカス", label_en: "Focused" },
-    StandardNodeStateSpec { id: "highlighted", aliases: &["lit"], label_ja: "強調", label_en: "Highlighted" },
-    StandardNodeStateSpec { id: "loading", aliases: &["busy", "pending"], label_ja: "読込中", label_en: "Loading" },
-    StandardNodeStateSpec { id: "completed", aliases: &["done"], label_ja: "完了", label_en: "Completed" },
-    StandardNodeStateSpec { id: "error", aliases: &["invalid", "failed"], label_ja: "エラー", label_en: "Error" },
-    StandardNodeStateSpec { id: "success", aliases: &["valid"], label_ja: "成功", label_en: "Success" },
-    StandardNodeStateSpec { id: "warning", aliases: &[], label_ja: "警告", label_en: "Warning" },
-    StandardNodeStateSpec { id: "empty", aliases: &[], label_ja: "空", label_en: "Empty" },
-    StandardNodeStateSpec { id: "expanded", aliases: &["open"], label_ja: "展開中", label_en: "Expanded" },
-    StandardNodeStateSpec { id: "collapsed", aliases: &["closed"], label_ja: "折りたたみ", label_en: "Collapsed" },
-    StandardNodeStateSpec { id: "editing", aliases: &[], label_ja: "編集中", label_en: "Editing" },
-    StandardNodeStateSpec { id: "readonly", aliases: &["read-only"], label_ja: "読み取り専用", label_en: "Read-only" },
-    StandardNodeStateSpec { id: "playing", aliases: &["running"], label_ja: "再生中", label_en: "Playing" },
-    StandardNodeStateSpec { id: "paused", aliases: &[], label_ja: "一時停止", label_en: "Paused" },
-    StandardNodeStateSpec { id: "muted", aliases: &[], label_ja: "ミュート", label_en: "Muted" },
-    StandardNodeStateSpec { id: "recording", aliases: &[], label_ja: "録音中", label_en: "Recording" },
-    StandardNodeStateSpec { id: "liked", aliases: &[], label_ja: "いいね済", label_en: "Liked" },
-    StandardNodeStateSpec { id: "favorited", aliases: &["starred"], label_ja: "お気に入り", label_en: "Favorited" },
-    StandardNodeStateSpec { id: "bookmarked", aliases: &["saved"], label_ja: "保存済", label_en: "Bookmarked" },
-    StandardNodeStateSpec { id: "subscribed", aliases: &["following"], label_ja: "登録済", label_en: "Subscribed" },
-    StandardNodeStateSpec { id: "pinned", aliases: &[], label_ja: "ピン留め", label_en: "Pinned" },
-    StandardNodeStateSpec { id: "unread", aliases: &[], label_ja: "未読", label_en: "Unread" },
-    StandardNodeStateSpec { id: "read", aliases: &[], label_ja: "既読", label_en: "Read" },
-    StandardNodeStateSpec { id: "archived", aliases: &[], label_ja: "アーカイブ", label_en: "Archived" },
-    StandardNodeStateSpec { id: "locked", aliases: &[], label_ja: "ロック中", label_en: "Locked" },
-    StandardNodeStateSpec { id: "online", aliases: &["connected"], label_ja: "オンライン", label_en: "Online" },
-    StandardNodeStateSpec { id: "offline", aliases: &["disconnected"], label_ja: "オフライン", label_en: "Offline" },
-    StandardNodeStateSpec { id: "compact", aliases: &["mobile", "narrow"], label_ja: "狭い画面", label_en: "Compact" },
-    StandardNodeStateSpec { id: "medium", aliases: &["tablet"], label_ja: "中画面", label_en: "Medium" },
-    StandardNodeStateSpec { id: "wide", aliases: &["desktop", "large"], label_ja: "広い画面", label_en: "Wide" },
+    StandardNodeStateSpec {
+        id: "selected",
+        aliases: &["active", "current"],
+        label_ja: "選択中",
+        label_en: "Selected",
+    },
+    StandardNodeStateSpec {
+        id: "unselected",
+        aliases: &["inactive"],
+        label_ja: "未選択",
+        label_en: "Unselected",
+    },
+    StandardNodeStateSpec {
+        id: "on",
+        aliases: &[],
+        label_ja: "オン",
+        label_en: "On",
+    },
+    StandardNodeStateSpec {
+        id: "off",
+        aliases: &[],
+        label_ja: "オフ",
+        label_en: "Off",
+    },
+    StandardNodeStateSpec {
+        id: "checked",
+        aliases: &[],
+        label_ja: "チェック済",
+        label_en: "Checked",
+    },
+    StandardNodeStateSpec {
+        id: "unchecked",
+        aliases: &[],
+        label_ja: "未チェック",
+        label_en: "Unchecked",
+    },
+    StandardNodeStateSpec {
+        id: "disabled",
+        aliases: &[],
+        label_ja: "無効",
+        label_en: "Disabled",
+    },
+    StandardNodeStateSpec {
+        id: "enabled",
+        aliases: &[],
+        label_ja: "有効",
+        label_en: "Enabled",
+    },
+    StandardNodeStateSpec {
+        id: "hover",
+        aliases: &["hovered"],
+        label_ja: "ホバー",
+        label_en: "Hover",
+    },
+    StandardNodeStateSpec {
+        id: "pressed",
+        aliases: &[],
+        label_ja: "押下中",
+        label_en: "Pressed",
+    },
+    StandardNodeStateSpec {
+        id: "focused",
+        aliases: &["focus"],
+        label_ja: "フォーカス",
+        label_en: "Focused",
+    },
+    StandardNodeStateSpec {
+        id: "highlighted",
+        aliases: &["lit"],
+        label_ja: "強調",
+        label_en: "Highlighted",
+    },
+    StandardNodeStateSpec {
+        id: "loading",
+        aliases: &["busy", "pending"],
+        label_ja: "読込中",
+        label_en: "Loading",
+    },
+    StandardNodeStateSpec {
+        id: "completed",
+        aliases: &["done"],
+        label_ja: "完了",
+        label_en: "Completed",
+    },
+    StandardNodeStateSpec {
+        id: "error",
+        aliases: &["invalid", "failed"],
+        label_ja: "エラー",
+        label_en: "Error",
+    },
+    StandardNodeStateSpec {
+        id: "success",
+        aliases: &["valid"],
+        label_ja: "成功",
+        label_en: "Success",
+    },
+    StandardNodeStateSpec {
+        id: "warning",
+        aliases: &[],
+        label_ja: "警告",
+        label_en: "Warning",
+    },
+    StandardNodeStateSpec {
+        id: "empty",
+        aliases: &[],
+        label_ja: "空",
+        label_en: "Empty",
+    },
+    StandardNodeStateSpec {
+        id: "expanded",
+        aliases: &["open"],
+        label_ja: "展開中",
+        label_en: "Expanded",
+    },
+    StandardNodeStateSpec {
+        id: "collapsed",
+        aliases: &["closed"],
+        label_ja: "折りたたみ",
+        label_en: "Collapsed",
+    },
+    StandardNodeStateSpec {
+        id: "editing",
+        aliases: &[],
+        label_ja: "編集中",
+        label_en: "Editing",
+    },
+    StandardNodeStateSpec {
+        id: "readonly",
+        aliases: &["read-only"],
+        label_ja: "読み取り専用",
+        label_en: "Read-only",
+    },
+    StandardNodeStateSpec {
+        id: "playing",
+        aliases: &["running"],
+        label_ja: "再生中",
+        label_en: "Playing",
+    },
+    StandardNodeStateSpec {
+        id: "paused",
+        aliases: &[],
+        label_ja: "一時停止",
+        label_en: "Paused",
+    },
+    StandardNodeStateSpec {
+        id: "muted",
+        aliases: &[],
+        label_ja: "ミュート",
+        label_en: "Muted",
+    },
+    StandardNodeStateSpec {
+        id: "recording",
+        aliases: &[],
+        label_ja: "録音中",
+        label_en: "Recording",
+    },
+    StandardNodeStateSpec {
+        id: "liked",
+        aliases: &[],
+        label_ja: "いいね済",
+        label_en: "Liked",
+    },
+    StandardNodeStateSpec {
+        id: "favorited",
+        aliases: &["starred"],
+        label_ja: "お気に入り",
+        label_en: "Favorited",
+    },
+    StandardNodeStateSpec {
+        id: "bookmarked",
+        aliases: &["saved"],
+        label_ja: "保存済",
+        label_en: "Bookmarked",
+    },
+    StandardNodeStateSpec {
+        id: "subscribed",
+        aliases: &["following"],
+        label_ja: "登録済",
+        label_en: "Subscribed",
+    },
+    StandardNodeStateSpec {
+        id: "pinned",
+        aliases: &[],
+        label_ja: "ピン留め",
+        label_en: "Pinned",
+    },
+    StandardNodeStateSpec {
+        id: "unread",
+        aliases: &[],
+        label_ja: "未読",
+        label_en: "Unread",
+    },
+    StandardNodeStateSpec {
+        id: "read",
+        aliases: &[],
+        label_ja: "既読",
+        label_en: "Read",
+    },
+    StandardNodeStateSpec {
+        id: "archived",
+        aliases: &[],
+        label_ja: "アーカイブ",
+        label_en: "Archived",
+    },
+    StandardNodeStateSpec {
+        id: "locked",
+        aliases: &[],
+        label_ja: "ロック中",
+        label_en: "Locked",
+    },
+    StandardNodeStateSpec {
+        id: "online",
+        aliases: &["connected"],
+        label_ja: "オンライン",
+        label_en: "Online",
+    },
+    StandardNodeStateSpec {
+        id: "offline",
+        aliases: &["disconnected"],
+        label_ja: "オフライン",
+        label_en: "Offline",
+    },
+    StandardNodeStateSpec {
+        id: "compact",
+        aliases: &["mobile", "narrow"],
+        label_ja: "狭い画面",
+        label_en: "Compact",
+    },
+    StandardNodeStateSpec {
+        id: "medium",
+        aliases: &["tablet"],
+        label_ja: "中画面",
+        label_en: "Medium",
+    },
+    StandardNodeStateSpec {
+        id: "wide",
+        aliases: &["desktop", "large"],
+        label_ja: "広い画面",
+        label_en: "Wide",
+    },
 ];
 
 pub fn standard_node_state_ids() -> Vec<&'static str> {
@@ -2276,19 +2476,18 @@ pub const TEXT_WRAP_KEYWORDS: &[&str] = &["wrap", "nowrap", "ellipsis"];
 
 pub const TEXT_TRANSFORM_KEYWORDS: &[&str] = &["none", "uppercase", "lowercase", "capitalize"];
 
-pub const IGNORES_SAFE_AREA_KEYWORDS: &[&str] = &[
-    "all",
-    "none",
-    "top",
-    "bottom",
-    "horizontal",
-    "vertical",
-];
+pub const IGNORES_SAFE_AREA_KEYWORDS: &[&str] =
+    &["all", "none", "top", "bottom", "horizontal", "vertical"];
 
 /// Applies a `:text-transform` mode (`:none`, `:uppercase`, `:lowercase`, `:capitalize`)
 /// to a string using unified word-boundary rules across Core, Studio, and compilation targets.
 pub fn apply_text_transform(text: &str, mode: &str) -> String {
-    match mode.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
+    match mode
+        .trim()
+        .trim_start_matches(':')
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "uppercase" => text.to_uppercase(),
         "lowercase" => text.to_lowercase(),
         "capitalize" => {
@@ -2332,7 +2531,8 @@ pub const A11Y_ROLE_KEYWORDS: &[&str] = &["header", "button", "image"];
 
 pub const BORDER_STYLE_KEYWORDS: &[&str] = &["solid", "dashed", "dotted"];
 
-pub const KEYBOARD_TYPE_KEYWORDS: &[&str] = &["default", "email", "number", "decimal", "phone", "url"];
+pub const KEYBOARD_TYPE_KEYWORDS: &[&str] =
+    &["default", "email", "number", "decimal", "phone", "url"];
 
 pub const TRANSITION_KEYWORDS: &[&str] = &[
     "none",
@@ -2702,130 +2902,322 @@ pub fn animation_easing_keywords() -> Vec<String> {
 
 pub fn prop_description(prop: &str) -> &'static str {
     match prop {
-        "columns" => "Number of equal-width columns for grid: positive integer (>= 1) or int expression (e.g. responsive on viewport-width). Defaults to 2.",
+        "columns" => {
+            "Number of equal-width columns for grid: positive integer (>= 1) or int expression (e.g. responsive on viewport-width). Defaults to 2."
+        }
         "gap" => "Spacing between stack or grid children: non-negative number or ':space/<name>'.",
-        "column-gap" => "Horizontal spacing between grid columns (overrides gap): non-negative number or ':space/<name>'.",
-        "row-gap" => "Vertical spacing between grid rows (overrides gap): non-negative number or ':space/<name>'.",
+        "column-gap" => {
+            "Horizontal spacing between grid columns (overrides gap): non-negative number or ':space/<name>'."
+        }
+        "row-gap" => {
+            "Vertical spacing between grid rows (overrides gap): non-negative number or ':space/<name>'."
+        }
         "padding" => "Inner padding on all sides: non-negative number or ':space/<name>'.",
-        "padding-x" => "Horizontal inner padding (overrides padding on left/right): non-negative number or ':space/<name>'.",
-        "padding-y" => "Vertical inner padding (overrides padding on top/bottom): non-negative number or ':space/<name>'.",
-        "padding-top" => "Top inner padding (overrides padding-y and padding): non-negative number or ':space/<name>'.",
-        "padding-right" => "Right/trailing inner padding (overrides padding-x and padding): non-negative number or ':space/<name>'.",
-        "padding-bottom" => "Bottom inner padding (overrides padding-y and padding): non-negative number or ':space/<name>'.",
-        "padding-left" => "Left/leading inner padding (overrides padding-x and padding): non-negative number or ':space/<name>'.",
+        "padding-x" => {
+            "Horizontal inner padding (overrides padding on left/right): non-negative number or ':space/<name>'."
+        }
+        "padding-y" => {
+            "Vertical inner padding (overrides padding on top/bottom): non-negative number or ':space/<name>'."
+        }
+        "padding-top" => {
+            "Top inner padding (overrides padding-y and padding): non-negative number or ':space/<name>'."
+        }
+        "padding-right" => {
+            "Right/trailing inner padding (overrides padding-x and padding): non-negative number or ':space/<name>'."
+        }
+        "padding-bottom" => {
+            "Bottom inner padding (overrides padding-y and padding): non-negative number or ':space/<name>'."
+        }
+        "padding-left" => {
+            "Left/leading inner padding (overrides padding-x and padding): non-negative number or ':space/<name>'."
+        }
         "margin" => "Outer margin on all sides: non-negative number or ':space/<name>'.",
-        "margin-x" => "Horizontal outer margin (overrides margin on left/right): non-negative number or ':space/<name>'.",
-        "margin-y" => "Vertical outer margin (overrides margin on top/bottom): non-negative number or ':space/<name>'.",
-        "margin-top" => "Top outer margin (overrides margin-y and margin): non-negative number or ':space/<name>'.",
-        "margin-right" => "Right/trailing outer margin (overrides margin-x and margin): non-negative number or ':space/<name>'.",
-        "margin-bottom" => "Bottom outer margin (overrides margin-y and margin): non-negative number or ':space/<name>'.",
-        "margin-left" => "Left/leading outer margin (overrides margin-x and margin): non-negative number or ':space/<name>'.",
-        "bg" => "Background fill: '#RRGGBB'/'#RRGGBBAA' string, ':color/<name>', (linear-gradient [angle] <color1> <color2> ...), or (radial-gradient <color1> <color2> ...).",
-        "backdrop-blur" => "Frosted glass background blur radius in logical pixels: non-negative number, ':space/<name>', or numeric expression.",
-        "blur" => "Foreground element blur radius in logical pixels: non-negative number, ':space/<name>', or numeric expression.",
-        "color" => "Foreground/text color: '#RRGGBB'/'#RRGGBBAA' string, ':color/<name>', or string expression.",
+        "margin-x" => {
+            "Horizontal outer margin (overrides margin on left/right): non-negative number or ':space/<name>'."
+        }
+        "margin-y" => {
+            "Vertical outer margin (overrides margin on top/bottom): non-negative number or ':space/<name>'."
+        }
+        "margin-top" => {
+            "Top outer margin (overrides margin-y and margin): non-negative number or ':space/<name>'."
+        }
+        "margin-right" => {
+            "Right/trailing outer margin (overrides margin-x and margin): non-negative number or ':space/<name>'."
+        }
+        "margin-bottom" => {
+            "Bottom outer margin (overrides margin-y and margin): non-negative number or ':space/<name>'."
+        }
+        "margin-left" => {
+            "Left/leading outer margin (overrides margin-x and margin): non-negative number or ':space/<name>'."
+        }
+        "bg" => {
+            "Background fill: '#RRGGBB'/'#RRGGBBAA' string, ':color/<name>', (linear-gradient [angle] <color1> <color2> ...), or (radial-gradient <color1> <color2> ...)."
+        }
+        "backdrop-blur" => {
+            "Frosted glass background blur radius in logical pixels: non-negative number, ':space/<name>', or numeric expression."
+        }
+        "blur" => {
+            "Foreground element blur radius in logical pixels: non-negative number, ':space/<name>', or numeric expression."
+        }
+        "color" => {
+            "Foreground/text color: '#RRGGBB'/'#RRGGBBAA' string, ':color/<name>', or string expression."
+        }
         "border" => "Border width on all sides: non-negative number or ':space/<name>'.",
-        "border-top" => "Top border width (overrides border on top): non-negative number or ':space/<name>'.",
-        "border-right" => "Right border width (overrides border on right): non-negative number or ':space/<name>'.",
-        "border-bottom" => "Bottom border width (overrides border on bottom): non-negative number or ':space/<name>'.",
-        "border-left" => "Left border width (overrides border on left): non-negative number or ':space/<name>'.",
-        "border-color" => "Border color: '#RRGGBB'/'#RRGGBBAA' string, ':color/<name>', or string expression.",
+        "border-top" => {
+            "Top border width (overrides border on top): non-negative number or ':space/<name>'."
+        }
+        "border-right" => {
+            "Right border width (overrides border on right): non-negative number or ':space/<name>'."
+        }
+        "border-bottom" => {
+            "Bottom border width (overrides border on bottom): non-negative number or ':space/<name>'."
+        }
+        "border-left" => {
+            "Left border width (overrides border on left): non-negative number or ':space/<name>'."
+        }
+        "border-color" => {
+            "Border color: '#RRGGBB'/'#RRGGBBAA' string, ':color/<name>', or string expression."
+        }
         "radius" => "Corner radius on all corners: non-negative number or ':radius/<name>'.",
-        "radius-top" => "Top-left and top-right corner radius: non-negative number or ':radius/<name>'.",
-        "radius-bottom" => "Bottom-left and bottom-right corner radius: non-negative number or ':radius/<name>'.",
+        "radius-top" => {
+            "Top-left and top-right corner radius: non-negative number or ':radius/<name>'."
+        }
+        "radius-bottom" => {
+            "Bottom-left and bottom-right corner radius: non-negative number or ':radius/<name>'."
+        }
         "radius-top-left" => "Top-left corner radius: non-negative number or ':radius/<name>'.",
         "radius-top-right" => "Top-right corner radius: non-negative number or ':radius/<name>'.",
-        "radius-bottom-right" => "Bottom-right corner radius: non-negative number or ':radius/<name>'.",
-        "radius-bottom-left" => "Bottom-left corner radius: non-negative number or ':radius/<name>'.",
+        "radius-bottom-right" => {
+            "Bottom-right corner radius: non-negative number or ':radius/<name>'."
+        }
+        "radius-bottom-left" => {
+            "Bottom-left corner radius: non-negative number or ':radius/<name>'."
+        }
         "shadow" => "Drop shadow elevation strength: number between 0 and 100.",
-        "opacity" => "Static element opacity: number between 0 and 1, percentage 0%..100%, or numeric expression.",
-        "scale" => "Static element uniform scale factor: non-negative number (1 = normal), percentage (e.g. 120%), or numeric expression.",
+        "opacity" => {
+            "Static element opacity: number between 0 and 1, percentage 0%..100%, or numeric expression."
+        }
+        "scale" => {
+            "Static element uniform scale factor: non-negative number (1 = normal), percentage (e.g. 120%), or numeric expression."
+        }
         "rotate" => "Static clockwise rotation in degrees: finite number or numeric expression.",
-        "z-index" => "Stacking order within overlapping containers such as zstack: finite number or numeric expression.",
+        "z-index" => {
+            "Stacking order within overlapping containers such as zstack: finite number or numeric expression."
+        }
         "italic" => "Applies italic font style when true: bool literal or bool expression.",
-        "tabular-nums" => "Uses monospaced tabular numeral figures when true: bool literal or bool expression.",
-        "line-height" => "Text line height: positive number in points, ':space/<name>', percentage relative to font size (e.g. 150%), or numeric expression.",
-        "letter-spacing" => "Text character tracking/spacing in points: finite number (positive or negative) or numeric expression.",
-        "text-transform" => "Text casing transform keyword: :none (default), :uppercase, :lowercase, or :capitalize.",
-        "max-lines" => "Maximum number of displayed text lines with tail ellipsis truncation: positive integer or int expression.",
-        "underline" => "Draws an underline beneath text when true: bool literal or bool expression.",
-        "strikethrough" => "Draws a strikethrough line across text when true: bool literal or bool expression.",
-        "align" => "Alignment keyword (defaults to :top-leading for vstack/box/zstack, :leading for hstack/text/text-field). Containers: :top-leading (:left-top), :leading (:left), :center, :trailing (:right), :top, :bottom, :top-trailing (:right-top), :bottom-leading (:left-bottom), :bottom-trailing (:right-bottom). Text/TextField: :leading (:left), :center, :trailing (:right).",
-        "justify" => "Main-axis distribution for vstack/hstack: :start, :center, :end, :space-between, :space-around, or :space-evenly.",
-        "scroll" => "Container scrolling mode for vstack/hstack/box: :none (false), :vertical (true), :horizontal, or :both.",
-        "width" => "Explicit width (omitted hugs content except the root, which fills viewport width; use ':fill' on headers, cards, rows, and inputs that should span parent width): non-negative number, percentage string from '0%' to '100%' relative to parent, ':fill', or int/float expression.",
-        "height" => "Explicit height (omitted hugs content except the root, which fills viewport height; use ':fill' to expand to parent height): non-negative number, percentage string from '0%' to '100%' relative to parent, ':fill', or int/float expression.",
-        "min-width" => "Minimum width constraint: non-negative number, percentage string ('0%' to '100%'), ':space/<name>', or int/float expression.",
-        "max-width" => "Maximum width constraint (e.g. 720 for readable prose width with :width :fill): non-negative number, percentage string ('0%' to '100%'), ':space/<name>', or int/float expression.",
-        "min-height" => "Minimum height constraint: non-negative number, percentage string ('0%' to '100%'), ':space/<name>', or int/float expression.",
-        "max-height" => "Maximum height constraint: non-negative number, percentage string ('0%' to '100%'), ':space/<name>', or int/float expression.",
-        "aspect-ratio" => "Width-to-height aspect ratio (e.g. \"16:9\", \"4:3\", \"1:1\", 1.5, or positive numeric expression).",
-        "offset-x" => "Horizontal position offset in pixels: finite number or dynamic int/float expression (ideal for game sprites and animated elements inside zstack).",
-        "offset-y" => "Vertical position offset in pixels: finite number or dynamic int/float expression (negative moves up from bottom-leading).",
+        "tabular-nums" => {
+            "Uses monospaced tabular numeral figures when true: bool literal or bool expression."
+        }
+        "line-height" => {
+            "Text line height: positive number in points, ':space/<name>', percentage relative to font size (e.g. 150%), or numeric expression."
+        }
+        "letter-spacing" => {
+            "Text character tracking/spacing in points: finite number (positive or negative) or numeric expression."
+        }
+        "text-transform" => {
+            "Text casing transform keyword: :none (default), :uppercase, :lowercase, or :capitalize."
+        }
+        "max-lines" => {
+            "Maximum number of displayed text lines with tail ellipsis truncation: positive integer or int expression."
+        }
+        "underline" => {
+            "Draws an underline beneath text when true: bool literal or bool expression."
+        }
+        "strikethrough" => {
+            "Draws a strikethrough line across text when true: bool literal or bool expression."
+        }
+        "align" => {
+            "Alignment keyword (defaults to :top-leading for vstack/box/zstack, :leading for hstack/text/text-field). Containers: :top-leading (:left-top), :leading (:left), :center, :trailing (:right), :top, :bottom, :top-trailing (:right-top), :bottom-leading (:left-bottom), :bottom-trailing (:right-bottom). Text/TextField: :leading (:left), :center, :trailing (:right)."
+        }
+        "justify" => {
+            "Main-axis distribution for vstack/hstack: :start, :center, :end, :space-between, :space-around, or :space-evenly."
+        }
+        "scroll" => {
+            "Container scrolling mode for vstack/hstack/box: :none (false), :vertical (true), :horizontal, or :both."
+        }
+        "width" => {
+            "Explicit width (omitted hugs content except the root, which fills viewport width; use ':fill' on headers, cards, rows, and inputs that should span parent width): non-negative number, percentage string from '0%' to '100%' relative to parent, ':fill', or int/float expression."
+        }
+        "height" => {
+            "Explicit height (omitted hugs content except the root, which fills viewport height; use ':fill' to expand to parent height): non-negative number, percentage string from '0%' to '100%' relative to parent, ':fill', or int/float expression."
+        }
+        "min-width" => {
+            "Minimum width constraint: non-negative number, percentage string ('0%' to '100%'), ':space/<name>', or int/float expression."
+        }
+        "max-width" => {
+            "Maximum width constraint (e.g. 720 for readable prose width with :width :fill): non-negative number, percentage string ('0%' to '100%'), ':space/<name>', or int/float expression."
+        }
+        "min-height" => {
+            "Minimum height constraint: non-negative number, percentage string ('0%' to '100%'), ':space/<name>', or int/float expression."
+        }
+        "max-height" => {
+            "Maximum height constraint: non-negative number, percentage string ('0%' to '100%'), ':space/<name>', or int/float expression."
+        }
+        "aspect-ratio" => {
+            "Width-to-height aspect ratio (e.g. \"16:9\", \"4:3\", \"1:1\", 1.5, or positive numeric expression)."
+        }
+        "offset-x" => {
+            "Horizontal position offset in pixels: finite number or dynamic int/float expression (ideal for game sprites and animated elements inside zstack)."
+        }
+        "offset-y" => {
+            "Vertical position offset in pixels: finite number or dynamic int/float expression (negative moves up from bottom-leading)."
+        }
         "clip" => "Clip children to container bounds: bool literal or bool expression.",
-        "visible" => "Whether the view is shown in layout (defaults to true): bool literal or bool expression. Ideal inside responsive (when ...) states to hide sidebars or panels on narrow screens.",
-        "direction" => "Stack layout axis override for vstack/hstack: ':vertical' or ':horizontal'. Useful inside responsive (when ...) states to switch horizontal rows to vertical stacks on narrow screens.",
-        "value" => "Text content (string literal or string expression on text/span) or numeric progress value (int/float literal or numeric expression on progress).",
-        "label" => "Label text for button, toggle, checkbox, stepper, or link: string literal or string expression.",
+        "visible" => {
+            "Whether the view is shown in layout (defaults to true): bool literal or bool expression. Ideal inside responsive (when ...) states to hide sidebars or panels on narrow screens."
+        }
+        "direction" => {
+            "Stack layout axis override for vstack/hstack: ':vertical' or ':horizontal'. Useful inside responsive (when ...) states to switch horizontal rows to vertical stacks on narrow screens."
+        }
+        "value" => {
+            "Text content (string literal or string expression on text/span) or numeric progress value (int/float literal or numeric expression on progress)."
+        }
+        "label" => {
+            "Label text for button, toggle, checkbox, stepper, or link: string literal or string expression."
+        }
         "url" => "Destination URL for link: string literal or string expression.",
         "title" => "Dialog title for alert: string literal or string expression.",
         "message" => "Optional body message for alert: string literal or string expression.",
-        "confirm-label" => "Confirm button label for alert (defaults to \"OK\"): string literal or string expression.",
-        "cancel-label" => "Optional cancel button label for alert (enables cancel button and back/Escape dismissal): string literal or string expression.",
+        "confirm-label" => {
+            "Confirm button label for alert (defaults to \"OK\"): string literal or string expression."
+        }
+        "cancel-label" => {
+            "Optional cancel button label for alert (enables cancel button and back/Escape dismissal): string literal or string expression."
+        }
         "placeholder" => "TextField placeholder: string literal or string expression.",
         "icon" => "Icon token ref like ':icon/play' or string expression.",
         "size" => "Font size: positive number.",
-        "weight" => "Font weight keyword: :ultra-light, :thin, :light, :regular, :medium, :semibold, :bold, :heavy, :black.",
-        "font" => "Font family preset keyword (:system, :default, :rounded, :serif, :mono, :monospaced) or font family string.",
-        "wrap" => "For text: :wrap, :nowrap, :ellipsis, or bool. For hstack/vstack: true/:wrap wraps overflowing children onto new lines.",
-        "on-tap" => "Tap handler on button, container (vstack/hstack/zstack/box/grid), text, image, or icon: {\"action\": \"<name>\", \"args\": [...]}.",
-        "on-long-press" => "Long-press handler on vstack, hstack, zstack, box, grid, text, image, or icon (not button): {\"action\": \"<name>\", \"args\": [...]}.",
-        "on-double-tap" => "Double-tap handler on vstack, hstack, zstack, box, grid, text, image, or icon (not button): {\"action\": \"<name>\", \"args\": [...]}.",
-        "on-confirm" => "Confirm button handler for alert: {\"action\": \"<name>\", \"args\": [...]}.",
-        "on-dismiss" => "Cancel/dismiss handler for alert (invoked only when dismissed via cancel or back/Escape, never on confirm): {\"action\": \"<name>\", \"args\": [...]}.",
-        "bind" => "Two-way state binding: {\"bind\": \"<state_name>\"}. String state for text-field/text-area/password-field/select/segmented/date-picker (ISO YYYY-MM-DD), bool state for toggle/checkbox/alert, int/float state for slider/stepper.",
-        "on-submit" => "Submit handler for text-field and password-field: {\"action\": \"<name>\", \"args\": [...]}.",
-        "on-change" => "Value change handler for text-field, text-area, password-field, toggle, checkbox, slider, select, segmented, stepper, and date-picker: {\"action\": \"<name>\", \"args\": [...]}.",
-        "ime-action" => "Soft keyboard action label for text-field and password-field: :default, :done, :go, :next (sets the keyboard label only; does not automatically move focus), :search, or :send.",
-        "a11y-label" => "Accessibility label read by screen readers: string literal or string expression.",
-        "a11y-hidden" => "Hides the node from accessibility services when true: bool literal or bool expression.",
+        "weight" => {
+            "Font weight keyword: :ultra-light, :thin, :light, :regular, :medium, :semibold, :bold, :heavy, :black."
+        }
+        "font" => {
+            "Font family preset keyword (:system, :default, :rounded, :serif, :mono, :monospaced) or font family string."
+        }
+        "wrap" => {
+            "For text: :wrap, :nowrap, :ellipsis, or bool. For hstack/vstack: true/:wrap wraps overflowing children onto new lines."
+        }
+        "on-tap" => {
+            "Tap handler on button, container (vstack/hstack/zstack/box/grid), text, image, or icon: {\"action\": \"<name>\", \"args\": [...]}."
+        }
+        "on-long-press" => {
+            "Long-press handler on vstack, hstack, zstack, box, grid, text, image, or icon (not button): {\"action\": \"<name>\", \"args\": [...]}."
+        }
+        "on-double-tap" => {
+            "Double-tap handler on vstack, hstack, zstack, box, grid, text, image, or icon (not button): {\"action\": \"<name>\", \"args\": [...]}."
+        }
+        "on-confirm" => {
+            "Confirm button handler for alert: {\"action\": \"<name>\", \"args\": [...]}."
+        }
+        "on-dismiss" => {
+            "Cancel/dismiss handler for alert (invoked only when dismissed via cancel or back/Escape, never on confirm): {\"action\": \"<name>\", \"args\": [...]}."
+        }
+        "bind" => {
+            "Two-way state binding: {\"bind\": \"<state_name>\"}. String state for text-field/text-area/password-field/select/segmented/date-picker (ISO YYYY-MM-DD), bool state for toggle/checkbox/alert, int/float state for slider/stepper."
+        }
+        "on-submit" => {
+            "Submit handler for text-field and password-field: {\"action\": \"<name>\", \"args\": [...]}."
+        }
+        "on-change" => {
+            "Value change handler for text-field, text-area, password-field, toggle, checkbox, slider, select, segmented, stepper, and date-picker: {\"action\": \"<name>\", \"args\": [...]}."
+        }
+        "ime-action" => {
+            "Soft keyboard action label for text-field and password-field: :default, :done, :go, :next (sets the keyboard label only; does not automatically move focus), :search, or :send."
+        }
+        "a11y-label" => {
+            "Accessibility label read by screen readers: string literal or string expression."
+        }
+        "a11y-hidden" => {
+            "Hides the node from accessibility services when true: bool literal or bool expression."
+        }
         "a11y-role" => "Semantic accessibility role keyword: :header, :button, or :image.",
         "disabled" => "Disables user interaction when true: bool literal or bool expression.",
         "accent" => "Control accent/active color: '#RRGGBB'/'#RRGGBBAA' string or ':color/<name>'.",
-        "src" => "Image source: registered asset ref ':asset/<name>', relative path string, URL, or string expression.",
-        "alt" => "Accessible alternative text for image nodes: string literal or string expression.",
+        "src" => {
+            "Image source: registered asset ref ':asset/<name>', relative path string, URL, or string expression."
+        }
+        "alt" => {
+            "Accessible alternative text for image nodes: string literal or string expression."
+        }
         "fit" => "Image scaling mode keyword: ':cover' (default), ':contain', or ':fill'.",
-        "min" => "Minimum value: number/numeric expression on slider or stepper (must match bound type on stepper), or 'YYYY-MM-DD' string on date-picker.",
-        "max" => "Maximum value: number/numeric expression on slider, stepper (must match bound type), or progress (positive, defaults to 1.0), or 'YYYY-MM-DD' string on date-picker.",
-        "step" => "Step increment for slider or stepper (must match bound type on stepper): positive number or numeric expression.",
-        "options" => "Selectable choices for select or segmented: (list :string) expression, e.g. [\"Small\" \"Medium\" \"Large\"].",
-        "rows" => "Visible line count hint for text-area: positive integer or int expression (defaults to 4).",
+        "min" => {
+            "Minimum value: number/numeric expression on slider or stepper (must match bound type on stepper), or 'YYYY-MM-DD' string on date-picker."
+        }
+        "max" => {
+            "Maximum value: number/numeric expression on slider, stepper (must match bound type), or progress (positive, defaults to 1.0), or 'YYYY-MM-DD' string on date-picker."
+        }
+        "step" => {
+            "Step increment for slider or stepper (must match bound type on stepper): positive number or numeric expression."
+        }
+        "options" => {
+            "Selectable choices for select or segmented: (list :string) expression, e.g. [\"Small\" \"Medium\" \"Large\"]."
+        }
+        "rows" => {
+            "Visible line count hint for text-area: positive integer or int expression (defaults to 4)."
+        }
         "orientation" => "Divider orientation keyword: ':horizontal' (default) or ':vertical'.",
-        "thickness" => "Divider line thickness in pixels: positive number or ':space/<name>' (defaults to 1).",
-        "animate" => "Static animation preset keyword (:fade-in, :scale-in, :slide-up, :slide-down, :slide-left, :slide-right, :pulse, :float, :bounce, :shake, or :custom). Expressions are not allowed here.",
-        "animate-on" => "Trigger keyword for an animated node (requires 'animate' on the same node): ':tap/<button-id>', ':submit/<text-field-id>', or ':change/<control-id>'.",
+        "thickness" => {
+            "Divider line thickness in pixels: positive number or ':space/<name>' (defaults to 1)."
+        }
+        "animate" => {
+            "Static animation preset keyword (:fade-in, :scale-in, :slide-up, :slide-down, :slide-left, :slide-right, :pulse, :float, :bounce, :shake, or :custom). Expressions are not allowed here."
+        }
+        "animate-on" => {
+            "Trigger keyword for an animated node (requires 'animate' on the same node): ':tap/<button-id>', ':submit/<text-field-id>', or ':change/<control-id>'."
+        }
         "duration" => "Animation duration in milliseconds: positive number or numeric expression.",
-        "delay" => "Animation start delay in milliseconds: non-negative number or numeric expression.",
+        "delay" => {
+            "Animation start delay in milliseconds: non-negative number or numeric expression."
+        }
         "loop" => "Animation repeat mode keyword: ':once', ':infinite', or ':alternate'.",
-        "easing" => "Animation easing keyword (:ease-out, :ease-in, :ease-in-out, :linear, :spring) or custom cubic-bezier string like \"0.33 1 0.68 1\".",
-        "keyframes" => "Timeline string required when 'animate' is ':custom' (2..=8 stops with percentage and opacity, x, y, scale, or rotate channels).",
+        "easing" => {
+            "Animation easing keyword (:ease-out, :ease-in, :ease-in-out, :linear, :spring) or custom cubic-bezier string like \"0.33 1 0.68 1\"."
+        }
+        "keyframes" => {
+            "Timeline string required when 'animate' is ':custom' (2..=8 stops with percentage and opacity, x, y, scale, or rotate channels)."
+        }
         "style" => "Named style reference string like ':style/card'.",
-        "flex" => "Flexible main-axis weight inside an eager vstack/hstack: positive finite number or numeric expression.",
-        "on-refresh" => "Pull-to-refresh action handler on vertically scrollable containers (vstack/box/zstack/grid with :scroll :vertical or :both).",
+        "flex" => {
+            "Flexible main-axis weight inside an eager vstack/hstack: positive finite number or numeric expression."
+        }
+        "on-refresh" => {
+            "Pull-to-refresh action handler on vertically scrollable containers (vstack/box/zstack/grid with :scroll :vertical or :both)."
+        }
         "border-style" => "Border stroke style keyword: :solid (default), :dashed, or :dotted.",
         "shadow-color" => "Drop shadow color: '#RRGGBB'/'#RRGGBBAA' string or ':color/<name>'.",
-        "shadow-x" => "Horizontal drop shadow offset in points/dp: finite number or numeric expression (default 0).",
-        "shadow-y" => "Vertical drop shadow offset in points/dp: finite number or numeric expression (default 4).",
-        "shadow-blur" => "Drop shadow blur radius in points/dp: non-negative finite number or numeric expression (default 12).",
-        "shadow-spread" => "Drop shadow spread radius in points/dp: finite number (negative, zero, or positive), ':space/<name>', or numeric expression (default 0).",
-        "transition-duration" => "Transition interpolation duration in milliseconds for (when ...) state changes: non-negative finite number or numeric expression (default 0).",
-        "transition-easing" => "Transition easing curve for (when ...) state changes: keyword (:ease-out, :ease-in, :ease-in-out, :linear, :spring) or custom cubic-bezier string (default :ease-out).",
-        "ignores-safe-area" => "Controls safe-area inset handling on the screen root container only: bool (true/false) or keyword (:all, :none, :top, :bottom, :horizontal, :vertical).",
-        "keyboard-type" => "Soft keyboard input type on text-field/text-area: :default, :email, :number, :decimal, :phone, or :url.",
-        "max-length" => "Maximum Unicode scalar character length on text-field/text-area/password-field: positive integer or :int expression.",
-        "transition" => "Conditional appearance transition on 1- or 2-branch if nodes: :none, :fade, :scale, :slide-up, :slide-down, :slide-left, or :slide-right.",
+        "shadow-x" => {
+            "Horizontal drop shadow offset in points/dp: finite number or numeric expression (default 0)."
+        }
+        "shadow-y" => {
+            "Vertical drop shadow offset in points/dp: finite number or numeric expression (default 4)."
+        }
+        "shadow-blur" => {
+            "Drop shadow blur radius in points/dp: non-negative finite number or numeric expression (default 12)."
+        }
+        "shadow-spread" => {
+            "Drop shadow spread radius in points/dp: finite number (negative, zero, or positive), ':space/<name>', or numeric expression (default 0)."
+        }
+        "transition-duration" => {
+            "Transition interpolation duration in milliseconds for (when ...) state changes: non-negative finite number or numeric expression (default 0)."
+        }
+        "transition-easing" => {
+            "Transition easing curve for (when ...) state changes: keyword (:ease-out, :ease-in, :ease-in-out, :linear, :spring) or custom cubic-bezier string (default :ease-out)."
+        }
+        "ignores-safe-area" => {
+            "Controls safe-area inset handling on the screen root container only: bool (true/false) or keyword (:all, :none, :top, :bottom, :horizontal, :vertical)."
+        }
+        "keyboard-type" => {
+            "Soft keyboard input type on text-field/text-area: :default, :email, :number, :decimal, :phone, or :url."
+        }
+        "max-length" => {
+            "Maximum Unicode scalar character length on text-field/text-area/password-field: positive integer or :int expression."
+        }
+        "transition" => {
+            "Conditional appearance transition on 1- or 2-branch if nodes: :none, :fade, :scale, :slide-up, :slide-down, :slide-left, or :slide-right."
+        }
         "layout-direction" => "Bidirectional layout direction on containers: :ltr or :rtl.",
-        "dismissible" => "Whether dialog can be dismissed via backdrop tap or Escape/Back: bool literal or bool expression (default true).",
+        "dismissible" => {
+            "Whether dialog can be dismissed via backdrop tap or Escape/Back: bool literal or bool expression (default true)."
+        }
         "position" => "Tab bar placement for tabs container: :top (default) or :bottom.",
         _ => "Node property.",
     }
@@ -2874,11 +3266,15 @@ pub fn language_reference_json(topic: Option<&str>) -> Result<Value, String> {
         "ticks" => Ok(json!({ "topic": "ticks", "ticks": ticks_reference() })),
         "lifecycle" => Ok(json!({ "topic": "lifecycle", "lifecycle": lifecycle_reference() })),
         "screen" => Ok(json!({ "topic": "screen", "screen": screen_reference() })),
-        "expressions" => Ok(json!({ "topic": "expressions", "expressions": expressions_reference() })),
+        "expressions" => {
+            Ok(json!({ "topic": "expressions", "expressions": expressions_reference() }))
+        }
         "statements" => Ok(json!({ "topic": "statements", "statements": statements_reference() })),
         "types" => Ok(json!({ "topic": "types", "types": types_reference() })),
         "functions" => Ok(json!({ "topic": "functions", "functions": functions_reference() })),
-        "capabilities" => Ok(json!({ "topic": "capabilities", "capabilities": capabilities_reference() })),
+        "capabilities" => {
+            Ok(json!({ "topic": "capabilities", "capabilities": capabilities_reference() }))
+        }
         other => Err(format!(
             "unknown topic '{other}' (allowed: {})",
             LANGUAGE_REFERENCE_TOPICS.join(", ")

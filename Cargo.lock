@@ -4614,9 +4614,8 @@ name = "refinel-bench"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "refinel-codegen",
  "refinel-core",
- "refinel-target-compose",
- "refinel-target-swiftui",
  "serde",
  "serde_json",
  "tokio",
@@ -4637,6 +4636,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "refinel-codegen"
+version = "0.1.0"
+dependencies = [
+ "refinel-core",
+ "tokio",
+]
+
+[[package]]
 name = "refinel-core"
 version = "0.1.0"
 dependencies = [
@@ -4653,9 +4660,8 @@ dependencies = [
  "axum",
  "futures-util",
  "keyring",
+ "refinel-codegen",
  "refinel-core",
- "refinel-target-compose",
- "refinel-target-swiftui",
  "reqwest",
  "serde",
  "serde_json",
@@ -4693,20 +4699,6 @@ dependencies = [
  "refinel-core",
  "serde",
  "unicode-segmentation",
-]
-
-[[package]]
-name = "refinel-target-compose"
-version = "0.1.0"
-dependencies = [
- "refinel-core",
-]
-
-[[package]]
-name = "refinel-target-swiftui"
-version = "0.1.0"
-dependencies = [
- "refinel-core",
 ]
 
 [[package]]

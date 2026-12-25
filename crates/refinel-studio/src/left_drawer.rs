@@ -303,12 +303,8 @@ pub fn ordered_drawer_rows(
             }
         }
         LeftDrawerKind::Components => {
-            let secs = build_component_drawer_sections(
-                tokens,
-                active_app_screen,
-                active_component,
-                query,
-            );
+            let secs =
+                build_component_drawer_sections(tokens, active_app_screen, active_component, query);
             for item in &secs.used_in_active_screen {
                 out.push(DrawerRowKey {
                     section: DrawerSection::ComponentUsed,
@@ -413,7 +409,11 @@ pub fn render_left_drawer(
         let pinned = client.left_drawer_pinned;
         header_actions = header_actions.child(small_icon_btn(
             "drawer_pin_btn",
-            if pinned { "ピン留め解除" } else { "ピン留め" },
+            if pinned {
+                "ピン留め解除"
+            } else {
+                "ピン留め"
+            },
             catalog_icon(
                 if pinned { "pin" } else { "pin-off" },
                 12.5,
@@ -518,13 +518,11 @@ pub fn render_left_drawer(
                         .items_center()
                         .justify_center()
                         .when(can_create, |el| {
-                            el.cursor_pointer().on_mouse_down(
-                                MouseButton::Left,
-                                move |_, w, cx| {
+                            el.cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                     cx.stop_propagation();
                                     on_submit(w, cx);
-                                },
-                            )
+                                })
                         })
                         .child(
                             div()
@@ -655,7 +653,10 @@ pub fn render_left_drawer(
                 let active_in_used_section = active_component.is_some_and(|name| {
                     confirmed_row.is_some_and(|row| {
                         row.section == DrawerSection::ComponentUsed
-                            && row.target == EditTarget::Component { name: name.to_string() }
+                            && row.target
+                                == EditTarget::Component {
+                                    name: name.to_string(),
+                                }
                     }) && sections
                         .used_in_active_screen
                         .iter()

@@ -398,7 +398,10 @@ fn align_axis_editing_preserves_the_other_axis() {
         align_axis_keyword(None, None, Some(AxisAlign::End)),
         "bottom-leading"
     );
-    assert_eq!(align_axis_keyword(None, Some(AxisAlign::Center), None), "top");
+    assert_eq!(
+        align_axis_keyword(None, Some(AxisAlign::Center), None),
+        "top"
+    );
     assert_eq!(
         align_axis_keyword(None, None, Some(AxisAlign::Center)),
         "leading"
@@ -408,7 +411,11 @@ fn align_axis_editing_preserves_the_other_axis() {
         "top"
     );
     assert_eq!(
-        align_axis_keyword(Some("top"), Some(AxisAlign::Center), Some(AxisAlign::Center)),
+        align_axis_keyword(
+            Some("top"),
+            Some(AxisAlign::Center),
+            Some(AxisAlign::Center)
+        ),
         "center"
     );
     assert_eq!(axis_align_index(AxisAlign::Start), 0);
@@ -441,11 +448,10 @@ fn icon_or_expression_text_keeps_inspector_text_field() {
             },
         ],
     );
-    let icon_text_slots: Vec<String> =
-        category_prop_slots(&icon_text, InspectorCategory::Text)
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
+    let icon_text_slots: Vec<String> = category_prop_slots(&icon_text, InspectorCategory::Text)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
     assert_eq!(
         icon_text_slots,
         vec![
@@ -662,7 +668,7 @@ fn inspector_specs_reflect_template_live_overrides_for_loop_items() {
         children: vec![RenderNode {
             id: "task_list".to_string(),
             source_id: None,
-        component_name: None,
+            component_name: None,
             kind: "for".to_string(),
             props: Vec::new(),
             base_props: Vec::new(),
@@ -866,15 +872,33 @@ fn left_drawer_kind_titles_and_parse_roundtrip() {
     assert_eq!(LeftDrawerKind::Styles.title(), "スタイル");
     assert_eq!(LeftDrawerKind::Theme.title(), "テーマ");
     assert_eq!(LeftDrawerKind::Assets.title(), "アセット");
-    assert_eq!(LeftDrawerKind::parse("screens"), Some(LeftDrawerKind::Screens));
-    assert_eq!(LeftDrawerKind::parse("components"), Some(LeftDrawerKind::Components));
+    assert_eq!(
+        LeftDrawerKind::parse("screens"),
+        Some(LeftDrawerKind::Screens)
+    );
+    assert_eq!(
+        LeftDrawerKind::parse("components"),
+        Some(LeftDrawerKind::Components)
+    );
     assert_eq!(LeftDrawerKind::parse("style"), Some(LeftDrawerKind::Styles));
-    assert_eq!(LeftDrawerKind::parse("styles"), Some(LeftDrawerKind::Styles));
+    assert_eq!(
+        LeftDrawerKind::parse("styles"),
+        Some(LeftDrawerKind::Styles)
+    );
     assert_eq!(LeftDrawerKind::parse("theme"), Some(LeftDrawerKind::Theme));
-    assert_eq!(LeftDrawerKind::parse("assets"), Some(LeftDrawerKind::Assets));
-    assert_eq!(LeftDrawerKind::parse("スタイル"), Some(LeftDrawerKind::Styles));
+    assert_eq!(
+        LeftDrawerKind::parse("assets"),
+        Some(LeftDrawerKind::Assets)
+    );
+    assert_eq!(
+        LeftDrawerKind::parse("スタイル"),
+        Some(LeftDrawerKind::Styles)
+    );
     assert_eq!(LeftDrawerKind::parse("テーマ"), Some(LeftDrawerKind::Theme));
-    assert_eq!(LeftDrawerKind::parse("アセット"), Some(LeftDrawerKind::Assets));
+    assert_eq!(
+        LeftDrawerKind::parse("アセット"),
+        Some(LeftDrawerKind::Assets)
+    );
     assert_eq!(LeftDrawerKind::parse("unknown"), None);
     assert!(LeftDrawerKind::Screens.is_navigation());
     assert!(LeftDrawerKind::Components.is_navigation());
@@ -962,7 +986,10 @@ fn keyframe_helpers_insert_remove_interpolate_and_clamp() {
 
     let mut edited = inserted.clone();
     let applied = update_keyframe_channel(&mut edited, 1, KeyframeChannel::Time, 140.0);
-    assert_eq!(applied, 99.0, "internal time clamps below the 100% endpoint");
+    assert_eq!(
+        applied, 99.0,
+        "internal time clamps below the 100% endpoint"
+    );
     let applied = update_keyframe_channel(&mut edited, 1, KeyframeChannel::X, -999.0);
     assert_eq!(applied, -(MAX_OFFSET_PX as f64));
     let applied = update_keyframe_channel(&mut edited, 0, KeyframeChannel::Opacity, 35.4);
@@ -1002,7 +1029,6 @@ fn changing_keyframe_list_selection_clamps() {
     assert_eq!(state.selected_keyframe("card", kfs.len()), 1);
     assert_eq!(state.selected_keyframe("other", kfs.len()), 0);
 }
-
 
 #[test]
 fn motion_preset_selection_removes_keyframes_and_none_clears_animation() {
@@ -1054,10 +1080,7 @@ fn motion_custom_conversion_preserves_preset_and_verifies() {
     (button :id "cta" :label "Go" :animate :slide-up :duration 700 :loop :alternate)))))
 "#;
     let app = refinel_core::parse_app(source).expect("parse source");
-    let node = app.screens[0]
-        .view
-        .find_by_id("cta")
-        .expect("button node");
+    let node = app.screens[0].view.find_by_id("cta").expect("button node");
     let spec = AnimationSpec::from_view_node(node);
     assert!(spec.is_some());
     let ops = motion_custom_conversion_ops(
@@ -1068,14 +1091,15 @@ fn motion_custom_conversion_preserves_preset_and_verifies() {
     );
     let updated = refinel_core::apply_rewrites(source, &ops).expect("apply conversion");
     let report = refinel_core::verify_source(&updated);
-    assert!(report.valid, "converted source valid: {:?}", report.diagnostics);
+    assert!(
+        report.valid,
+        "converted source valid: {:?}",
+        report.diagnostics
+    );
     assert!(updated.contains(":animate :custom"));
     assert!(updated.contains(":keyframes "));
     let app2 = refinel_core::parse_app(&updated).expect("reparse");
-    let node2 = app2.screens[0]
-        .view
-        .find_by_id("cta")
-        .expect("button node");
+    let node2 = app2.screens[0].view.find_by_id("cta").expect("button node");
     let spec2 = AnimationSpec::from_view_node(node2).expect("custom spec");
     assert!(spec2.is_custom());
     assert_eq!(spec2.duration_ms, 700.0);
@@ -1200,17 +1224,38 @@ fn motion_input_specs_include_timing_and_selected_keyframe_fields() {
     ui.set_category(InspectorCategory::Motion);
     let specs = collect_inspector_input_specs(&client, &ui, true);
     let find = |key: &str| specs.iter().find(|s| s.key == key).cloned();
-    assert_eq!(find("num:sample_box:duration").expect("duration").initial_value, "800");
-    assert_eq!(find("num:sample_box:delay").expect("delay").initial_value, "");
-    assert_eq!(find("kf:sample_box:0:opacity").expect("opacity0").initial_value, "0");
+    assert_eq!(
+        find("num:sample_box:duration")
+            .expect("duration")
+            .initial_value,
+        "800"
+    );
+    assert_eq!(
+        find("num:sample_box:delay").expect("delay").initial_value,
+        ""
+    );
+    assert_eq!(
+        find("kf:sample_box:0:opacity")
+            .expect("opacity0")
+            .initial_value,
+        "0"
+    );
     assert_eq!(find("kf:sample_box:0:y").expect("y0").initial_value, "12");
     assert!(find("kf:sample_box:0:time").is_none());
 
     ui.set_selected_keyframe("sample_box", 1);
     let specs = collect_inspector_input_specs(&client, &ui, true);
     let find = |key: &str| specs.iter().find(|s| s.key == key).cloned();
-    assert_eq!(find("kf:sample_box:1:time").expect("time1").initial_value, "50");
-    assert_eq!(find("kf:sample_box:1:opacity").expect("opacity1").initial_value, "100");
+    assert_eq!(
+        find("kf:sample_box:1:time").expect("time1").initial_value,
+        "50"
+    );
+    assert_eq!(
+        find("kf:sample_box:1:opacity")
+            .expect("opacity1")
+            .initial_value,
+        "100"
+    );
     assert_eq!(find("kf:sample_box:1:y").expect("y1").initial_value, "-4");
     assert_eq!(find("kf:sample_box:1:x").expect("x1").initial_value, "0");
 }
@@ -1285,24 +1330,32 @@ fn named_style_editor_has_dedicated_input_keys() {
 
     // With no editor drawer open, only the selected element's input keys are collected.
     let specs = collect_inspector_input_specs(&client, &ui, true);
-    assert!(specs.iter().any(|s| {
-        s.key == "num:sub1:size" && s.initial_value == "12"
-    }));
-    assert!(specs.iter().any(|s| {
-        s.key == "font_custom:sub1:font" && s.initial_value == "Georgia"
-    }));
+    assert!(
+        specs
+            .iter()
+            .any(|s| { s.key == "num:sub1:size" && s.initial_value == "12" })
+    );
+    assert!(
+        specs
+            .iter()
+            .any(|s| { s.key == "font_custom:sub1:font" && s.initial_value == "Georgia" })
+    );
     assert!(!specs.iter().any(|s| s.key.contains("@style/")));
 
     // Left Styles drawer exposes the selected shared style's inputs alongside the selected element.
     client.left_drawer = LeftDrawerKind::Styles;
     ui.selected_style = Some("subtitle".to_string());
     let specs = collect_inspector_input_specs(&client, &ui, true);
-    assert!(specs.iter().any(|s| {
-        s.key == "num:@style/subtitle:size" && s.initial_value == "12"
-    }));
-    assert!(specs.iter().any(|s| {
-        s.key == "font_custom:@style/subtitle:font" && s.initial_value == "Georgia"
-    }));
+    assert!(
+        specs
+            .iter()
+            .any(|s| { s.key == "num:@style/subtitle:size" && s.initial_value == "12" })
+    );
+    assert!(
+        specs.iter().any(|s| {
+            s.key == "font_custom:@style/subtitle:font" && s.initial_value == "Georgia"
+        })
+    );
     assert!(specs.iter().any(|s| s.key == "num:sub1:size"));
 
     // Left Theme drawer exposes explicit Light / Dark color inputs for the active mode only.
@@ -1310,9 +1363,11 @@ fn named_style_editor_has_dedicated_input_keys() {
     ui.theme_color_is_dark = Some(false);
     ui.expand_color_picker("tok_color:theme:light:ink");
     let specs = collect_inspector_input_specs(&client, &ui, true);
-    assert!(specs.iter().any(|s| {
-        s.key == "hex:tok_color:theme:light:ink" && s.initial_value == "#0F172A"
-    }));
+    assert!(
+        specs
+            .iter()
+            .any(|s| { s.key == "hex:tok_color:theme:light:ink" && s.initial_value == "#0F172A" })
+    );
     assert!(
         !specs
             .iter()
@@ -1321,9 +1376,11 @@ fn named_style_editor_has_dedicated_input_keys() {
     ui.theme_color_is_dark = Some(true);
     ui.expand_color_picker("tok_color:theme:dark:ink");
     let specs = collect_inspector_input_specs(&client, &ui, true);
-    assert!(specs.iter().any(|s| {
-        s.key == "hex:tok_color:theme:dark:ink" && s.initial_value == "#F8FAFC"
-    }));
+    assert!(
+        specs
+            .iter()
+            .any(|s| { s.key == "hex:tok_color:theme:dark:ink" && s.initial_value == "#F8FAFC" })
+    );
     assert!(
         !specs
             .iter()
@@ -1679,13 +1736,7 @@ fn motion_trigger_event_and_target_ops_choose_event_and_target_separately() {
         "tap/press_btn",
     );
     assert_keyword(
-        motion_trigger_event_selection_ops(
-            "card",
-            Some("tap"),
-            Some("reset_btn"),
-            &sources,
-            true,
-        ),
+        motion_trigger_event_selection_ops("card", Some("tap"), Some("reset_btn"), &sources, true),
         "tap/reset_btn",
     );
     assert_keyword(
@@ -1728,7 +1779,10 @@ fn component_state_bar_layout_and_editing_node_resolution() {
     assert_eq!(display_node_state_label("error"), "エラー");
     assert_eq!(display_node_state_label("completed"), "完了");
     assert_eq!(display_node_state_label("pinned"), "ピン留め");
-    assert_eq!(localize_node_state_label("selected", UiLocale::En), "Selected");
+    assert_eq!(
+        localize_node_state_label("selected", UiLocale::En),
+        "Selected"
+    );
     assert_eq!(localize_node_state_label("pinned", UiLocale::En), "Pinned");
     assert_eq!(
         localize_node_state_label("out-of-stock", UiLocale::En),
@@ -1737,7 +1791,10 @@ fn component_state_bar_layout_and_editing_node_resolution() {
     assert_eq!(display_node_state_label("out-of-stock"), "out-of-stock");
 
     assert!(should_use_state_segment_bar(&["通常", "点灯"], 312.0));
-    assert!(should_use_state_segment_bar(&["通常", "オン", "オフ"], 312.0));
+    assert!(should_use_state_segment_bar(
+        &["通常", "オン", "オフ"],
+        312.0
+    ));
     assert!(should_use_state_segment_bar(
         &["通常", "オン", "オフ", "無効"],
         312.0
@@ -1748,7 +1805,11 @@ fn component_state_bar_layout_and_editing_node_resolution() {
         312.0
     ));
     assert!(!should_use_state_segment_bar(
-        &["通常", "very-long-component-state-name", "another-long-state"],
+        &[
+            "通常",
+            "very-long-component-state-name",
+            "another-long-state"
+        ],
         312.0
     ));
 
@@ -1786,7 +1847,11 @@ fn component_state_bar_layout_and_editing_node_resolution() {
     assert_eq!(base_edit.id, "toggle_btn");
     assert!(base_overridden.is_none());
     assert_eq!(
-        base_edit.props.iter().find(|p| p.name == "label").map(|p| &p.value),
+        base_edit
+            .props
+            .iter()
+            .find(|p| p.name == "label")
+            .map(|p| &p.value),
         Some(&ResolvedPropValue::String {
             value: "Off".to_string()
         })
@@ -1800,7 +1865,11 @@ fn component_state_bar_layout_and_editing_node_resolution() {
     assert!(overridden.contains("color"));
     assert!(!overridden.contains("radius"));
     assert_eq!(
-        on_edit.props.iter().find(|p| p.name == "radius").map(|p| &p.value),
+        on_edit
+            .props
+            .iter()
+            .find(|p| p.name == "radius")
+            .map(|p| &p.value),
         Some(&ResolvedPropValue::Number { value: 12.0 })
     );
 }
@@ -1959,9 +2028,11 @@ fn state_tab_lists_only_overridden_or_armed_props_and_offers_remaining_in_add_me
     assert!(!all_addable_before.contains(&"label"));
 
     let specs_before = collect_inspector_input_specs(&client, &ui, false);
-    assert!(specs_before
-        .iter()
-        .any(|s| s.key == "str:@state/toggle_btn/selected:label"));
+    assert!(
+        specs_before
+            .iter()
+            .any(|s| s.key == "str:@state/toggle_btn/selected:label")
+    );
     assert!(!specs_before.iter().any(|s| s.key.ends_with(":radius")));
 
     // Adding `radius` via `+ 項目を追加` exposes its card + state-targeted input spec.
@@ -1990,15 +2061,19 @@ fn state_tab_lists_only_overridden_or_armed_props_and_offers_remaining_in_add_me
         false,
         false,
     );
-    assert!(!groups_after
-        .iter()
-        .flat_map(|(_, props)| props.iter().copied())
-        .any(|p| p == "radius"));
+    assert!(
+        !groups_after
+            .iter()
+            .flat_map(|(_, props)| props.iter().copied())
+            .any(|p| p == "radius")
+    );
 
     let specs_after = collect_inspector_input_specs(&client, &ui, false);
-    assert!(specs_after
-        .iter()
-        .any(|s| s.key == "num:@state/toggle_btn/selected:radius"));
+    assert!(
+        specs_after
+            .iter()
+            .any(|s| s.key == "num:@state/toggle_btn/selected:radius")
+    );
 }
 
 #[test]
@@ -2137,7 +2212,8 @@ fn state_override_groups_include_visual_and_transform_props_and_flatten_skips_sp
     let btn = sample_node("button", Vec::new());
     let empty = HashSet::new();
     let armed = HashSet::new();
-    let groups = available_state_override_groups(&btn, &empty, &armed, "btn", "hovered", false, false);
+    let groups =
+        available_state_override_groups(&btn, &empty, &armed, "btn", "hovered", false, false);
     let all_props: Vec<&str> = groups
         .iter()
         .flat_map(|(_, names)| names.iter().copied())
@@ -2213,9 +2289,18 @@ fn viewport_condition_responsive_rule_and_aspect_ratio_helpers_roundtrip() {
         ViewportCondition::at_least(1200.0).display_label_ja("compact"),
         "1200pt 以上"
     );
-    assert_eq!(ViewportCondition::below(600.0).representative_viewport_width(), 390.0);
-    assert_eq!(ViewportCondition::between(600.0, 960.0).representative_viewport_width(), 780.0);
-    assert_eq!(ViewportCondition::at_least(960.0).representative_viewport_width(), 1040.0);
+    assert_eq!(
+        ViewportCondition::below(600.0).representative_viewport_width(),
+        390.0
+    );
+    assert_eq!(
+        ViewportCondition::between(600.0, 960.0).representative_viewport_width(),
+        780.0
+    );
+    assert_eq!(
+        ViewportCondition::at_least(960.0).representative_viewport_width(),
+        1040.0
+    );
 
     let rule = ResponsiveNumericRule::parse(
         "(if (>= viewport-width 960) 3 (if (>= viewport-width 640) 2 1))",
@@ -2304,16 +2389,36 @@ fn inspector_specs_and_state_overrides_cover_grid_constraints_aspect_ratio_and_r
     let mut ui = InspectorUiState::default();
     ui.set_category(InspectorCategory::Layout);
     let specs = collect_inspector_input_specs(&client, &ui, false);
-    assert!(specs.iter().any(|s| s.key == "num:cards:column-gap" && s.initial_value == "16"));
-    assert!(specs.iter().any(|s| s.key == "num:cards:row-gap" && s.initial_value == "12"));
-    assert!(specs.iter().any(|s| s.key == "num:cards:max-width" && s.initial_value == "720"));
-    assert!(specs.iter().any(|s| s.key == "num:cards:aspect-ratio" && s.initial_value == "16:9"));
+    assert!(
+        specs
+            .iter()
+            .any(|s| s.key == "num:cards:column-gap" && s.initial_value == "16")
+    );
+    assert!(
+        specs
+            .iter()
+            .any(|s| s.key == "num:cards:row-gap" && s.initial_value == "12")
+    );
+    assert!(
+        specs
+            .iter()
+            .any(|s| s.key == "num:cards:max-width" && s.initial_value == "720")
+    );
+    assert!(
+        specs
+            .iter()
+            .any(|s| s.key == "num:cards:aspect-ratio" && s.initial_value == "16:9")
+    );
 
     // Switching to the :compact responsive state tab emits the viewport breakpoint input spec
     // and allows adding max-width / column-gap / aspect-ratio overrides.
     ui.set_node_state("cards", Some("compact".to_string()));
     let state_specs = collect_inspector_input_specs(&client, &ui, false);
-    assert!(state_specs.iter().any(|s| s.key == "state_vp:cards:compact:w" && s.initial_value == "600"));
+    assert!(
+        state_specs
+            .iter()
+            .any(|s| s.key == "state_vp:cards:compact:w" && s.initial_value == "600")
+    );
 
     let node = client.selected_node().expect("cards").clone();
     let (base_node, _) = resolve_editing_node(&node, None);
@@ -2328,7 +2433,10 @@ fn inspector_specs_and_state_overrides_cover_grid_constraints_aspect_ratio_and_r
         false,
         false,
     );
-    let addable: Vec<&str> = groups.iter().flat_map(|(_, ps)| ps.iter().copied()).collect();
+    let addable: Vec<&str> = groups
+        .iter()
+        .flat_map(|(_, ps)| ps.iter().copied())
+        .collect();
     assert!(addable.contains(&"max-width"));
     assert!(addable.contains(&"column-gap"));
     assert!(addable.contains(&"row-gap"));
@@ -2355,8 +2463,14 @@ fn scale_in_preset_and_keyframe_scale_rotate_channels_edit_and_roundtrip() {
     assert_eq!(keyword_display_label("scale-in"), "ズームイン");
     assert_eq!(KeyframeChannel::Scale.key(), "scale");
     assert_eq!(KeyframeChannel::Rotate.key(), "rotate");
-    assert_eq!(KeyframeChannel::from_key("scale"), Some(KeyframeChannel::Scale));
-    assert_eq!(KeyframeChannel::from_key("rotate"), Some(KeyframeChannel::Rotate));
+    assert_eq!(
+        KeyframeChannel::from_key("scale"),
+        Some(KeyframeChannel::Scale)
+    );
+    assert_eq!(
+        KeyframeChannel::from_key("rotate"),
+        Some(KeyframeChannel::Rotate)
+    );
     assert_eq!(KeyframeChannel::Scale.unit(), "×");
     assert_eq!(KeyframeChannel::Rotate.unit(), "°");
 
@@ -2379,7 +2493,11 @@ fn scale_in_preset_and_keyframe_scale_rotate_channels_edit_and_roundtrip() {
     );
     let converted = refinel_core::apply_rewrites(source, &conv_ops).expect("convert");
     let report = refinel_core::verify_source(&converted);
-    assert!(report.valid, "converted scale-in valid: {:?}", report.diagnostics);
+    assert!(
+        report.valid,
+        "converted scale-in valid: {:?}",
+        report.diagnostics
+    );
     assert!(converted.contains("scale=0.92"));
 
     // Midpoint insertion interpolates scale and rotate, and channel edits clamp cleanly.
@@ -2414,9 +2532,8 @@ fn scale_in_preset_and_keyframe_scale_rotate_channels_edit_and_roundtrip() {
         Some(("card".to_string(), 1, KeyframeChannel::Rotate))
     );
 
-    let runtime =
-        refinel_core::Runtime::new(refinel_core::parse_app(&converted).expect("reparse"))
-            .expect("rt");
+    let runtime = refinel_core::Runtime::new(refinel_core::parse_app(&converted).expect("reparse"))
+        .expect("rt");
     let mut client = StudioClientState::new("ws://127.0.0.1:0/ws".to_string(), true);
     client.apply_server_message(refinel_server::ServerMessage::Snapshot {
         snapshot: runtime.snapshot(),
@@ -2546,7 +2663,11 @@ fn four_sided_padding_and_margin_resolution_mode_switch_and_specs() {
     let to_split = spacing_mode_switch_ops(&utok, "uniform_tok", "padding", true, &client);
     let split_src = refinel_core::apply_rewrites(src, &to_split).expect("apply split");
     let report = refinel_core::verify_source(&split_src);
-    assert!(report.valid, "split padding valid: {:?}", report.diagnostics);
+    assert!(
+        report.valid,
+        "split padding valid: {:?}",
+        report.diagnostics
+    );
     for side in PADDING_EDGE_PROPS {
         assert!(
             split_src.contains(&format!(":{side} :space/md")),
@@ -2558,7 +2679,11 @@ fn four_sided_padding_and_margin_resolution_mode_switch_and_specs() {
     let to_uniform = spacing_mode_switch_ops(&mixed, "mixed", "padding", false, &client);
     let collapsed_src = refinel_core::apply_rewrites(src, &to_uniform).expect("apply collapse");
     let report = refinel_core::verify_source(&collapsed_src);
-    assert!(report.valid, "collapsed padding valid: {:?}", report.diagnostics);
+    assert!(
+        report.valid,
+        "collapsed padding valid: {:?}",
+        report.diagnostics
+    );
     assert!(collapsed_src.contains(":padding 24"));
     assert!(!collapsed_src.contains(":padding-top"));
     assert!(!collapsed_src.contains(":padding-x"));
@@ -2614,7 +2739,10 @@ fn z_index_and_typography_toggles_behave_cleanly() {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert!(slots.contains(&"italic".to_string()), "{kind} missing italic");
+        assert!(
+            slots.contains(&"italic".to_string()),
+            "{kind} missing italic"
+        );
         assert!(
             slots.contains(&"tabular-nums".to_string()),
             "{kind} missing tabular-nums"
@@ -2627,7 +2755,10 @@ fn z_index_and_typography_toggles_behave_cleanly() {
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert!(!slots.contains(&"italic".to_string()), "{kind} should omit italic");
+        assert!(
+            !slots.contains(&"italic".to_string()),
+            "{kind} should omit italic"
+        );
         assert!(
             !slots.contains(&"tabular-nums".to_string()),
             "{kind} should omit tabular-nums"
@@ -2753,7 +2884,10 @@ fn phase1_views_expose_only_visual_spatial_temporal_controls_and_hide_logic_prop
     assert!(!seg_app.contains(&"options".to_string()));
 
     // 3. stepper: all 4 tabs, exposes accent/color/bg + font/weight/size, hides min/max/step/disabled.
-    assert_eq!(InspectorCategory::for_kind("stepper"), &InspectorCategory::ALL);
+    assert_eq!(
+        InspectorCategory::for_kind("stepper"),
+        &InspectorCategory::ALL
+    );
     assert_eq!(node_kind_display_name("stepper"), "ステッパー");
     let stepper = sample_node(
         "stepper",
@@ -3017,7 +3151,10 @@ fn phase2_spatial_flex_and_layout_direction_controls() {
     // Parent detection: flex_child is inside hstack -> true; root -> false;
     // in_box is inside box -> false; spacer & sheet -> false!
     assert_eq!(parent_kind_for_node(&snapshot.tree, "root"), None);
-    assert_eq!(parent_kind_for_node(&snapshot.tree, "flex_child"), Some("hstack"));
+    assert_eq!(
+        parent_kind_for_node(&snapshot.tree, "flex_child"),
+        Some("hstack")
+    );
     assert_eq!(parent_kind_for_node(&snapshot.tree, "in_box"), Some("box"));
     assert!(!parent_is_flex_stack(&snapshot.tree, "root"));
     assert!(parent_is_flex_stack(&snapshot.tree, "row"));
@@ -3180,8 +3317,16 @@ fn phase2_border_style_and_structured_shadow_integrated_cards() {
     let plain = client.selected_node().expect("plain_card").clone();
     assert!(!has_active_shadow(&client, &plain));
     let plain_specs = collect_inspector_input_specs(&client, &ui, false);
-    assert!(!plain_specs.iter().any(|s| s.key == "num:plain_card:shadow-x"));
-    assert!(!plain_specs.iter().any(|s| s.key == "num:plain_card:shadow-blur"));
+    assert!(
+        !plain_specs
+            .iter()
+            .any(|s| s.key == "num:plain_card:shadow-x")
+    );
+    assert!(
+        !plain_specs
+            .iter()
+            .any(|s| s.key == "num:plain_card:shadow-blur")
+    );
 
     // Live override shadow > 0 immediately activates structured shadow controls.
     client.set_live_node_override(
@@ -3191,15 +3336,31 @@ fn phase2_border_style_and_structured_shadow_integrated_cards() {
     );
     assert!(has_active_shadow(&client, &plain));
     let live_specs = collect_inspector_input_specs(&client, &ui, false);
-    assert!(live_specs.iter().any(|s| s.key == "num:plain_card:shadow-x"));
-    assert!(live_specs.iter().any(|s| s.key == "num:plain_card:shadow-y"));
-    assert!(live_specs.iter().any(|s| s.key == "num:plain_card:shadow-blur"));
+    assert!(
+        live_specs
+            .iter()
+            .any(|s| s.key == "num:plain_card:shadow-x")
+    );
+    assert!(
+        live_specs
+            .iter()
+            .any(|s| s.key == "num:plain_card:shadow-y")
+    );
+    assert!(
+        live_specs
+            .iter()
+            .any(|s| s.key == "num:plain_card:shadow-blur")
+    );
 
     // border-style rewrite roundtrip verifies cleanly.
     let dotted_ops = border_style_ops("styled_card", "dotted");
     let updated = refinel_core::apply_rewrites(src, &dotted_ops).expect("apply dotted");
     let dot_report = refinel_core::verify_source(&updated);
-    assert!(dot_report.valid, "dotted valid: {:?}", dot_report.diagnostics);
+    assert!(
+        dot_report.valid,
+        "dotted valid: {:?}",
+        dot_report.diagnostics
+    );
     assert!(updated.contains(":border-style :dotted"));
 }
 
@@ -3328,14 +3489,20 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert_eq!(sheet_layout, vec!["gap", "padding", "align", "layout-direction"]);
+    assert_eq!(
+        sheet_layout,
+        vec!["gap", "padding", "align", "layout-direction"]
+    );
     for cat in InspectorCategory::ALL {
         let names: Vec<String> = category_prop_slots(&sheet, cat)
             .into_iter()
             .map(|s| s.name)
             .collect();
         for forbidden in ["bind", "on-dismiss", "dismissible", "title"] {
-            assert!(!names.contains(&forbidden.to_string()), "sheet leaked {forbidden}");
+            assert!(
+                !names.contains(&forbidden.to_string()),
+                "sheet leaked {forbidden}"
+            );
         }
     }
     let mut flat_sheet = Vec::new();
@@ -3385,14 +3552,24 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert_eq!(dialog_app, vec!["bg", "border-color", "radius", "shadow", "border"]);
+    assert_eq!(
+        dialog_app,
+        vec!["bg", "border-color", "radius", "shadow", "border"]
+    );
     let dialog_layout: Vec<String> = category_prop_slots(&dialog, InspectorCategory::Layout)
         .into_iter()
         .map(|s| s.name)
         .collect();
     assert_eq!(
         dialog_layout,
-        vec!["gap", "padding", "align", "width", "max-width", "layout-direction"]
+        vec![
+            "gap",
+            "padding",
+            "align",
+            "width",
+            "max-width",
+            "layout-direction"
+        ]
     );
     for cat in InspectorCategory::ALL {
         let names: Vec<String> = category_prop_slots(&dialog, cat)
@@ -3400,7 +3577,10 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
             .map(|s| s.name)
             .collect();
         for forbidden in ["bind", "dismissible", "on-dismiss", "title"] {
-            assert!(!names.contains(&forbidden.to_string()), "dialog leaked {forbidden}");
+            assert!(
+                !names.contains(&forbidden.to_string()),
+                "dialog leaked {forbidden}"
+            );
         }
     }
     let mut flat_dialog = Vec::new();
@@ -3451,7 +3631,10 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
             .map(|s| s.name)
             .collect();
         for forbidden in ["bind", "position", "on-change"] {
-            assert!(!names.contains(&forbidden.to_string()), "tabs {cat:?} leaked {forbidden}");
+            assert!(
+                !names.contains(&forbidden.to_string()),
+                "tabs {cat:?} leaked {forbidden}"
+            );
         }
     }
     let tabs_app: Vec<String> = category_prop_slots(&tabs, InspectorCategory::Appearance)
@@ -3521,7 +3704,10 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert_eq!(tab_text, vec!["font", "weight", "size", "icon", "text-transform"]);
+    assert_eq!(
+        tab_text,
+        vec!["font", "weight", "size", "icon", "text-transform"]
+    );
     let tab_app: Vec<String> = category_prop_slots(&tab, InspectorCategory::Appearance)
         .into_iter()
         .map(|s| s.name)
@@ -3538,7 +3724,10 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
             .map(|s| s.name)
             .collect();
         for forbidden in ["key", "value", "label", "disabled"] {
-            assert!(!names.contains(&forbidden.to_string()), "tab {cat:?} leaked {forbidden}");
+            assert!(
+                !names.contains(&forbidden.to_string()),
+                "tab {cat:?} leaked {forbidden}"
+            );
         }
     }
 
@@ -3600,7 +3789,10 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert_eq!(opt_text, vec!["font", "weight", "size", "icon", "text-transform"]);
+    assert_eq!(
+        opt_text,
+        vec!["font", "weight", "size", "icon", "text-transform"]
+    );
     let opt_app: Vec<String> = category_prop_slots(&opt, InspectorCategory::Appearance)
         .into_iter()
         .map(|s| s.name)
@@ -3617,7 +3809,10 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
             .map(|s| s.name)
             .collect();
         for forbidden in ["key", "value", "label", "disabled", "bind", "options"] {
-            assert!(!names.contains(&forbidden.to_string()), "option {cat:?} leaked {forbidden}");
+            assert!(
+                !names.contains(&forbidden.to_string()),
+                "option {cat:?} leaked {forbidden}"
+            );
         }
     }
 
@@ -3662,7 +3857,10 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
         .into_iter()
         .map(|s| s.name)
         .collect();
-    assert_eq!(dh_layout, vec!["gap", "padding", "align", "layout-direction"]);
+    assert_eq!(
+        dh_layout,
+        vec!["gap", "padding", "align", "layout-direction"]
+    );
     let dh_text: Vec<String> = category_prop_slots(&dh, InspectorCategory::Text)
         .into_iter()
         .map(|s| s.name)
@@ -3687,7 +3885,10 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
     }
 
     // 5. radio-group: visual/spatial ONLY — ZERO bind, options, disabled, on-change.
-    assert_eq!(InspectorCategory::for_kind("radio-group"), &InspectorCategory::ALL);
+    assert_eq!(
+        InspectorCategory::for_kind("radio-group"),
+        &InspectorCategory::ALL
+    );
     assert_eq!(node_kind_display_name("radio-group"), "ラジオ選択");
     let radio = sample_node(
         "radio-group",
@@ -3744,7 +3945,10 @@ fn phase2_views_expose_only_visual_spatial_controls_and_zero_ai_logic_props() {
     }
 
     // 6. disclosure: visual/spatial ONLY — ZERO bind, label, disabled, on-change.
-    assert_eq!(InspectorCategory::for_kind("disclosure"), &InspectorCategory::ALL);
+    assert_eq!(
+        InspectorCategory::for_kind("disclosure"),
+        &InspectorCategory::ALL
+    );
     assert_eq!(node_kind_display_name("disclosure"), "開閉パネル");
     let disclosure = sample_node(
         "disclosure",
@@ -3939,13 +4143,24 @@ fn phase_2a_inspector_metadata_shadow_spread_state_transition_text_transform_and
         InspectorCategory::for_prop("box", "transition-easing"),
         InspectorCategory::Motion
     );
-    assert_eq!(prop_display_title("box", "transition-duration"), "状態切替時間");
-    assert_eq!(prop_display_title("box", "transition-easing"), "状態切替の緩急");
+    assert_eq!(
+        prop_display_title("box", "transition-duration"),
+        "状態切替時間"
+    );
+    assert_eq!(
+        prop_display_title("box", "transition-easing"),
+        "状態切替の緩急"
+    );
     assert_eq!(clamp_prop_numeric_value("transition-duration", -10.0), 0.0);
-    assert_eq!(clamp_prop_numeric_value("transition-duration", 320.4), 320.0);
+    assert_eq!(
+        clamp_prop_numeric_value("transition-duration", 320.4),
+        320.0
+    );
     let plain = sample_node("box", Vec::new());
     let client = StudioClientState::new(String::new(), true);
-    assert!(!motion_editor::node_shows_state_transition_editor(&plain, &client));
+    assert!(!motion_editor::node_shows_state_transition_editor(
+        &plain, &client
+    ));
     let mut with_state = plain.clone();
     with_state.states.push(refinel_core::RenderNodeState {
         name: "active".to_string(),
@@ -3953,14 +4168,20 @@ fn phase_2a_inspector_metadata_shadow_spread_state_transition_text_transform_and
         condition_source: "active".to_string(),
         props: Vec::new(),
     });
-    assert!(motion_editor::node_shows_state_transition_editor(&with_state, &client));
+    assert!(motion_editor::node_shows_state_transition_editor(
+        &with_state,
+        &client
+    ));
 
     // Text transform
     assert_eq!(
         InspectorCategory::for_prop("text", "text-transform"),
         InspectorCategory::Text
     );
-    assert_eq!(prop_display_title("text", "text-transform"), "大文字・小文字");
+    assert_eq!(
+        prop_display_title("text", "text-transform"),
+        "大文字・小文字"
+    );
     assert_eq!(keyword_display_label("uppercase"), "大文字");
     assert_eq!(keyword_display_label("lowercase"), "小文字");
     assert_eq!(keyword_display_label("capitalize"), "先頭大文字");
@@ -3997,13 +4218,31 @@ fn phase_2a_inspector_metadata_shadow_spread_state_transition_text_transform_and
     }
 
     // Contextual keyword labels for ignores-safe-area and text-transform
-    assert_eq!(prop_keyword_display_label("ignores-safe-area", "none"), "なし");
-    assert_eq!(prop_keyword_display_label("ignores-safe-area", "all"), "すべて");
+    assert_eq!(
+        prop_keyword_display_label("ignores-safe-area", "none"),
+        "なし"
+    );
+    assert_eq!(
+        prop_keyword_display_label("ignores-safe-area", "all"),
+        "すべて"
+    );
     assert_eq!(prop_keyword_display_label("ignores-safe-area", "top"), "上");
-    assert_eq!(prop_keyword_display_label("ignores-safe-area", "bottom"), "下");
-    assert_eq!(prop_keyword_display_label("ignores-safe-area", "horizontal"), "左右");
-    assert_eq!(prop_keyword_display_label("ignores-safe-area", "vertical"), "上下");
-    assert_eq!(prop_keyword_display_label("text-transform", "none"), "そのまま");
+    assert_eq!(
+        prop_keyword_display_label("ignores-safe-area", "bottom"),
+        "下"
+    );
+    assert_eq!(
+        prop_keyword_display_label("ignores-safe-area", "horizontal"),
+        "左右"
+    );
+    assert_eq!(
+        prop_keyword_display_label("ignores-safe-area", "vertical"),
+        "上下"
+    );
+    assert_eq!(
+        prop_keyword_display_label("text-transform", "none"),
+        "そのまま"
+    );
     assert_eq!(prop_keyword_display_label("align", "top"), "上揃え");
 
     // Controls without schema `text-transform` must not expose it in the inspector

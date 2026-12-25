@@ -62,7 +62,11 @@ pub fn bind_text_input_keys(cx: &mut App) {
         KeyBinding::new("end", End, Some("StudioTextInput")),
         KeyBinding::new("enter", Enter, Some("StudioTextInput")),
         KeyBinding::new("shift-enter", InsertNewline, Some("StudioTextInput")),
-        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, Some("StudioTextInput")),
+        KeyBinding::new(
+            "ctrl-cmd-space",
+            ShowCharacterPalette,
+            Some("StudioTextInput"),
+        ),
     ]);
 }
 
@@ -643,10 +647,15 @@ impl StudioTextInput {
 
     fn vertical_move_offset(&mut self, delta_lines: i32) -> usize {
         if self.content.is_empty() || self.last_wrapped_lines.is_empty() {
-            return if delta_lines < 0 { 0 } else { self.content.len() };
+            return if delta_lines < 0 {
+                0
+            } else {
+                self.content.len()
+            };
         }
         let line_h = self.last_line_height;
-        let disp_cursor = content_to_display_offset(&self.content, self.style.masked, self.cursor_offset());
+        let disp_cursor =
+            content_to_display_offset(&self.content, self.style.masked, self.cursor_offset());
         let caret_pos = wrapped_caret_position(&self.last_wrapped_lines, disp_cursor, line_h);
         let target_x = *self.preferred_x.get_or_insert(caret_pos.x);
         let total_h: Pixels = self
@@ -666,8 +675,11 @@ impl StudioTextInput {
             caret_pos.y + line_h * 1.5
         };
 
-        let disp_idx =
-            wrapped_index_for_content_point(&self.last_wrapped_lines, point(target_x, probe_y), line_h);
+        let disp_idx = wrapped_index_for_content_point(
+            &self.last_wrapped_lines,
+            point(target_x, probe_y),
+            line_h,
+        );
         display_to_content_offset(&self.content, self.style.masked, disp_idx)
     }
 
@@ -920,8 +932,10 @@ impl EntityInputHandler for StudioTextInput {
             let line_h = self.last_line_height;
             let p0 = wrapped_caret_position(&self.last_wrapped_lines, disp_start, line_h);
             let p1 = wrapped_caret_position(&self.last_wrapped_lines, disp_end, line_h);
-            let y0 = (viewport.top() + p0.y - px(self.scroll_y))
-                .clamp(viewport.top(), (viewport.bottom() - line_h).max(viewport.top()));
+            let y0 = (viewport.top() + p0.y - px(self.scroll_y)).clamp(
+                viewport.top(),
+                (viewport.bottom() - line_h).max(viewport.top()),
+            );
             let x0 = (viewport.left() + p0.x).clamp(viewport.left(), viewport.right());
             let x1 = if p1.y == p0.y {
                 (viewport.left() + p1.x).clamp(x0, viewport.right())
@@ -1127,7 +1141,13 @@ impl Element for InputTextElement {
             let (display_text, runs) = build_display_text_and_runs(input, true);
             let lines: Vec<WrappedLine> = window
                 .text_system()
-                .shape_text(display_text, px(st.font_size), &runs, Some(px(wrap_w)), None)
+                .shape_text(
+                    display_text,
+                    px(st.font_size),
+                    &runs,
+                    Some(px(wrap_w)),
+                    None,
+                )
                 .map(|v| v.into_iter().collect())
                 .unwrap_or_default();
 
@@ -1161,7 +1181,10 @@ impl Element for InputTextElement {
                 let caret_y = f32::from(caret_local.y) - scroll_y;
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + px(caret_x), bounds.top() + px(caret_y + 1.5)),
+                        point(
+                            bounds.left() + px(caret_x),
+                            bounds.top() + px(caret_y + 1.5),
+                        ),
                         size(px(CARET_WIDTH), (line_h - px(3.0)).max(px(10.0))),
                     ),
                     st.caret_color,
@@ -1279,7 +1302,10 @@ impl Element for InputTextElement {
                 Some(fill(
                     Bounds::new(
                         point(bounds.left() + caret_x, bounds.top() + px(1.0)),
-                        size(px(CARET_WIDTH), (bounds.size.height - px(2.0)).max(px(10.0))),
+                        size(
+                            px(CARET_WIDTH),
+                            (bounds.size.height - px(2.0)).max(px(10.0)),
+                        ),
                     ),
                     st.caret_color,
                 )),
@@ -1379,20 +1405,23 @@ impl Element for InputTextElement {
                 )
                 .intersect(&window.content_mask().bounds);
 
-                window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
-                    for sel in selections {
-                        window.paint_quad(sel);
-                    }
-                    let _ = line.paint(origin, bounds.size.height, window, cx);
-                    for deco in decorations {
-                        window.paint_quad(deco);
-                    }
-                    if is_focused
-                        && let Some(cursor_quad) = cursor
-                    {
-                        window.paint_quad(cursor_quad);
-                    }
-                });
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: clip_bounds,
+                    }),
+                    |window| {
+                        for sel in selections {
+                            window.paint_quad(sel);
+                        }
+                        let _ = line.paint(origin, bounds.size.height, window, cx);
+                        for deco in decorations {
+                            window.paint_quad(deco);
+                        }
+                        if is_focused && let Some(cursor_quad) = cursor {
+                            window.paint_quad(cursor_quad);
+                        }
+                    },
+                );
 
                 let scroll_x = prepaint.scroll_x;
                 let max_scroll_x = prepaint.max_scroll_x;
@@ -1422,36 +1451,39 @@ impl Element for InputTextElement {
                 let max_scroll_y = prepaint.max_scroll_y;
                 let clip_bounds = bounds.intersect(&window.content_mask().bounds);
 
-                window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
-                    for sel in selections {
-                        window.paint_quad(sel);
-                    }
-                    let mut y_offset = bounds.top() - px(scroll_y);
-                    for line in &lines {
-                        let para_h = line.size(line_height).height;
-                        if y_offset + para_h >= bounds.top() - line_height
-                            && y_offset <= bounds.bottom() + line_height
-                        {
-                            let _ = line.paint(
-                                point(bounds.left(), y_offset),
-                                line_height,
-                                text_align,
-                                Some(bounds),
-                                window,
-                                cx,
-                            );
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: clip_bounds,
+                    }),
+                    |window| {
+                        for sel in selections {
+                            window.paint_quad(sel);
                         }
-                        y_offset += para_h;
-                    }
-                    for deco in decorations {
-                        window.paint_quad(deco);
-                    }
-                    if is_focused
-                        && let Some(cursor_quad) = cursor
-                    {
-                        window.paint_quad(cursor_quad);
-                    }
-                });
+                        let mut y_offset = bounds.top() - px(scroll_y);
+                        for line in &lines {
+                            let para_h = line.size(line_height).height;
+                            if y_offset + para_h >= bounds.top() - line_height
+                                && y_offset <= bounds.bottom() + line_height
+                            {
+                                let _ = line.paint(
+                                    point(bounds.left(), y_offset),
+                                    line_height,
+                                    text_align,
+                                    Some(bounds),
+                                    window,
+                                    cx,
+                                );
+                            }
+                            y_offset += para_h;
+                        }
+                        for deco in decorations {
+                            window.paint_quad(deco);
+                        }
+                        if is_focused && let Some(cursor_quad) = cursor {
+                            window.paint_quad(cursor_quad);
+                        }
+                    },
+                );
 
                 self.input.update(cx, |input, cx| {
                     input.last_layout = None;
@@ -1731,7 +1763,11 @@ fn visual_rows_for_wrapped_line(line: &WrappedLine) -> Vec<VisualRow> {
     rows
 }
 
-fn wrapped_caret_position(lines: &[WrappedLine], disp_index: usize, line_h: Pixels) -> Point<Pixels> {
+fn wrapped_caret_position(
+    lines: &[WrappedLine],
+    disp_index: usize,
+    line_h: Pixels,
+) -> Point<Pixels> {
     let mut para_start = 0_usize;
     let mut para_top_y = px(0.0);
 
@@ -1741,7 +1777,9 @@ fn wrapped_caret_position(lines: &[WrappedLine], disp_index: usize, line_h: Pixe
         if disp_index <= para_end || is_last_para {
             let local_idx = disp_index.saturating_sub(para_start).min(line.len());
             let rows = visual_rows_for_wrapped_line(line);
-            let mut chosen = *rows.last().expect("wrapped line always has at least one visual row");
+            let mut chosen = *rows
+                .last()
+                .expect("wrapped line always has at least one visual row");
             for (r_idx, row) in rows.iter().enumerate() {
                 let is_last_row = r_idx + 1 == rows.len();
                 if is_last_row || local_idx < row.end_byte {
@@ -1771,7 +1809,10 @@ fn wrapped_index_for_content_point(
     for line in lines {
         let para_h = line.size(line_h).height;
         if content_pt.y < y_cursor + para_h {
-            let local_pt = point(content_pt.x.max(px(0.0)), (content_pt.y - y_cursor).max(px(0.0)));
+            let local_pt = point(
+                content_pt.x.max(px(0.0)),
+                (content_pt.y - y_cursor).max(px(0.0)),
+            );
             let local_idx = match line.closest_index_for_position(local_pt, line_h) {
                 Ok(i) | Err(i) => i.min(line.len()),
             };
@@ -1807,8 +1848,9 @@ fn build_multiline_selection_quads(
             let row_global_end = para_start + row.end_byte;
             let sel_start = selected_disp.start.max(row_global_start);
             let sel_end = selected_disp.end.min(row_global_end);
-            let includes_newline =
-                row_idx + 1 == row_count && selected_disp.start <= para_end && selected_disp.end > para_end;
+            let includes_newline = row_idx + 1 == row_count
+                && selected_disp.start <= para_end
+                && selected_disp.end > para_end;
 
             if sel_start < sel_end || includes_newline {
                 let x0 = if sel_start < sel_end {
@@ -1825,7 +1867,8 @@ fn build_multiline_selection_quads(
                 if includes_newline {
                     x1 = (x1 + px(6.0)).min(bounds.size.width);
                 }
-                let row_y = bounds.top() + para_top_y + line_h * row.row_in_line as f32 - px(scroll_y);
+                let row_y =
+                    bounds.top() + para_top_y + line_h * row.row_in_line as f32 - px(scroll_y);
                 out.push(fill(
                     Bounds::from_corners(
                         point(bounds.left() + x0, row_y),
@@ -1923,7 +1966,11 @@ pub fn replace_text_with_max_length(
     (updated, new_pos)
 }
 
-fn sanitize_inserted_text(text: &str, multiline: bool, replace_newlines_with_space: bool) -> String {
+fn sanitize_inserted_text(
+    text: &str,
+    multiline: bool,
+    replace_newlines_with_space: bool,
+) -> String {
     if multiline {
         text.replace("\r\n", "\n").replace('\r', "\n")
     } else if replace_newlines_with_space {
@@ -2036,7 +2083,10 @@ mod tests {
 
     #[test]
     fn sanitize_preserves_newlines_only_for_multiline() {
-        assert_eq!(sanitize_inserted_text("a\r\nb\rc\nd", true, true), "a\nb\nc\nd");
+        assert_eq!(
+            sanitize_inserted_text("a\r\nb\rc\nd", true, true),
+            "a\nb\nc\nd"
+        );
         assert_eq!(sanitize_inserted_text("a\r\nb\nc", false, true), "a b c");
         assert_eq!(sanitize_inserted_text("a\r\nb\nc", false, false), "abc");
     }
@@ -2075,7 +2125,8 @@ mod tests {
         assert_eq!(truncate_unicode_scalars("こんにちは世界", 5), "こんにちは");
 
         // Appending past limit rejects overflow cleanly and keeps valid UTF-8 caret.
-        let (updated, caret) = replace_text_with_max_length("a😀b", "a😀b".len(), "a😀b".len(), "cd", Some(3));
+        let (updated, caret) =
+            replace_text_with_max_length("a😀b", "a😀b".len(), "a😀b".len(), "cd", Some(3));
         assert_eq!(updated, "a😀b");
         assert_eq!(caret, "a😀b".len());
 

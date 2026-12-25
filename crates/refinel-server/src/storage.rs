@@ -456,10 +456,7 @@ impl MemorySecretStore {
     }
 
     pub fn len(&self) -> usize {
-        self.secrets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.secrets.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1085,7 +1082,10 @@ mod tests {
         let recovered = JsonFileStore::load::<Sample>(&path).expect("recover corrupt");
         match recovered {
             JsonLoadOutcome::RecoveredCorrupt { backup_path, .. } => {
-                assert_eq!(backup_path, tmp.path.join("nested").join("settings.json.bak"));
+                assert_eq!(
+                    backup_path,
+                    tmp.path.join("nested").join("settings.json.bak")
+                );
                 assert!(backup_path.exists());
                 assert_eq!(
                     std::fs::read_to_string(&backup_path).expect("read bak"),
@@ -1297,7 +1297,12 @@ mod tests {
         assert!(store.load(&project_a).expect("future schema").is_none());
 
         std::fs::write(&file_path, b"not-json").expect("corrupt undo history");
-        assert!(store.load(&project_a).expect("corrupt undo history").is_none());
+        assert!(
+            store
+                .load(&project_a)
+                .expect("corrupt undo history")
+                .is_none()
+        );
         assert!(
             paths
                 .undo_history_dir()

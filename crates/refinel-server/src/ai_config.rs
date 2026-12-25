@@ -1,6 +1,4 @@
-use crate::storage::{
-    JsonFileStore, SecretStore, StoragePaths, default_secret_store,
-};
+use crate::storage::{JsonFileStore, SecretStore, StoragePaths, default_secret_store};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -95,7 +93,9 @@ impl AiBackendKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Default,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CliPreset {
     #[default]
@@ -483,12 +483,7 @@ impl AiConfig {
                     }
                     Ok(val) => {
                         // Legacy file pointed to directly (e.g., via REFINEL_AI_CONFIG_PATH)
-                        return migrate_legacy_json(
-                            &val,
-                            &settings_path,
-                            None,
-                            secrets,
-                        );
+                        return migrate_legacy_json(&val, &settings_path, None, secrets);
                     }
                     Err(err) => {
                         let bak = JsonFileStore::backup_corrupt_file(&settings_path);
@@ -865,7 +860,12 @@ impl AiConfig {
 
     pub fn select_api_profile(&mut self, profile_id: &str) -> bool {
         self.sync_active_profiles();
-        let Some(target) = self.api_profiles.iter().find(|p| p.id == profile_id).cloned() else {
+        let Some(target) = self
+            .api_profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        else {
             return false;
         };
         self.active_api_profile_id = target.id.clone();
@@ -1389,8 +1389,7 @@ fn upgrade_builtin_cli_profiles(profiles: &mut BTreeMap<CliPreset, CliProfileCon
         if codex.resume_command.trim() == "codex exec resume {session_id} --json -m {model} -" {
             codex.resume_command = CliPreset::Codex.default_resume_command().to_string();
         }
-        if codex.models_command.trim().is_empty()
-            && codex.command.trim_start().starts_with("codex")
+        if codex.models_command.trim().is_empty() && codex.command.trim_start().starts_with("codex")
         {
             codex.models_command = CliPreset::Codex.default_models_command().to_string();
         }
@@ -1411,8 +1410,7 @@ fn upgrade_builtin_cli_profiles(profiles: &mut BTreeMap<CliPreset, CliProfileCon
         ) {
             gemini.resume_command = CliPreset::Gemini.default_resume_command().to_string();
         }
-        if gemini.models_command.trim().is_empty()
-            && gemini.command.trim_start().starts_with("agy")
+        if gemini.models_command.trim().is_empty() && gemini.command.trim_start().starts_with("agy")
         {
             gemini.models_command = CliPreset::Gemini.default_models_command().to_string();
         }
@@ -1487,8 +1485,7 @@ fn resolve_command_template(
             idx += 2;
             continue;
         }
-        if model.is_empty()
-            && (tok == "--model={model}" || tok == "-m={model}" || tok == "{model}")
+        if model.is_empty() && (tok == "--model={model}" || tok == "-m={model}" || tok == "{model}")
         {
             idx += 1;
             continue;
@@ -2002,7 +1999,10 @@ mod tests {
 
         cfg.apply_cli_preset(CliPreset::Custom);
         assert_eq!(cfg.cli_command, "my-local-agent --model {model}");
-        assert_eq!(cfg.cli_resume_command, "my-local-agent --resume {session_id}");
+        assert_eq!(
+            cfg.cli_resume_command,
+            "my-local-agent --resume {session_id}"
+        );
         assert_eq!(cfg.cli_models_command, "my-local-agent models");
         assert_eq!(cfg.cli_model, "local-70b");
         assert_eq!(cfg.cli_effort, "low");
@@ -2131,9 +2131,14 @@ mod tests {
             .save_with_secret_update(&paths, &secrets, SecretUpdate::Clear)
             .expect("clear default secret");
         assert!(!draft.api_key_saved);
-        assert_eq!(secrets.get(&secret_ref_for_api_profile("default")).unwrap(), None);
         assert_eq!(
-            secrets.get(&secret_ref_for_api_profile("openrouter")).unwrap(),
+            secrets.get(&secret_ref_for_api_profile("default")).unwrap(),
+            None
+        );
+        assert_eq!(
+            secrets
+                .get(&secret_ref_for_api_profile("openrouter"))
+                .unwrap(),
             Some("sk-or-secret".into())
         );
 

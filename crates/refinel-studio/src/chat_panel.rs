@@ -2174,7 +2174,10 @@ mod tests {
             detail: "コンポーネント一覧".to_string(),
             status: ToolRunStatus::Success,
         };
-        assert_eq!(format_designer_tool_label(&comp_list), "コンポーネントを確認");
+        assert_eq!(
+            format_designer_tool_label(&comp_list),
+            "コンポーネントを確認"
+        );
         let asset_list = ToolExecutionRecord {
             id: "12".to_string(),
             name: "list_assets".to_string(),
@@ -2183,7 +2186,9 @@ mod tests {
         };
         assert_eq!(format_designer_tool_label(&asset_list), "画像を確認");
         assert_eq!(
-            format_designer_tool_summary("upsert_component: コンポーネント · Card, list_assets: 画像一覧"),
+            format_designer_tool_summary(
+                "upsert_component: コンポーネント · Card, list_assets: 画像一覧"
+            ),
             "コンポーネントを更新・画像を確認"
         );
     }

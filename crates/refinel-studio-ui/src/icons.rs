@@ -120,17 +120,51 @@ pub fn icon_for_name(name: &str) -> Option<Icon> {
 }
 
 impl Icon {
-    pub fn for_node_kind(kind: &str) -> Self {
+    pub fn for_view_kind(kind: refinel_core::ast::ViewKind) -> Self {
+        use refinel_core::ast::ViewKind;
         match kind {
-            "vstack" => Self::NodeVStack,
-            "hstack" => Self::NodeHStack,
-            "box" => Self::NodeBox,
-            "text" | "link" => Self::NodeText,
-            "button" => Self::NodeButton,
-            "text-field" => Self::NodeTextField,
-            "if" => Self::NodeIf,
-            "for" => Self::NodeFor,
-            _ => Self::NodeBox,
+            ViewKind::VStack => Self::NodeVStack,
+            ViewKind::HStack => Self::NodeHStack,
+            ViewKind::ZStack
+            | ViewKind::Box
+            | ViewKind::Grid
+            | ViewKind::Span
+            | ViewKind::Image
+            | ViewKind::Icon
+            | ViewKind::Toggle
+            | ViewKind::Checkbox
+            | ViewKind::Slider
+            | ViewKind::Select
+            | ViewKind::DatePicker
+            | ViewKind::Spinner
+            | ViewKind::Divider
+            | ViewKind::Spacer
+            | ViewKind::Progress
+            | ViewKind::Segmented
+            | ViewKind::Stepper
+            | ViewKind::Alert
+            | ViewKind::Sheet
+            | ViewKind::Dialog
+            | ViewKind::Tabs
+            | ViewKind::Tab
+            | ViewKind::RadioGroup
+            | ViewKind::Disclosure
+            | ViewKind::DisclosureHeader
+            | ViewKind::Option => Self::NodeBox,
+            ViewKind::Text | ViewKind::Link => Self::NodeText,
+            ViewKind::Button => Self::NodeButton,
+            ViewKind::TextField | ViewKind::TextArea | ViewKind::PasswordField => {
+                Self::NodeTextField
+            }
+            ViewKind::If => Self::NodeIf,
+            ViewKind::For => Self::NodeFor,
+        }
+    }
+
+    pub fn for_node_kind(kind: &str) -> Self {
+        match refinel_core::ast::ViewKind::from_tag(kind) {
+            Some(view_kind) => Self::for_view_kind(view_kind),
+            None => Self::NodeBox,
         }
     }
 
@@ -332,7 +366,10 @@ pub fn paint_catalog_icon_transformed(
         let (rx, ry) = if has_rot {
             let dx = x - 12.0;
             let dy = y - 12.0;
-            (12.0 + dx * cos_r - dy * sin_r, 12.0 + dx * sin_r + dy * cos_r)
+            (
+                12.0 + dx * cos_r - dy * sin_r,
+                12.0 + dx * sin_r + dy * cos_r,
+            )
         } else {
             (x, y)
         };

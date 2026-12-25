@@ -1553,6 +1553,7 @@ private fun RefinelNodeRendererImpl(
             val stepVal = (numberValue(props["step"]) ?: 0.0).toFloat().coerceAtLeast(0f)
             val disabled = boolValue(props["disabled"]) == true
             val accent = colorValue(props["accent"], isDark)
+            val sliderColor = colorValue(props["color"], isDark)
             val changeAction = actionValue(props["on-change"])
             val externalVal = (bound?.value?.toFloatOrNull() ?: minVal).coerceIn(minVal, maxVal)
             val isInt = isIntBoundState(uiState, bound?.stateName)
@@ -1592,10 +1593,15 @@ private fun RefinelNodeRendererImpl(
                 valueRange = minVal..maxVal,
                 steps = steps,
                 enabled = !disabled,
-                colors = if (accent != null) {
-                    SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
-                } else {
-                    SliderDefaults.colors()
+                colors = when {
+                    accent != null && sliderColor != null -> SliderDefaults.colors(
+                        thumbColor = accent,
+                        activeTrackColor = accent,
+                        inactiveTrackColor = sliderColor.copy(alpha = 0.24f),
+                    )
+                    accent != null -> SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
+                    sliderColor != null -> SliderDefaults.colors(thumbColor = sliderColor, activeTrackColor = sliderColor)
+                    else -> SliderDefaults.colors()
                 },
                 modifier = modifier,
             )

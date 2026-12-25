@@ -71,22 +71,12 @@ pub(super) fn render_literal_editor(
             inputs,
             callbacks,
         ),
-        "layout-direction" => render_layout_direction_editor(
-            node,
-            effective,
-            theme,
-            motion,
-            card_inner_w,
-            callbacks,
-        ),
-        "border-style" => render_border_style_control(
-            node,
-            effective,
-            theme,
-            motion,
-            card_inner_w,
-            callbacks,
-        ),
+        "layout-direction" => {
+            render_layout_direction_editor(node, effective, theme, motion, card_inner_w, callbacks)
+        }
+        "border-style" => {
+            render_border_style_control(node, effective, theme, motion, card_inner_w, callbacks)
+        }
         "src" => render_src_editor(node, effective, tokens, theme, inputs, callbacks),
         "fit" => render_keyword_pills(
             node,
@@ -298,31 +288,68 @@ pub(super) fn render_literal_editor(
             inputs,
             callbacks,
         ),
-        "size" | "padding" | "padding-x" | "padding-y" | "padding-top" | "padding-right"
-        | "padding-bottom" | "padding-left" | "margin" | "margin-x" | "margin-y" | "margin-top"
-        | "margin-right" | "margin-bottom" | "margin-left" | "z-index" | "gap" | "column-gap"
-        | "row-gap" | "columns" | "radius" | "radius-top" | "radius-bottom"
-        | "radius-top-left" | "radius-top-right" | "radius-bottom-right" | "radius-bottom-left"
-        | "shadow" | "shadow-x" | "shadow-y" | "shadow-blur" | "shadow-spread" | "flex"
+        "size"
+        | "padding"
+        | "padding-x"
+        | "padding-y"
+        | "padding-top"
+        | "padding-right"
+        | "padding-bottom"
+        | "padding-left"
+        | "margin"
+        | "margin-x"
+        | "margin-y"
+        | "margin-top"
+        | "margin-right"
+        | "margin-bottom"
+        | "margin-left"
+        | "z-index"
+        | "gap"
+        | "column-gap"
+        | "row-gap"
+        | "columns"
+        | "radius"
+        | "radius-top"
+        | "radius-bottom"
+        | "radius-top-left"
+        | "radius-top-right"
+        | "radius-bottom-right"
+        | "radius-bottom-left"
+        | "shadow"
+        | "shadow-x"
+        | "shadow-y"
+        | "shadow-blur"
+        | "shadow-spread"
+        | "flex"
         | "border"
-        | "border-top" | "border-right" | "border-bottom" | "border-left"
-        | "thickness" | "rows" | "step" | "opacity" | "scale" | "rotate" | "backdrop-blur"
-        | "blur" | "line-height" | "letter-spacing" | "max-lines" => {
-            render_numeric_editor(
-                node,
-                prop_name,
-                effective,
-                is_set_or_live,
-                tokens,
-                None,
-                theme,
-                preview_is_dark,
-                fonts,
-                card_inner_w,
-                inputs,
-                callbacks,
-            )
-        }
+        | "border-top"
+        | "border-right"
+        | "border-bottom"
+        | "border-left"
+        | "thickness"
+        | "rows"
+        | "step"
+        | "opacity"
+        | "scale"
+        | "rotate"
+        | "backdrop-blur"
+        | "blur"
+        | "line-height"
+        | "letter-spacing"
+        | "max-lines" => render_numeric_editor(
+            node,
+            prop_name,
+            effective,
+            is_set_or_live,
+            tokens,
+            None,
+            theme,
+            preview_is_dark,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
         "min" | "max" if node.kind == "slider" => render_numeric_editor(
             node,
             prop_name,
@@ -877,9 +904,7 @@ pub(super) fn render_weight_editor(
 
     if menu_open {
         let cell_gap = 4.0_f32;
-        let row_w = ((card_inner_w - 12.0 - cell_gap) / 2.0)
-            .floor()
-            .max(96.0);
+        let row_w = ((card_inner_w - 12.0 - cell_gap) / 2.0).floor().max(96.0);
         let mut list = div()
             .flex()
             .flex_row()
@@ -1086,7 +1111,12 @@ pub(super) fn render_numeric_editor(
     if !is_auto
         || matches!(
             prop_name,
-            "shadow" | "shadow-x" | "shadow-y" | "shadow-blur" | "shadow-spread" | "opacity"
+            "shadow"
+                | "shadow-x"
+                | "shadow-y"
+                | "shadow-blur"
+                | "shadow-spread"
+                | "opacity"
                 | "scale"
         )
     {
@@ -1362,12 +1392,8 @@ pub const PADDING_EDGE_PROPS: [&str; 4] = [
 ];
 
 /// 4-sided margin property names in clockwise order (top, right, bottom, left).
-pub const MARGIN_EDGE_PROPS: [&str; 4] = [
-    "margin-top",
-    "margin-right",
-    "margin-bottom",
-    "margin-left",
-];
+pub const MARGIN_EDGE_PROPS: [&str; 4] =
+    ["margin-top", "margin-right", "margin-bottom", "margin-left"];
 
 pub(super) fn spacing_edge_props(prefix: &str) -> ([&'static str; 4], &'static str, &'static str) {
     if prefix == "margin" {
@@ -1403,11 +1429,7 @@ pub(super) fn spacing_family_props(prefix: &str) -> [&'static str; 7] {
 
 /// Returns `true` when any axis or per-side prop for `prefix` (`"padding"` or `"margin"`)
 /// is set on the node or active as a live override.
-pub fn is_per_side_spacing(
-    client: &StudioClientState,
-    node: &RenderNode,
-    prefix: &str,
-) -> bool {
+pub fn is_per_side_spacing(client: &StudioClientState, node: &RenderNode, prefix: &str) -> bool {
     let (sides, axis_x, axis_y) = spacing_edge_props(prefix);
     let keys = [sides[0], sides[1], sides[2], sides[3], axis_x, axis_y];
     keys.iter().any(|name| {
@@ -2120,7 +2142,13 @@ pub(super) fn render_grid_gap_editor(
             .map(|n| n.states.as_slice())
             .unwrap_or(&[]);
         for (label, prop_name, slot_ref, eff_ref, has_live) in [
-            ("列間隔", "column-gap", &col_slot, &col_effective, has_col_live),
+            (
+                "列間隔",
+                "column-gap",
+                &col_slot,
+                &col_effective,
+                has_col_live,
+            ),
             ("行間隔", "row-gap", &row_slot, &row_effective, has_row_live),
         ] {
             let editor = if let Some(PropProvenance::Expression { source }) =
@@ -2389,8 +2417,7 @@ pub(super) fn render_size_editor(
     let pname = prop_name.to_string();
     let effective_for_cb = effective.clone();
     let mut col = div().flex().flex_col().gap(px(8.0)).w_full();
-    let auto_label = if prop_name == "height"
-        && node.props.iter().any(|p| p.name == "aspect-ratio")
+    let auto_label = if prop_name == "height" && node.props.iter().any(|p| p.name == "aspect-ratio")
     {
         "比率に合わせる"
     } else {
@@ -2689,7 +2716,6 @@ pub(super) fn render_icon_editor(
     col.into_any_element()
 }
 
-
 pub(super) fn render_expression_editor(
     prop_name: &str,
     effective: &ResolvedPropValue,
@@ -2836,10 +2862,14 @@ pub(super) fn render_dynamic_value_preview(
             let first = stops.first();
             let last = stops.last();
             let c0 = first
-                .and_then(|s| theme::parse_hex_hsla(if preview_is_dark { &s.dark } else { &s.light }))
+                .and_then(|s| {
+                    theme::parse_hex_hsla(if preview_is_dark { &s.dark } else { &s.light })
+                })
                 .unwrap_or(theme.accent);
             let c1 = last
-                .and_then(|s| theme::parse_hex_hsla(if preview_is_dark { &s.dark } else { &s.light }))
+                .and_then(|s| {
+                    theme::parse_hex_hsla(if preview_is_dark { &s.dark } else { &s.light })
+                })
                 .unwrap_or(c0);
             div()
                 .flex()
@@ -2870,7 +2900,11 @@ pub(super) fn render_dynamic_value_preview(
         ResolvedPropValue::RadialGradient { stops } => {
             let mut dots = div().flex().flex_row().items_center().gap(px(4.0));
             for stop in stops.iter().take(4) {
-                let hex = if preview_is_dark { &stop.dark } else { &stop.light };
+                let hex = if preview_is_dark {
+                    &stop.dark
+                } else {
+                    &stop.light
+                };
                 let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.accent);
                 dots = dots.child(
                     div()
@@ -2953,7 +2987,10 @@ pub(super) fn render_src_editor(
             let nid = edit_id.clone();
             let aname = asset.name.clone();
             let pill = div()
-                .id(SharedString::from(format!("asset_pick:{}:{}", node.id, asset.name)))
+                .id(SharedString::from(format!(
+                    "asset_pick:{}:{}",
+                    node.id, asset.name
+                )))
                 .px(px(9.0))
                 .py(px(5.0))
                 .rounded(px(7.0))
@@ -3174,8 +3211,7 @@ pub(super) fn render_align_editor(
                 2 => AxisAlign::End,
                 _ => AxisAlign::Center,
             };
-            let keyword =
-                align_axis_keyword(Some(current_for_h.as_str()), Some(horizontal), None);
+            let keyword = align_axis_keyword(Some(current_for_h.as_str()), Some(horizontal), None);
             on_commit_h(
                 vec![RewriteOp::SetNodePropLiteral {
                     node_id: nid_h.clone(),
@@ -3211,8 +3247,7 @@ pub(super) fn render_align_editor(
                 2 => AxisAlign::End,
                 _ => AxisAlign::Center,
             };
-            let keyword =
-                align_axis_keyword(Some(current_for_v.as_str()), None, Some(vertical));
+            let keyword = align_axis_keyword(Some(current_for_v.as_str()), None, Some(vertical));
             on_commit_v(
                 vec![RewriteOp::SetNodePropLiteral {
                     node_id: nid_v.clone(),
@@ -3285,7 +3320,11 @@ pub(super) fn render_token_picker_strip(
         TokenCategory::Color => {
             for tok in &tokens.colors {
                 let is_cur = active_token == Some(tok.name.as_str());
-                let hex = if preview_is_dark { &tok.dark } else { &tok.light };
+                let hex = if preview_is_dark {
+                    &tok.dark
+                } else {
+                    &tok.light
+                };
                 let swatch = theme::parse_hex_hsla(hex).unwrap_or(theme.text_secondary);
                 let fill = if is_cur {
                     theme.accent
@@ -3512,7 +3551,10 @@ pub(super) fn render_border_style_control(
 ) -> AnyElement {
     let selected_idx = match effective {
         ResolvedPropValue::Keyword { value } => {
-            match fonts::normalize_keyword(value).to_ascii_lowercase().as_str() {
+            match fonts::normalize_keyword(value)
+                .to_ascii_lowercase()
+                .as_str()
+            {
                 "dashed" => 1,
                 "dotted" => 2,
                 _ => 0,
@@ -3557,7 +3599,11 @@ pub(super) fn render_border_style_section(
     card_inner_w: f32,
     callbacks: &InspectorCallbacks,
 ) -> AnyElement {
-    let existing = node.props.iter().find(|p| p.name == "border-style").cloned();
+    let existing = node
+        .props
+        .iter()
+        .find(|p| p.name == "border-style")
+        .cloned();
     let inherited = existing.as_ref().is_some_and(prop_is_inherited_style);
     let slot = PropertySlot {
         name: "border-style".to_string(),
@@ -3638,7 +3684,11 @@ pub(super) fn render_structured_shadow_controls(
 
     // 1. Shadow color
     {
-        let existing = node.props.iter().find(|p| p.name == "shadow-color").cloned();
+        let existing = node
+            .props
+            .iter()
+            .find(|p| p.name == "shadow-color")
+            .cloned();
         let has_live = live_override_value(client, node, "shadow-color").is_some();
         let inherited = existing.as_ref().is_some_and(prop_is_inherited_style);
         let slot = PropertySlot {
@@ -3912,7 +3962,9 @@ fn resolved_gradient_stops(
     effective: &ResolvedPropValue,
 ) -> Option<(Option<f64>, &[refinel_core::ResolvedGradientStop])> {
     match effective {
-        ResolvedPropValue::LinearGradient { angle, stops } => Some((Some(*angle), stops.as_slice())),
+        ResolvedPropValue::LinearGradient { angle, stops } => {
+            Some((Some(*angle), stops.as_slice()))
+        }
         ResolvedPropValue::RadialGradient { stops } => Some((None, stops.as_slice())),
         _ => None,
     }
@@ -4042,5 +4094,3 @@ pub fn gradient_reverse_stops_ops(
         value,
     }]
 }
-
-

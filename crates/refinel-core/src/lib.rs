@@ -13,6 +13,7 @@ pub mod shadow;
 pub mod span;
 pub mod target;
 pub mod verify;
+pub mod view_ir;
 
 pub use animation::{
     AnimationEasing, AnimationFrame, AnimationKeyframe, AnimationLoop, AnimationPreset,
@@ -36,9 +37,10 @@ pub use ast::{
 };
 pub use component::build_component_preview_app;
 pub use components::{
-    LoadedComponent, ResolvedApp, SourceSegment, default_component_file_path, normalize_import_path,
-    parse_component_param_kind, remove_component_source, render_component_spec, resolve_app,
-    resolve_app_from_path, upsert_component_source, validate_component_spec,
+    LoadedComponent, ResolvedApp, SourceSegment, default_component_file_path,
+    normalize_import_path, parse_component_param_kind, remove_component_source,
+    render_component_spec, resolve_app, resolve_app_from_path, upsert_component_source,
+    validate_component_spec,
 };
 pub use document::{AssetSpec, DerivedSpec, NodeStateSpec};
 pub use icons::{
@@ -63,9 +65,7 @@ pub use runtime::{
     http_request_failed_result, is_allowed_external_url, refinel_round,
     render_detached_node_from_source, resolve_icon_shapes,
 };
-pub use schema::{
-    IGNORES_SAFE_AREA_KEYWORDS, TEXT_TRANSFORM_KEYWORDS, apply_text_transform,
-};
+pub use schema::{IGNORES_SAFE_AREA_KEYWORDS, TEXT_TRANSFORM_KEYWORDS, apply_text_transform};
 pub use sexpr::{SExpr, SExprKind, parse_sexpr};
 pub use shadow::{
     SHADOW_BLUR_RADIUS, SHADOW_MAX_STRENGTH, SHADOW_OFFSET_Y, shadow_alpha, shadow_strength,

@@ -536,8 +536,8 @@ fn root_padding_handle_stays_inside_outline_and_vstack_skips_zero_spacers() {
     // Root with 24px padding: centered at 800 - 12 = 788, inside root outline (x1 = 796).
     let h24 = compute_container_spacing_handles(&root, &reg, canvas_b, 24.0, true, None, None);
     let pad24 = h24.padding.expect("root pad");
-    let pad24_cx = f32::from(pad24.visual_bounds.origin.x)
-        + f32::from(pad24.visual_bounds.size.width) * 0.5;
+    let pad24_cx =
+        f32::from(pad24.visual_bounds.origin.x) + f32::from(pad24.visual_bounds.size.width) * 0.5;
     assert!((pad24_cx - 788.0).abs() < 1e-3, "pad24_cx={pad24_cx}");
 
     // Root with 0px padding: clamped cleanly inside root dashed outline (<= 790.5).
@@ -657,8 +657,7 @@ fn spacing_handles_hide_zero_height_containers_and_pick_visible_scrolled_gap() {
         },
     );
 
-    let scrolled =
-        compute_container_spacing_handles(&list, &reg, canvas_b, 16.0, true, None, None);
+    let scrolled = compute_container_spacing_handles(&list, &reg, canvas_b, 16.0, true, None, None);
     let pad = scrolled.padding.expect("visible scrolled pad");
     let pad_cy =
         f32::from(pad.visual_bounds.origin.y) + f32::from(pad.visual_bounds.size.height) * 0.5;
@@ -744,9 +743,7 @@ fn motion_test_node(id: &str) -> RenderNode {
     }
 }
 
-fn motion_test_props(
-    props: Vec<(&str, ResolvedPropValue)>,
-) -> HashMap<String, ResolvedPropValue> {
+fn motion_test_props(props: Vec<(&str, ResolvedPropValue)>) -> HashMap<String, ResolvedPropValue> {
     props
         .into_iter()
         .map(|(name, value)| (name.to_string(), value))
@@ -765,18 +762,16 @@ fn resolve_motion_and_offset_returns_none_for_plain_node() {
 fn resolve_motion_and_offset_applies_static_offset_without_animation() {
     let node = motion_test_node("hero_title");
     let props = motion_test_props(vec![
-        (
-            "offset-x",
-            ResolvedPropValue::Number { value: 12.0 },
-        ),
-        (
-            "offset-y",
-            ResolvedPropValue::Number { value: -8.0 },
-        ),
+        ("offset-x", ResolvedPropValue::Number { value: 12.0 }),
+        ("offset-y", ResolvedPropValue::Number { value: -8.0 }),
     ]);
     let opts = motion_test_opts("variant:v1", None, None);
     let motion = resolve_motion_and_offset(&node, &props, &opts).expect("static offset");
-    assert!((motion.opacity - 1.0).abs() < 1e-3, "opacity={}", motion.opacity);
+    assert!(
+        (motion.opacity - 1.0).abs() < 1e-3,
+        "opacity={}",
+        motion.opacity
+    );
     assert!(
         (motion.translate_x - 12.0).abs() < 1e-3,
         "translate_x={}",
@@ -799,30 +794,25 @@ fn resolve_motion_and_offset_combines_animation_and_offset() {
                 value: "slide-up".to_string(),
             },
         ),
-        (
-            "duration",
-            ResolvedPropValue::Number { value: 1000.0 },
-        ),
+        ("duration", ResolvedPropValue::Number { value: 1000.0 }),
         (
             "easing",
             ResolvedPropValue::Keyword {
                 value: "linear".to_string(),
             },
         ),
-        (
-            "offset-x",
-            ResolvedPropValue::Number { value: 12.0 },
-        ),
-        (
-            "offset-y",
-            ResolvedPropValue::Number { value: -4.0 },
-        ),
+        ("offset-x", ResolvedPropValue::Number { value: 12.0 }),
+        ("offset-y", ResolvedPropValue::Number { value: -4.0 }),
     ]);
     let mut starts = HashMap::new();
     starts.insert("hero_title".to_string(), 0.0);
     let opts = motion_test_opts("variant:v1", Some(500.0), Some(&starts));
     let motion = resolve_motion_and_offset(&node, &props, &opts).expect("animated offset");
-    assert!((motion.opacity - 0.5).abs() < 1e-3, "opacity={}", motion.opacity);
+    assert!(
+        (motion.opacity - 0.5).abs() < 1e-3,
+        "opacity={}",
+        motion.opacity
+    );
     assert!(
         (motion.translate_x - 12.0).abs() < 1e-3,
         "translate_x={}",
@@ -845,15 +835,15 @@ fn resolve_motion_and_offset_uses_resting_frame_for_triggered_animation() {
                 value: "0% opacity=0 x=-20 y=20; 100% opacity=60 x=6 y=-10".to_string(),
             },
         ),
-        (
-            "animate-on",
-            ResolvedPropValue::Bool { value: true },
-        ),
+        ("animate-on", ResolvedPropValue::Bool { value: true }),
     ]);
     let opts = motion_test_opts("variant:v1", None, None);
-    let motion =
-        resolve_motion_and_offset(&node, &props, &opts).expect("triggered resting frame");
-    assert!((motion.opacity - 0.6).abs() < 1e-3, "opacity={}", motion.opacity);
+    let motion = resolve_motion_and_offset(&node, &props, &opts).expect("triggered resting frame");
+    assert!(
+        (motion.opacity - 0.6).abs() < 1e-3,
+        "opacity={}",
+        motion.opacity
+    );
     assert!(
         (motion.translate_x - 6.0).abs() < 1e-3,
         "translate_x={}",
@@ -1247,7 +1237,10 @@ fn disabled_button_suppresses_interaction() {
 #[test]
 fn run_mode_gestures_only_fire_in_run_mode_and_only_on_allowed_kinds() {
     for allowed in ["vstack", "hstack", "zstack", "box", "text", "image"] {
-        assert!(supports_run_mode_gestures(allowed), "{allowed} should allow gestures");
+        assert!(
+            supports_run_mode_gestures(allowed),
+            "{allowed} should allow gestures"
+        );
         assert!(should_dispatch_double_tap(allowed, false, 2, true));
         assert!(!should_dispatch_double_tap(allowed, false, 1, true));
         assert!(!should_dispatch_double_tap(allowed, true, 2, true));
@@ -1256,7 +1249,14 @@ fn run_mode_gestures_only_fire_in_run_mode_and_only_on_allowed_kinds() {
         assert!(!should_start_long_press(allowed, true, 1, true));
     }
 
-    for disallowed in ["button", "text-field", "slider", "toggle", "link", "progress"] {
+    for disallowed in [
+        "button",
+        "text-field",
+        "slider",
+        "toggle",
+        "link",
+        "progress",
+    ] {
         assert!(
             !supports_run_mode_gestures(disallowed),
             "{disallowed} must not allow long-press/double-tap gestures"
@@ -1301,7 +1301,11 @@ fn animation_scale_and_rotation_combine_with_static_props_and_scale_in_preset() 
     let opts = motion_test_opts("main", Some(500.0), Some(&starts));
     let motion = resolve_motion_and_offset(&node, &props, &opts).expect("scale-in motion");
     assert!((motion.scale - 0.96).abs() < 1e-3, "scale={}", motion.scale);
-    assert!((motion.opacity - 0.5).abs() < 1e-3, "opacity={}", motion.opacity);
+    assert!(
+        (motion.opacity - 0.5).abs() < 1e-3,
+        "opacity={}",
+        motion.opacity
+    );
     assert!(
         (effective_node_scale(&node, &props, &opts) - 1.92).abs() < 1e-3,
         "effective_scale"
@@ -1446,7 +1450,11 @@ fn sheet_and_dialog_have_zero_layout_footprint_and_strict_overlay_z_order() {
     // Neutral default overlay background: #FFFFFF (light) / #1C1C1E (dark).
     let light_bg: gpui::Rgba = overlay_default_bg(&ResolvedTheme::for_dark(false)).into();
     let dark_bg: gpui::Rgba = overlay_default_bg(&ResolvedTheme::for_dark(true)).into();
-    assert!((light_bg.r - 1.0).abs() < 1e-3 && (light_bg.g - 1.0).abs() < 1e-3 && (light_bg.b - 1.0).abs() < 1e-3);
+    assert!(
+        (light_bg.r - 1.0).abs() < 1e-3
+            && (light_bg.g - 1.0).abs() < 1e-3
+            && (light_bg.b - 1.0).abs() < 1e-3
+    );
     assert!(
         (dark_bg.r - 28.0 / 255.0).abs() < 1e-2
             && (dark_bg.g - 28.0 / 255.0).abs() < 1e-2
@@ -1605,11 +1613,20 @@ fn tabs_active_index_follows_m5_deterministic_fallback() {
     let tabs: Vec<&RenderNode> = tabs_node.children.iter().collect();
 
     // Unmatched value skips disabled tab 0 and picks first enabled tab (index 1).
-    assert_eq!(resolve_active_tab_index(&tabs, "unknown", &client, false), Some(1));
+    assert_eq!(
+        resolve_active_tab_index(&tabs, "unknown", &client, false),
+        Some(1)
+    );
     assert_eq!(resolve_active_tab_index(&tabs, "", &client, false), Some(1));
     // Exact match wins even if disabled.
-    assert_eq!(resolve_active_tab_index(&tabs, "first", &client, false), Some(0));
-    assert_eq!(resolve_active_tab_index(&tabs, "third", &client, false), Some(2));
+    assert_eq!(
+        resolve_active_tab_index(&tabs, "first", &client, false),
+        Some(0)
+    );
+    assert_eq!(
+        resolve_active_tab_index(&tabs, "third", &client, false),
+        Some(2)
+    );
     // Empty tab slice returns None safely.
     assert_eq!(resolve_active_tab_index(&[], "first", &client, false), None);
 
@@ -1627,13 +1644,20 @@ fn tabs_active_index_follows_m5_deterministic_fallback() {
     let snap2 = rt2.snapshot();
     let tabs2_node = snap2.tree.find_by_id("disabled_tabs").expect("tabs2");
     let tabs2: Vec<&RenderNode> = tabs2_node.children.iter().collect();
-    assert_eq!(resolve_active_tab_index(&tabs2, "missing", &client, false), Some(0));
+    assert_eq!(
+        resolve_active_tab_index(&tabs2, "missing", &client, false),
+        Some(0)
+    );
 }
 
 #[test]
 fn flex_distribution_matches_pass1_pass2_proportional_sizing() {
     // Available 340px, 3 items with 20px gap -> totalSpacing = 40px, fixed 60px -> remaining 240px split 1:2 = 80 / 160.
-    let sizes = compute_flex_distribution(340.0, 20.0, &[(60.0, None), (0.0, Some(1.0)), (0.0, Some(2.0))]);
+    let sizes = compute_flex_distribution(
+        340.0,
+        20.0,
+        &[(60.0, None), (0.0, Some(1.0)), (0.0, Some(2.0))],
+    );
     assert_eq!(sizes.len(), 3);
     assert!((sizes[0] - 60.0).abs() < 1e-3);
     assert!((sizes[1] - 80.0).abs() < 1e-3);
@@ -1667,18 +1691,35 @@ fn max_length_propagates_to_text_inputs_and_enforces_unicode_scalars() {
     let fonts = FontCatalog::from_names(Vec::new());
 
     let mut specs = Vec::new();
-    collect_text_field_specs(&snap.tree, "main", &client, &theme, &fonts, false, &mut specs);
+    collect_text_field_specs(
+        &snap.tree, "main", &client, &theme, &fonts, false, &mut specs,
+    );
     assert_eq!(specs.len(), 3);
     assert_eq!(
-        specs.iter().find(|s| s.node_id == "name_tf").unwrap().style.max_length,
+        specs
+            .iter()
+            .find(|s| s.node_id == "name_tf")
+            .unwrap()
+            .style
+            .max_length,
         Some(5)
     );
     assert_eq!(
-        specs.iter().find(|s| s.node_id == "bio_ta").unwrap().style.max_length,
+        specs
+            .iter()
+            .find(|s| s.node_id == "bio_ta")
+            .unwrap()
+            .style
+            .max_length,
         Some(10)
     );
     assert_eq!(
-        specs.iter().find(|s| s.node_id == "pw_pf").unwrap().style.max_length,
+        specs
+            .iter()
+            .find(|s| s.node_id == "pw_pf")
+            .unwrap()
+            .style
+            .max_length,
         Some(8)
     );
 
@@ -1755,12 +1796,24 @@ fn if_transition_cache_animates_exit_subtree_then_evicts_with_zero_phantom_gap()
 
     // After duration completes (t=350ms, elapsed=250ms >= 200ms): evicted -> None (zero phantom gap!).
     assert!(!cache.sync_tree(&snap_hidden.tree, 350.0, &client, false));
-    assert!(cache.resolve_if_child(if_node_hidden, Some(350.0), false).is_none());
+    assert!(
+        cache
+            .resolve_if_child(if_node_hidden, Some(350.0), false)
+            .is_none()
+    );
     let mut opts = motion_test_opts("main", Some(350.0), None);
     opts.if_transitions = Some(&cache);
-    let visible_after_exit =
-        layout_visible_children_with_transitions(&snap_hidden.tree.children, &client, false, &opts, false);
-    let ids_after_exit: Vec<&str> = visible_after_exit.iter().map(|(n, _)| n.id.as_str()).collect();
+    let visible_after_exit = layout_visible_children_with_transitions(
+        &snap_hidden.tree.children,
+        &client,
+        false,
+        &opts,
+        false,
+    );
+    let ids_after_exit: Vec<&str> = visible_after_exit
+        .iter()
+        .map(|(n, _)| n.id.as_str())
+        .collect();
     assert_eq!(ids_after_exit, vec!["top", "bottom"]);
 }
 
@@ -1784,15 +1837,39 @@ fn layout_direction_rtl_propagates_and_flips_alignment_and_text_inputs() {
     assert!(resolve_layout_direction(&empty, true));
     assert!(!resolve_layout_direction(&ltr_props, true));
 
-    assert_eq!(flip_axis_align_for_rtl(AxisAlign::Start, false), AxisAlign::Start);
-    assert_eq!(flip_axis_align_for_rtl(AxisAlign::Start, true), AxisAlign::End);
-    assert_eq!(flip_axis_align_for_rtl(AxisAlign::End, true), AxisAlign::Start);
-    assert_eq!(flip_axis_align_for_rtl(AxisAlign::Center, true), AxisAlign::Center);
+    assert_eq!(
+        flip_axis_align_for_rtl(AxisAlign::Start, false),
+        AxisAlign::Start
+    );
+    assert_eq!(
+        flip_axis_align_for_rtl(AxisAlign::Start, true),
+        AxisAlign::End
+    );
+    assert_eq!(
+        flip_axis_align_for_rtl(AxisAlign::End, true),
+        AxisAlign::Start
+    );
+    assert_eq!(
+        flip_axis_align_for_rtl(AxisAlign::Center, true),
+        AxisAlign::Center
+    );
 
-    assert_eq!(resolve_text_align_for_rtl(Some("leading"), false), TextAlign::Left);
-    assert_eq!(resolve_text_align_for_rtl(Some("leading"), true), TextAlign::Right);
-    assert_eq!(resolve_text_align_for_rtl(Some("trailing"), true), TextAlign::Left);
-    assert_eq!(resolve_text_align_for_rtl(Some("center"), true), TextAlign::Center);
+    assert_eq!(
+        resolve_text_align_for_rtl(Some("leading"), false),
+        TextAlign::Left
+    );
+    assert_eq!(
+        resolve_text_align_for_rtl(Some("leading"), true),
+        TextAlign::Right
+    );
+    assert_eq!(
+        resolve_text_align_for_rtl(Some("trailing"), true),
+        TextAlign::Left
+    );
+    assert_eq!(
+        resolve_text_align_for_rtl(Some("center"), true),
+        TextAlign::Center
+    );
 
     let src = r##"(app RtlInputApp
   (screen Home
@@ -1809,13 +1886,25 @@ fn layout_direction_rtl_propagates_and_flips_alignment_and_text_inputs() {
     let theme = ResolvedTheme::for_dark(false);
     let fonts = FontCatalog::from_names(Vec::new());
     let mut specs = Vec::new();
-    collect_text_field_specs(&snap.tree, "main", &client, &theme, &fonts, false, &mut specs);
+    collect_text_field_specs(
+        &snap.tree, "main", &client, &theme, &fonts, false, &mut specs,
+    );
     assert_eq!(
-        specs.iter().find(|s| s.node_id == "rtl_tf").unwrap().style.align,
+        specs
+            .iter()
+            .find(|s| s.node_id == "rtl_tf")
+            .unwrap()
+            .style
+            .align,
         TextHorizontalAlign::Trailing
     );
     assert_eq!(
-        specs.iter().find(|s| s.node_id == "ltr_tf").unwrap().style.align,
+        specs
+            .iter()
+            .find(|s| s.node_id == "ltr_tf")
+            .unwrap()
+            .style
+            .align,
         TextHorizontalAlign::Leading
     );
 }
@@ -2036,11 +2125,7 @@ fn hybrid_option_disclosure_header_and_rich_children_flatten_for_edit_mode() {
                     make("disc_body", "text", vec![]),
                 ],
             ),
-            make(
-                "tog",
-                "toggle",
-                vec![make("tog_lbl", "text", vec![])],
-            ),
+            make("tog", "toggle", vec![make("tog_lbl", "text", vec![])]),
         ],
     );
 
@@ -2104,7 +2189,11 @@ fn prepared_canvas_tree_matches_client_effective_props_triggers_and_fill_width()
     assert!(!prepared.has_animation_trigger("change", "tap_btn"));
     assert!(!prepared.has_overlay_nodes);
 
-    fn assert_tree_matches(node: &RenderNode, client: &StudioClientState, prep: &PreparedCanvasTree) {
+    fn assert_tree_matches(
+        node: &RenderNode,
+        client: &StudioClientState,
+        prep: &PreparedCanvasTree,
+    ) {
         assert_eq!(
             prep.props_for(node),
             Some(&client.effective_props(node)),
@@ -2209,7 +2298,12 @@ fn state_transition_cache_interpolates_visual_props_and_snaps_on_live_override()
         can_undo: false,
         can_redo: false,
     });
-    let active1 = cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 100.0, &client, true);
+    let active1 = cache.sync_tree(
+        &client.snapshot.as_ref().unwrap().tree,
+        100.0,
+        &client,
+        true,
+    );
     assert!(active1, "state change should start transition");
 
     let card = client
@@ -2220,17 +2314,38 @@ fn state_transition_cache_interpolates_visual_props_and_snaps_on_live_override()
         .find_by_id("card")
         .expect("card");
     let mid = cache.evaluate_node(card, Some(200.0)).expect("mid frame");
-    assert!(mid.opacity < 1.0 && mid.opacity > 0.5, "opacity={}", mid.opacity);
+    assert!(
+        mid.opacity < 1.0 && mid.opacity > 0.5,
+        "opacity={}",
+        mid.opacity
+    );
     assert!(mid.scale > 1.0 && mid.scale < 1.2, "scale={}", mid.scale);
-    assert!(mid.rotate > 0.0 && mid.rotate < 45.0, "rotate={}", mid.rotate);
-    assert!(mid.offset_x > 0.0 && mid.offset_x < 20.0, "offset_x={}", mid.offset_x);
-    assert!(mid.offset_y < 0.0 && mid.offset_y > -10.0, "offset_y={}", mid.offset_y);
+    assert!(
+        mid.rotate > 0.0 && mid.rotate < 45.0,
+        "rotate={}",
+        mid.rotate
+    );
+    assert!(
+        mid.offset_x > 0.0 && mid.offset_x < 20.0,
+        "offset_x={}",
+        mid.offset_x
+    );
+    assert!(
+        mid.offset_y < 0.0 && mid.offset_y > -10.0,
+        "offset_y={}",
+        mid.offset_y
+    );
     assert!(mid.corner_radii.0 > 4.0 && mid.corner_radii.0 < 20.0);
     let mid_sh = mid.shadow.expect("mid shadow");
     assert!(mid_sh.spread_radius > 0.0 && mid_sh.spread_radius < 6.0);
 
     // Completed transition settles and stops requesting frames.
-    assert!(!cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 350.0, &client, true));
+    assert!(!cache.sync_tree(
+        &client.snapshot.as_ref().unwrap().tree,
+        350.0,
+        &client,
+        true
+    ));
     assert!(cache.evaluate_node(card, Some(350.0)).is_none());
 
     // Live slider drag override on the inactive base state snaps with zero delay.
@@ -2242,13 +2357,19 @@ fn state_transition_cache_interpolates_visual_props_and_snaps_on_live_override()
         can_undo: false,
         can_redo: false,
     });
-    assert!(cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 380.0, &client, true));
-    client.set_live_node_override(
-        "card",
-        "opacity",
-        ResolvedPropValue::Number { value: 0.2 },
-    );
-    assert!(!cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 400.0, &client, true));
+    assert!(cache.sync_tree(
+        &client.snapshot.as_ref().unwrap().tree,
+        380.0,
+        &client,
+        true
+    ));
+    client.set_live_node_override("card", "opacity", ResolvedPropValue::Number { value: 0.2 });
+    assert!(!cache.sync_tree(
+        &client.snapshot.as_ref().unwrap().tree,
+        400.0,
+        &client,
+        true
+    ));
     let entry = cache.entries.get("card").expect("card entry");
     assert!((entry.target.opacity - 0.2).abs() < 0.001);
     assert!((entry.from.opacity - 0.2).abs() < 0.001);
@@ -2290,7 +2411,12 @@ fn two_branch_if_transition_swaps_entering_and_exiting_branches_then_cleans_up()
         can_undo: false,
         can_redo: false,
     });
-    assert!(cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 100.0, &client, true));
+    assert!(cache.sync_tree(
+        &client.snapshot.as_ref().unwrap().tree,
+        100.0,
+        &client,
+        true
+    ));
     let if_node = client
         .snapshot
         .as_ref()
@@ -2316,7 +2442,12 @@ fn two_branch_if_transition_swaps_entering_and_exiting_branches_then_cleans_up()
     }
 
     // After duration completes, exiting_child is cleared.
-    assert!(!cache.sync_tree(&client.snapshot.as_ref().unwrap().tree, 350.0, &client, true));
+    assert!(!cache.sync_tree(
+        &client.snapshot.as_ref().unwrap().tree,
+        350.0,
+        &client,
+        true
+    ));
     match cache.resolve_if_transition_view(if_node, Some(350.0), false) {
         IfTransitionView::Single(active, None) => assert_eq!(active.id, "branch_b"),
         other => panic!("expected settled Single(branch_b), got {other:?}"),
@@ -2327,28 +2458,40 @@ fn two_branch_if_transition_swaps_entering_and_exiting_branches_then_cleans_up()
 #[test]
 fn text_transform_and_icon_gestures_work_as_expected() {
     let mut props = HashMap::new();
-    assert_eq!(apply_node_text_transform("hello world", &props), "hello world");
+    assert_eq!(
+        apply_node_text_transform("hello world", &props),
+        "hello world"
+    );
     props.insert(
         "text-transform".to_string(),
         ResolvedPropValue::Keyword {
             value: "uppercase".to_string(),
         },
     );
-    assert_eq!(apply_node_text_transform("hello world", &props), "HELLO WORLD");
+    assert_eq!(
+        apply_node_text_transform("hello world", &props),
+        "HELLO WORLD"
+    );
     props.insert(
         "text-transform".to_string(),
         ResolvedPropValue::Keyword {
             value: "lowercase".to_string(),
         },
     );
-    assert_eq!(apply_node_text_transform("HeLLo WoRLd", &props), "hello world");
+    assert_eq!(
+        apply_node_text_transform("HeLLo WoRLd", &props),
+        "hello world"
+    );
     props.insert(
         "text-transform".to_string(),
         ResolvedPropValue::Keyword {
             value: "capitalize".to_string(),
         },
     );
-    assert_eq!(apply_node_text_transform("hello refinel world", &props), "Hello Refinel World");
+    assert_eq!(
+        apply_node_text_transform("hello refinel world", &props),
+        "Hello Refinel World"
+    );
 
     assert!(supports_run_mode_gestures("icon"));
     assert!(supports_run_mode_gestures("text"));

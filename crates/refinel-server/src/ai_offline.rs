@@ -284,7 +284,13 @@ fn is_node_rename_intent(norm: &str, lower: &str) -> bool {
 }
 
 fn extract_rename_target(prompt: &str, exclude: Option<&str>) -> Option<String> {
-    for (open, close) in [('"', '"'), ('\'', '\''), ('`', '`'), ('「', '」'), ('『', '』')] {
+    for (open, close) in [
+        ('"', '"'),
+        ('\'', '\''),
+        ('`', '`'),
+        ('「', '」'),
+        ('『', '』'),
+    ] {
         let mut rest = prompt;
         let mut last_quoted = None;
         while let Some(start) = rest.find(open) {
@@ -326,7 +332,10 @@ fn extract_rename_target(prompt: &str, exclude: Option<&str>) -> Option<String> 
                     | "change"
             );
             if !stopword
-                && token.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && token
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
                 && exclude != Some(token.as_str())
             {
                 *out = Some(token);
@@ -769,8 +778,8 @@ async fn handle_icon_addition(
     ctx: &AssistantContext,
 ) -> (String, Option<String>) {
     let mut icon_name = detect_icon_name(norm, lower);
-    let target_node = if let Some(explicit) = find_explicit_node_in_prompt(&ctx.root, lower)
-        .filter(|n| node_supports_prop(n, "icon"))
+    let target_node = if let Some(explicit) =
+        find_explicit_node_in_prompt(&ctx.root, lower).filter(|n| node_supports_prop(n, "icon"))
     {
         Some(explicit)
     } else if let Some(sel) = &ctx.selection
@@ -976,7 +985,14 @@ fn collect_property_edits(
         && let Some(node) = picker.pick(
             norm,
             lower,
-            &["text", "text-field", "button", "tabs", "radio-group", "disclosure"],
+            &[
+                "text",
+                "text-field",
+                "button",
+                "tabs",
+                "radio-group",
+                "disclosure",
+            ],
         )
     {
         edits.ops.push(RewriteOp::SetNodePropLiteral {
@@ -998,7 +1014,14 @@ fn collect_property_edits(
         && let Some(node) = picker.pick(
             norm,
             lower,
-            &["text", "text-field", "button", "tabs", "radio-group", "disclosure"],
+            &[
+                "text",
+                "text-field",
+                "button",
+                "tabs",
+                "radio-group",
+                "disclosure",
+            ],
         )
     {
         let current_weight = current_keyword_prop(node, "weight");
@@ -1076,7 +1099,8 @@ fn collect_property_edits(
                 }
             })
             .unwrap_or_else(|| {
-                if norm.contains("小さく") || norm.contains("減ら") || norm.contains("四角") {
+                if norm.contains("小さく") || norm.contains("減ら") || norm.contains("四角")
+                {
                     (current - 4.0).max(0.0)
                 } else {
                     (current + 4.0).min(64.0)
@@ -1292,7 +1316,8 @@ fn collect_property_edits(
                 .flatten()
         })
         .unwrap_or_else(|| {
-            if norm.contains("消して") || norm.contains("なくして") || lower.contains("remove") {
+            if norm.contains("消して") || norm.contains("なくして") || lower.contains("remove")
+            {
                 0.0
             } else if (norm.contains("つけて")
                 || norm.contains("付けて")
@@ -1349,7 +1374,14 @@ fn collect_property_edits(
         && let Some(node) = picker.pick(
             norm,
             lower,
-            &["text", "text-field", "button", "tabs", "radio-group", "disclosure"],
+            &[
+                "text",
+                "text-field",
+                "button",
+                "tabs",
+                "radio-group",
+                "disclosure",
+            ],
         )
     {
         let current = current_number_prop(node, "size").unwrap_or(16.0);
@@ -1406,9 +1438,7 @@ fn collect_property_edits(
             edits
                 .descriptions
                 .push(format!("テーマ色 primary を {} に変更しました", hex));
-            edits
-                .summary_parts
-                .push(format!(":color/primary {}", hex));
+            edits.summary_parts.push(format!(":color/primary {}", hex));
         } else if let Some(node) = match picker.target {
             PropertyTarget::Screen => pick_target_node(
                 picker.ctx,
@@ -1668,7 +1698,10 @@ pub(crate) fn detect_icon_name(norm: &str, _lower: &str) -> Option<&'static str>
         let near = &prefix[tail_start..];
         let near_lower = near.to_ascii_lowercase();
         for (keywords, icon) in pairs {
-            if keywords.iter().any(|k| matches_keyword(near, &near_lower, k)) {
+            if keywords
+                .iter()
+                .any(|k| matches_keyword(near, &near_lower, k))
+            {
                 return Some(icon);
             }
         }
@@ -1791,9 +1824,7 @@ pub(crate) fn detect_weight(norm: &str, lower: &str) -> Option<WeightIntent> {
     if contains_ascii_word(lower, "semibold") || norm.contains("セミボールド") {
         return Some(WeightIntent::Exact("semibold"));
     }
-    if contains_ascii_word(lower, "bold")
-        || norm.contains("ボールド")
-        || norm.contains("太字")
+    if contains_ascii_word(lower, "bold") || norm.contains("ボールド") || norm.contains("太字")
     {
         return Some(WeightIntent::Exact("bold"));
     }
@@ -2259,7 +2290,6 @@ fn find_parent_stack<'a>(node: &'a RenderNode, child_id: &str) -> Option<&'a Ren
     None
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2347,11 +2377,13 @@ mod tests {
 
         // tab supports icon, and must NOT receive invalid radius/padding on aesthetic request
         let ctx = make_ctx(&session).await;
-        let tab_icon = run_deterministic_node_assistant(&session, "tab_a", "星アイコンを付けて", &ctx).await;
+        let tab_icon =
+            run_deterministic_node_assistant(&session, "tab_a", "星アイコンを付けて", &ctx).await;
         assert!(tab_icon.is_ok(), "tab icon edit failed: {tab_icon:?}");
 
         let ctx = make_ctx(&session).await;
-        let tab_radius = run_deterministic_node_assistant(&session, "tab_a", "角丸を16にして", &ctx).await;
+        let tab_radius =
+            run_deterministic_node_assistant(&session, "tab_a", "角丸を16にして", &ctx).await;
         assert!(
             tab_radius.is_err(),
             "tab must not emit invalid radius prop, got: {tab_radius:?}"
@@ -2359,7 +2391,8 @@ mod tests {
 
         // sheet now supports border prop
         let ctx = make_ctx(&session).await;
-        let sheet_border = run_deterministic_node_assistant(&session, "sheet_el", "枠線を2にして", &ctx).await;
+        let sheet_border =
+            run_deterministic_node_assistant(&session, "sheet_el", "枠線を2にして", &ctx).await;
         assert!(
             sheet_border.is_ok(),
             "sheet border edit failed: {sheet_border:?}"

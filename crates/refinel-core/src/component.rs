@@ -68,8 +68,7 @@ fn is_reserved_component_name(name: &str) -> bool {
 
 fn parse_header<'s>(source: &str, expr: &'s SExpr) -> Result<ComponentHeader<'s>, ParseError> {
     let items = expr.as_list().unwrap_or(&[]);
-    const FORM: &str =
-        "component must have form (component <Name> [<param> <Type> ...] (view <node>)) or (component <Name> (params (<param> <Type> [default]) ...) (view <node>))";
+    const FORM: &str = "component must have form (component <Name> [<param> <Type> ...] (view <node>)) or (component <Name> (params (<param> <Type> [default]) ...) (view <node>))";
     if items.len() != 3 && items.len() != 4 {
         return Err(ParseError::ast(source, FORM, expr.span));
     }
@@ -551,8 +550,8 @@ fn parse_component_arg(
     } else {
         parse_prop_value(source, "component-arg", val)?
     };
-    let ok = arg_value_matches(&param.kind, &value)
-        || passes_enclosing_param(&value, &param.kind, ctx);
+    let ok =
+        arg_value_matches(&param.kind, &value) || passes_enclosing_param(&value, &param.kind, ctx);
     if !ok {
         let expected = match &param.kind {
             ComponentParamKind::Value(ty) => format!("a {} value", ty.display_name()),
@@ -919,9 +918,9 @@ pub fn component_param_default_preview(param: &ComponentParam) -> Option<String>
             PropValue::Literal(LiteralValue::Bool(b)) => Some(b.to_string()),
             PropValue::Literal(LiteralValue::Keyword(k)) => Some(k.clone()),
             PropValue::Literal(LiteralValue::Percent(p)) => Some(format!("{p}%")),
-            PropValue::TokenRef {
-                category, name, ..
-            } => Some(format!(":{}/{}", category.as_str(), name)),
+            PropValue::TokenRef { category, name, .. } => {
+                Some(format!(":{}/{}", category.as_str(), name))
+            }
             PropValue::IconRef { name, .. } => Some(format!(":icon/{name}")),
             PropValue::AssetRef { name, .. } => Some(format!(":asset/{name}")),
             PropValue::LinearGradient(grad) => Some(grad.to_sexpr_string()),
@@ -958,10 +957,7 @@ fn pretty_param_label(name: &str) -> String {
         .join(" ")
 }
 
-fn runtime_value_to_prop_value(
-    kind: &ComponentParamKind,
-    val: &RuntimeValue,
-) -> Option<PropValue> {
+fn runtime_value_to_prop_value(kind: &ComponentParamKind, val: &RuntimeValue) -> Option<PropValue> {
     match (kind, val) {
         (ComponentParamKind::Value(ValueType::String), RuntimeValue::Str(s)) => {
             Some(PropValue::Literal(LiteralValue::Str(s.clone())))
@@ -1180,7 +1176,10 @@ fn slot_placeholder_node() -> ViewNode {
                 "bg",
                 PropValue::Literal(LiteralValue::Str("#64748B1F".to_string())),
             ),
-            make_prop("align", PropValue::Literal(LiteralValue::Keyword("center".to_string()))),
+            make_prop(
+                "align",
+                PropValue::Literal(LiteralValue::Keyword("center".to_string())),
+            ),
         ],
         states: Vec::new(),
         condition: None,

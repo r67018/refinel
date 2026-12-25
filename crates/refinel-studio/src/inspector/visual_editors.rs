@@ -1,8 +1,8 @@
 use super::*;
 use crate::canvas_view::paint_multi_stop_gradient_in_polygon_pub;
+use refinel_core::ResolvedGradientStop;
 use refinel_core::ast::GradientColor;
 use refinel_core::document::{GradientStopSpec, PropValueSpec};
-use refinel_core::ResolvedGradientStop;
 
 /// Builds a `PropValueSpec::LinearGradient` or `PropValueSpec::RadialGradient`
 /// from resolved stops, preserving color tokens and omitted stop positions.
@@ -232,7 +232,13 @@ pub(super) fn render_background_editor(
                         on_commit(vec![op], window, cx);
                     }
                 } else if let ResolvedPropValue::RadialGradient { stops } = &cur_effective {
-                    on_cache(gkey_cache.clone(), fallback_angle, stops.clone(), window, cx);
+                    on_cache(
+                        gkey_cache.clone(),
+                        fallback_angle,
+                        stops.clone(),
+                        window,
+                        cx,
+                    );
                     if let Some(first) = stops.first() {
                         let op = if let Some(tok) = &first.token {
                             RewriteOp::SetNodePropToken {
@@ -255,7 +261,9 @@ pub(super) fn render_background_editor(
     }
 
     let grad_body_data = match effective {
-        ResolvedPropValue::LinearGradient { angle, stops } => Some((Some(*angle), stops.as_slice())),
+        ResolvedPropValue::LinearGradient { angle, stops } => {
+            Some((Some(*angle), stops.as_slice()))
+        }
         ResolvedPropValue::RadialGradient { stops } => Some((None, stops.as_slice())),
         _ => None,
     };
@@ -408,7 +416,11 @@ fn render_gradient_editor_body(
                 if want_radial == is_radial {
                     return;
                 }
-                let next_angle = if want_radial { None } else { Some(cached_angle) };
+                let next_angle = if want_radial {
+                    None
+                } else {
+                    Some(cached_angle)
+                };
                 on_commit(
                     vec![RewriteOp::SetNodePropValue {
                         node_id: nid.clone(),
@@ -486,7 +498,11 @@ fn render_gradient_editor_body(
                 .w(px(thumb_d))
                 .h(px(thumb_d))
                 .rounded_full()
-                .bg(if is_sel { theme.on_accent } else { theme.card_surface })
+                .bg(if is_sel {
+                    theme.on_accent
+                } else {
+                    theme.card_surface
+                })
                 .shadow(theme.knob_shadows())
                 .flex()
                 .items_center()
@@ -625,109 +641,109 @@ fn render_gradient_editor_body(
 
     // 2) Angle 8-direction presets + angle slider (linear gradients only)
     if let Some(angle) = angle_opt {
-    const DIR_PRESETS: [(&str, f64); 8] = [
-        ("↑", 0.0),
-        ("↗", 45.0),
-        ("→", 90.0),
-        ("↘", 135.0),
-        ("↓", 180.0),
-        ("↙", 225.0),
-        ("←", 270.0),
-        ("↖", 315.0),
-    ];
-    let norm_angle = angle.rem_euclid(360.0);
-    let mut dir_row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(3.0))
-        .w_full();
-    for (arrow, deg) in DIR_PRESETS {
-        let active = (norm_angle - deg).abs() < 1.0 || (norm_angle - 360.0 - deg).abs() < 1.0;
-        let on_commit = Rc::clone(&callbacks.on_commit_ops);
-        let nid = edit_id.clone();
-        let pname = prop_name.to_string();
-        let stops_c = stops.to_vec();
-        dir_row = dir_row.child(
-            div()
-                .id(SharedString::from(format!("grad_dir:{grad_key}:{deg}")))
-                .flex_1()
-                .h(px(24.0))
-                .rounded(px(6.0))
-                .bg(if active {
-                    theme.accent
-                } else {
-                    theme.recessed_fill
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.5))
-                .text_color(if active {
-                    theme.on_accent
-                } else {
-                    theme.text_secondary
-                })
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_commit(
-                        vec![RewriteOp::SetNodePropValue {
-                            node_id: nid.clone(),
-                            prop: pname.clone(),
-                            value: gradient_kind_to_prop_value_spec(Some(deg), &stops_c),
-                        }],
-                        window,
-                        cx,
-                    );
-                })
-                .child(arrow),
-        );
-    }
-    col = col.child(dir_row);
-
-    let angle_slider_w = (card_inner_w - 50.0).max(70.0);
-    let on_drag_angle = Rc::clone(&callbacks.on_start_slider_drag);
-    let angle_target = SliderTarget::GradientAngle {
-        node_id: edit_id.clone(),
-        prop: prop_name.to_string(),
-    };
-    col = col.child(
-        div()
+        const DIR_PRESETS: [(&str, f64); 8] = [
+            ("↑", 0.0),
+            ("↗", 45.0),
+            ("→", 90.0),
+            ("↘", 135.0),
+            ("↓", 180.0),
+            ("↙", 225.0),
+            ("←", 270.0),
+            ("↖", 315.0),
+        ];
+        let norm_angle = angle.rem_euclid(360.0);
+        let mut dir_row = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
-            .w_full()
-            .child(widgets::swiftui_slider(
-                format!("grad_angle_slider:{grad_key}"),
-                angle_slider_w,
-                norm_angle,
-                0.0,
-                360.0,
-                None,
-                true,
-                theme,
-                move |ev, bounds, window, cx| {
-                    on_drag_angle(angle_target.clone(), bounds, ev, window, cx);
-                },
-            ))
-            .child(
+            .justify_between()
+            .gap(px(3.0))
+            .w_full();
+        for (arrow, deg) in DIR_PRESETS {
+            let active = (norm_angle - deg).abs() < 1.0 || (norm_angle - 360.0 - deg).abs() < 1.0;
+            let on_commit = Rc::clone(&callbacks.on_commit_ops);
+            let nid = edit_id.clone();
+            let pname = prop_name.to_string();
+            let stops_c = stops.to_vec();
+            dir_row = dir_row.child(
                 div()
-                    .w(px(42.0))
+                    .id(SharedString::from(format!("grad_dir:{grad_key}:{deg}")))
+                    .flex_1()
                     .h(px(24.0))
                     .rounded(px(6.0))
-                    .bg(theme.recessed_fill)
+                    .bg(if active {
+                        theme.accent
+                    } else {
+                        theme.recessed_fill
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
-                    .font_family(fonts.mono())
-                    .text_size(px(11.0))
-                    .text_color(theme.text_primary)
-                    .child(format!("{}°", format_number(norm_angle.round()))),
-            ),
-    );
+                    .text_size(px(11.5))
+                    .text_color(if active {
+                        theme.on_accent
+                    } else {
+                        theme.text_secondary
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_commit(
+                            vec![RewriteOp::SetNodePropValue {
+                                node_id: nid.clone(),
+                                prop: pname.clone(),
+                                value: gradient_kind_to_prop_value_spec(Some(deg), &stops_c),
+                            }],
+                            window,
+                            cx,
+                        );
+                    })
+                    .child(arrow),
+            );
+        }
+        col = col.child(dir_row);
+
+        let angle_slider_w = (card_inner_w - 50.0).max(70.0);
+        let on_drag_angle = Rc::clone(&callbacks.on_start_slider_drag);
+        let angle_target = SliderTarget::GradientAngle {
+            node_id: edit_id.clone(),
+            prop: prop_name.to_string(),
+        };
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .w_full()
+                .child(widgets::swiftui_slider(
+                    format!("grad_angle_slider:{grad_key}"),
+                    angle_slider_w,
+                    norm_angle,
+                    0.0,
+                    360.0,
+                    None,
+                    true,
+                    theme,
+                    move |ev, bounds, window, cx| {
+                        on_drag_angle(angle_target.clone(), bounds, ev, window, cx);
+                    },
+                ))
+                .child(
+                    div()
+                        .w(px(42.0))
+                        .h(px(24.0))
+                        .rounded(px(6.0))
+                        .bg(theme.recessed_fill)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family(fonts.mono())
+                        .text_size(px(11.0))
+                        .text_color(theme.text_primary)
+                        .child(format!("{}°", format_number(norm_angle.round()))),
+                ),
+        );
     }
 
     // 3) Selected stop color editor (token strip first + inline HSV picker)
@@ -735,12 +751,7 @@ fn render_gradient_editor_body(
         let stop_pct = (sel_stop.position * 100.0).round();
         let stop_label = format!("色 {} · {}%", sel_idx + 1, format_number(stop_pct));
         if !tokens.colors.is_empty() {
-            let mut tok_strip = div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(4.0))
-                .w_full();
+            let mut tok_strip = div().flex().flex_row().flex_wrap().gap(px(4.0)).w_full();
             for tok in &tokens.colors {
                 let is_active = sel_stop.token.as_deref() == Some(tok.name.as_str());
                 let swatch_hex = if preview_is_dark {
@@ -787,13 +798,7 @@ fn render_gradient_editor_body(
                                 cx,
                             );
                         })
-                        .child(
-                            div()
-                                .w(px(11.0))
-                                .h(px(11.0))
-                                .rounded_full()
-                                .bg(swatch),
-                        )
+                        .child(div().w(px(11.0)).h(px(11.0)).rounded_full().bg(swatch))
                         .child(
                             div()
                                 .text_size(px(10.5))
@@ -863,7 +868,9 @@ fn render_edge_grid_cell(
     let pname = prop_name.to_string();
 
     let mut cell = div()
-        .id(SharedString::from(format!("edge_cell:{node_id}:{prop_name}")))
+        .id(SharedString::from(format!(
+            "edge_cell:{node_id}:{prop_name}"
+        )))
         .flex_1()
         .min_w_0()
         .flex()
@@ -1049,16 +1056,12 @@ pub(super) fn render_unified_border_card(
             let ui_id = node.id.clone();
             let nid = edit_id.clone();
             let has_base = node.props.iter().any(|p| p.name == "border");
-            let present_sides: Vec<String> = [
-                "border-top",
-                "border-right",
-                "border-bottom",
-                "border-left",
-            ]
-            .into_iter()
-            .filter(|p| node.props.iter().any(|np| np.name == *p))
-            .map(str::to_string)
-            .collect();
+            let present_sides: Vec<String> =
+                ["border-top", "border-right", "border-bottom", "border-left"]
+                    .into_iter()
+                    .filter(|p| node.props.iter().any(|np| np.name == *p))
+                    .map(str::to_string)
+                    .collect();
             actions = actions.child(
                 div()
                     .id(SharedString::from(format!(
@@ -2624,8 +2627,12 @@ pub(super) fn render_unified_wrap_editor(
     let on_commit = Rc::clone(&callbacks.on_commit_ops);
     let nid = edit_id.clone();
     let had_max = max_lines_prop.is_some();
-    let mut col = div().flex().flex_col().gap(px(8.0)).w_full().child(
-        widgets::segmented_control(
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .w_full()
+        .child(widgets::segmented_control(
             "wrap_seg",
             &format!("wrap_seg:{}", node.id),
             &["折り返す", "省略", "折り返さない"],
@@ -2681,8 +2688,7 @@ pub(super) fn render_unified_wrap_editor(
                 }
                 on_commit(ops, window, cx);
             },
-        ),
-    );
+        ));
 
     if selected_idx == 1 {
         let on_dec = Rc::clone(&callbacks.on_commit_ops);

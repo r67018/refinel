@@ -416,8 +416,7 @@ fn compact_conversation_window(items: &mut [ConversationItem]) {
             ConversationItem::Assistant { tool_calls, .. } if !tool_calls.is_empty()
         )
     });
-    let protect_from =
-        latest_group.filter(|index| latest_user.is_none_or(|user| *index > user));
+    let protect_from = latest_group.filter(|index| latest_user.is_none_or(|user| *index > user));
     let mut active_output_budget = MAX_ACTIVE_TOOL_OUTPUT_CHARS;
     let mut active_argument_budget = MAX_ACTIVE_TOOL_ARGUMENT_CHARS;
     let mut old_output_budget = MAX_HISTORY_TOOL_OUTPUT_CHARS;
@@ -867,13 +866,23 @@ async fn fetch_openai_compatible_models(
     let resp = tokio::time::timeout(MODEL_FETCH_TIMEOUT, req.send())
         .await
         .map_err(|_| "モデル一覧の取得がタイムアウトしました".to_string())?
-        .map_err(|e| format!("モデル一覧の通信に失敗しました: {}", truncate_chars(&e.to_string(), 200)))?;
+        .map_err(|e| {
+            format!(
+                "モデル一覧の通信に失敗しました: {}",
+                truncate_chars(&e.to_string(), 200)
+            )
+        })?;
 
     let http_code = resp.status().as_u16();
     let body = tokio::time::timeout(MODEL_FETCH_TIMEOUT, resp.text())
         .await
         .map_err(|_| "モデル一覧の取得がタイムアウトしました".to_string())?
-        .map_err(|e| format!("モデル一覧の読み取りに失敗しました: {}", truncate_chars(&e.to_string(), 200)))?;
+        .map_err(|e| {
+            format!(
+                "モデル一覧の読み取りに失敗しました: {}",
+                truncate_chars(&e.to_string(), 200)
+            )
+        })?;
 
     if http_code >= 400 {
         let msg = extract_http_error_message(&body, http_code);
@@ -2128,9 +2137,7 @@ where
         is_google_openai,
     );
     let mut tools = tools;
-    if use_prompt_cache
-        && let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut)
-    {
+    if use_prompt_cache && let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut) {
         last_tool.insert("cache_control".to_string(), json!({ "type": "ephemeral" }));
     }
     let mut body = json!({
@@ -2654,7 +2661,12 @@ where
                 while let Some(rel_nl) = line_bytes[start..].iter().position(|&b| b == b'\n') {
                     let end = start + rel_nl;
                     let raw_line = String::from_utf8_lossy(&line_bytes[start..end]);
-                    process_line(&raw_line, &mut sse_data_buf, &mut non_sse_body, &mut on_sse_data);
+                    process_line(
+                        &raw_line,
+                        &mut sse_data_buf,
+                        &mut non_sse_body,
+                        &mut on_sse_data,
+                    );
                     start = end + 1;
                 }
                 if start > 0 {
@@ -2673,7 +2685,12 @@ where
 
     if !line_bytes.is_empty() {
         let raw_line = String::from_utf8_lossy(&line_bytes);
-        process_line(&raw_line, &mut sse_data_buf, &mut non_sse_body, &mut on_sse_data);
+        process_line(
+            &raw_line,
+            &mut sse_data_buf,
+            &mut non_sse_body,
+            &mut on_sse_data,
+        );
     }
     if !sse_data_buf.is_empty() {
         on_sse_data(sse_data_buf.trim());
@@ -2820,7 +2837,10 @@ fn build_openai_messages_with_options(
                 msg.get("role").and_then(Value::as_str),
                 Some("user" | "assistant" | "tool")
             )
-            && let Some(text) = msg.get("content").and_then(Value::as_str).map(str::to_owned)
+            && let Some(text) = msg
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
         {
             msg.insert(
                 "content".to_string(),
@@ -2998,7 +3018,10 @@ mod tests {
 
     fn tool_output_json(history: &[ConversationItem], index: usize) -> Value {
         let ConversationItem::ToolResults(results) = &history[index] else {
-            panic!("expected tool results at index {index}: {:?}", history[index]);
+            panic!(
+                "expected tool results at index {index}: {:?}",
+                history[index]
+            );
         };
         serde_json::from_str(&results[0].output_json).expect("valid tool output json")
     }
@@ -3172,12 +3195,9 @@ mod tests {
             .filter(|message| message["role"] == "tool")
             .collect();
         assert_eq!(tool_messages.len(), 2);
-        let stale: Value = serde_json::from_str(
-            tool_messages[0]["content"]
-                .as_str()
-                .expect("stale content"),
-        )
-        .expect("stale json");
+        let stale: Value =
+            serde_json::from_str(tool_messages[0]["content"].as_str().expect("stale content"))
+                .expect("stale json");
         assert_eq!(stale["omitted"], json!(true));
         assert_eq!(stale["reason"], json!("superseded"));
         assert_eq!(stale["revision"], json!(1));
@@ -3790,9 +3810,14 @@ mod tests {
             json!("skip_thought_signature_validator")
         );
         let openai_msgs = build_openai_messages_with_options("sys", &migrated, false, false);
-        assert!(openai_msgs[2]["tool_calls"][0].get("extra_content").is_none());
+        assert!(
+            openai_msgs[2]["tool_calls"][0]
+                .get("extra_content")
+                .is_none()
+        );
 
-        let array_err = r#"[{"error":{"code":400,"message":"Function call is missing a thought_signature"}}]"#;
+        let array_err =
+            r#"[{"error":{"code":400,"message":"Function call is missing a thought_signature"}}]"#;
         assert_eq!(
             extract_http_error_message(array_err, 400),
             "HTTP 400 Function call is missing a thought_signature"

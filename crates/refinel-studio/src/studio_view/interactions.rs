@@ -58,7 +58,10 @@ impl StudioView {
                 ..TextInputStyle::default()
             };
             self.chat_input.update(cx, |inp, _| {
-                inp.update_style_and_placeholder("画面全体のデザイン変更を依頼", chat_style.clone());
+                inp.update_style_and_placeholder(
+                    "画面全体のデザイン変更を依頼",
+                    chat_style.clone(),
+                );
             });
 
             let mut node_ai_style = chat_style.clone();
@@ -120,19 +123,36 @@ impl StudioView {
             let mut ai_key_style = ai_mono_style.clone();
             ai_key_style.masked = !self.ai_key_visible;
 
-            let cmd_focused = self.ai_cli_cmd_input.read(cx).focus_handle(cx).is_focused(window);
+            let cmd_focused = self
+                .ai_cli_cmd_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
             let cmd_val = self.ai_config_draft.cli_command.clone();
             self.ai_cli_cmd_input.update(cx, |inp, _| {
-                inp.sync_external(&cmd_val, "claude -p ...", ai_mono_style.clone(), cmd_focused);
+                inp.sync_external(
+                    &cmd_val,
+                    "claude -p ...",
+                    ai_mono_style.clone(),
+                    cmd_focused,
+                );
             });
 
-            let res_focused = self.ai_cli_resume_input.read(cx).focus_handle(cx).is_focused(window);
+            let res_focused = self
+                .ai_cli_resume_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
             let res_val = self.ai_config_draft.cli_resume_command.clone();
             self.ai_cli_resume_input.update(cx, |inp, _| {
                 inp.sync_external(&res_val, "任意", ai_mono_style.clone(), res_focused);
             });
 
-            let model_focused = self.ai_model_input.read(cx).focus_handle(cx).is_focused(window);
+            let model_focused = self
+                .ai_model_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
             let model_val = self.ai_config_draft.active_model().to_string();
             let model_ph = if self.ai_config_draft.backend == AiBackendKind::CustomCli {
                 "既定"
@@ -143,22 +163,25 @@ impl StudioView {
                 inp.sync_external(&model_val, model_ph, ai_mono_style.clone(), model_focused);
             });
 
-            let key_focused = self.ai_api_key_input.read(cx).focus_handle(cx).is_focused(window);
+            let key_focused = self
+                .ai_api_key_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
             let key_val = self.ai_api_key_draft.clone();
             let key_ph = chat_panel::api_key_placeholder(&self.ai_config_draft);
             self.ai_api_key_input.update(cx, |inp, _| {
                 inp.sync_external(&key_val, key_ph, ai_key_style, key_focused);
             });
 
-            let url_focused = self.ai_base_url_input.read(cx).focus_handle(cx).is_focused(window);
+            let url_focused = self
+                .ai_base_url_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
             let url_val = self.ai_config_draft.api_base_url.clone();
             self.ai_base_url_input.update(cx, |inp, _| {
-                inp.sync_external(
-                    &url_val,
-                    "https://.../v1",
-                    ai_mono_style,
-                    url_focused,
-                );
+                inp.sync_external(&url_val, "https://.../v1", ai_mono_style, url_focused);
             });
         }
 
@@ -268,7 +291,12 @@ impl StudioView {
                     focused_input_node = Some(spec_node_id);
                 }
                 entity.update(cx, |inp, _| {
-                    inp.sync_external(&spec.external_value, &spec.placeholder, spec.style, is_focused);
+                    inp.sync_external(
+                        &spec.external_value,
+                        &spec.placeholder,
+                        spec.style,
+                        is_focused,
+                    );
                 });
             } else {
                 let init_val = spec.external_value.clone();
@@ -298,9 +326,7 @@ impl StudioView {
                             }
                             let allow_change =
                                 meta.variant_id.is_some() || !this.client.is_edit_mode();
-                            if allow_change
-                                && let Some((action, args)) = meta.on_change.clone()
-                            {
+                            if allow_change && let Some((action, args)) = meta.on_change.clone() {
                                 if let Some(vid) = meta.variant_id.clone() {
                                     this.backend.send(ClientMessage::InvokeVariantAction {
                                         variant_id: vid,
@@ -308,7 +334,8 @@ impl StudioView {
                                         args,
                                     });
                                 } else {
-                                    this.backend.send(ClientMessage::InvokeAction { action, args });
+                                    this.backend
+                                        .send(ClientMessage::InvokeAction { action, args });
                                 }
                             }
                         }
@@ -326,7 +353,8 @@ impl StudioView {
                                             args,
                                         });
                                     } else {
-                                        this.backend.send(ClientMessage::InvokeAction { action, args });
+                                        this.backend
+                                            .send(ClientMessage::InvokeAction { action, args });
                                     }
                                 }
                                 if has_submit_trigger {
@@ -366,12 +394,7 @@ impl StudioView {
                 .and_then(|snap| snap.tree.find_by_id(&node_id))
                 .cloned()
             && let Some(style) =
-                canvas_view::inline_text_edit_style(
-                    &node,
-                    &self.client,
-                    preview_theme,
-                    &self.fonts,
-                )
+                canvas_view::inline_text_edit_style(&node, &self.client, preview_theme, &self.fonts)
         {
             input.update(cx, |inp, _| {
                 inp.update_style_and_placeholder("", style);
@@ -439,7 +462,12 @@ impl StudioView {
                 let is_focused = entity.read(cx).focus_handle(cx).is_focused(window);
                 if spec.sync_from_external {
                     entity.update(cx, |inp, _| {
-                        inp.sync_external(&spec.initial_value, &spec.placeholder, style, is_focused);
+                        inp.sync_external(
+                            &spec.initial_value,
+                            &spec.placeholder,
+                            style,
+                            is_focused,
+                        );
                     });
                     if !is_focused {
                         self.inspector_drafts
@@ -501,7 +529,12 @@ impl StudioView {
         }
     }
 
-    pub(super) fn is_redundant_literal_number(&self, node_id: &str, prop: &str, clamped: f64) -> bool {
+    pub(super) fn is_redundant_literal_number(
+        &self,
+        node_id: &str,
+        prop: &str,
+        clamped: f64,
+    ) -> bool {
         match self.client.committed_node_prop(node_id, prop) {
             Some(existing) => {
                 matches!(existing.provenance, PropProvenance::Literal { .. })
@@ -511,7 +544,12 @@ impl StudioView {
         }
     }
 
-    pub(super) fn is_redundant_literal_percent(&self, node_id: &str, prop: &str, clamped: f64) -> bool {
+    pub(super) fn is_redundant_literal_percent(
+        &self,
+        node_id: &str,
+        prop: &str,
+        clamped: f64,
+    ) -> bool {
         match self.client.committed_node_prop(node_id, prop) {
             Some(existing) => {
                 matches!(existing.provenance, PropProvenance::Literal { .. })
@@ -603,12 +641,7 @@ impl StudioView {
             Some(rest) => (rest.trim(), true),
             None => (trimmed, false),
         };
-        if body.is_empty()
-            || body == "-"
-            || body == "."
-            || body == "-."
-            || body.ends_with('.')
-        {
+        if body.is_empty() || body == "-" || body == "." || body == "-." || body.ends_with('.') {
             return None;
         }
         let parsed = body.parse::<f64>().ok()?;
@@ -724,9 +757,7 @@ impl StudioView {
         None
     }
 
-    pub(super) fn parse_grad_stop_picker_key(
-        picker_key: &str,
-    ) -> Option<(String, String, usize)> {
+    pub(super) fn parse_grad_stop_picker_key(picker_key: &str) -> Option<(String, String, usize)> {
         let rest = picker_key.strip_prefix("grad_stop:")?;
         let (rest, idx_str) = rest.rsplit_once(':')?;
         let (nid, prop) = rest.rsplit_once(':')?;
@@ -857,8 +888,10 @@ impl StudioView {
                     Some(a) => ResolvedPropValue::LinearGradient { angle: a, stops },
                     None => ResolvedPropValue::RadialGradient { stops },
                 };
-                self.client.set_live_node_override(&edit_id, &prop, next_val);
-                self.inspector_ui.sync_color_picker_external(picker_key, hex);
+                self.client
+                    .set_live_node_override(&edit_id, &prop, next_val);
+                self.inspector_ui
+                    .sync_color_picker_external(picker_key, hex);
                 if let Some(patch) = self.client.take_throttled_preview_patch() {
                     self.backend.send(patch);
                 }
@@ -878,7 +911,8 @@ impl StudioView {
                     dark: hex.to_string(),
                 },
             );
-            self.inspector_ui.sync_color_picker_external(picker_key, hex);
+            self.inspector_ui
+                .sync_color_picker_external(picker_key, hex);
             if let Some(patch) = self.client.take_throttled_preview_patch() {
                 self.backend.send(patch);
             }
@@ -906,7 +940,8 @@ impl StudioView {
             };
             self.client
                 .set_live_color_token_override(&token_name, light, dark);
-            self.inspector_ui.sync_color_picker_external(picker_key, hex);
+            self.inspector_ui
+                .sync_color_picker_external(picker_key, hex);
             if let Some(patch) = self.client.take_throttled_preview_patch() {
                 self.backend.send(patch);
             }
@@ -965,9 +1000,7 @@ impl StudioView {
                 redundant,
             ));
         }
-        if let Some((token_name, mode_is_dark)) =
-            Self::parse_token_color_picker_key(picker_key)
-        {
+        if let Some((token_name, mode_is_dark)) = Self::parse_token_color_picker_key(picker_key) {
             let is_dark = mode_is_dark.unwrap_or(self.last_resolved_is_dark);
             let redundant = self
                 .client
@@ -1164,9 +1197,15 @@ impl StudioView {
         self.client.cancel_debounced_commit(&input_key);
         let next_selected = self.client.snapshot.as_ref().and_then(|snap| {
             let names: Vec<&str> = match category {
-                TokenCategory::Color => snap.tokens.colors.iter().map(|t| t.name.as_str()).collect(),
-                TokenCategory::Space => snap.tokens.spaces.iter().map(|t| t.name.as_str()).collect(),
-                TokenCategory::Radius => snap.tokens.radii.iter().map(|t| t.name.as_str()).collect(),
+                TokenCategory::Color => {
+                    snap.tokens.colors.iter().map(|t| t.name.as_str()).collect()
+                }
+                TokenCategory::Space => {
+                    snap.tokens.spaces.iter().map(|t| t.name.as_str()).collect()
+                }
+                TokenCategory::Radius => {
+                    snap.tokens.radii.iter().map(|t| t.name.as_str()).collect()
+                }
             };
             let idx = names.iter().position(|n| *n == name)?;
             let remaining: Vec<&str> = names.into_iter().filter(|n| *n != name).collect();
@@ -1231,9 +1270,10 @@ impl StudioView {
                         )),
                         "color" => {
                             let trimmed = val.trim();
-                            let is_token = self.client.snapshot.as_ref().is_some_and(|s| {
-                                s.tokens.colors.iter().any(|c| c.name == trimmed)
-                            });
+                            let is_token =
+                                self.client.snapshot.as_ref().is_some_and(|s| {
+                                    s.tokens.colors.iter().any(|c| c.name == trimmed)
+                                });
                             if is_token {
                                 RuntimeValue::Str(format!(":color/{trimmed}"))
                             } else {
@@ -1345,8 +1385,7 @@ impl StudioView {
                     {
                         let next = Self::apply_viewport_slot(cur, slot, parsed);
                         let edit_id = self.client.resolve_editable_node_id(nid);
-                        if let Some(pending) =
-                            self.inspector_ui.pending_responsive_state.as_mut()
+                        if let Some(pending) = self.inspector_ui.pending_responsive_state.as_mut()
                             && pending.matches(&edit_id, sname)
                             && !pending.upsert_sent
                         {
@@ -1465,7 +1504,8 @@ impl StudioView {
                     if let Some(parsed) = theme::parse_hex_rgba(trimmed) {
                         let norm = theme::rgba_to_hex(parsed);
                         self.apply_live_hex_for_picker_key(pk, &norm);
-                        if let Some((ops, redundant)) = self.hex_commit_ops_for_picker_key(pk, &norm)
+                        if let Some((ops, redundant)) =
+                            self.hex_commit_ops_for_picker_key(pk, &norm)
                         {
                             if redundant {
                                 self.client.cancel_debounced_commit(key);
@@ -1493,10 +1533,7 @@ impl StudioView {
                                 .find_exact(&trimmed)
                                 .map(str::to_string)
                                 .or_else(|| {
-                                    self.fonts
-                                        .filter_choices(&trimmed, None)
-                                        .into_iter()
-                                        .next()
+                                    self.fonts.filter_choices(&trimmed, None).into_iter().next()
                                 })
                                 .unwrap_or(trimmed);
                             self.inspector_drafts
@@ -1569,8 +1606,7 @@ impl StudioView {
                     {
                         let next = Self::apply_viewport_slot(cur, slot, parsed);
                         let edit_id = self.client.resolve_editable_node_id(nid);
-                        if let Some(pending) =
-                            self.inspector_ui.pending_responsive_state.as_mut()
+                        if let Some(pending) = self.inspector_ui.pending_responsive_state.as_mut()
                             && pending.matches(&edit_id, sname)
                             && !pending.upsert_sent
                         {
@@ -1664,7 +1700,12 @@ impl StudioView {
         }
     }
 
-    pub(super) fn apply_slider_drag(&mut self, target: &SliderTarget, bounds: Bounds<Pixels>, pointer_x: Pixels) -> f64 {
+    pub(super) fn apply_slider_drag(
+        &mut self,
+        target: &SliderTarget,
+        bounds: Bounds<Pixels>,
+        pointer_x: Pixels,
+    ) -> f64 {
         let frac = widgets::slider_fraction_from_x(bounds, pointer_x);
         match target {
             SliderTarget::Weight {
@@ -1715,7 +1756,8 @@ impl StudioView {
                     };
                     (val, lv)
                 };
-                self.client.set_live_node_override(node_id, prop, live_value);
+                self.client
+                    .set_live_node_override(node_id, prop, live_value);
                 if let Some(patch) = self.client.take_throttled_preview_patch() {
                     self.backend.send(patch);
                 }
@@ -2002,7 +2044,8 @@ impl StudioView {
                     && pending.matches(&node_id, &state_name)
                     && !pending.upsert_sent
                 {
-                    pending.condition = Self::apply_viewport_slot(pending.condition, slot, final_value);
+                    pending.condition =
+                        Self::apply_viewport_slot(pending.condition, slot, final_value);
                     Vec::new()
                 } else {
                     let next = self
@@ -2200,7 +2243,11 @@ impl StudioView {
                         | ColorTarget::TokenColor { picker_key, .. }
                         | ColorTarget::GradientStop { picker_key, .. } => picker_key.as_str(),
                     };
-                    let (h, _, _) = *self.inspector_ui.hsv_cache.get(pk).unwrap_or(&(0.6, 0.7, 0.9));
+                    let (h, _, _) = *self
+                        .inspector_ui
+                        .hsv_cache
+                        .get(pk)
+                        .unwrap_or(&(0.6, 0.7, 0.9));
                     let s = ((f32::from(event.position.x) - f32::from(bounds.origin.x))
                         / f32::from(bounds.size.width).max(1.0))
                     .clamp(0.0, 1.0);
@@ -2223,7 +2270,11 @@ impl StudioView {
                         | ColorTarget::TokenColor { picker_key, .. }
                         | ColorTarget::GradientStop { picker_key, .. } => picker_key.as_str(),
                     };
-                    let (_, s, v) = *self.inspector_ui.hsv_cache.get(pk).unwrap_or(&(0.6, 0.7, 0.9));
+                    let (_, s, v) = *self
+                        .inspector_ui
+                        .hsv_cache
+                        .get(pk)
+                        .unwrap_or(&(0.6, 0.7, 0.9));
                     let h = ((f32::from(event.position.x) - f32::from(bounds.origin.x))
                         / f32::from(bounds.size.width).max(1.0))
                     .clamp(0.0, 0.9999);
@@ -2531,7 +2582,8 @@ impl StudioView {
             };
             if still_inside {
                 if let Some((action, args)) = lp.tap_fallback {
-                    self.backend.send(ClientMessage::InvokeAction { action, args });
+                    self.backend
+                        .send(ClientMessage::InvokeAction { action, args });
                 }
                 if let Some(source_id) = lp.tap_event_source {
                     self.backend.send(ClientMessage::InvokeEvent {
@@ -2559,12 +2611,11 @@ impl StudioView {
                 self.schedule_studio_state_save(200);
             }
             ActivePointerDrag::Slider {
-                target,
-                last_value,
-                ..
+                target, last_value, ..
             } => {
                 self.commit_slider_target(target, last_value);
-                self.backend.send(ClientMessage::SetDragLock { active: false });
+                self.backend
+                    .send(ClientMessage::SetDragLock { active: false });
             }
             ActivePointerDrag::HsvSv {
                 target, last_hex, ..
@@ -2573,7 +2624,8 @@ impl StudioView {
                 target, last_hex, ..
             } => {
                 self.commit_color_target(target, last_hex);
-                self.backend.send(ClientMessage::SetDragLock { active: false });
+                self.backend
+                    .send(ClientMessage::SetDragLock { active: false });
             }
             ActivePointerDrag::CanvasSpacing {
                 node_id,
@@ -2595,7 +2647,8 @@ impl StudioView {
                         value: LiteralValue::Int(current_value.round() as i64),
                     }]);
                 }
-                self.backend.send(ClientMessage::SetDragLock { active: false });
+                self.backend
+                    .send(ClientMessage::SetDragLock { active: false });
             }
             ActivePointerDrag::CanvasReorder {
                 node_id,
@@ -2621,7 +2674,8 @@ impl StudioView {
                     prop: "easing".to_string(),
                     value: LiteralValue::Str(last_curve.encode()),
                 }]);
-                self.backend.send(ClientMessage::SetDragLock { active: false });
+                self.backend
+                    .send(ClientMessage::SetDragLock { active: false });
             }
             ActivePointerDrag::CanvasSlider { .. } => {}
             ActivePointerDrag::ViewportResize { .. } => {
@@ -2769,7 +2823,12 @@ impl StudioView {
         cx.notify();
     }
 
-    pub(super) fn action_undo(&mut self, _: &StudioUndo, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn action_undo(
+        &mut self,
+        _: &StudioUndo,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.client.can_undo {
             self.client.cancel_pending_debounced_commits();
             self.inspector_ui.armed_state_overrides.clear();
@@ -2779,7 +2838,12 @@ impl StudioView {
         }
     }
 
-    pub(super) fn action_redo(&mut self, _: &StudioRedo, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn action_redo(
+        &mut self,
+        _: &StudioRedo,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.client.can_redo {
             self.client.cancel_pending_debounced_commits();
             self.inspector_ui.armed_state_overrides.clear();
@@ -2960,7 +3024,12 @@ impl StudioView {
         }
     }
 
-    pub(super) fn action_escape(&mut self, _: &StudioEscape, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn action_escape(
+        &mut self,
+        _: &StudioEscape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.inline_text_edit.is_some() {
             self.finish_inline_text_edit(cx);
             window.focus(&self.focus_handle);
@@ -2984,7 +3053,8 @@ impl StudioView {
                 .set_offset(point(px(0.0), px(0.0)));
             self.icon_search_draft.clear();
             self.icon_search_query.clear();
-            self.icon_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+            self.icon_search_input
+                .update(cx, |inp, cx| inp.set_text("", cx));
             window.focus(&self.focus_handle);
         } else if self.inspector_ui.style_menu_open_key.is_some() {
             self.inspector_ui.style_menu_open_key = None;
@@ -2993,7 +3063,8 @@ impl StudioView {
                 .set_offset(point(px(0.0), px(0.0)));
             self.style_search_draft.clear();
             self.style_search_query.clear();
-            self.style_search_input.update(cx, |inp, cx| inp.set_text("", cx));
+            self.style_search_input
+                .update(cx, |inp, cx| inp.set_text("", cx));
             window.focus(&self.focus_handle);
         } else if self.inspector_ui.theme_token_menu_open.is_some() {
             self.inspector_ui.theme_token_menu_open = None;
@@ -3023,7 +3094,8 @@ impl StudioView {
                 });
             }
             if let Some((action, args)) = dismiss.on_dismiss {
-                self.backend.send(ClientMessage::InvokeAction { action, args });
+                self.backend
+                    .send(ClientMessage::InvokeAction { action, args });
             }
         } else if self.client.selected_node_id.is_some() {
             self.select_node(None, None, None);
@@ -3031,7 +3103,12 @@ impl StudioView {
         cx.notify();
     }
 
-    pub(super) fn action_quit(&mut self, _: &StudioQuit, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn action_quit(
+        &mut self,
+        _: &StudioQuit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.flush_all_pending_saves(Some(window), Some(cx));
         cx.quit();
     }
@@ -3052,7 +3129,11 @@ impl StudioView {
         std::fs::read_to_string(path).is_ok_and(|status| status.trim() == "failed")
     }
 
-    pub(super) fn request_dev_studio_restart(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn request_dev_studio_restart(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(supervisor_pid) = dev_studio_supervisor_pid() else {
             self.client
                 .show_toast("再起動は開発用ランチャーから起動したときに使えます");
@@ -3085,10 +3166,14 @@ impl StudioView {
         sent
     }
 
-    pub(super) fn action_restart(&mut self, _: &StudioRestart, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn action_restart(
+        &mut self,
+        _: &StudioRestart,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let _ = self.request_dev_studio_restart(window, cx);
     }
-
 
     pub(super) fn context_menu_layout(
         &self,

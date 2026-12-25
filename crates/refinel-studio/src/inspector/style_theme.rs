@@ -467,12 +467,16 @@ pub(super) fn resolve_style_prop(
                 let value = client
                     .effective_number_token(*category, name)
                     .or_else(|| match category {
-                        TokenCategory::Space => {
-                            tokens.spaces.iter().find(|s| s.name == *name).map(|s| s.value)
-                        }
-                        TokenCategory::Radius => {
-                            tokens.radii.iter().find(|r| r.name == *name).map(|r| r.value)
-                        }
+                        TokenCategory::Space => tokens
+                            .spaces
+                            .iter()
+                            .find(|s| s.name == *name)
+                            .map(|s| s.value),
+                        TokenCategory::Radius => tokens
+                            .radii
+                            .iter()
+                            .find(|r| r.name == *name)
+                            .map(|r| r.value),
                         TokenCategory::Color => None,
                     })
                     .unwrap_or(0.0);
@@ -490,18 +494,13 @@ pub(super) fn resolve_style_prop(
 }
 
 pub(super) fn editor_section_title(title: &'static str, theme: &ResolvedTheme) -> gpui::Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .w_full()
-        .child(
-            div()
-                .text_size(px(13.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_primary)
-                .child(title),
-        )
+    div().flex().flex_row().items_center().w_full().child(
+        div()
+            .text_size(px(13.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.text_primary)
+            .child(title),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -948,25 +947,23 @@ pub(super) fn render_style_property_card(
             callbacks,
         ),
         "size" | "padding" | "padding-x" | "padding-y" | "padding-top" | "padding-right"
-        | "padding-bottom" | "padding-left" | "margin" | "margin-x" | "margin-y"
-        | "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "z-index"
-        | "gap" | "column-gap" | "row-gap" | "columns" | "radius" | "shadow" | "shadow-x"
-        | "shadow-y" | "shadow-blur" | "shadow-spread" | "flex" | "border" => {
-            render_numeric_editor(
-                style_node,
-                prop_name,
-                effective,
-                true,
-                tokens,
-                active_token,
-                theme,
-                preview_is_dark,
-                fonts,
-                card_inner_w,
-                inputs,
-                callbacks,
-            )
-        }
+        | "padding-bottom" | "padding-left" | "margin" | "margin-x" | "margin-y" | "margin-top"
+        | "margin-right" | "margin-bottom" | "margin-left" | "z-index" | "gap" | "column-gap"
+        | "row-gap" | "columns" | "radius" | "shadow" | "shadow-x" | "shadow-y" | "shadow-blur"
+        | "shadow-spread" | "flex" | "border" => render_numeric_editor(
+            style_node,
+            prop_name,
+            effective,
+            true,
+            tokens,
+            active_token,
+            theme,
+            preview_is_dark,
+            fonts,
+            card_inner_w,
+            inputs,
+            callbacks,
+        ),
         _ => render_literal_editor(
             style_node,
             prop_name,
@@ -1289,8 +1286,18 @@ pub(super) fn render_theme_editor(
 
     // Space & Radius token cards
     for (title, add_label, category, items) in [
-        ("余白", "余白を追加", TokenCategory::Space, tokens.spaces.as_slice()),
-        ("角丸", "角丸を追加", TokenCategory::Radius, tokens.radii.as_slice()),
+        (
+            "余白",
+            "余白を追加",
+            TokenCategory::Space,
+            tokens.spaces.as_slice(),
+        ),
+        (
+            "角丸",
+            "角丸を追加",
+            TokenCategory::Radius,
+            tokens.radii.as_slice(),
+        ),
     ] {
         let (min_v, max_v) = match category {
             TokenCategory::Space => (0.0, 64.0),
@@ -1486,8 +1493,7 @@ pub(super) fn render_theme_editor(
         }
 
         column = column.child(inspector_card(theme, card_outer_w, false, |card| {
-            card.child(editor_section_title(title, theme))
-                .child(body)
+            card.child(editor_section_title(title, theme)).child(body)
         }));
     }
 
@@ -1844,8 +1850,8 @@ pub(super) fn render_assets_editor(
         .get("asset_new_path")
         .cloned()
         .unwrap_or_default();
-    let can_add = !new_name.trim().is_empty()
-        && refinel_core::validate_asset_path(new_path.trim()).is_ok();
+    let can_add =
+        !new_name.trim().is_empty() && refinel_core::validate_asset_path(new_path.trim()).is_ok();
     let on_add = Rc::clone(&callbacks.on_commit_ops);
     let add_name = new_name.trim().to_string();
     let add_path = new_path.trim().to_string();
@@ -1915,21 +1921,22 @@ pub(super) fn render_assets_editor(
         })
         .child("アセットを追加");
     if can_add {
-        add_btn = add_btn
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                cx.stop_propagation();
-                on_add(
-                    vec![RewriteOp::Upsert {
-                        spec: refinel_core::UpsertTarget::Asset {
-                            name: add_name.clone(),
-                            path: add_path.clone(),
-                        },
-                    }],
-                    window,
-                    cx,
-                );
-            });
+        add_btn =
+            add_btn
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_add(
+                        vec![RewriteOp::Upsert {
+                            spec: refinel_core::UpsertTarget::Asset {
+                                name: add_name.clone(),
+                                path: add_path.clone(),
+                            },
+                        }],
+                        window,
+                        cx,
+                    );
+                });
     }
     form = form.child(add_btn);
 
@@ -1940,4 +1947,3 @@ pub(super) fn render_assets_editor(
 
     column.into_any_element()
 }
-

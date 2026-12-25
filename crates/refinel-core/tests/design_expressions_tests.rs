@@ -108,7 +108,11 @@ fn icon_view_node_verification_and_vector_shape_resolution() {
 "#;
     let rep = verify_source(missing_icon);
     assert!(!rep.valid);
-    assert!(rep.diagnostics.iter().any(|d| d.code == "missing_required_prop"));
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code == "missing_required_prop")
+    );
 
     // Invalid: non-positive :size
     let bad_size = r#"(app BadIcon2
@@ -140,7 +144,11 @@ fn icon_view_node_verification_and_vector_shape_resolution() {
 "#;
     let rep = verify_source(with_child);
     assert!(!rep.valid);
-    assert!(rep.diagnostics.iter().any(|d| d.code == "unexpected_children"));
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code == "unexpected_children")
+    );
 
     // Invalid: unknown icon name
     let unknown_icon = r#"(app BadIcon5
@@ -198,7 +206,11 @@ fn shadow_spread_allows_negative_zero_positive_tokens_and_expressions() {
 "##;
     let rep = verify_source(bad_node_tok);
     assert!(!rep.valid);
-    assert!(rep.diagnostics.iter().any(|d| d.code == "token_category_mismatch"));
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code == "token_category_mismatch")
+    );
 
     let bad_style_str = r##"(app BadSpread2
   (styles
@@ -209,7 +221,11 @@ fn shadow_spread_allows_negative_zero_positive_tokens_and_expressions() {
 "##;
     let rep = verify_source(bad_style_str);
     assert!(!rep.valid);
-    assert!(rep.diagnostics.iter().any(|d| d.code == "invalid_style_value"));
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_style_value")
+    );
 
     let bad_expr = r##"(app BadSpread3
   (screen Home
@@ -247,12 +263,22 @@ fn transition_duration_and_easing_for_when_state_changes() {
     let rt = Runtime::new(app).expect("runtime transition app");
     let b1 = rt.find_rendered_node("b1").expect("b1");
     assert_eq!(
-        b1.props.iter().find(|p| p.name == "transition-duration").unwrap().value,
+        b1.props
+            .iter()
+            .find(|p| p.name == "transition-duration")
+            .unwrap()
+            .value,
         ResolvedPropValue::Number { value: 220.0 }
     );
     assert_eq!(
-        b1.props.iter().find(|p| p.name == "transition-easing").unwrap().value,
-        ResolvedPropValue::Keyword { value: "ease-in-out".to_string() }
+        b1.props
+            .iter()
+            .find(|p| p.name == "transition-easing")
+            .unwrap()
+            .value,
+        ResolvedPropValue::Keyword {
+            value: "ease-in-out".to_string()
+        }
     );
 
     // Invalid: negative transition-duration
@@ -332,7 +358,11 @@ fn two_branch_if_transition_is_allowed() {
 "#;
     let rep = verify_source(root_if);
     assert!(!rep.valid);
-    assert!(rep.diagnostics.iter().any(|d| d.code == "invalid_if_transition_parent"));
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_if_transition_parent")
+    );
 
     // Invalid: :duration without active :transition
     let dur_without_trans = r#"(app DurOnlyIf
@@ -355,25 +385,44 @@ fn text_transform_schema_verification_and_helper() {
         &["none", "uppercase", "lowercase", "capitalize"]
     );
     assert!(STYLEABLE_PROPS.contains(&"text-transform"));
-    for table in [
-        TEXT_PROPS,
-        LINK_PROPS,
-        TAB_PROPS,
-        DISCLOSURE_HEADER_PROPS,
-    ] {
+    for table in [TEXT_PROPS, LINK_PROPS, TAB_PROPS, DISCLOSURE_HEADER_PROPS] {
         assert!(table.contains(&"text-transform"));
     }
 
     assert_eq!(apply_text_transform("Hello World", "none"), "Hello World");
     assert_eq!(apply_text_transform("Hello World", ":none"), "Hello World");
-    assert_eq!(apply_text_transform("Hello World", "uppercase"), "HELLO WORLD");
-    assert_eq!(apply_text_transform("Hello World", ":LOWERCASE"), "hello world");
-    assert_eq!(apply_text_transform("hello world", "capitalize"), "Hello World");
-    assert_eq!(apply_text_transform("foo-bar_baz", ":capitalize"), "Foo-Bar_Baz");
-    assert_eq!(apply_text_transform("don't stop", "capitalize"), "Don't Stop");
-    assert_eq!(apply_text_transform("hELLO wORLD", "capitalize"), "HELLO WORLD");
-    assert_eq!(apply_text_transform("日本語テスト hello", "capitalize"), "日本語テスト Hello");
-    assert_eq!(apply_text_transform("unchanged", "unknown-mode"), "unchanged");
+    assert_eq!(
+        apply_text_transform("Hello World", "uppercase"),
+        "HELLO WORLD"
+    );
+    assert_eq!(
+        apply_text_transform("Hello World", ":LOWERCASE"),
+        "hello world"
+    );
+    assert_eq!(
+        apply_text_transform("hello world", "capitalize"),
+        "Hello World"
+    );
+    assert_eq!(
+        apply_text_transform("foo-bar_baz", ":capitalize"),
+        "Foo-Bar_Baz"
+    );
+    assert_eq!(
+        apply_text_transform("don't stop", "capitalize"),
+        "Don't Stop"
+    );
+    assert_eq!(
+        apply_text_transform("hELLO wORLD", "capitalize"),
+        "HELLO WORLD"
+    );
+    assert_eq!(
+        apply_text_transform("日本語テスト hello", "capitalize"),
+        "日本語テスト Hello"
+    );
+    assert_eq!(
+        apply_text_transform("unchanged", "unknown-mode"),
+        "unchanged"
+    );
 
     let valid_src = r#"(app TextTransformApp
   (styles
@@ -487,7 +536,11 @@ fn ignores_safe_area_only_allowed_on_screen_root() {
 "#;
     let rep = verify_source(in_style);
     assert!(!rep.valid);
-    assert!(rep.diagnostics.iter().any(|d| d.code == "invalid_style_prop"));
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_style_prop")
+    );
 }
 
 #[test]
@@ -547,7 +600,10 @@ fn schema_consistency_for_grid_image_text_sheet_dialog_and_tap_triggers() {
         "max-height",
     ] {
         assert!(SHEET_PROPS.contains(&prop), "SHEET_PROPS missing '{prop}'");
-        assert!(DIALOG_PROPS.contains(&prop), "DIALOG_PROPS missing '{prop}'");
+        assert!(
+            DIALOG_PROPS.contains(&prop),
+            "DIALOG_PROPS missing '{prop}'"
+        );
     }
 
     // :animate-on :tap/<id> allows text, image, and icon targets

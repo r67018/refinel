@@ -964,10 +964,7 @@ pub fn parse_script(raw: &str) -> Result<Vec<TestStep>, String> {
                 open: item.get("open").and_then(Value::as_bool).unwrap_or(true),
             },
             "set_left_drawer" => {
-                let raw = item
-                    .get("drawer")
-                    .and_then(Value::as_str)
-                    .unwrap_or("none");
+                let raw = item.get("drawer").and_then(Value::as_str).unwrap_or("none");
                 let drawer = crate::backend::LeftDrawerKind::parse(raw)
                     .unwrap_or(crate::backend::LeftDrawerKind::None);
                 TestStep::SetLeftDrawer { drawer }

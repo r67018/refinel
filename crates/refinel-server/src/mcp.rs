@@ -1,17 +1,17 @@
 use crate::protocol::VariantProposalInput;
 use crate::session::{BatchEdit, DEFAULT_DRAG_LOCK_TIMEOUT, DevSession};
-use refinel_core::{RemoveTarget, RenameTarget, RewriteOp, UpsertTarget};
 use refinel_core::ast::{LiteralValue, TokenCategory};
+use refinel_core::components::parse_component_param_kind;
 use refinel_core::document::{
     ActionSpec, ComponentParamSpec, ComponentSpec, DerivedSpec, EnumSpec, ExprSpec, FnSpec,
     NodeSpec, NodeStateSpec, PropValueSpec, RecordSpec, ScreenChangeHookSpec, ScreenHookSpec,
     ScreenSpec, StateSpec, StyleSpec, TickSpec,
 };
-use refinel_core::components::parse_component_param_kind;
 use refinel_core::printer::render_screen_document;
 use refinel_core::schema::{
     LANGUAGE_REFERENCE_TOPICS, all_view_kind_tags, language_reference_json,
 };
+use refinel_core::{RemoveTarget, RenameTarget, RewriteOp, UpsertTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -574,9 +574,7 @@ pub(crate) async fn execute_local_tool_with_undo_group(
                 .wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT)
                 .await
             {
-                return Err(
-                    "timed out waiting for active user drag lock to release".to_string()
-                );
+                return Err("timed out waiting for active user drag lock to release".to_string());
             }
             let result = session
                 .upsert_component(component, file, import, expected_revision, undo_group_id)
@@ -592,9 +590,7 @@ pub(crate) async fn execute_local_tool_with_undo_group(
                 .wait_for_drag_lock_release(DEFAULT_DRAG_LOCK_TIMEOUT)
                 .await
             {
-                return Err(
-                    "timed out waiting for active user drag lock to release".to_string()
-                );
+                return Err("timed out waiting for active user drag lock to release".to_string());
             }
             let result = session
                 .remove_component(&name, file, expected_revision, undo_group_id)
@@ -1158,7 +1154,10 @@ async fn parse_edit_tool_ops_with_screen(
     let apply_node_screen = |ops: Vec<RewriteOp>| -> Result<Vec<RewriteOp>, String> {
         let explicit_screen = optional_screen_name(arguments)?;
         Ok(match explicit_screen.as_deref() {
-            Some(screen) => ops.into_iter().map(|op| op.with_default_screen(screen)).collect(),
+            Some(screen) => ops
+                .into_iter()
+                .map(|op| op.with_default_screen(screen))
+                .collect(),
             None => ops,
         })
     };
@@ -1192,10 +1191,7 @@ async fn parse_edit_tool_ops_with_screen(
         "replace_node" => {
             let node_id = require_string_arg(arguments, "node_id")?;
             let node = parse_node_arg(arguments, "node")?;
-            apply_node_screen(vec![RewriteOp::ReplaceNodeTree {
-                node_id,
-                node,
-            }])
+            apply_node_screen(vec![RewriteOp::ReplaceNodeTree { node_id, node }])
         }
         "remove_node" => {
             let node_id = require_string_arg(arguments, "node_id")?;
@@ -1270,15 +1266,14 @@ async fn parse_edit_tool_ops_with_screen(
                             dark: optional_string_arg(arguments, "dark")?,
                         },
                         TokenCategory::Space | TokenCategory::Radius => {
-                            let value = arguments
-                                .get("value")
-                                .and_then(Value::as_f64)
-                                .ok_or_else(|| {
+                            let value = arguments.get("value").and_then(Value::as_f64).ok_or_else(
+                                || {
                                     format!(
                                         "upsert token '{}' requires numeric 'value'",
                                         category.as_str()
                                     )
-                                })?;
+                                },
+                            )?;
                             UpsertTarget::NumberToken {
                                 category,
                                 name,
@@ -1522,15 +1517,16 @@ async fn parse_edit_tool_ops_with_screen(
                     dark: optional_string_arg(arguments, "dark")?,
                 },
                 TokenCategory::Space | TokenCategory::Radius => {
-                    let value = arguments
-                        .get("value")
-                        .and_then(Value::as_f64)
-                        .ok_or_else(|| {
-                            format!(
-                                "upsert_token '{}' requires numeric 'value'",
-                                category.as_str()
-                            )
-                        })?;
+                    let value =
+                        arguments
+                            .get("value")
+                            .and_then(Value::as_f64)
+                            .ok_or_else(|| {
+                                format!(
+                                    "upsert_token '{}' requires numeric 'value'",
+                                    category.as_str()
+                                )
+                            })?;
                     UpsertTarget::NumberToken {
                         category,
                         name,
@@ -1652,10 +1648,7 @@ async fn parse_edit_tool_ops_with_screen(
             let screen_name = if shared {
                 None
             } else {
-                Some(
-                    optional_screen_name(arguments)?
-                        .unwrap_or_else(|| active_screen.to_string()),
-                )
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()))
             };
             let state: StateSpec = serde_json::from_value(arguments.clone())
                 .map_err(|e| format!("invalid state: {e}"))?;
@@ -1672,10 +1665,7 @@ async fn parse_edit_tool_ops_with_screen(
             let screen_name = if shared {
                 None
             } else {
-                Some(
-                    optional_screen_name(arguments)?
-                        .unwrap_or_else(|| active_screen.to_string()),
-                )
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()))
             };
             let name = require_string_arg(arguments, "name")?;
             Ok(vec![RewriteOp::Remove {
@@ -1691,10 +1681,7 @@ async fn parse_edit_tool_ops_with_screen(
             let screen_name = if shared {
                 None
             } else {
-                Some(
-                    optional_screen_name(arguments)?
-                        .unwrap_or_else(|| active_screen.to_string()),
-                )
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()))
             };
             let derived: DerivedSpec = serde_json::from_value(arguments.clone())
                 .map_err(|e| format!("invalid derived: {e}"))?;
@@ -1711,10 +1698,7 @@ async fn parse_edit_tool_ops_with_screen(
             let screen_name = if shared {
                 None
             } else {
-                Some(
-                    optional_screen_name(arguments)?
-                        .unwrap_or_else(|| active_screen.to_string()),
-                )
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()))
             };
             let name = require_string_arg(arguments, "name")?;
             Ok(vec![RewriteOp::Remove {
@@ -1730,10 +1714,7 @@ async fn parse_edit_tool_ops_with_screen(
             let screen_name = if shared {
                 None
             } else {
-                Some(
-                    optional_screen_name(arguments)?
-                        .unwrap_or_else(|| active_screen.to_string()),
-                )
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()))
             };
             let action: ActionSpec = serde_json::from_value(arguments.clone())
                 .map_err(|e| format!("invalid action: {e}"))?;
@@ -1750,10 +1731,7 @@ async fn parse_edit_tool_ops_with_screen(
             let screen_name = if shared {
                 None
             } else {
-                Some(
-                    optional_screen_name(arguments)?
-                        .unwrap_or_else(|| active_screen.to_string()),
-                )
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()))
             };
             let name = require_string_arg(arguments, "name")?;
             Ok(vec![RewriteOp::Remove {
@@ -1765,9 +1743,8 @@ async fn parse_edit_tool_ops_with_screen(
             }])
         }
         "upsert_tick" => {
-            let screen_name = Some(
-                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
-            );
+            let screen_name =
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()));
             let tick: TickSpec = serde_json::from_value(arguments.clone())
                 .map_err(|e| format!("invalid tick: {e}"))?;
             Ok(vec![RewriteOp::Upsert {
@@ -1775,9 +1752,8 @@ async fn parse_edit_tool_ops_with_screen(
             }])
         }
         "remove_tick" => {
-            let screen_name = Some(
-                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
-            );
+            let screen_name =
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()));
             let action = arguments
                 .get("action")
                 .or_else(|| arguments.get("name"))
@@ -1793,9 +1769,8 @@ async fn parse_edit_tool_ops_with_screen(
             }])
         }
         "upsert_on_appear" => {
-            let screen_name = Some(
-                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
-            );
+            let screen_name =
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()));
             let hook: ScreenHookSpec = serde_json::from_value(arguments.clone())
                 .map_err(|e| format!("invalid on_appear hook: {e}"))?;
             Ok(vec![RewriteOp::Upsert {
@@ -1803,9 +1778,8 @@ async fn parse_edit_tool_ops_with_screen(
             }])
         }
         "remove_on_appear" => {
-            let screen_name = Some(
-                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
-            );
+            let screen_name =
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()));
             let action = arguments
                 .get("action")
                 .or_else(|| arguments.get("name"))
@@ -1821,9 +1795,8 @@ async fn parse_edit_tool_ops_with_screen(
             }])
         }
         "upsert_on_disappear" => {
-            let screen_name = Some(
-                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
-            );
+            let screen_name =
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()));
             let hook: ScreenHookSpec = serde_json::from_value(arguments.clone())
                 .map_err(|e| format!("invalid on_disappear hook: {e}"))?;
             Ok(vec![RewriteOp::Upsert {
@@ -1831,9 +1804,8 @@ async fn parse_edit_tool_ops_with_screen(
             }])
         }
         "remove_on_disappear" => {
-            let screen_name = Some(
-                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
-            );
+            let screen_name =
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()));
             let action = arguments
                 .get("action")
                 .or_else(|| arguments.get("name"))
@@ -1849,9 +1821,8 @@ async fn parse_edit_tool_ops_with_screen(
             }])
         }
         "upsert_on_change" => {
-            let screen_name = Some(
-                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
-            );
+            let screen_name =
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()));
             let hook: ScreenChangeHookSpec = serde_json::from_value(arguments.clone())
                 .map_err(|e| format!("invalid on_change hook: {e}"))?;
             Ok(vec![RewriteOp::Upsert {
@@ -1859,9 +1830,8 @@ async fn parse_edit_tool_ops_with_screen(
             }])
         }
         "remove_on_change" => {
-            let screen_name = Some(
-                optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()),
-            );
+            let screen_name =
+                Some(optional_screen_name(arguments)?.unwrap_or_else(|| active_screen.to_string()));
             let action = arguments
                 .get("action")
                 .or_else(|| arguments.get("name"))
@@ -2258,10 +2228,7 @@ fn summarize_node_value(node: &Value) -> Value {
         out.insert("props".to_string(), Value::Object(brief));
     }
     if let Some(condition) = node.get("condition") {
-        out.insert(
-            "condition".to_string(),
-            brief_summary_value(condition, 80),
-        );
+        out.insert("condition".to_string(), brief_summary_value(condition, 80));
     }
     if let Some(for_loop) = node.get("for") {
         out.insert("for".to_string(), brief_summary_value(for_loop, 80));
@@ -2465,18 +2432,16 @@ pub(crate) fn parse_update_node_ops(arguments: &Value) -> Result<Vec<RewriteOp>,
         .map(normalize_icon_ref);
 
     if let Some(upsert_val) = arguments.get("upsert_state").filter(|v| !v.is_null()) {
-        let node_id = node_id.ok_or_else(|| {
-            "update_node with 'upsert_state' requires 'node_id'".to_string()
-        })?;
+        let node_id = node_id
+            .ok_or_else(|| "update_node with 'upsert_state' requires 'node_id'".to_string())?;
         let state: NodeStateSpec = serde_json::from_value(upsert_val.clone())
             .map_err(|e| format!("invalid 'upsert_state': {e}"))?;
         return Ok(vec![RewriteOp::UpsertNodeState { node_id, state }]);
     }
 
     if let Some(remove_state_name) = arguments.get("remove_state").and_then(Value::as_str) {
-        let node_id = node_id.ok_or_else(|| {
-            "update_node with 'remove_state' requires 'node_id'".to_string()
-        })?;
+        let node_id = node_id
+            .ok_or_else(|| "update_node with 'remove_state' requires 'node_id'".to_string())?;
         return Ok(vec![RewriteOp::RemoveNodeState {
             node_id,
             state_name: remove_state_name.to_string(),
@@ -2587,8 +2552,8 @@ pub(crate) fn parse_update_node_ops(arguments: &Value) -> Result<Vec<RewriteOp>,
     }
 
     if let Some(props_val) = arguments.get("props").filter(|v| !v.is_null()) {
-        let node_id = node_id
-            .ok_or_else(|| "update_node with 'props' requires 'node_id'".to_string())?;
+        let node_id =
+            node_id.ok_or_else(|| "update_node with 'props' requires 'node_id'".to_string())?;
         let props = props_val
             .as_object()
             .ok_or_else(|| "'props' must be an object".to_string())?;
@@ -2745,15 +2710,12 @@ pub(crate) fn parse_update_node_ops(arguments: &Value) -> Result<Vec<RewriteOp>,
 
 fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<RewriteOp, String> {
     if let Some(obj) = val.as_object() {
-        let is_legacy_literal = obj
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|kind| {
-                matches!(
-                    kind,
-                    "str" | "int" | "float" | "percent" | "bool" | "keyword"
-                )
-            });
+        let is_legacy_literal = obj.get("type").and_then(Value::as_str).is_some_and(|kind| {
+            matches!(
+                kind,
+                "str" | "int" | "float" | "percent" | "bool" | "keyword"
+            )
+        });
         if is_legacy_literal {
             let lit: LiteralValue = serde_json::from_value(val.clone())
                 .map_err(|e| format!("invalid LiteralValue object: {e}"))?;
@@ -2766,12 +2728,18 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
         let normalized = match obj.get("kind").and_then(Value::as_str) {
             Some("radial-gradient") => {
                 let mut map = obj.clone();
-                map.insert("kind".to_string(), Value::String("radial_gradient".to_string()));
+                map.insert(
+                    "kind".to_string(),
+                    Value::String("radial_gradient".to_string()),
+                );
                 Value::Object(map)
             }
             Some("linear-gradient") => {
                 let mut map = obj.clone();
-                map.insert("kind".to_string(), Value::String("linear_gradient".to_string()));
+                map.insert(
+                    "kind".to_string(),
+                    Value::String("linear_gradient".to_string()),
+                );
                 Value::Object(map)
             }
             _ => val.clone(),
@@ -2809,8 +2777,7 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
             if matches!(
                 prop.as_str(),
                 "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
-            )
-                && let Some(number) = s.trim().strip_suffix('%')
+            ) && let Some(number) = s.trim().strip_suffix('%')
                 && let Ok(value) = number.trim().parse::<f64>()
                 && value.is_finite()
             {
@@ -2892,8 +2859,8 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     | "transition"
                     | "layout-direction"
                     | "position"
-            )
-                || (matches!(prop.as_str(), "width" | "height") && s.eq_ignore_ascii_case("fill"))
+            ) || (matches!(prop.as_str(), "width" | "height")
+                && s.eq_ignore_ascii_case("fill"))
                 || (prop == "font"
                     && matches!(
                         s.as_str(),
@@ -2925,8 +2892,7 @@ fn parse_node_prop_value(node_id: String, prop: String, val: &Value) -> Result<R
                     | "underline"
                     | "strikethrough"
                     | "visible"
-            )
-                && let Some(b) = parse_bool_literal_string(s)
+            ) && let Some(b) = parse_bool_literal_string(s)
             {
                 Ok(RewriteOp::SetNodePropLiteral {
                     node_id,

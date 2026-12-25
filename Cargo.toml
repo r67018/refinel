@@ -7,8 +7,7 @@ members = [
     "crates/refinel-studio-ui",
     "crates/refinel-studio",
     "crates/refinel-cli",
-    "crates/refinel-target-swiftui",
-    "crates/refinel-target-compose",
+    "crates/refinel-codegen",
 ]
 
 [workspace.package]

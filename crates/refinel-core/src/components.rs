@@ -313,12 +313,8 @@ struct ResolveState<F> {
 
 impl<F: FnMut(&str) -> Result<String, String>> ResolveState<F> {
     fn push_virtual_diag(&mut self, code: &str, message: impl Into<String>, span: Span) {
-        self.diagnostics.push(diagnostic_at(
-            &self.virtual_source,
-            code,
-            message,
-            span,
-        ));
+        self.diagnostics
+            .push(diagnostic_at(&self.virtual_source, code, message, span));
     }
 
     fn load_module(&mut self, key: &str, import_span: Span) {
@@ -413,9 +409,7 @@ impl<F: FnMut(&str) -> Result<String, String>> ResolveState<F> {
                 "component" => module_components.push(form.clone()),
                 other => self.push_virtual_diag(
                     "parse_error",
-                    format!(
-                        "unknown component file form '{other}' (expected import or component)"
-                    ),
+                    format!("unknown component file form '{other}' (expected import or component)"),
                     form.span,
                 ),
             }
@@ -453,12 +447,7 @@ fn error_report(diagnostics: Vec<Diagnostic>) -> VerifyReport {
     }
 }
 
-fn diagnostic_at(
-    source: &str,
-    code: &str,
-    message: impl Into<String>,
-    span: Span,
-) -> Diagnostic {
+fn diagnostic_at(source: &str, code: &str, message: impl Into<String>, span: Span) -> Diagnostic {
     let loc = span_to_line_col(source, span.start);
     Diagnostic {
         severity: Severity::Error,
@@ -511,7 +500,9 @@ pub fn validate_component_spec(component: &ComponentSpec) -> Result<(), String> 
         ));
     }
     if ViewKind::from_tag(name).is_some() || name == "slot" {
-        return Err(format!("component name '{name}' is reserved for a built-in node"));
+        return Err(format!(
+            "component name '{name}' is reserved for a built-in node"
+        ));
     }
     let mut seen = HashSet::new();
     for param in &component.params {
@@ -554,8 +545,8 @@ fn prop_value_spec_to_ast(value: &PropValueSpec) -> Result<PropValue, String> {
             name: name.clone(),
             raw: format!(":asset/{name}"),
         }),
-        PropValueSpec::LinearGradient { angle, stops } => Ok(PropValue::LinearGradient(
-            crate::ast::LinearGradient {
+        PropValueSpec::LinearGradient { angle, stops } => {
+            Ok(PropValue::LinearGradient(crate::ast::LinearGradient {
                 angle: *angle,
                 angle_span: crate::span::Span::new(0, 0),
                 stops: stops
@@ -569,10 +560,10 @@ fn prop_value_spec_to_ast(value: &PropValueSpec) -> Result<PropValue, String> {
                     })
                     .collect(),
                 span: crate::span::Span::new(0, 0),
-            },
-        )),
-        PropValueSpec::RadialGradient { stops } => Ok(PropValue::RadialGradient(
-            crate::ast::RadialGradient {
+            }))
+        }
+        PropValueSpec::RadialGradient { stops } => {
+            Ok(PropValue::RadialGradient(crate::ast::RadialGradient {
                 stops: stops
                     .iter()
                     .map(|s| crate::ast::GradientStop {
@@ -584,8 +575,8 @@ fn prop_value_spec_to_ast(value: &PropValueSpec) -> Result<PropValue, String> {
                     })
                     .collect(),
                 span: crate::span::Span::new(0, 0),
-            },
-        )),
+            }))
+        }
         PropValueSpec::ActionCall { .. } => {
             Err("action parameters cannot have default values".to_string())
         }
@@ -611,10 +602,9 @@ fn validate_param_default(
             ComponentParamKind::Value(ValueType::Float),
             PropValue::Literal(LiteralValue::Int(_) | LiteralValue::Float(_)),
         ) => true,
-        (
-            ComponentParamKind::Value(ValueType::Bool),
-            PropValue::Literal(LiteralValue::Bool(_)),
-        ) => true,
+        (ComponentParamKind::Value(ValueType::Bool), PropValue::Literal(LiteralValue::Bool(_))) => {
+            true
+        }
         (
             ComponentParamKind::Value(ValueType::String),
             PropValue::Literal(LiteralValue::Str(_)),

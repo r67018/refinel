@@ -19,6 +19,8 @@
             rustfmt
             clippy
             sccache
+            jdk17
+            gradle
           ];
         };
       });

@@ -7,8 +7,7 @@ license.workspace = true
 [dependencies]
 clap.workspace = true
 refinel-core = { path = "../refinel-core" }
-refinel-target-compose = { path = "../refinel-target-compose" }
-refinel-target-swiftui = { path = "../refinel-target-swiftui" }
+refinel-codegen = { path = "../refinel-codegen" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

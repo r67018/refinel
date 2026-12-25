@@ -1,20 +1,19 @@
 use crate::backend::StudioClientState;
-use crate::canvas_view::{
-    self, CanvasCallbacks, CanvasRenderOptions, NodeBoundsRegistry,
-};
+use crate::canvas_view::{self, CanvasCallbacks, CanvasRenderOptions, NodeBoundsRegistry};
 use crate::fonts::FontCatalog;
 use crate::text_input::StudioTextInput;
 use crate::theme::ResolvedTheme;
 use crate::widgets;
-use refinel_core::RuntimeValue;
 use gpui::{AnyElement, Entity, FontWeight, Window, div, prelude::*, px};
+use refinel_core::RuntimeValue;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 pub struct ComparisonCallbacks {
     pub on_adopt_variant: Rc<dyn Fn(String, &mut Window, &mut gpui::App)>,
-    pub on_invoke_variant_action: Rc<dyn Fn(String, String, Vec<RuntimeValue>, &mut Window, &mut gpui::App)>,
+    pub on_invoke_variant_action:
+        Rc<dyn Fn(String, String, Vec<RuntimeValue>, &mut Window, &mut gpui::App)>,
 }
 
 /// Side-by-side live comparison mode for AI-proposed UI variants.

@@ -834,7 +834,9 @@ impl AiChatEngine {
             {
                 return msg;
             }
-            return self.run_live_ai_agent(req_seq, &cfg, trimmed, &cancel).await;
+            return self
+                .run_live_ai_agent(req_seq, &cfg, trimmed, &cancel)
+                .await;
         }
 
         let selection = self.session.get_selection().await;
@@ -1070,9 +1072,7 @@ impl AiChatEngine {
                 break;
             }
 
-            if !removed_target_node
-                && let AgentTarget::Node { node_id } = &current_target
-            {
+            if !removed_target_node && let AgentTarget::Node { node_id } = &current_target {
                 let (snapshot, _) = self.session.snapshot().await;
                 if snapshot.tree.find_by_id(node_id).is_none() {
                     missing_node_error =
@@ -1326,20 +1326,21 @@ impl AiChatEngine {
             }
 
             let turn_is_pure_edit = !turn_out.tool_calls.is_empty()
-                && turn_out.tool_calls.iter().all(|call| match &current_target {
-                    AgentTarget::Screen => {
-                        is_mutating_tool(&call.name) || call.name == "propose_variants"
-                    }
-                    AgentTarget::Node { .. } => {
-                        matches!(call.name.as_str(), "update_node" | "rename" | "remove")
-                    }
-                });
+                && turn_out
+                    .tool_calls
+                    .iter()
+                    .all(|call| match &current_target {
+                        AgentTarget::Screen => {
+                            is_mutating_tool(&call.name) || call.name == "propose_variants"
+                        }
+                        AgentTarget::Node { .. } => {
+                            matches!(call.name.as_str(), "update_node" | "rename" | "remove")
+                        }
+                    });
 
             // Keep intermediate commentary from multi-turn tool use in the visible chat log,
             // except when this turn only performs edits and may finish immediately.
-            if !turn_text.is_empty()
-                && matches!(target, AgentTarget::Screen)
-                && !turn_is_pure_edit
+            if !turn_text.is_empty() && matches!(target, AgentTarget::Screen) && !turn_is_pure_edit
             {
                 self.push_message_for_request(
                     req_seq,
@@ -1470,10 +1471,7 @@ impl AiChatEngine {
                 }
                 break;
             }
-            if !turn_text.is_empty()
-                && matches!(target, AgentTarget::Screen)
-                && turn_is_pure_edit
-            {
+            if !turn_text.is_empty() && matches!(target, AgentTarget::Screen) && turn_is_pure_edit {
                 self.push_message_for_request(
                     req_seq,
                     ChatRole::Assistant,
@@ -2301,7 +2299,10 @@ impl AiChatEngine {
             } else {
                 sanitize_reply(&format!("{}\n{}", partial.trim(), err_msg))
             };
-            if !outcome.executed_tools.is_empty() || outcome.applied_edit || outcome.proposed_variants {
+            if !outcome.executed_tools.is_empty()
+                || outcome.applied_edit
+                || outcome.proposed_variants
+            {
                 let mut conversation = outcome.conversation;
                 sanitize_conversation_history(&mut conversation);
                 if matches!(
@@ -2495,9 +2496,7 @@ impl AiChatEngine {
         let outcome = self
             .run_live_agent(req_seq, cfg, &target, user_prompt, cancel)
             .await;
-        let final_node_id = outcome
-            .final_node_id
-            .unwrap_or_else(|| node_id.to_string());
+        let final_node_id = outcome.final_node_id.unwrap_or_else(|| node_id.to_string());
         if let Some(err) = outcome.missing_node_error {
             return self.finish_node_ai_for_request(req_seq, final_node_id, None, Some(err));
         }
@@ -2513,12 +2512,7 @@ impl AiChatEngine {
                 None,
             )
         } else if !outcome.final_reply.trim().is_empty() {
-            self.finish_node_ai_for_request(
-                req_seq,
-                final_node_id,
-                Some(outcome.final_reply),
-                None,
-            )
+            self.finish_node_ai_for_request(req_seq, final_node_id, Some(outcome.final_reply), None)
         } else if outcome.applied_edit {
             self.finish_node_ai_for_request(
                 req_seq,
@@ -2538,7 +2532,9 @@ impl AiChatEngine {
                 req_seq,
                 final_node_id,
                 None,
-                Some(empty_response_message(outcome.empty_finish_reason.as_deref())),
+                Some(empty_response_message(
+                    outcome.empty_finish_reason.as_deref(),
+                )),
             )
         }
     }
@@ -2689,7 +2685,13 @@ impl AiChatEngine {
                 &str,
                 &[&str],
             ) = if mentions_size {
-                ("size", 8.0, 128.0, "サイズ", &["text", "text-field", "button"])
+                (
+                    "size",
+                    8.0,
+                    128.0,
+                    "サイズ",
+                    &["text", "text-field", "button"],
+                )
             } else if mentions_radius {
                 (
                     "radius",
@@ -2742,7 +2744,10 @@ impl AiChatEngine {
                 status: ToolRunStatus::Success,
             };
             let visible = format!("{}を {} に変更しました。", prop_label, clamped);
-            let history = format!("{} の{}を {} に変更しました。", target.id, prop_label, clamped);
+            let history = format!(
+                "{} の{}を {} に変更しました。",
+                target.id, prop_label, clamped
+            );
             return Some((visible, history, vec![rec]));
         }
 
@@ -2841,9 +2846,7 @@ impl AiChatEngine {
             return Some((visible, history, vec![rec]));
         }
 
-        if has_placeholder_intent
-            && let Some(new_text) = quoted_text
-        {
+        if has_placeholder_intent && let Some(new_text) = quoted_text {
             let target = pick_strict_prop_target(
                 root,
                 selection.as_ref(),
@@ -2882,9 +2885,7 @@ impl AiChatEngine {
             return Some((visible, history, vec![rec]));
         }
 
-        if has_label_intent
-            && let Some(new_text) = quoted_text
-        {
+        if has_label_intent && let Some(new_text) = quoted_text {
             let target = pick_strict_prop_target(
                 root,
                 selection.as_ref(),
@@ -3058,8 +3059,9 @@ impl AiChatEngine {
         if let Some((hex, label)) = detect_color(prompt, &norm, &lower) {
             let wants_bg =
                 norm.contains("背景") || lower.contains("bg") || lower.contains("background");
-            let wants_text_color =
-                norm.contains("文字色") || norm.contains("テキスト色") || lower.contains("text color");
+            let wants_text_color = norm.contains("文字色")
+                || norm.contains("テキスト色")
+                || lower.contains("text color");
             let color_prop = if wants_bg {
                 "bg"
             } else if wants_text_color || node.kind == "text" {
@@ -3746,7 +3748,10 @@ async fn build_inline_context(
                             }
                             // Keep the enclosing card/container subtree (up to 3 levels above selection,
                             // avoiding the top-level list container at depth <= 2) in full detail.
-                            let focus_idx = path.len().saturating_sub(4).max(2.min(path.len().saturating_sub(1)));
+                            let focus_idx = path
+                                .len()
+                                .saturating_sub(4)
+                                .max(2.min(path.len().saturating_sub(1)));
                             if let Some(focus_id) = path.get(focus_idx)
                                 && let Some(focus_node) = find_json_node_by_id(view, focus_id)
                             {
@@ -3771,7 +3776,8 @@ async fn build_inline_context(
                         }
                     }
                     if !keep_full.is_empty() {
-                        let compacted_view = compact_large_view_tree(view, &keep_full, &ancestors, 0);
+                        let compacted_view =
+                            compact_large_view_tree(view, &keep_full, &ancestors, 0);
                         if let Some(screen_obj) = screen.as_object_mut() {
                             screen_obj.insert("view".to_string(), compacted_view);
                             compacted_large = true;
@@ -3786,7 +3792,9 @@ async fn build_inline_context(
                 payload.insert("compacted".to_string(), json!(true));
                 payload.insert(
                     "compacted_hint".to_string(),
-                    json!("collapsed:true は省略済み。詳細が必要なら get_document {node_id} で取得"),
+                    json!(
+                        "collapsed:true は省略済み。詳細が必要なら get_document {node_id} で取得"
+                    ),
                 );
             }
             if !state_resp.state.is_empty() {
@@ -3847,7 +3855,9 @@ fn resolve_node_spec_in_document(
     node_id: &str,
     resolved_node: Option<&RenderNode>,
 ) -> Value {
-    let base_id = node_id.split_once('#').map_or(node_id, |(prefix, _)| prefix);
+    let base_id = node_id
+        .split_once('#')
+        .map_or(node_id, |(prefix, _)| prefix);
     let screens = doc_val.get("screens").and_then(Value::as_array);
     let active_view = screens.and_then(|arr| {
         arr.iter()
@@ -4105,18 +4115,9 @@ fn turn_only_staged_unmounted_definitions(
                 saw_mounted_or_existing_edit = true;
             }
         }
-        "upsert"
-        | "upsert_action"
-        | "upsert_state"
-        | "upsert_derived"
-        | "upsert_token"
-        | "upsert_style"
-        | "upsert_asset"
-        | "upsert_record"
-        | "upsert_enum"
-        | "upsert_function"
-        | "upsert_tick"
-        | "set_capabilities" => {}
+        "upsert" | "upsert_action" | "upsert_state" | "upsert_derived" | "upsert_token"
+        | "upsert_style" | "upsert_asset" | "upsert_record" | "upsert_enum" | "upsert_function"
+        | "upsert_tick" | "set_capabilities" => {}
         _ => {
             saw_mounted_or_existing_edit = true;
         }
@@ -4169,8 +4170,9 @@ fn empty_response_message(finish_reason: Option<&str>) -> String {
         Some("malformed_function_call" | "unexpected_tool_call") => {
             "変更内容の生成に失敗しました。指示を小さく分けて再度お試しください。".to_string()
         }
-        _ => "モデルから空の応答が返りました。指示を小さく分けるか、再度お試しください。"
-            .to_string(),
+        _ => {
+            "モデルから空の応答が返りました。指示を小さく分けるか、再度お試しください。".to_string()
+        }
     }
 }
 
@@ -4213,12 +4215,20 @@ pub(crate) fn validate_screen_scoped_tool_call_with_policy(
             let allow_additional_screens = allow_new_screens || batch_updates_active_screen;
             for (idx, edit) in edits.iter().enumerate() {
                 if edit.get("op").and_then(Value::as_str) == Some("replace_screen") {
-                    validate_replace_screen_arguments(active_screen, edit, allow_additional_screens)
-                        .map_err(|err| format!("edits[{idx}]: {err}"))?;
+                    validate_replace_screen_arguments(
+                        active_screen,
+                        edit,
+                        allow_additional_screens,
+                    )
+                    .map_err(|err| format!("edits[{idx}]: {err}"))?;
                 } else if edit.get("tool").and_then(Value::as_str) == Some("replace_screen") {
                     let args = edit.get("arguments").unwrap_or(&Value::Null);
-                    validate_replace_screen_arguments(active_screen, args, allow_additional_screens)
-                        .map_err(|err| format!("edits[{idx}]: {err}"))?;
+                    validate_replace_screen_arguments(
+                        active_screen,
+                        args,
+                        allow_additional_screens,
+                    )
+                    .map_err(|err| format!("edits[{idx}]: {err}"))?;
                 }
             }
             Ok(())
@@ -4322,9 +4332,7 @@ fn renamed_node_id_from_call(
         }
     };
 
-    if tool_name == "rename"
-        && arguments.get("target").and_then(Value::as_str) == Some("node")
-    {
+    if tool_name == "rename" && arguments.get("target").and_then(Value::as_str) == Some("node") {
         let req_id = arguments
             .get("from")
             .or_else(|| arguments.get("node_id"))
@@ -4406,9 +4414,7 @@ pub(crate) fn validate_node_scoped_tool_call(
         | "get_state"
         | "get_language_reference"
         | "verify"
-        | "compile" => {
-            Ok(())
-        }
+        | "compile" => Ok(()),
         "rename" => {
             let target = arguments
                 .get("target")
@@ -4524,8 +4530,7 @@ pub(crate) fn validate_node_scoped_tool_call(
                             "個別調整モードのため要素の移動や追加はできません。対象コンポーネント {target_node_id} のプロパティのみ編集してください"
                         ));
                     }
-                    RewriteOp::UpdateColorToken { .. }
-                    | RewriteOp::UpdateNumberToken { .. } => {
+                    RewriteOp::UpdateColorToken { .. } | RewriteOp::UpdateNumberToken { .. } => {
                         return Err(format!(
                             "個別調整モードのため共有トークンは変更できません。対象コンポーネント {target_node_id} へ直接プロパティを設定してください"
                         ));
@@ -4854,9 +4859,7 @@ fn format_upsert_detail(args: &Value) -> String {
         "function" => "処理を変更".to_string(),
         "state" => "状態を変更".to_string(),
         "derived" => "派生状態を変更".to_string(),
-        "action" | "tick" | "on_appear" | "on_disappear" | "on_change" => {
-            "動きを変更".to_string()
-        }
+        "action" | "tick" | "on_appear" | "on_disappear" | "on_change" => "動きを変更".to_string(),
         _ => "構成を変更".to_string(),
     }
 }
@@ -4937,9 +4940,7 @@ fn format_remove_detail(args: &Value) -> String {
             .unwrap_or_else(|| "画像を削除".to_string()),
         "state" => "状態を削除".to_string(),
         "derived" => "派生状態を削除".to_string(),
-        "action" | "tick" | "on_appear" | "on_disappear" | "on_change" => {
-            "動きを削除".to_string()
-        }
+        "action" | "tick" | "on_appear" | "on_disappear" | "on_change" => "動きを削除".to_string(),
         "function" => "処理を削除".to_string(),
         "record" | "enum" => "データ構成を削除".to_string(),
         _ => "削除".to_string(),
@@ -5235,18 +5236,19 @@ mod tests {
             extract_single_quoted_text("入力欄のプレースホルダーを「メモを入力」に変えて"),
             Some("メモを入力".to_string())
         );
-        assert_eq!(
-            extract_single_quoted_text("「A」と「B」に変えて"),
-            None
-        );
+        assert_eq!(extract_single_quoted_text("「A」と「B」に変えて"), None);
     }
 
     #[test]
     fn explicit_two_variant_request_filter_distinguishes_counts() {
-        assert!(is_explicit_two_variant_request("この画面のデザインを2案比較して"));
+        assert!(is_explicit_two_variant_request(
+            "この画面のデザインを2案比較して"
+        ));
         assert!(is_explicit_two_variant_request("比較案を出して"));
         assert!(!is_explicit_two_variant_request("3案比較して"));
-        assert!(!is_explicit_two_variant_request("全体的に見やすくモダンに整えて"));
+        assert!(!is_explicit_two_variant_request(
+            "全体的に見やすくモダンに整えて"
+        ));
     }
 
     #[test]
@@ -5320,12 +5322,22 @@ mod tests {
             }
         });
         assert!(
-            validate_screen_scoped_tool_call_with_policy("Game", "replace_screen", &new_screen, false)
-                .is_err()
+            validate_screen_scoped_tool_call_with_policy(
+                "Game",
+                "replace_screen",
+                &new_screen,
+                false
+            )
+            .is_err()
         );
         assert!(
-            validate_screen_scoped_tool_call_with_policy("Game", "replace_screen", &new_screen, true)
-                .is_ok()
+            validate_screen_scoped_tool_call_with_policy(
+                "Game",
+                "replace_screen",
+                &new_screen,
+                true
+            )
+            .is_ok()
         );
 
         let atomic_multi_screen = json!({
@@ -5367,8 +5379,13 @@ mod tests {
             }
         });
         assert!(
-            validate_screen_scoped_tool_call_with_policy("Game", "replace_screen", &mismatched, true)
-                .is_err()
+            validate_screen_scoped_tool_call_with_policy(
+                "Game",
+                "replace_screen",
+                &mismatched,
+                true
+            )
+            .is_err()
         );
 
         let atomic_mismatched = json!({
@@ -5503,11 +5520,7 @@ mod tests {
 
     async fn spawn_mock_openai_server(
         responses: Vec<String>,
-    ) -> (
-        String,
-        Arc<Mutex<Vec<String>>>,
-        tokio::task::JoinHandle<()>,
-    ) {
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -5773,7 +5786,11 @@ mod tests {
         let reply = engine.send_user_message("ECアプリを作って").await;
         server.await.expect("mock server done");
 
-        assert_eq!(recorded.lock().unwrap().len(), 2, "must continue to turn 2 after staging new component");
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            2,
+            "must continue to turn 2 after staging new component"
+        );
         assert_eq!(reply.content, "複数の変更を適用しました。");
         let doc = session.get_document().await.document;
         assert!(doc.components.iter().any(|c| c.name == "ProductCard"));
@@ -5783,11 +5800,7 @@ mod tests {
 
     async fn spawn_mock_raw_http_server(
         responses: Vec<String>,
-    ) -> (
-        String,
-        Arc<Mutex<Vec<String>>>,
-        tokio::task::JoinHandle<()>,
-    ) {
+    ) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -5908,7 +5921,11 @@ mod tests {
         let reply = engine.send_user_message("見出しをおしゃれに整えて").await;
         server.await.expect("mock server done");
 
-        assert_eq!(recorded.lock().unwrap().len(), 2, "must retry once after 503");
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            2,
+            "must retry once after 503"
+        );
         assert_eq!(reply.content, "変更を適用しました。");
         assert!(session.get_source().await.source.contains("Recovered"));
     }

@@ -4,8 +4,8 @@ use refinel_core::{ColorPair, PropProvenance, ResolvedPropValue, RewriteOp, Runt
 use refinel_server::{
     AiBackendKind, AiChatEngine, AiConfig, ApiKeySource, AvailableModel, ChatRole, CliPreset,
     ClientMessage, DevSession, McpBackend, McpServer, MemorySecretStore, PreviewOverlay,
-    SecretStore, SecretUpdate, ServerMessage, StoragePaths, ToolRunStatus, build_router_with_ai,
-    UndoHistoryStore, check_server_health, fetch_available_models_with_secrets,
+    SecretStore, SecretUpdate, ServerMessage, StoragePaths, ToolRunStatus, UndoHistoryStore,
+    build_router_with_ai, check_server_health, fetch_available_models_with_secrets,
     secret_ref_for_api_profile, serve_listener_with_ai,
 };
 use serde_json::{Value, json};
@@ -1146,8 +1146,8 @@ async fn undo_redo_history_persists_across_restart_and_discards_stale_history() 
     };
 
     // Fresh project has no persisted undo history.
-    let session = DevSession::load_file_with_storage(&rfl_path, &storage_paths)
-        .expect("load counter.rfl");
+    let session =
+        DevSession::load_file_with_storage(&rfl_path, &storage_paths).expect("load counter.rfl");
     let (_, _, can_undo, can_redo) = session.snapshot_with_history().await;
     assert!(!can_undo);
     assert!(!can_redo);
@@ -1170,8 +1170,8 @@ async fn undo_redo_history_persists_across_restart_and_discards_stale_history() 
     drop(session);
 
     // Restart restores both undo steps.
-    let restarted = DevSession::load_file_with_storage(&rfl_path, &storage_paths)
-        .expect("reload counter.rfl");
+    let restarted =
+        DevSession::load_file_with_storage(&rfl_path, &storage_paths).expect("reload counter.rfl");
     let (_, source, can_undo, can_redo) = restarted.snapshot_with_history().await;
     assert_eq!(source, after_two_edits);
     assert!(can_undo);
@@ -1196,8 +1196,8 @@ async fn undo_redo_history_persists_across_restart_and_discards_stale_history() 
     drop(restarted);
 
     // Restart restores both redo steps even when can_undo is false.
-    let redo_session = DevSession::load_file_with_storage(&rfl_path, &storage_paths)
-        .expect("reload for redo");
+    let redo_session =
+        DevSession::load_file_with_storage(&rfl_path, &storage_paths).expect("reload for redo");
     let (_, source, can_undo, can_redo) = redo_session.snapshot_with_history().await;
     assert_eq!(source, COUNTER_RFL);
     assert!(!can_undo);
@@ -1264,15 +1264,15 @@ async fn undo_history_persists_after_external_file_reload() {
     std::fs::write(&rfl_path, COUNTER_RFL).expect("write counter.rfl");
     let storage_paths = StoragePaths::with_base_dir(tmp.file("storage"));
 
-    let session = DevSession::load_file_with_storage(&rfl_path, &storage_paths)
-        .expect("load counter.rfl");
+    let session =
+        DevSession::load_file_with_storage(&rfl_path, &storage_paths).expect("load counter.rfl");
     let edited = COUNTER_RFL.replace(":size 28", ":size 40");
     std::fs::write(&rfl_path, &edited).expect("write external edit");
     assert!(session.reload_from_disk_if_changed().await.expect("reload"));
     drop(session);
 
-    let restarted = DevSession::load_file_with_storage(&rfl_path, &storage_paths)
-        .expect("reload counter.rfl");
+    let restarted =
+        DevSession::load_file_with_storage(&rfl_path, &storage_paths).expect("reload counter.rfl");
     let (_, source, can_undo, _) = restarted.snapshot_with_history().await;
     assert_eq!(source, edited);
     assert!(can_undo);
@@ -1857,13 +1857,8 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
 
     // Removed or unknown target returns a clear error
     for unsupported in ["web", "winui3", "gtk4", "flutter"] {
-        let (is_err, unknown_verify) = call_mcp_tool(
-            &remote_mcp,
-            103,
-            "verify",
-            json!({ "target": unsupported }),
-        )
-        .await;
+        let (is_err, unknown_verify) =
+            call_mcp_tool(&remote_mcp, 103, "verify", json!({ "target": unsupported })).await;
         assert!(is_err, "expected unsupported error for {unsupported}");
         assert!(
             unknown_verify
@@ -5616,7 +5611,12 @@ async fn openai_screen_tools_advertise_structured_editing_only() {
         !req_text.contains("\"name\":\"get_source\""),
         "screen-scope AI tools must not advertise get_source"
     );
-    for hidden in ["get_selection", "get_state", "insert_node", "replace_screen"] {
+    for hidden in [
+        "get_selection",
+        "get_state",
+        "insert_node",
+        "replace_screen",
+    ] {
         assert!(
             !req_text.contains(&format!("\"name\":\"{hidden}\"")),
             "collapsed screen tools must not advertise {hidden}"
@@ -5956,7 +5956,9 @@ echo '調整しました。'
     assert!(source.contains(":color \"#22AA88\""), "source:\n{source}");
     assert!(!source.contains(":weight :bold"), "source:\n{source}");
 
-    let result = chat.send_node_message("title", "ボタンの角丸も変えて").await;
+    let result = chat
+        .send_node_message("title", "ボタンの角丸も変えて")
+        .await;
     assert!(!result.busy);
     assert!(result.last_error.is_none(), "err: {:?}", result.last_error);
     let (_, source) = session.snapshot().await;
@@ -6002,7 +6004,10 @@ async fn get_document_includes_state_selection_and_compact_summary() {
     );
     assert_eq!(summary["document"]["app"], json!("CounterApp"));
     assert_eq!(summary["document"]["screens"][0]["name"], json!("Home"));
-    assert_eq!(summary["document"]["screens"][0]["view"]["id"], json!("home"));
+    assert_eq!(
+        summary["document"]["screens"][0]["view"]["id"],
+        json!("home")
+    );
     assert_eq!(
         summary["document"]["screens"][0]["states"][0]["name"],
         json!("count")
@@ -6201,10 +6206,11 @@ fn mcp_tool_definitions_stay_compact() {
         .iter()
         .find(|def| def["name"] == "propose_variants")
         .expect("propose_variants definition");
-    let kind_description = propose_variants["inputSchema"]["properties"]["variants"]["items"]
-        ["properties"]["screen"]["properties"]["view"]["description"]
-        .as_str()
-        .expect("view description");
+    let kind_description =
+        propose_variants["inputSchema"]["properties"]["variants"]["items"]["properties"]["screen"]
+            ["properties"]["view"]["description"]
+            .as_str()
+            .expect("view description");
     for kind in refinel_core::ast::ViewKind::ALL {
         assert!(
             kind_description.contains(kind.as_str()),
@@ -6344,7 +6350,10 @@ async fn dev_session_tick_loop_advances_state_and_respects_pause() {
             break;
         }
     }
-    assert!(saw_diff, "expected background tick loop to broadcast state diffs");
+    assert!(
+        saw_diff,
+        "expected background tick loop to broadcast state diffs"
+    );
 
     // Pause ticks (as Edit Mode does) and verify ticks stop advancing.
     session.set_ticks_paused(true);
@@ -6619,11 +6628,7 @@ async fn openai_streaming_executes_first_tool_before_stream_finishes() {
     let mut diff_rx = session.subscribe();
     let chat_task = {
         let chat_c = Arc::clone(&chat);
-        tokio::spawn(async move {
-            chat_c
-                .send_user_message("デザインを複合調整して")
-                .await
-        })
+        tokio::spawn(async move { chat_c.send_user_message("デザインを複合調整して").await })
     };
 
     // First edit must land BEFORE we release the second SSE chunk!
@@ -6751,13 +6756,8 @@ async fn mcp_update_node_manages_component_states_on_same_component() {
     assert!(!is_err, "update state prop failed: {res}");
 
     // Verify get_document exposes states on copy_btn
-    let (is_err, doc_res) = call_mcp_tool(
-        &mcp,
-        3,
-        "get_document",
-        json!({ "node_id": "copy_btn" }),
-    )
-    .await;
+    let (is_err, doc_res) =
+        call_mcp_tool(&mcp, 3, "get_document", json!({ "node_id": "copy_btn" })).await;
     assert!(!is_err, "get_document failed: {doc_res}");
     let btn_view = &doc_res["document"]["screens"][0]["view"];
     assert_eq!(btn_view["id"], json!("copy_btn"));
@@ -7012,7 +7012,10 @@ async fn mcp_components_upsert_insert_document_undo_and_remove_roundtrip() {
         json!({ "name": "StatCard" }),
     )
     .await;
-    assert!(is_err, "remove should fail while component is used: {remove_err}");
+    assert!(
+        is_err,
+        "remove should fail while component is used: {remove_err}"
+    );
     assert!(component_path.exists());
 
     session.undo().await.expect("undo insert");
@@ -7108,7 +7111,10 @@ echo '保存ボタンに変更しました。'
 
     assert!(snap.last_error.is_none(), "unexpected error: {:?}", snap);
     assert_eq!(snap.node_id.as_deref(), Some("save_btn"));
-    assert_eq!(snap.last_reply.as_deref(), Some("保存ボタンに変更しました。"));
+    assert_eq!(
+        snap.last_reply.as_deref(),
+        Some("保存ボタンに変更しました。")
+    );
 
     let updated = std::fs::read_to_string(&rfl_path).expect("read updated rfl");
     assert!(updated.contains("(screen Home"));
@@ -7150,9 +7156,14 @@ echo '保存ボタンを削除しました。'
         cli_command: del_script_path.display().to_string(),
         ..Default::default()
     });
-    let del_snap = chat.send_node_message("save_btn", "このボタンを削除して").await;
+    let del_snap = chat
+        .send_node_message("save_btn", "このボタンを削除して")
+        .await;
     assert!(del_snap.last_error.is_none(), "del error: {:?}", del_snap);
-    assert_eq!(del_snap.last_reply.as_deref(), Some("保存ボタンを削除しました。"));
+    assert_eq!(
+        del_snap.last_reply.as_deref(),
+        Some("保存ボタンを削除しました。")
+    );
     let after_del = std::fs::read_to_string(&rfl_path).expect("read after del");
     assert!(!after_del.contains("save_btn"));
     assert!(
@@ -7213,11 +7224,7 @@ echo '再利用できるバッジを追加しました。'
     let reply = chat
         .send_user_message("再利用できるバッジをコンポーネントにして")
         .await;
-    assert!(
-        reply.content.contains("バッジ"),
-        "reply: {}",
-        reply.content
-    );
+    assert!(reply.content.contains("バッジ"), "reply: {}", reply.content);
     assert!(
         reply
             .tool_calls
@@ -7231,8 +7238,7 @@ echo '再利用できるバッジを追加しました。'
         reply
             .tool_calls
             .iter()
-            .any(|record| record.name == "insert_node"
-                && record.status == ToolRunStatus::Success),
+            .any(|record| record.name == "insert_node" && record.status == ToolRunStatus::Success),
         "tool calls: {:?}",
         reply.tool_calls
     );
@@ -7291,7 +7297,10 @@ async fn deterministic_assistant_handles_screen_app_and_component_renames() {
 
     // Node-scoped offline assistant supports renaming + editing properties together.
     let node_snap = chat
-        .send_node_message("counter_heading", "名前を hero_title にしてサイズを36にして")
+        .send_node_message(
+            "counter_heading",
+            "名前を hero_title にしてサイズを36にして",
+        )
         .await;
     assert!(node_snap.last_error.is_none(), "error: {:?}", node_snap);
     assert_eq!(node_snap.node_id.as_deref(), Some("hero_title"));
@@ -7301,7 +7310,11 @@ async fn deterministic_assistant_handles_screen_app_and_component_renames() {
 
     // Node-scoped offline assistant also supports deleting the target component.
     let del_snap = chat.send_node_message("copy_btn", "削除して").await;
-    assert!(del_snap.last_error.is_none(), "delete error: {:?}", del_snap);
+    assert!(
+        del_snap.last_error.is_none(),
+        "delete error: {:?}",
+        del_snap
+    );
     assert!(!session.get_source().await.source.contains("copy_btn"));
 }
 
@@ -7395,8 +7408,7 @@ async fn component_edit_undo_history_persists_across_restart() {
     )
     .expect("write app");
     let storage_paths = StoragePaths::with_base_dir(tmp.file("storage"));
-    let session =
-        DevSession::load_file_with_storage(&rfl_path, &storage_paths).expect("load app");
+    let session = DevSession::load_file_with_storage(&rfl_path, &storage_paths).expect("load app");
     let rendered_value = |snapshot: &refinel_core::RuntimeSnapshot| -> String {
         snapshot
             .tree
@@ -7423,7 +7435,11 @@ async fn component_edit_undo_history_persists_across_restart() {
     .await;
     assert!(!is_err, "upsert_component failed: {res}");
     assert_eq!(rendered_value(&session.snapshot().await.0), "Two");
-    assert!(std::fs::read_to_string(&component_path).unwrap().contains("\"Two\""));
+    assert!(
+        std::fs::read_to_string(&component_path)
+            .unwrap()
+            .contains("\"Two\"")
+    );
     drop(server);
     drop(session);
 
@@ -7487,7 +7503,10 @@ async fn imported_component_internal_elements_are_editable_in_place() {
     assert_eq!(res["changed"], json!(true));
     let component_after_size =
         std::fs::read_to_string(&component_path).expect("read component file");
-    assert!(component_after_size.contains(":size 20"), "{component_after_size}");
+    assert!(
+        component_after_size.contains(":size 20"),
+        "{component_after_size}"
+    );
     assert_eq!(
         std::fs::read_to_string(&rfl_path).expect("read main"),
         main_source
@@ -7501,10 +7520,16 @@ async fn imported_component_internal_elements_are_editable_in_place() {
         json!({ "node_id": "p/title", "prop": "value", "value": "Updated" }),
     )
     .await;
-    assert!(!is_err, "edit argument-derived component prop failed: {res}");
+    assert!(
+        !is_err,
+        "edit argument-derived component prop failed: {res}"
+    );
     assert_eq!(res["changed"], json!(true));
     let main_after_label = std::fs::read_to_string(&rfl_path).expect("read main");
-    assert!(main_after_label.contains(":label \"Updated\""), "{main_after_label}");
+    assert!(
+        main_after_label.contains(":label \"Updated\""),
+        "{main_after_label}"
+    );
     assert!(
         std::fs::read_to_string(&component_path)
             .unwrap()
@@ -7531,7 +7556,10 @@ async fn imported_component_internal_elements_are_editable_in_place() {
     assert!(!is_err, "edit component text failed: {res}");
     let component_after_text =
         std::fs::read_to_string(&component_path).expect("read component file");
-    assert!(component_after_text.contains(":value \"Changed\""), "{component_after_text}");
+    assert!(
+        component_after_text.contains(":value \"Changed\""),
+        "{component_after_text}"
+    );
 
     // Slot children authored in the main source remain editable there.
     let (is_err, res) = call_mcp_tool(
@@ -7543,7 +7571,10 @@ async fn imported_component_internal_elements_are_editable_in_place() {
     .await;
     assert!(!is_err, "edit slot child failed: {res}");
     let main_after_note = std::fs::read_to_string(&rfl_path).expect("read main");
-    assert!(main_after_note.contains(":value \"Note2\""), "{main_after_note}");
+    assert!(
+        main_after_note.contains(":value \"Note2\""),
+        "{main_after_note}"
+    );
 
     // Root override not present in the definition is added at the call site.
     let (is_err, res) = call_mcp_tool(
@@ -7555,7 +7586,10 @@ async fn imported_component_internal_elements_are_editable_in_place() {
     .await;
     assert!(!is_err, "edit component root override failed: {res}");
     let main_after_width = std::fs::read_to_string(&rfl_path).expect("read main");
-    assert!(main_after_width.contains(":width 240"), "{main_after_width}");
+    assert!(
+        main_after_width.contains(":width 240"),
+        "{main_after_width}"
+    );
 
     // Removing a fixed prop edits the component definition and undo restores it.
     let (is_err, res) = call_mcp_tool(
@@ -7568,11 +7602,17 @@ async fn imported_component_internal_elements_are_editable_in_place() {
     assert!(!is_err, "remove component prop failed: {res}");
     let component_after_remove =
         std::fs::read_to_string(&component_path).expect("read component file");
-    assert!(!component_after_remove.contains(":size 20"), "{component_after_remove}");
+    assert!(
+        !component_after_remove.contains(":size 20"),
+        "{component_after_remove}"
+    );
     session.undo().await.expect("undo component prop edit");
     let component_after_undo =
         std::fs::read_to_string(&component_path).expect("read component file");
-    assert!(component_after_undo.contains(":size 20"), "{component_after_undo}");
+    assert!(
+        component_after_undo.contains(":size 20"),
+        "{component_after_undo}"
+    );
 
     // Toggling a stack axis on the component root edits the definition root tag.
     let (is_err, res) = call_mcp_tool(
@@ -7585,16 +7625,14 @@ async fn imported_component_internal_elements_are_editable_in_place() {
     assert!(!is_err, "toggle component root axis failed: {res}");
     let component_after_toggle =
         std::fs::read_to_string(&component_path).expect("read component file");
-    assert!(component_after_toggle.contains("(hstack :id \"root\""), "{component_after_toggle}");
+    assert!(
+        component_after_toggle.contains("(hstack :id \"root\""),
+        "{component_after_toggle}"
+    );
 
     // Structural edits inside component instances stay locked like inline components.
-    let (is_err, res) = call_mcp_tool(
-        &server,
-        8,
-        "remove_node",
-        json!({ "node_id": "p/fixed" }),
-    )
-    .await;
+    let (is_err, res) =
+        call_mcp_tool(&server, 8, "remove_node", json!({ "node_id": "p/fixed" })).await;
     assert!(is_err, "structural edit should be rejected: {res}");
     assert!(
         res.to_string().contains("component 'Pill'"),
@@ -7630,12 +7668,8 @@ async fn imported_component_snapshot_links_group_shared_definition_props() {
     let session = DevSession::load_file(&rfl_path).expect("load app");
     let snapshot = session.snapshot().await.0;
     let links = &snapshot.component_prop_links;
-    let a_fixed = links
-        .get("a/fixed")
-        .expect("a/fixed links missing");
-    let b_fixed = links
-        .get("b/fixed")
-        .expect("b/fixed links missing");
+    let a_fixed = links.get("a/fixed").expect("a/fixed links missing");
+    let b_fixed = links.get("b/fixed").expect("b/fixed links missing");
     assert!(a_fixed.get("size").is_some());
     assert_eq!(a_fixed.get("size"), b_fixed.get("size"));
     // Argument-derived props edit only their call site, so they are not shared.
@@ -7811,9 +7845,18 @@ async fn navigation_shared_state_screen_switcher_and_scoped_node_edits_via_sessi
             .value
             .clone()
     };
-    assert_eq!(size_of(0), refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Int(24)));
-    assert_eq!(size_of(1), refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Int(28)));
-    assert_eq!(size_of(2), refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Int(26)));
+    assert_eq!(
+        size_of(0),
+        refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Int(24))
+    );
+    assert_eq!(
+        size_of(1),
+        refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Int(28))
+    );
+    assert_eq!(
+        size_of(2),
+        refinel_core::ast::PropValue::Literal(refinel_core::ast::LiteralValue::Int(26))
+    );
 
     // Upsert an app-wide shared state via MCP
     let shared_res = mcp
@@ -7848,7 +7891,10 @@ async fn navigation_shared_state_screen_switcher_and_scoped_node_edits_via_sessi
     assert_eq!(back_diff.can_go_back, Some(false));
 
     // Direct select_screen jumps to Settings and mutating shared author-name carries back to Home
-    let sel = session.select_screen("Settings").await.expect("select Settings");
+    let sel = session
+        .select_screen("Settings")
+        .await
+        .expect("select Settings");
     assert_eq!(sel.screen.as_deref(), Some("Settings"));
     session
         .set_state("author-name", RuntimeValue::Str("Jordan".to_string()))
@@ -7865,7 +7911,7 @@ async fn navigation_shared_state_screen_switcher_and_scoped_node_edits_via_sessi
 
 #[tokio::test]
 async fn apply_edits_atomically_creates_shared_navbar_component_shared_actions_and_reuses_across_screens()
-{
+ {
     let source = r##"(app StarterApp
   (tokens
     (color :bg :light "#F8FAFC" :dark "#0F172A")
@@ -8039,9 +8085,14 @@ async fn apply_edits_atomically_creates_shared_navbar_component_shared_actions_a
             .iter()
             .find(|p| p.name == "label")
             .map(|p| &p.value),
-        Some(&refinel_core::ResolvedPropValue::String { value: "Start".to_string() })
+        Some(&refinel_core::ResolvedPropValue::String {
+            value: "Start".to_string()
+        })
     );
-    session.invoke_action("go-home", vec![]).await.expect("go-home");
+    session
+        .invoke_action("go-home", vec![])
+        .await
+        .expect("go-home");
     let (home_snap, _) = session.snapshot().await;
     assert_eq!(
         home_snap
@@ -8052,7 +8103,9 @@ async fn apply_edits_atomically_creates_shared_navbar_component_shared_actions_a
             .iter()
             .find(|p| p.name == "label")
             .map(|p| &p.value),
-        Some(&refinel_core::ResolvedPropValue::String { value: "Prefs".to_string() })
+        Some(&refinel_core::ResolvedPropValue::String {
+            value: "Prefs".to_string()
+        })
     );
 
     // Language reference exposes the components topic with shared navbar guidance.
@@ -8230,7 +8283,9 @@ async fn mcp_and_session_support_screen_lifecycle_hooks_and_initial_http_fetch()
     assert_eq!(detail_state.screen, "Detail");
     assert_eq!(
         detail_state.shared_state.get("trace"),
-        Some(&RuntimeValue::Str("home:in;home:out;detail:in;".to_string()))
+        Some(&RuntimeValue::Str(
+            "home:in;home:out;detail:in;".to_string()
+        ))
     );
 
     // Navigate back via session.navigate_back()
@@ -8250,7 +8305,10 @@ async fn mcp_and_session_support_screen_lifecycle_hooks_and_initial_http_fetch()
 
     // While paused in Edit Mode, select_screen does not fire lifecycle hooks.
     session.set_ticks_paused(true);
-    session.select_screen("Detail").await.expect("select paused");
+    session
+        .select_screen("Detail")
+        .await
+        .expect("select paused");
     let paused_state = session.get_state().await;
     assert_eq!(paused_state.screen, "Detail");
     assert_eq!(
@@ -8426,7 +8484,6 @@ async fn session_set_state_triggers_screen_on_change_and_mcp_supports_on_change_
     );
 }
 
-
 #[tokio::test]
 async fn http_put_patch_delete_capabilities_execute_live_and_in_mock_mode() {
     let (base_url, server_handle) = spawn_local_http_server(vec![
@@ -8475,19 +8532,28 @@ async fn http_put_patch_delete_capabilities_execute_live_and_in_mock_mode() {
 
     let session = DevSession::from_source(source, None).expect("session");
     session.invoke_action("do-put", vec![]).await.expect("put");
-    assert_eq!(session.get_state().await.state["last_status"], RuntimeValue::Int(200));
+    assert_eq!(
+        session.get_state().await.state["last_status"],
+        RuntimeValue::Int(200)
+    );
     assert_eq!(
         session.get_state().await.state["last_body"],
         RuntimeValue::Str(r#"{"updated":true}"#.to_string())
     );
 
-    session.invoke_action("do-patch", vec![]).await.expect("patch");
+    session
+        .invoke_action("do-patch", vec![])
+        .await
+        .expect("patch");
     assert_eq!(
         session.get_state().await.state["last_body"],
         RuntimeValue::Str(r#"{"patched":true}"#.to_string())
     );
 
-    session.invoke_action("do-delete", vec![]).await.expect("delete");
+    session
+        .invoke_action("do-delete", vec![])
+        .await
+        .expect("delete");
     assert_eq!(
         session.get_state().await.state["last_body"],
         RuntimeValue::Str(r#"{"deleted":true}"#.to_string())
@@ -8503,9 +8569,18 @@ async fn http_put_patch_delete_capabilities_execute_live_and_in_mock_mode() {
 
     // Mock mode executes without network
     session.set_mock_mode(true);
-    session.invoke_action("do-put", vec![]).await.expect("mock put");
-    session.invoke_action("do-patch", vec![]).await.expect("mock patch");
-    session.invoke_action("do-delete", vec![]).await.expect("mock delete");
+    session
+        .invoke_action("do-put", vec![])
+        .await
+        .expect("mock put");
+    session
+        .invoke_action("do-patch", vec![])
+        .await
+        .expect("mock patch");
+    session
+        .invoke_action("do-delete", vec![])
+        .await
+        .expect("mock delete");
     let st = session.get_state().await;
     assert_eq!(st.state["last_status"], RuntimeValue::Int(200));
     assert_eq!(st.capability_history.len(), 6);
@@ -8545,37 +8620,64 @@ async fn storage_and_url_open_capabilities_work_live_with_ws_and_in_mock_mode() 
     let session = DevSession::from_source(source.to_string(), None).expect("session");
     let _guard = session.register_client();
 
-    session.invoke_action("save-and-load", vec![]).await.expect("save-and-load");
+    session
+        .invoke_action("save-and-load", vec![])
+        .await
+        .expect("save-and-load");
     assert_eq!(
         session.get_state().await.state["loaded"],
         RuntimeValue::Str("abc123".to_string())
     );
 
-    session.invoke_action("clear-and-load", vec![]).await.expect("clear-and-load");
+    session
+        .invoke_action("clear-and-load", vec![])
+        .await
+        .expect("clear-and-load");
     assert_eq!(
         session.get_state().await.state["loaded"],
         RuntimeValue::Str("missing".to_string())
     );
 
     session
-        .invoke_action("open-docs", vec![RuntimeValue::Str("https://example.com".to_string())])
+        .invoke_action(
+            "open-docs",
+            vec![RuntimeValue::Str("https://example.com".to_string())],
+        )
         .await
         .expect("open https");
-    assert_eq!(session.get_state().await.state["opened"], RuntimeValue::Bool(true));
+    assert_eq!(
+        session.get_state().await.state["opened"],
+        RuntimeValue::Bool(true)
+    );
 
     session
-        .invoke_action("open-docs", vec![RuntimeValue::Str("javascript:alert(1)".to_string())])
+        .invoke_action(
+            "open-docs",
+            vec![RuntimeValue::Str("javascript:alert(1)".to_string())],
+        )
         .await
         .expect("reject javascript:");
-    assert_eq!(session.get_state().await.state["opened"], RuntimeValue::Bool(false));
+    assert_eq!(
+        session.get_state().await.state["opened"],
+        RuntimeValue::Bool(false)
+    );
 
     session.set_mock_mode(true);
-    session.invoke_action("save-and-load", vec![]).await.expect("mock save-and-load");
     session
-        .invoke_action("open-docs", vec![RuntimeValue::Str("https://example.com".to_string())])
+        .invoke_action("save-and-load", vec![])
+        .await
+        .expect("mock save-and-load");
+    session
+        .invoke_action(
+            "open-docs",
+            vec![RuntimeValue::Str("https://example.com".to_string())],
+        )
         .await
         .expect("mock url/open");
-    assert_eq!(session.get_state().await.state["opened"], RuntimeValue::Bool(true));
+    assert_eq!(
+        session.get_state().await.state["opened"],
+        RuntimeValue::Bool(true)
+    );
 }
 
 #[tokio::test]
@@ -8732,9 +8834,15 @@ async fn phase2_device_uuid_and_clock_now_ms_live_and_mock_execution() {
     let _client_guard = session.register_client();
 
     // Live execution #1
-    session.invoke_action("stamp", vec![]).await.expect("live stamp 1");
+    session
+        .invoke_action("stamp", vec![])
+        .await
+        .expect("live stamp 1");
     let st1 = session.get_state().await;
-    let uuid1 = st1.state["last_id"].as_str().expect("uuid1 string").to_string();
+    let uuid1 = st1.state["last_id"]
+        .as_str()
+        .expect("uuid1 string")
+        .to_string();
     let ts1 = st1.state["last_ts"].as_f64().expect("ts1 float");
     assert!(
         is_rfc4122_v4_lowercase_uuid(&uuid1),
@@ -8746,29 +8854,50 @@ async fn phase2_device_uuid_and_clock_now_ms_live_and_mock_execution() {
     );
 
     // Live execution #2 produces a distinct UUID
-    session.invoke_action("stamp", vec![]).await.expect("live stamp 2");
+    session
+        .invoke_action("stamp", vec![])
+        .await
+        .expect("live stamp 2");
     let st2 = session.get_state().await;
-    let uuid2 = st2.state["last_id"].as_str().expect("uuid2 string").to_string();
+    let uuid2 = st2.state["last_id"]
+        .as_str()
+        .expect("uuid2 string")
+        .to_string();
     assert!(is_rfc4122_v4_lowercase_uuid(&uuid2));
-    assert_ne!(uuid1, uuid2, "live device/uuid calls must produce unique UUIDs");
+    assert_ne!(
+        uuid1, uuid2,
+        "live device/uuid calls must produce unique UUIDs"
+    );
 
     // Mock execution produces deterministic values
     session.set_mock_mode(true);
-    session.invoke_action("stamp", vec![]).await.expect("mock stamp 1");
+    session
+        .invoke_action("stamp", vec![])
+        .await
+        .expect("mock stamp 1");
     let st_mock1 = session.get_state().await;
     assert_eq!(
         st_mock1.state["last_id"],
         RuntimeValue::Str("00000000-0000-4000-8000-000000000001".to_string())
     );
-    assert_eq!(st_mock1.state["last_ts"], RuntimeValue::Float(1_700_000_000_000.0));
+    assert_eq!(
+        st_mock1.state["last_ts"],
+        RuntimeValue::Float(1_700_000_000_000.0)
+    );
 
-    session.invoke_action("stamp", vec![]).await.expect("mock stamp 2");
+    session
+        .invoke_action("stamp", vec![])
+        .await
+        .expect("mock stamp 2");
     let st_mock2 = session.get_state().await;
     assert_eq!(
         st_mock2.state["last_id"],
         RuntimeValue::Str("00000000-0000-4000-8000-000000000002".to_string())
     );
-    assert_eq!(st_mock2.state["last_ts"], RuntimeValue::Float(1_700_000_000_000.0));
+    assert_eq!(
+        st_mock2.state["last_ts"],
+        RuntimeValue::Float(1_700_000_000_000.0)
+    );
 
     // All 4 invocations recorded 8 capability calls (4 device/uuid + 4 clock/now-ms)
     assert_eq!(st_mock2.capability_history.len(), 8);
@@ -8864,13 +8993,22 @@ async fn phase2_mcp_derived_upsert_rename_remove_app_and_screen() {
     // 2. Verify get_document, get_document summary, get_state, and RuntimeSnapshot expose derived
     let (is_err, doc_res) = call_mcp_tool(&server, 2, "get_document", json!({})).await;
     assert!(!is_err, "get_document failed: {doc_res}");
-    assert_eq!(doc_res["document"]["derived"][0]["name"], json!("scale_factor"));
+    assert_eq!(
+        doc_res["document"]["derived"][0]["name"],
+        json!("scale_factor")
+    );
     assert_eq!(
         doc_res["document"]["screens"][0]["derived"][0]["name"],
         json!("scaled_count")
     );
-    assert_eq!(doc_res["derived"]["scale_factor"], json!({ "type": "int", "value": 20 }));
-    assert_eq!(doc_res["derived"]["scaled_count"], json!({ "type": "int", "value": 60 }));
+    assert_eq!(
+        doc_res["derived"]["scale_factor"],
+        json!({ "type": "int", "value": 20 })
+    );
+    assert_eq!(
+        doc_res["derived"]["scaled_count"],
+        json!({ "type": "int", "value": 60 })
+    );
 
     let (is_err, summary_res) =
         call_mcp_tool(&server, 3, "get_document", json!({ "summary": true })).await;
@@ -8886,8 +9024,14 @@ async fn phase2_mcp_derived_upsert_rename_remove_app_and_screen() {
 
     let (is_err, state_res) = call_mcp_tool(&server, 4, "get_state", json!({})).await;
     assert!(!is_err, "get_state failed: {state_res}");
-    assert_eq!(state_res["derived"]["scale_factor"], json!({ "type": "int", "value": 20 }));
-    assert_eq!(state_res["derived"]["scaled_count"], json!({ "type": "int", "value": 60 }));
+    assert_eq!(
+        state_res["derived"]["scale_factor"],
+        json!({ "type": "int", "value": 20 })
+    );
+    assert_eq!(
+        state_res["derived"]["scaled_count"],
+        json!({ "type": "int", "value": 60 })
+    );
     assert!(
         state_res["state"].get("scaled_count").is_none(),
         "derived must not leak into mutable state map"
@@ -8896,8 +9040,14 @@ async fn phase2_mcp_derived_upsert_rename_remove_app_and_screen() {
     // Mutate count and verify derived updates live in snapshot & get_state
     session.invoke_action("inc", vec![]).await.expect("inc");
     let (snap, _) = session.snapshot().await;
-    assert_eq!(snap.derived.get("scaled_count"), Some(&RuntimeValue::Int(80)));
-    assert_eq!(snap.derived.get("scale_factor"), Some(&RuntimeValue::Int(20)));
+    assert_eq!(
+        snap.derived.get("scaled_count"),
+        Some(&RuntimeValue::Int(80))
+    );
+    assert_eq!(
+        snap.derived.get("scale_factor"),
+        Some(&RuntimeValue::Int(20))
+    );
 
     // 3. Rename both app-level (shared: true) and screen-level deriveds
     let (is_err, rename_res) = call_mcp_tool(
@@ -8928,7 +9078,10 @@ async fn phase2_mcp_derived_upsert_rename_remove_app_and_screen() {
     let (snap_after_rename, src_after_rename) = session.snapshot().await;
     assert!(src_after_rename.contains("(derived factor :int"));
     assert!(src_after_rename.contains("(derived total_score :int"));
-    assert_eq!(snap_after_rename.derived.get("factor"), Some(&RuntimeValue::Int(20)));
+    assert_eq!(
+        snap_after_rename.derived.get("factor"),
+        Some(&RuntimeValue::Int(20))
+    );
     assert_eq!(
         snap_after_rename.derived.get("total_score"),
         Some(&RuntimeValue::Int(80))
@@ -9069,7 +9222,10 @@ async fn phase2_mcp_views_and_props_roundtrip_and_ws_snapshot() {
 
     let (is_err, doc_res) = call_mcp_tool(&server, 2, "get_document", json!({})).await;
     assert!(!is_err, "get_document failed: {doc_res}");
-    assert_eq!(doc_res["derived"]["banner_label"], json!({ "type": "string", "value": "Visible" }));
+    assert_eq!(
+        doc_res["derived"]["banner_label"],
+        json!({ "type": "string", "value": "Visible" })
+    );
 
     // 2. Apply MCP edits exercising ALL Phase 2 prop parsers & string shorthands
     let (is_err, edit_res) = call_mcp_tool(
@@ -9177,7 +9333,10 @@ async fn phase2_mcp_views_and_props_roundtrip_and_ws_snapshot() {
     assert_eq!(edit_res["ok"], json!(true));
 
     let updated = session.get_source().await.source;
-    assert!(updated.contains("(radial-gradient (stop :color/primary 0%) (stop \"#0EA5E9\" 100%))") || updated.contains("(radial-gradient"));
+    assert!(
+        updated.contains("(radial-gradient (stop :color/primary 0%) (stop \"#0EA5E9\" 100%))")
+            || updated.contains("(radial-gradient")
+    );
     assert!(updated.contains("(radial-gradient \"#FFFFFF\" \"#F1F5F9\")"));
     assert!(updated.contains(":border-style :dotted"));
     assert!(updated.contains(":shadow-color \"#0F172A66\""));
@@ -9196,7 +9355,10 @@ async fn phase2_mcp_views_and_props_roundtrip_and_ws_snapshot() {
     // 3. Re-read get_document & verify WebSocket Snapshot + RadialGradient PreviewPatch roundtrip
     let (is_err, roundtrip_doc) = call_mcp_tool(&server, 4, "get_document", json!({})).await;
     assert!(!is_err, "roundtrip get_document failed: {roundtrip_doc}");
-    assert_eq!(roundtrip_doc["derived"]["banner_label"], json!({ "type": "string", "value": "Visible" }));
+    assert_eq!(
+        roundtrip_doc["derived"]["banner_label"],
+        json!({ "type": "string", "value": "Visible" })
+    );
 
     let (host_port, server_handle) = spawn_test_server(Arc::clone(&session)).await;
     let (mut ws, _) = connect_async(format!("ws://{host_port}/ws"))
@@ -9263,7 +9425,6 @@ async fn phase2_mcp_views_and_props_roundtrip_and_ws_snapshot() {
     let _ = ws.close(None).await;
     server_handle.abort();
 }
-
 
 #[tokio::test]
 async fn hybrid_mcp_decompose_node_widgets_scoping_link_capability_and_undo_redo() {
@@ -9378,7 +9539,10 @@ async fn hybrid_mcp_decompose_node_widgets_scoping_link_capability_and_undo_redo
     // Unified Undo restores both the link node and removes url/open in one snapshot.
     session.undo().await.expect("undo").expect("snapshot");
     let undone_src = session.get_source().await.source;
-    assert!(!undone_src.contains("url/open"), "undo should remove url/open");
+    assert!(
+        !undone_src.contains("url/open"),
+        "undo should remove url/open"
+    );
     assert!(
         undone_src.contains("(link :id \"ext_link\""),
         "undo should restore link node:\n{undone_src}"
@@ -9416,7 +9580,10 @@ async fn hybrid_mcp_decompose_node_widgets_scoping_link_capability_and_undo_redo
     assert_eq!(batch_res["ok"], json!(true));
 
     let (is_err, verify_batch) = call_mcp_tool(&server, 5, "verify", json!({})).await;
-    assert!(!is_err, "verify after batch decompose failed: {verify_batch}");
+    assert!(
+        !is_err,
+        "verify after batch decompose failed: {verify_batch}"
+    );
     assert_eq!(verify_batch["valid"], json!(true));
 
     let after_batch_src = session.get_source().await.source;

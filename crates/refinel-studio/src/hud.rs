@@ -238,8 +238,7 @@ pub fn render_floating_hud(
     ));
 
     let viewport_enabled = !is_comparing && !client.canvas_is_component_preview();
-    let viewport_active =
-        viewport_enabled && (client.viewport.is_active() || viewport_menu_open);
+    let viewport_active = viewport_enabled && (client.viewport.is_active() || viewport_menu_open);
     let on_viewport = Rc::clone(&callbacks.on_toggle_viewport_menu);
     pill = pill.child(widgets::icon_circle_button(
         "hud_viewport",

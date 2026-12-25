@@ -1038,11 +1038,7 @@ mod tests {
     #[test]
     fn curve_graph_maps_pointer_and_handles_consistently() {
         let bounds = graph_bounds();
-        let (x, y) = curve_graph_value_from_pointer(
-            bounds,
-            px(100.0),
-            px(50.0),
-        );
+        let (x, y) = curve_graph_value_from_pointer(bounds, px(100.0), px(50.0));
         assert!((x - 0.5).abs() < 0.01);
         assert!((y - 0.65).abs() < 0.01);
         let (hx, hy) = curve_graph_point(bounds, 0.0, CURVE_GRAPH_Y_MIN);

@@ -95,11 +95,11 @@ impl ResolvedTheme {
         if is_dark {
             Self {
                 is_dark: true,
-                accent: rgb_u8(10, 132, 255),        // #0A84FF
+                accent: rgb_u8(10, 132, 255), // #0A84FF
                 accent_hover: rgb_u8(42, 150, 255),
                 on_accent: rgb_u8(255, 255, 255),
-                canvas_bg: rgb_u8(15, 23, 42),       // #0F172A
-                comparison_bg: rgb_u8(18, 20, 26),   // #12141A
+                canvas_bg: rgb_u8(15, 23, 42),     // #0F172A
+                comparison_bg: rgb_u8(18, 20, 26), // #12141A
                 hud_surface: rgba_u8(28, 30, 36, 246),
                 popover_surface: rgba_u8(28, 30, 36, 248), // #1C1E24
                 side_panel_surface: rgb_u8(28, 30, 36),    // #1C1E24
@@ -128,10 +128,10 @@ impl ResolvedTheme {
         } else {
             Self {
                 is_dark: false,
-                accent: rgb_u8(0, 122, 255),         // #007AFF
+                accent: rgb_u8(0, 122, 255), // #007AFF
                 accent_hover: rgb_u8(0, 108, 232),
                 on_accent: rgb_u8(255, 255, 255),
-                canvas_bg: rgb_u8(248, 250, 252),    // #F8FAFC
+                canvas_bg: rgb_u8(248, 250, 252), // #F8FAFC
                 comparison_bg: rgb_u8(236, 239, 244),
                 hud_surface: rgba_u8(248, 249, 251, 248),
                 popover_surface: rgba_u8(248, 249, 251, 250), // #F8F9FB
@@ -580,8 +580,7 @@ pub fn dispatch_ui_test_right_click(x: f64, y: f64, window_height: f64) {
             if let Some(ev) = ns_ev {
                 let loc = ev.locationInWindow();
                 let ev = if (loc.x - x).abs() > 1.0 || (loc.y - target_loc_y).abs() > 1.0 {
-                    let cg2 =
-                        CGEventCreateMouseEvent(std::ptr::null(), mouse_type, fallback_pt, 1);
+                    let cg2 = CGEventCreateMouseEvent(std::ptr::null(), mouse_type, fallback_pt, 1);
                     if !cg2.is_null() {
                         let ns2: Option<Retained<NSEvent>> =
                             msg_send![NSEvent::class(), eventWithCGEvent: cg2];
@@ -679,12 +678,7 @@ pub enum UiTestPointerEvent {
 
 /// Dispatches a single synthetic macOS pointer `NSEvent` directly to the Refinel Studio `NSWindow`.
 #[cfg(target_os = "macos")]
-pub fn dispatch_ui_test_pointer(
-    kind: UiTestPointerEvent,
-    x: f64,
-    y: f64,
-    window_height: f64,
-) {
+pub fn dispatch_ui_test_pointer(kind: UiTestPointerEvent, x: f64, y: f64, window_height: f64) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
     use objc2_foundation::NSPoint;
@@ -720,13 +714,7 @@ pub fn dispatch_ui_test_pointer(
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn dispatch_ui_test_pointer(
-    _kind: UiTestPointerEvent,
-    _x: f64,
-    _y: f64,
-    _window_height: f64,
-) {
-}
+pub fn dispatch_ui_test_pointer(_kind: UiTestPointerEvent, _x: f64, _y: f64, _window_height: f64) {}
 
 /// Dispatches a synthetic macOS `NSScrollWheel` `NSEvent` directly to the Refinel Studio
 /// content view during opt-in automated UI tests (`REFINEL_UI_TEST_SCRIPT`).
@@ -813,8 +801,7 @@ pub fn dispatch_ui_test_scroll_wheel(x: f64, y: f64, window_height: f64, delta_y
                 y: main_bounds.size.height - (content_rect.origin.y + target_loc_y),
             },
         );
-        let ns_ev: Option<Retained<NSEvent>> =
-            msg_send![NSEvent::class(), eventWithCGEvent: cg_ev];
+        let ns_ev: Option<Retained<NSEvent>> = msg_send![NSEvent::class(), eventWithCGEvent: cg_ev];
         CFRelease(cg_ev.cast());
         if let Some(ev) = ns_ev {
             let loc = ev.locationInWindow();
@@ -883,7 +870,10 @@ mod tests {
 
     #[test]
     fn color_scheme_preference_toggles_between_light_and_dark() {
-        assert_eq!(ColorSchemePreference::default(), ColorSchemePreference::Light);
+        assert_eq!(
+            ColorSchemePreference::default(),
+            ColorSchemePreference::Light
+        );
         assert_eq!(
             ColorSchemePreference::Light.next(),
             ColorSchemePreference::Dark

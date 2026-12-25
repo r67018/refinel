@@ -203,11 +203,50 @@ pub fn lookup_icon(name: &str) -> Option<IconEntry> {
 
 /// Curated common icons shown first when the search query is empty.
 const PRIORITY_ICONS: &[&str] = &[
-    "house", "heart", "star", "search", "settings", "user", "bell", "mail", "calendar",
-    "camera", "image", "download", "upload", "link", "lock", "eye", "clock", "play", "pause",
-    "trash", "plus", "check", "x", "square-pen", "copy", "arrow-right", "arrow-left", "share",
-    "refresh-cw", "sparkles", "info", "bookmark", "folder", "file", "menu", "chevron-right",
-    "chevron-down", "chevron-left", "chevron-up", "sun", "moon", "cloud", "wifi", "battery",
+    "house",
+    "heart",
+    "star",
+    "search",
+    "settings",
+    "user",
+    "bell",
+    "mail",
+    "calendar",
+    "camera",
+    "image",
+    "download",
+    "upload",
+    "link",
+    "lock",
+    "eye",
+    "clock",
+    "play",
+    "pause",
+    "trash",
+    "plus",
+    "check",
+    "x",
+    "square-pen",
+    "copy",
+    "arrow-right",
+    "arrow-left",
+    "share",
+    "refresh-cw",
+    "sparkles",
+    "info",
+    "bookmark",
+    "folder",
+    "file",
+    "menu",
+    "chevron-right",
+    "chevron-down",
+    "chevron-left",
+    "chevron-up",
+    "sun",
+    "moon",
+    "cloud",
+    "wifi",
+    "battery",
 ];
 
 fn japanese_terms(name: &str) -> &'static [&'static str] {
@@ -367,64 +406,133 @@ pub fn expand_icon_path(d: &str) -> Vec<Vec<f32>> {
         if up == b'M' {
             let Some(mut x) = n(&mut pos) else { break };
             let Some(mut y) = n(&mut pos) else { break };
-            if rel { x += cx; y += cy; }
+            if rel {
+                x += cx;
+                y += cy;
+            }
             out.push(vec![b'M' as f32, x, y]);
-            sx = x; sy = y; cx = x; cy = y;
+            sx = x;
+            sy = y;
+            cx = x;
+            cy = y;
             last_ctrl = None;
             cmd = Some(if rel { b'l' } else { b'L' });
         } else if up == b'L' {
             let Some(mut x) = n(&mut pos) else { break };
             let Some(mut y) = n(&mut pos) else { break };
-            if rel { x += cx; y += cy; }
+            if rel {
+                x += cx;
+                y += cy;
+            }
             out.push(vec![b'L' as f32, x, y]);
-            cx = x; cy = y; last_ctrl = None;
+            cx = x;
+            cy = y;
+            last_ctrl = None;
         } else if up == b'H' {
             let Some(mut x) = n(&mut pos) else { break };
-            if rel { x += cx; }
+            if rel {
+                x += cx;
+            }
             out.push(vec![b'L' as f32, x, cy]);
-            cx = x; last_ctrl = None;
+            cx = x;
+            last_ctrl = None;
         } else if up == b'V' {
             let Some(mut y) = n(&mut pos) else { break };
-            if rel { y += cy; }
+            if rel {
+                y += cy;
+            }
             out.push(vec![b'L' as f32, cx, y]);
-            cy = y; last_ctrl = None;
+            cy = y;
+            last_ctrl = None;
         } else if up == b'C' {
-            let (Some(mut x1), Some(mut y1), Some(mut x2), Some(mut y2), Some(mut x), Some(mut y)) =
-                (n(&mut pos), n(&mut pos), n(&mut pos), n(&mut pos), n(&mut pos), n(&mut pos)) else { break };
-            if rel { x1 += cx; y1 += cy; x2 += cx; y2 += cy; x += cx; y += cy; }
+            let (Some(mut x1), Some(mut y1), Some(mut x2), Some(mut y2), Some(mut x), Some(mut y)) = (
+                n(&mut pos),
+                n(&mut pos),
+                n(&mut pos),
+                n(&mut pos),
+                n(&mut pos),
+                n(&mut pos),
+            ) else {
+                break;
+            };
+            if rel {
+                x1 += cx;
+                y1 += cy;
+                x2 += cx;
+                y2 += cy;
+                x += cx;
+                y += cy;
+            }
             out.push(vec![b'C' as f32, x1, y1, x2, y2, x, y]);
-            last_ctrl = Some((x2, y2)); cx = x; cy = y;
+            last_ctrl = Some((x2, y2));
+            cx = x;
+            cy = y;
         } else if up == b'S' {
             let (Some(mut x2), Some(mut y2), Some(mut x), Some(mut y)) =
-                (n(&mut pos), n(&mut pos), n(&mut pos), n(&mut pos)) else { break };
-            if rel { x2 += cx; y2 += cy; x += cx; y += cy; }
+                (n(&mut pos), n(&mut pos), n(&mut pos), n(&mut pos))
+            else {
+                break;
+            };
+            if rel {
+                x2 += cx;
+                y2 += cy;
+                x += cx;
+                y += cy;
+            }
             let (x1, y1) = if matches!(last_cmd, b'C' | b'c' | b'S' | b's') {
-                last_ctrl.map(|(lx, ly)| (2.0 * cx - lx, 2.0 * cy - ly)).unwrap_or((cx, cy))
-            } else { (cx, cy) };
+                last_ctrl
+                    .map(|(lx, ly)| (2.0 * cx - lx, 2.0 * cy - ly))
+                    .unwrap_or((cx, cy))
+            } else {
+                (cx, cy)
+            };
             out.push(vec![b'C' as f32, x1, y1, x2, y2, x, y]);
-            last_ctrl = Some((x2, y2)); cx = x; cy = y;
+            last_ctrl = Some((x2, y2));
+            cx = x;
+            cy = y;
         } else if up == b'Q' {
             let (Some(mut x1), Some(mut y1), Some(mut x), Some(mut y)) =
-                (n(&mut pos), n(&mut pos), n(&mut pos), n(&mut pos)) else { break };
-            if rel { x1 += cx; y1 += cy; x += cx; y += cy; }
+                (n(&mut pos), n(&mut pos), n(&mut pos), n(&mut pos))
+            else {
+                break;
+            };
+            if rel {
+                x1 += cx;
+                y1 += cy;
+                x += cx;
+                y += cy;
+            }
             let c1x = cx + 2.0 / 3.0 * (x1 - cx);
             let c1y = cy + 2.0 / 3.0 * (y1 - cy);
             let c2x = x + 2.0 / 3.0 * (x1 - x);
             let c2y = y + 2.0 / 3.0 * (y1 - y);
             out.push(vec![b'C' as f32, c1x, c1y, c2x, c2y, x, y]);
-            last_ctrl = Some((x1, y1)); cx = x; cy = y;
+            last_ctrl = Some((x1, y1));
+            cx = x;
+            cy = y;
         } else if up == b'T' {
-            let (Some(mut x), Some(mut y)) = (n(&mut pos), n(&mut pos)) else { break };
-            if rel { x += cx; y += cy; }
+            let (Some(mut x), Some(mut y)) = (n(&mut pos), n(&mut pos)) else {
+                break;
+            };
+            if rel {
+                x += cx;
+                y += cy;
+            }
             let (x1, y1) = if matches!(last_cmd, b'Q' | b'q' | b'T' | b't') {
-                last_ctrl.map(|(lx, ly)| (2.0 * cx - lx, 2.0 * cy - ly)).unwrap_or((cx, cy))
-            } else { (cx, cy) };
+                last_ctrl
+                    .map(|(lx, ly)| (2.0 * cx - lx, 2.0 * cy - ly))
+                    .unwrap_or((cx, cy))
+            } else {
+                (cx, cy)
+            };
             let c1x = cx + 2.0 / 3.0 * (x1 - cx);
             let c1y = cy + 2.0 / 3.0 * (y1 - cy);
             let c2x = x + 2.0 / 3.0 * (x1 - x);
             let c2y = y + 2.0 / 3.0 * (y1 - y);
             out.push(vec![b'C' as f32, c1x, c1y, c2x, c2y, x, y]);
-            last_ctrl = Some((x1, y1)); cx = x; cy = y;
+            last_ctrl = Some((x1, y1));
+            cx = x;
+            cy = y;
         } else if up == b'A' {
             // Arcs are fully converted to cubic segments in the generated catalog.
             break;
@@ -432,7 +540,9 @@ pub fn expand_icon_path(d: &str) -> Vec<Vec<f32>> {
             break;
         }
         last_cmd = cmd.unwrap_or(b'M');
-        if up == b'M' { last_cmd = if rel { b'l' } else { b'L' }; }
+        if up == b'M' {
+            last_cmd = if rel { b'l' } else { b'L' };
+        }
     }
     out
 }
@@ -466,14 +576,21 @@ mod tests {
         let entry = lookup_icon("house").expect("house icon");
         assert!(!entry.paths.is_empty());
         let expanded = expand_icon_path(&entry.paths[0].d);
-        assert!(expanded.iter().any(|cmd| cmd[0] == b'C' as f32 || cmd[0] == b'L' as f32));
+        assert!(
+            expanded
+                .iter()
+                .any(|cmd| cmd[0] == b'C' as f32 || cmd[0] == b'L' as f32)
+        );
     }
 
     #[test]
     fn lookup_lucide_icon_and_canonical_match_all_icons_and_aliases() {
         let icons = &CATALOG.icons;
         for icon in icons.iter() {
-            assert_eq!(lookup_lucide_icon(icon.name).map(|i| i.name), Some(icon.name));
+            assert_eq!(
+                lookup_lucide_icon(icon.name).map(|i| i.name),
+                Some(icon.name)
+            );
             assert_eq!(canonical_icon_name(icon.name), Some(icon.name));
             assert!(!icon.paths.is_empty());
             for path in icon.paths.iter() {

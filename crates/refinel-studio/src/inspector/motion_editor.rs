@@ -26,10 +26,11 @@ pub(super) fn render_motion_editor(
     let parsed_keyframes = raw_keyframes.and_then(|raw| parse_keyframes(raw).ok());
     let is_custom = animate_raw.as_deref() == Some("custom")
         || (animate_raw.is_none() && parsed_keyframes.is_some());
-    let current_preset = spec
-        .as_ref()
-        .and_then(|s| s.preset)
-        .or_else(|| animate_raw.as_deref().and_then(AnimationPreset::from_keyword));
+    let current_preset = spec.as_ref().and_then(|s| s.preset).or_else(|| {
+        animate_raw
+            .as_deref()
+            .and_then(AnimationPreset::from_keyword)
+    });
     let is_active = spec.is_some() || is_custom;
     let custom_keyframes = if is_custom {
         parsed_keyframes.unwrap_or_else(default_custom_keyframes)
@@ -47,10 +48,8 @@ pub(super) fn render_motion_editor(
         .map(AnimationSpec::default_loop)
         .unwrap_or(AnimationLoop::Once);
     let current_loop = spec.as_ref().map(|s| s.loop_mode).unwrap_or(default_loop);
-    let easing_custom_selected = matches!(
-        props.get("easing"),
-        Some(ResolvedPropValue::String { .. })
-    );
+    let easing_custom_selected =
+        matches!(props.get("easing"), Some(ResolvedPropValue::String { .. }));
     let current_easing = match props.get("easing") {
         Some(ResolvedPropValue::Keyword { value }) => AnimationEasing::from_keyword(value),
         Some(ResolvedPropValue::String { .. }) => None,
@@ -186,12 +185,10 @@ pub(super) fn node_shows_state_transition_editor(
     client: &StudioClientState,
 ) -> bool {
     !node.states.is_empty()
-        || node.props.iter().any(|p| {
-            matches!(
-                p.name.as_str(),
-                "transition-duration" | "transition-easing"
-            )
-        })
+        || node
+            .props
+            .iter()
+            .any(|p| matches!(p.name.as_str(), "transition-duration" | "transition-easing"))
         || live_override_value(client, node, "transition-duration").is_some()
         || live_override_value(client, node, "transition-easing").is_some()
 }
@@ -278,10 +275,8 @@ fn render_state_transition_card(
     }
 
     let has_any_local = node.props.iter().any(|p| {
-        matches!(
-            p.name.as_str(),
-            "transition-duration" | "transition-easing"
-        ) && !prop_is_inherited_style(p)
+        matches!(p.name.as_str(), "transition-duration" | "transition-easing")
+            && !prop_is_inherited_style(p)
     });
     inspector_card(theme, card_outer_w, false, |card| {
         let mut header = div()
@@ -351,7 +346,10 @@ fn render_state_transition_card(
     })
 }
 
-pub(super) fn resolved_keyword(props: &HashMap<String, ResolvedPropValue>, name: &str) -> Option<String> {
+pub(super) fn resolved_keyword(
+    props: &HashMap<String, ResolvedPropValue>,
+    name: &str,
+) -> Option<String> {
     match props.get(name) {
         Some(ResolvedPropValue::Keyword { value }) => {
             Some(value.trim().trim_start_matches(':').to_ascii_lowercase())
@@ -586,12 +584,13 @@ pub(super) fn collect_animation_trigger_sources(
     out: &mut Vec<AnimationTriggerSource>,
 ) {
     if node.kind == "button" || node.kind == "text-field" {
-        let source_id = node
-            .source_id
-            .clone()
-            .unwrap_or_else(|| node.id.clone());
+        let source_id = node.source_id.clone().unwrap_or_else(|| node.id.clone());
         if seen.insert(source_id.clone()) {
-            let event = if node.kind == "button" { "tap" } else { "submit" };
+            let event = if node.kind == "button" {
+                "tap"
+            } else {
+                "submit"
+            };
             out.push(AnimationTriggerSource { event, source_id });
         }
     }
@@ -619,7 +618,9 @@ pub(super) fn matching_animation_trigger_targets<'a>(
         .collect()
 }
 
-pub(super) fn parse_animation_trigger_keyword(current: Option<&str>) -> (Option<&str>, Option<&str>) {
+pub(super) fn parse_animation_trigger_keyword(
+    current: Option<&str>,
+) -> (Option<&str>, Option<&str>) {
     let Some(trigger) = current else {
         return (None, None);
     };
@@ -707,8 +708,8 @@ pub(super) fn render_motion_trigger_card(
         collect_animation_trigger_sources(&snapshot.tree, &mut seen, &mut sources);
     }
     let (current_event, current_target) = parse_animation_trigger_keyword(current_trigger);
-    let has_trigger_prop = node.props.iter().any(|p| p.name == "animate-on")
-        || current_trigger.is_some();
+    let has_trigger_prop =
+        node.props.iter().any(|p| p.name == "animate-on") || current_trigger.is_some();
     let has_tap = sources.iter().any(|source| source.event == "tap");
     let has_submit = sources.iter().any(|source| source.event == "submit");
     let events: [(&str, &str, bool); 3] = [
@@ -717,8 +718,8 @@ pub(super) fn render_motion_trigger_card(
         ("submit", "送信したとき", has_submit),
     ];
     let menu_key = format!("{ui_id}:trigger_target");
-    let target_menu_open = ui_state.trigger_target_menu_open_key.as_deref()
-        == Some(menu_key.as_str());
+    let target_menu_open =
+        ui_state.trigger_target_menu_open_key.as_deref() == Some(menu_key.as_str());
 
     let cols = 3usize;
     let gap = 5.0_f32;
@@ -862,12 +863,13 @@ pub(super) fn render_motion_trigger_card(
 
         if target_menu_open {
             let row_w = (card_inner_w - 12.0).max(120.0);
-            let matching =
-                matching_animation_trigger_targets(&sources, event, inputs.trigger_target_search_query);
+            let matching = matching_animation_trigger_targets(
+                &sources,
+                event,
+                inputs.trigger_target_search_query,
+            );
             let mut list = div()
-                .id(SharedString::from(format!(
-                    "trigger_target_drawer:{ui_id}"
-                )))
+                .id(SharedString::from(format!("trigger_target_drawer:{ui_id}")))
                 .flex()
                 .flex_col()
                 .flex_shrink_0()
@@ -892,7 +894,8 @@ pub(super) fn render_motion_trigger_card(
             } else {
                 for source in matching {
                     let selected = current_target == Some(source.source_id.as_str());
-                    let ops = motion_trigger_target_selection_ops(edit_id, event, &source.source_id);
+                    let ops =
+                        motion_trigger_target_selection_ops(edit_id, event, &source.source_id);
                     let on_commit = Rc::clone(&callbacks.on_commit_ops);
                     let on_close = Rc::clone(&callbacks.on_toggle_trigger_target_menu);
                     let close_key = menu_key.clone();
@@ -967,44 +970,51 @@ pub(super) fn render_motion_preview_card(
     let on_pause = Rc::clone(&callbacks.on_toggle_animation_pause);
     let btn_w = cell_inner_width(card_inner_w, 2, 6.0, 0);
     inspector_card(theme, card_outer_w, false, |card| {
-        card.child(motion_card_title("プレビュー", theme))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(6.0))
-                    .w_full()
-                    .child(widgets::pill_button(
-                        format!("motion_replay:{edit_id}"),
-                        "再生",
-                        Some(Icon::Play),
-                        false,
-                        true,
-                        true,
-                        Some(btn_w),
-                        29.0,
-                        11.5,
-                        theme,
-                        move |window, cx| {
-                            on_replay(replay_id.clone(), window, cx);
-                        },
-                    ))
-                    .child(widgets::pill_button(
-                        format!("motion_pause:{edit_id}"),
-                        if animation_paused { "再開" } else { "一時停止" },
-                        Some(if animation_paused { Icon::Play } else { Icon::Pause }),
-                        false,
-                        true,
-                        true,
-                        Some(btn_w),
-                        29.0,
-                        11.5,
-                        theme,
-                        move |window, cx| {
-                            on_pause(window, cx);
-                        },
-                    )),
-            )
+        card.child(motion_card_title("プレビュー", theme)).child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .w_full()
+                .child(widgets::pill_button(
+                    format!("motion_replay:{edit_id}"),
+                    "再生",
+                    Some(Icon::Play),
+                    false,
+                    true,
+                    true,
+                    Some(btn_w),
+                    29.0,
+                    11.5,
+                    theme,
+                    move |window, cx| {
+                        on_replay(replay_id.clone(), window, cx);
+                    },
+                ))
+                .child(widgets::pill_button(
+                    format!("motion_pause:{edit_id}"),
+                    if animation_paused {
+                        "再開"
+                    } else {
+                        "一時停止"
+                    },
+                    Some(if animation_paused {
+                        Icon::Play
+                    } else {
+                        Icon::Pause
+                    }),
+                    false,
+                    true,
+                    true,
+                    Some(btn_w),
+                    29.0,
+                    11.5,
+                    theme,
+                    move |window, cx| {
+                        on_pause(window, cx);
+                    },
+                )),
+        )
     })
 }
 
@@ -1382,23 +1392,24 @@ pub(super) fn render_motion_keyframes_card(
     let selected_kf = keyframes[selected];
     let mono = fonts.mono();
     let on_drag = Rc::clone(&callbacks.on_start_slider_drag);
-    let make_channel_drag = |channel: KeyframeChannel,
-                             index: usize,
-                             min: f64,
-                             max: f64|
-     -> Rc<dyn Fn(&MouseDownEvent, Bounds<Pixels>, &mut Window, &mut gpui::App)> {
-        let on_drag = Rc::clone(&on_drag);
-        let target = SliderTarget::MotionKeyframe {
-            node_id: edit_id.to_string(),
-            keyframe_index: index,
-            channel,
-            min,
-            max,
+    let make_channel_drag =
+        |channel: KeyframeChannel,
+         index: usize,
+         min: f64,
+         max: f64|
+         -> Rc<dyn Fn(&MouseDownEvent, Bounds<Pixels>, &mut Window, &mut gpui::App)> {
+            let on_drag = Rc::clone(&on_drag);
+            let target = SliderTarget::MotionKeyframe {
+                node_id: edit_id.to_string(),
+                keyframe_index: index,
+                channel,
+                min,
+                max,
+            };
+            Rc::new(move |ev, bounds, window, cx| {
+                on_drag(target.clone(), bounds, ev, window, cx);
+            })
         };
-        Rc::new(move |ev, bounds, window, cx| {
-            on_drag(target.clone(), bounds, ev, window, cx);
-        })
-    };
 
     let mut card_col = div().flex().flex_col().gap(px(6.0)).w_full();
     // Endpoints stay anchored at 0% / 100%; only internal keyframes expose an editable position row.
@@ -1567,10 +1578,11 @@ pub(super) fn collect_motion_input_specs(
     });
     let is_custom = animate_raw.as_deref() == Some("custom")
         || (animate_raw.is_none() && parsed_keyframes.is_some());
-    let current_preset = spec
-        .as_ref()
-        .and_then(|s| s.preset)
-        .or_else(|| animate_raw.as_deref().and_then(AnimationPreset::from_keyword));
+    let current_preset = spec.as_ref().and_then(|s| s.preset).or_else(|| {
+        animate_raw
+            .as_deref()
+            .and_then(AnimationPreset::from_keyword)
+    });
     let is_active = spec.is_some() || is_custom;
     if node_shows_state_transition_editor(node, client) {
         let is_set_or_live = props.contains_key("transition-duration");
@@ -1604,7 +1616,10 @@ pub(super) fn collect_motion_input_specs(
     for (prop, default_value) in [("duration", duration_default), ("delay", 0.0_f32)] {
         let is_set_or_live = props.contains_key(prop);
         let value = match prop {
-            "duration" => spec.as_ref().map(|s| s.duration_ms).unwrap_or(default_value),
+            "duration" => spec
+                .as_ref()
+                .map(|s| s.duration_ms)
+                .unwrap_or(default_value),
             _ => spec.as_ref().map(|s| s.delay_ms).unwrap_or(default_value),
         };
         specs.push(InspectorInputSpec {
@@ -1761,4 +1776,3 @@ pub(super) fn render_animation_preset_editor(
     let _ = per_cell;
     grid.into_any_element()
 }
-

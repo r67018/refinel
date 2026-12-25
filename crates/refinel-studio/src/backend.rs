@@ -1152,7 +1152,10 @@ impl StudioClientState {
         let Some(parent) = find_parent_node(tree, &node.id) else {
             return vec![editable_id];
         };
-        if !matches!(parent.kind.as_str(), "vstack" | "hstack" | "zstack" | "box" | "for") {
+        if !matches!(
+            parent.kind.as_str(),
+            "vstack" | "hstack" | "zstack" | "box" | "for"
+        ) {
             return vec![editable_id];
         }
         if parent.children.len() < 2 {
@@ -1925,9 +1928,12 @@ impl StudioClientState {
         {
             return v.clone();
         }
-        if let Some(override_val) =
-            self.live_node_prop_override_impl(&node.id, node.source_id.as_deref(), false, &prop.name)
-        {
+        if let Some(override_val) = self.live_node_prop_override_impl(
+            &node.id,
+            node.source_id.as_deref(),
+            false,
+            &prop.name,
+        ) {
             return override_val.clone();
         }
         self.resolve_token_or_prop_value(prop)
@@ -2022,8 +2028,12 @@ impl StudioClientState {
                 // viewing the base (`通常`) tab so WYSIWYG matches the current canvas width.
                 for st in &node.states {
                     if st.active
-                        && (st.condition_source.contains(refinel_core::VIEWPORT_WIDTH_VAR)
-                            || st.condition_source.contains(refinel_core::VIEWPORT_HEIGHT_VAR))
+                        && (st
+                            .condition_source
+                            .contains(refinel_core::VIEWPORT_WIDTH_VAR)
+                            || st
+                                .condition_source
+                                .contains(refinel_core::VIEWPORT_HEIGHT_VAR))
                     {
                         for prop in &st.props {
                             out.insert(prop.name.clone(), self.resolve_token_or_prop_value(prop));
@@ -2148,7 +2158,12 @@ impl StudioClientState {
         }
     }
 
-    fn effective_animate_on_matches(&self, node: &RenderNode, event: &str, source_id: &str) -> bool {
+    fn effective_animate_on_matches(
+        &self,
+        node: &RenderNode,
+        event: &str,
+        source_id: &str,
+    ) -> bool {
         let matches_kw = |val: &ResolvedPropValue| {
             let ResolvedPropValue::Keyword { value } = val else {
                 return false;
@@ -2226,8 +2241,12 @@ impl StudioClientState {
             } else {
                 for st in &node.states {
                     if st.active
-                        && (st.condition_source.contains(refinel_core::VIEWPORT_WIDTH_VAR)
-                            || st.condition_source.contains(refinel_core::VIEWPORT_HEIGHT_VAR))
+                        && (st
+                            .condition_source
+                            .contains(refinel_core::VIEWPORT_WIDTH_VAR)
+                            || st
+                                .condition_source
+                                .contains(refinel_core::VIEWPORT_HEIGHT_VAR))
                         && let Some(p) = st.props.iter().find(|p| p.name == "animate-on")
                     {
                         found = Some(&p.value);

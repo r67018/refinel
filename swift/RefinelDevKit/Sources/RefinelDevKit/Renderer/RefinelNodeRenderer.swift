@@ -1420,7 +1420,7 @@ public struct RefinelNodeRenderer: View {
             let stepVal = Double(numberValue(props["step"]) ?? 0)
             let disabled = boolValue(props["disabled"]) ?? false
             let curVal = min(max(Double(bound?.value ?? "") ?? minVal, minVal), maxVal)
-            let accent = colorValue(props["accent"]) ?? .accentColor
+            let accent = colorValue(props["accent"]) ?? colorValue(props["color"]) ?? .accentColor
             let changeAction = actionValue(props["on-change"])
             let isInt = isIntBoundState(bound?.stateName)
             let sliderBinding = Binding<Double>(

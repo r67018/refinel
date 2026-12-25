@@ -594,8 +594,8 @@ fn component_preview_and_scoped_rewrites_edit_imported_and_inline_definitions() 
     use std::collections::BTreeMap;
     use std::path::Path;
 
-    let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/imported_components.rfl");
+    let example_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/imported_components.rfl");
     let source = std::fs::read_to_string(&example_path).expect("read imported_components.rfl");
     let resolved =
         resolve_app_from_path(&source, &example_path).expect("resolve imported_components.rfl");
@@ -624,7 +624,10 @@ fn component_preview_and_scoped_rewrites_edit_imported_and_inline_definitions() 
 
     // Standalone component preview preserves real internal IDs and accepts param overrides.
     let mut overrides = BTreeMap::new();
-    overrides.insert("label".to_string(), RuntimeValue::Str("REVENUE".to_string()));
+    overrides.insert(
+        "label".to_string(),
+        RuntimeValue::Str("REVENUE".to_string()),
+    );
     overrides.insert("value".to_string(), RuntimeValue::Str("$99".to_string()));
     let preview_app =
         build_component_preview_app(&resolved.app, "StatCard", &overrides).expect("preview app");
@@ -677,7 +680,7 @@ fn component_preview_and_scoped_rewrites_edit_imported_and_inline_definitions() 
 
 #[tokio::test]
 async fn shared_navbar_component_uses_app_actions_and_shared_state_and_preserves_document_instances()
-{
+ {
     use refinel_core::document::DocumentSpec;
     use refinel_core::printer::render_document;
 
@@ -725,8 +728,14 @@ async fn shared_navbar_component_uses_app_actions_and_shared_state_and_preserves
     assert_eq!(doc.screens[0].view.children[0].kind, "AppNavBar");
     assert_eq!(doc.screens[1].view.children[0].kind, "AppNavBar");
     let printed = render_document(&doc).expect("render document");
-    assert!(printed.contains("(AppNavBar :id \"nav\" :active \"Home\")"), "{printed}");
-    assert!(printed.contains("(AppNavBar :id \"nav\" :active \"Settings\")"), "{printed}");
+    assert!(
+        printed.contains("(AppNavBar :id \"nav\" :active \"Home\")"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("(AppNavBar :id \"nav\" :active \"Settings\")"),
+        "{printed}"
+    );
     let reparsed = parse_app(&printed).expect("reparse rendered document");
     assert_eq!(DocumentSpec::from_app(&reparsed), doc);
 
@@ -735,18 +744,28 @@ async fn shared_navbar_component_uses_app_actions_and_shared_state_and_preserves
     assert_eq!(rt.active_screen(), "Home");
     let brand = rt.tree().find_by_id("nav/brand").expect("brand node");
     assert_eq!(
-        brand.props.iter().find(|p| p.name == "value").map(|p| &p.value),
+        brand
+            .props
+            .iter()
+            .find(|p| p.name == "value")
+            .map(|p| &p.value),
         Some(&ResolvedPropValue::String {
             value: "Alex".to_string()
         })
     );
 
     let host = MockCapabilityHost::new();
-    let diff = rt.dispatch_action("go-settings", &[], &host).await.expect("go-settings");
+    let diff = rt
+        .dispatch_action("go-settings", &[], &host)
+        .await
+        .expect("go-settings");
     assert_eq!(diff.screen.as_deref(), Some("Settings"));
     assert_eq!(rt.active_screen(), "Settings");
 
-    let diff = rt.dispatch_action("go-home", &[], &host).await.expect("go-home");
+    let diff = rt
+        .dispatch_action("go-home", &[], &host)
+        .await
+        .expect("go-home");
     assert_eq!(diff.screen.as_deref(), Some("Home"));
     assert_eq!(rt.active_screen(), "Home");
 }
@@ -763,7 +782,8 @@ fn app_level_actions_reject_duplicates_and_screen_only_animate() {
     );
     let errs = errors(&dup_screen_action);
     assert!(
-        errs.iter().any(|e| e.contains("duplicates an app-level shared action")),
+        errs.iter()
+            .any(|e| e.contains("duplicates an app-level shared action")),
         "{errs:?}"
     );
 

@@ -55,7 +55,9 @@ pub enum RuntimeError {
     UnknownFunction(String),
     #[error("pure function '{0}' exceeded maximum call depth ({MAX_PURE_CALL_DEPTH})")]
     RecursionLimitExceeded(String),
-    #[error("screen lifecycle hook exceeded maximum navigation depth ({MAX_LIFECYCLE_CHAIN_DEPTH})")]
+    #[error(
+        "screen lifecycle hook exceeded maximum navigation depth ({MAX_LIFECYCLE_CHAIN_DEPTH})"
+    )]
     LifecycleDepthExceeded,
     #[error("no match arm matched the runtime value")]
     MatchFailure,
@@ -247,11 +249,9 @@ impl RuntimeValue {
                 Ok(RuntimeValue::List(coerced))
             }
             (RuntimeValue::Option(None), ValueType::Option(_)) => Ok(RuntimeValue::Option(None)),
-            (RuntimeValue::Option(Some(val)), ValueType::Option(inner_ty)) => {
-                Ok(RuntimeValue::Option(Some(Box::new(
-                    val.coerce_to(inner_ty, app)?,
-                ))))
-            }
+            (RuntimeValue::Option(Some(val)), ValueType::Option(inner_ty)) => Ok(
+                RuntimeValue::Option(Some(Box::new(val.coerce_to(inner_ty, app)?))),
+            ),
             (RuntimeValue::Result { ok: true, value }, ValueType::Result { ok, .. }) => {
                 Ok(RuntimeValue::Result {
                     ok: true,
@@ -264,10 +264,9 @@ impl RuntimeValue {
                     value: Box::new(value.coerce_to(err, app)?),
                 })
             }
-            (
-                RuntimeValue::Record { type_name, fields },
-                ValueType::Named(expected_name),
-            ) if type_name == *expected_name => {
+            (RuntimeValue::Record { type_name, fields }, ValueType::Named(expected_name))
+                if type_name == *expected_name =>
+            {
                 let Some(decl) = app.find_record(expected_name) else {
                     return Err(RuntimeError::TypeError(format!(
                         "unknown record type '{expected_name}'"
@@ -286,10 +285,8 @@ impl RuntimeValue {
                             f_decl.name
                         )));
                     };
-                    coerced_fields.insert(
-                        f_decl.name.clone(),
-                        raw.clone().coerce_to(&f_decl.ty, app)?,
-                    );
+                    coerced_fields
+                        .insert(f_decl.name.clone(), raw.clone().coerce_to(&f_decl.ty, app)?);
                 }
                 Ok(RuntimeValue::Record {
                     type_name,
@@ -310,10 +307,7 @@ impl RuntimeValue {
                     )));
                 };
                 let Some(v_decl) = decl.find_variant(&variant) else {
-                    return Err(RuntimeError::InvalidVariant {
-                        enum_name,
-                        variant,
-                    });
+                    return Err(RuntimeError::InvalidVariant { enum_name, variant });
                 };
                 let coerced_payload = match (&v_decl.payload, payload) {
                     (None, None) => None,
@@ -682,7 +676,11 @@ fn collect_stmt_nav_targets(stmt: &Stmt, out: &mut Vec<String>) {
                 collect_stmt_nav_targets(&arm.body, out);
             }
         }
-        Stmt::Set { .. } | Stmt::Await { .. } | Stmt::Animate { .. } | Stmt::Back { .. } | Stmt::Expr(_) => {}
+        Stmt::Set { .. }
+        | Stmt::Await { .. }
+        | Stmt::Animate { .. }
+        | Stmt::Back { .. }
+        | Stmt::Expr(_) => {}
     }
 }
 
@@ -819,9 +817,7 @@ pub fn compute_token_usage_counts(root: &ViewNode) -> BTreeMap<String, usize> {
 fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usize>) {
     for prop in &node.props {
         match &prop.value {
-            PropValue::TokenRef {
-                category, name, ..
-            } => {
+            PropValue::TokenRef { category, name, .. } => {
                 let key = format!(":{}/{}", category.as_str(), name);
                 *counts.entry(key).or_insert(0) += 1;
             }
@@ -851,9 +847,7 @@ fn collect_token_usage_counts(node: &ViewNode, counts: &mut BTreeMap<String, usi
     for state in &node.states {
         for prop in &state.props {
             match &prop.value {
-                PropValue::TokenRef {
-                    category, name, ..
-                } => {
+                PropValue::TokenRef { category, name, .. } => {
                     let key = format!(":{}/{}", category.as_str(), name);
                     *counts.entry(key).or_insert(0) += 1;
                 }
@@ -963,12 +957,25 @@ pub fn resolve_icon_shapes(name: &str) -> Vec<ResolvedIconShape> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResolvedPropValue {
-    String { value: String },
-    StringList { values: Vec<String> },
-    Number { value: f64 },
-    Percent { value: f64 },
-    Bool { value: bool },
-    Color { light: String, dark: String },
+    String {
+        value: String,
+    },
+    StringList {
+        values: Vec<String>,
+    },
+    Number {
+        value: f64,
+    },
+    Percent {
+        value: f64,
+    },
+    Bool {
+        value: bool,
+    },
+    Color {
+        light: String,
+        dark: String,
+    },
     LinearGradient {
         angle: f64,
         stops: Vec<ResolvedGradientStop>,
@@ -976,19 +983,27 @@ pub enum ResolvedPropValue {
     RadialGradient {
         stops: Vec<ResolvedGradientStop>,
     },
-    Keyword { value: String },
+    Keyword {
+        value: String,
+    },
     Icon {
         name: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         shapes: Vec<ResolvedIconShape>,
     },
-    Asset { name: String, path: String },
+    Asset {
+        name: String,
+        path: String,
+    },
     Action {
         name: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<RuntimeValue>,
     },
-    StateBind { state_name: String, value: String },
+    StateBind {
+        state_name: String,
+        value: String,
+    },
 }
 
 impl TextWrap {
@@ -1061,6 +1076,10 @@ pub struct RenderNode {
 }
 
 impl RenderNode {
+    pub fn view_kind(&self) -> Option<ViewKind> {
+        ViewKind::from_tag(&self.kind)
+    }
+
     pub fn find_by_id(&self, id: &str) -> Option<&RenderNode> {
         if self.id == id {
             return Some(self);
@@ -1120,10 +1139,7 @@ fn component_prop_links_for(
             });
             let mut node_links: BTreeMap<String, String> = BTreeMap::new();
             if wildcard_shared {
-                node_links.insert(
-                    "*".to_string(),
-                    format!("{insert_target}:{insert_target}"),
-                );
+                node_links.insert("*".to_string(), format!("{insert_target}:{insert_target}"));
             }
             for prop in &node.props {
                 if prop.style_origin.is_some() {
@@ -1163,10 +1179,7 @@ fn component_prop_links_for(
                 });
                 let mut state_links: BTreeMap<String, String> = BTreeMap::new();
                 if state_wildcard {
-                    state_links.insert(
-                        "*".to_string(),
-                        format!("{state_insert}:{state_insert}"),
-                    );
+                    state_links.insert("*".to_string(), format!("{state_insert}:{state_insert}"));
                 }
                 for prop in &state.props {
                     if prop.style_origin.is_some() {
@@ -1417,9 +1430,7 @@ impl CapabilityHost for MockCapabilityHost {
                 {
                     return Err(RuntimeError::CapabilityFailed {
                         capability: capability.to_string(),
-                        message: format!(
-                            "{capability} expects a string URL and optional headers"
-                        ),
+                        message: format!("{capability} expects a string URL and optional headers"),
                     });
                 }
                 Ok(http_ok_result(200, std::iter::empty(), String::new()))
@@ -1649,8 +1660,7 @@ fn eval_deriveds_topo(
         })?;
         for idx in order {
             let decl = &app.derived[idx];
-            let val = eval_expr_pure(&decl.expr, app, None, &env, 0)?
-                .coerce_to(&decl.ty, app)?;
+            let val = eval_expr_pure(&decl.expr, app, None, &env, 0)?.coerce_to(&decl.ty, app)?;
             env.insert(decl.name.clone(), val.clone());
             out.insert(decl.name.clone(), val);
         }
@@ -1667,8 +1677,8 @@ fn eval_deriveds_topo(
         })?;
         for idx in order {
             let decl = &scr.derived[idx];
-            let val = eval_expr_pure(&decl.expr, app, Some(scr), &env, 0)?
-                .coerce_to(&decl.ty, app)?;
+            let val =
+                eval_expr_pure(&decl.expr, app, Some(scr), &env, 0)?.coerce_to(&decl.ty, app)?;
             env.insert(decl.name.clone(), val.clone());
             out.insert(decl.name.clone(), val);
         }
@@ -2030,8 +2040,8 @@ impl Runtime {
             &empty_interaction,
         )?;
 
-        let derived = eval_deriveds_topo(&self.app, Some(target_screen), &preview_state)
-            .unwrap_or_default();
+        let derived =
+            eval_deriveds_topo(&self.app, Some(target_screen), &preview_state).unwrap_or_default();
 
         Ok(RuntimeSnapshot {
             app_name: self.app.name.clone(),
@@ -2321,7 +2331,13 @@ impl Runtime {
             .run_change_hooks_and_navigation(host, &mut animations)
             .await?;
 
-        self.finalize_diff(&prev_screen, prev_can_go_back, &prev_shared, true, animations)
+        self.finalize_diff(
+            &prev_screen,
+            prev_can_go_back,
+            &prev_shared,
+            true,
+            animations,
+        )
     }
 
     /// Pops the current screen from the navigation stack if possible, firing `on-disappear` on
@@ -2346,8 +2362,13 @@ impl Runtime {
         let _ = self
             .run_change_hooks_and_navigation(host, &mut animations)
             .await?;
-        let diff =
-            self.finalize_diff(&prev_screen, prev_can_go_back, &prev_shared, true, animations)?;
+        let diff = self.finalize_diff(
+            &prev_screen,
+            prev_can_go_back,
+            &prev_shared,
+            true,
+            animations,
+        )?;
         Ok(Some(diff))
     }
 
@@ -2547,14 +2568,11 @@ impl Runtime {
 
         let mut new_last_params: HashMap<String, BTreeMap<String, RuntimeValue>> = HashMap::new();
         for screen in &new_app.screens {
-            let prev_params = self
-                .last_screen_params
-                .get(&screen.name)
-                .or_else(|| {
-                    (preferred_screen == Some(screen.name.as_str()))
-                        .then(|| self.last_screen_params.get(&prev_screen))
-                        .flatten()
-                });
+            let prev_params = self.last_screen_params.get(&screen.name).or_else(|| {
+                (preferred_screen == Some(screen.name.as_str()))
+                    .then(|| self.last_screen_params.get(&prev_screen))
+                    .flatten()
+            });
             if let Some(prev_params) = prev_params {
                 let mut coerced = BTreeMap::new();
                 for param in &screen.params {
@@ -2616,8 +2634,8 @@ impl Runtime {
             self.tick_states
                 .resize(screen.ticks.len(), TickRuntimeState::default());
         }
-        let derived_state =
-            with_derived_env(&self.app, Some(screen), &self.state).unwrap_or_else(|_| self.state.clone());
+        let derived_state = with_derived_env(&self.app, Some(screen), &self.state)
+            .unwrap_or_else(|_| self.state.clone());
         let tick_env = with_viewport_env(&derived_state, self.viewport_width, self.viewport_height);
         for (idx, tick) in screen.ticks.iter().enumerate() {
             let is_enabled = match &tick.when {
@@ -2660,8 +2678,8 @@ impl Runtime {
         let Some(screen) = self.app.screens.iter().find(|s| s.name == active) else {
             return false;
         };
-        let derived_state =
-            with_derived_env(&self.app, Some(screen), &self.state).unwrap_or_else(|_| self.state.clone());
+        let derived_state = with_derived_env(&self.app, Some(screen), &self.state)
+            .unwrap_or_else(|_| self.state.clone());
         let tick_env = with_viewport_env(&derived_state, self.viewport_width, self.viewport_height);
         screen.ticks.iter().enumerate().any(|(idx, tick)| {
             let is_enabled = match &tick.when {
@@ -3221,7 +3239,9 @@ impl Runtime {
                 Some(expr) => eval_expr_pure(expr, &self.app, Some(&screen), &working_state, 0)?
                     .as_bool()
                     .ok_or_else(|| {
-                        RuntimeError::TypeError("on-tick ':when' must evaluate to :bool".to_string())
+                        RuntimeError::TypeError(
+                            "on-tick ':when' must evaluate to :bool".to_string(),
+                        )
                     })?,
             };
             if !is_enabled {
@@ -3311,19 +3331,14 @@ impl Runtime {
                         if steps > 0
                             && let Some(expr) = &tick.when
                         {
-                            let still_enabled = eval_expr_pure(
-                                expr,
-                                &self.app,
-                                Some(&screen),
-                                &working_state,
-                                0,
-                            )?
-                            .as_bool()
-                            .ok_or_else(|| {
-                                RuntimeError::TypeError(
-                                    "on-tick ':when' must evaluate to :bool".to_string(),
-                                )
-                            })?;
+                            let still_enabled =
+                                eval_expr_pure(expr, &self.app, Some(&screen), &working_state, 0)?
+                                    .as_bool()
+                                    .ok_or_else(|| {
+                                        RuntimeError::TypeError(
+                                            "on-tick ':when' must evaluate to :bool".to_string(),
+                                        )
+                                    })?;
                             if !still_enabled {
                                 self.tick_states[idx] = TickRuntimeState::default();
                                 break;
@@ -3645,7 +3660,10 @@ fn default_value_for_type(app: &App, ty: &ValueType, depth: usize) -> RuntimeVal
             if let Some(record) = app.find_record(name) {
                 let mut fields = BTreeMap::new();
                 for f in &record.fields {
-                    fields.insert(f.name.clone(), default_value_for_type(app, &f.ty, depth + 1));
+                    fields.insert(
+                        f.name.clone(),
+                        default_value_for_type(app, &f.ty, depth + 1),
+                    );
                 }
                 RuntimeValue::Record {
                     type_name: name.clone(),
@@ -3756,10 +3774,7 @@ fn diff_trees(old: &RenderNode, new: &RenderNode, patches: &mut Vec<NodePatch>) 
     {
         return true;
     }
-    if old.props != new.props
-        || old.base_props != new.base_props
-        || old.states != new.states
-    {
+    if old.props != new.props || old.base_props != new.base_props || old.states != new.states {
         patches.push(NodePatch {
             id: new.id.clone(),
             props: new.props.clone(),
@@ -4007,8 +4022,9 @@ fn render_node(
             let mut item_env = env.clone();
             item_env.insert(for_loop.item_name.clone(), item_val);
             let base_key = match &for_loop.key {
-                Some(key_expr) => eval_expr_pure(key_expr, app, Some(screen), &item_env, 0)?
-                    .to_display_string(),
+                Some(key_expr) => {
+                    eval_expr_pure(key_expr, app, Some(screen), &item_env, 0)?.to_display_string()
+                }
                 None => idx.to_string(),
             };
             let unique_key = {
@@ -4089,13 +4105,14 @@ fn render_node(
             for prop in &child.props {
                 tab_props.push(resolve_prop(app, Some(screen), prop, env, state)?);
             }
-            let tab_value = tab_props
-                .iter()
-                .find(|p| p.name == "value")
-                .and_then(|p| match &p.value {
-                    ResolvedPropValue::String { value } => Some(value.clone()),
-                    _ => None,
-                });
+            let tab_value =
+                tab_props
+                    .iter()
+                    .find(|p| p.name == "value")
+                    .and_then(|p| match &p.value {
+                        ResolvedPropValue::String { value } => Some(value.clone()),
+                        _ => None,
+                    });
             let disabled = tab_props
                 .iter()
                 .find(|p| p.name == "disabled")
@@ -4296,8 +4313,8 @@ pub fn render_detached_node_from_source(
             .ok()
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let prev_state = previous
-            .and_then(|prev| prev.states.iter().find(|s| s.name == state_override.name));
+        let prev_state =
+            previous.and_then(|prev| prev.states.iter().find(|s| s.name == state_override.name));
         let mut state_props = Vec::with_capacity(state_override.props.len());
         for prop in &state_override.props {
             let resolved = resolve_prop(&app, screen, prop, &env, state)
@@ -4624,10 +4641,7 @@ fn resolve_prop(
                     if prop.name == "options"
                         || items.iter().all(|v| matches!(v, RuntimeValue::Str(_))) =>
                 {
-                    let values = items
-                        .into_iter()
-                        .map(|v| v.to_display_string())
-                        .collect();
+                    let values = items.into_iter().map(|v| v.to_display_string()).collect();
                     ResolvedPropValue::StringList { values }
                 }
                 RuntimeValue::Int(i) => ResolvedPropValue::Number { value: i as f64 },
@@ -4707,21 +4721,27 @@ fn match_pattern(
             _ => None,
         },
         Pattern::Some { inner, .. } => match value {
-            RuntimeValue::Option(Some(val)) => {
-                Some(inner.binding_name().map(|n| (n.to_string(), (**val).clone())))
-            }
+            RuntimeValue::Option(Some(val)) => Some(
+                inner
+                    .binding_name()
+                    .map(|n| (n.to_string(), (**val).clone())),
+            ),
             _ => None,
         },
         Pattern::Ok { inner, .. } => match value {
-            RuntimeValue::Result { ok: true, value } => {
-                Some(inner.binding_name().map(|n| (n.to_string(), (**value).clone())))
-            }
+            RuntimeValue::Result { ok: true, value } => Some(
+                inner
+                    .binding_name()
+                    .map(|n| (n.to_string(), (**value).clone())),
+            ),
             _ => None,
         },
         Pattern::Err { inner, .. } => match value {
-            RuntimeValue::Result { ok: false, value } => {
-                Some(inner.binding_name().map(|n| (n.to_string(), (**value).clone())))
-            }
+            RuntimeValue::Result { ok: false, value } => Some(
+                inner
+                    .binding_name()
+                    .map(|n| (n.to_string(), (**value).clone())),
+            ),
             _ => None,
         },
         Pattern::EnumVariant {
@@ -4912,8 +4932,7 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
-                let target =
-                    eval_expr_async(scrutinee, app, screen, state, locals, host).await?;
+                let target = eval_expr_async(scrutinee, app, screen, state, locals, host).await?;
                 for arm in arms {
                     if let Some(binding) = match_pattern(&arm.pattern, &target) {
                         let mut arm_locals = locals.clone();
@@ -4997,12 +5016,12 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 })?;
                 let mut map = BTreeMap::new();
                 for f in fields {
-                    let f_decl = rec.find_field(&f.name).ok_or_else(|| {
-                        RuntimeError::InvalidField {
-                            record: type_name.clone(),
-                            field: f.name.clone(),
-                        }
-                    })?;
+                    let f_decl =
+                        rec.find_field(&f.name)
+                            .ok_or_else(|| RuntimeError::InvalidField {
+                                record: type_name.clone(),
+                                field: f.name.clone(),
+                            })?;
                     let val = eval_expr_async(&f.value, app, screen, state, locals, host)
                         .await?
                         .coerce_to(&f_decl.ty, app)?;
@@ -5017,10 +5036,13 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 let val = eval_expr_async(target, app, screen, state, locals, host).await?;
                 match val {
                     RuntimeValue::Record { type_name, fields } => {
-                        fields.get(field).cloned().ok_or(RuntimeError::InvalidField {
-                            record: type_name,
-                            field: field.clone(),
-                        })
+                        fields
+                            .get(field)
+                            .cloned()
+                            .ok_or(RuntimeError::InvalidField {
+                                record: type_name,
+                                field: field.clone(),
+                            })
                     }
                     other => Err(RuntimeError::TypeError(format!(
                         "cannot access field '{field}' on {}",
@@ -5044,12 +5066,12 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                     RuntimeError::TypeError(format!("unknown record type '{type_name}'"))
                 })?;
                 for u in updates {
-                    let f_decl = rec.find_field(&u.name).ok_or_else(|| {
-                        RuntimeError::InvalidField {
-                            record: type_name.clone(),
-                            field: u.name.clone(),
-                        }
-                    })?;
+                    let f_decl =
+                        rec.find_field(&u.name)
+                            .ok_or_else(|| RuntimeError::InvalidField {
+                                record: type_name.clone(),
+                                field: u.name.clone(),
+                            })?;
                     let v = eval_expr_async(&u.value, app, screen, state, locals, host)
                         .await?
                         .coerce_to(&f_decl.ty, app)?;
@@ -5066,12 +5088,12 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 let en = app.find_enum(enum_name).ok_or_else(|| {
                     RuntimeError::TypeError(format!("unknown enum type '{enum_name}'"))
                 })?;
-                let v_decl = en.find_variant(variant).ok_or_else(|| {
-                    RuntimeError::InvalidVariant {
-                        enum_name: enum_name.clone(),
-                        variant: variant.clone(),
-                    }
-                })?;
+                let v_decl =
+                    en.find_variant(variant)
+                        .ok_or_else(|| RuntimeError::InvalidVariant {
+                            enum_name: enum_name.clone(),
+                            variant: variant.clone(),
+                        })?;
                 let eval_payload = match (&v_decl.payload, payload) {
                     (None, None) => None,
                     (Some(ty), Some(p)) => Some(Box::new(
@@ -5123,8 +5145,7 @@ fn eval_expr_async<'a, H: CapabilityHost>(
             Expr::Match {
                 scrutinee, arms, ..
             } => {
-                let target =
-                    eval_expr_async(scrutinee, app, screen, state, locals, host).await?;
+                let target = eval_expr_async(scrutinee, app, screen, state, locals, host).await?;
                 for arm in arms {
                     if let Some(binding) = match_pattern(&arm.pattern, &target) {
                         let mut arm_locals = locals.clone();
@@ -5520,21 +5541,19 @@ fn eval_unary_hof(
             }
             let desc = name == "sort-by-desc";
             let mut sort_err: Option<RuntimeError> = None;
-            keyed.sort_by(|(_, ka), (_, kb)| {
-                match compare_sort_keys(ka, kb) {
-                    Ok(ord) => {
-                        if desc {
-                            ord.reverse()
-                        } else {
-                            ord
-                        }
+            keyed.sort_by(|(_, ka), (_, kb)| match compare_sort_keys(ka, kb) {
+                Ok(ord) => {
+                    if desc {
+                        ord.reverse()
+                    } else {
+                        ord
                     }
-                    Err(e) => {
-                        if sort_err.is_none() {
-                            sort_err = Some(e);
-                        }
-                        Ordering::Equal
+                }
+                Err(e) => {
+                    if sort_err.is_none() {
+                        sort_err = Some(e);
                     }
+                    Ordering::Equal
                 }
             });
             if let Some(err) = sort_err {
@@ -5652,11 +5671,13 @@ fn eval_first_order_builtin(
             let b = args.pop().unwrap();
             let a = args.pop().unwrap();
             match (a, b) {
-                (RuntimeValue::Int(x), RuntimeValue::Int(y)) => Ok(RuntimeValue::Int(if name == "min" {
-                    x.min(y)
-                } else {
-                    x.max(y)
-                })),
+                (RuntimeValue::Int(x), RuntimeValue::Int(y)) => {
+                    Ok(RuntimeValue::Int(if name == "min" {
+                        x.min(y)
+                    } else {
+                        x.max(y)
+                    }))
+                }
                 (x, y) => match (x.as_f64(), y.as_f64()) {
                     (Some(xf), Some(yf)) => Ok(RuntimeValue::Float(if name == "min" {
                         xf.min(yf)
@@ -5861,13 +5882,13 @@ fn eval_first_order_builtin(
             let pat = args.pop().unwrap();
             let s = args.pop().unwrap();
             match (s, pat) {
-                (RuntimeValue::Str(sv), RuntimeValue::Str(pv)) => Ok(RuntimeValue::Bool(
-                    if name == "starts-with?" {
+                (RuntimeValue::Str(sv), RuntimeValue::Str(pv)) => {
+                    Ok(RuntimeValue::Bool(if name == "starts-with?" {
                         sv.starts_with(&pv)
                     } else {
                         sv.ends_with(&pv)
-                    },
-                )),
+                    }))
+                }
                 _ => Err(RuntimeError::TypeError(format!(
                     "{name} expects (:string, :string)"
                 ))),
@@ -6082,9 +6103,9 @@ fn eval_first_order_builtin(
             }),
         },
         "first" => match args.pop() {
-            Some(RuntimeValue::List(xs)) => Ok(RuntimeValue::Option(
-                xs.into_iter().next().map(Box::new),
-            )),
+            Some(RuntimeValue::List(xs)) => {
+                Ok(RuntimeValue::Option(xs.into_iter().next().map(Box::new)))
+            }
             Some(other) => Err(RuntimeError::TypeError(format!(
                 "first expects (list T), got {}",
                 other.type_label()
@@ -6096,9 +6117,9 @@ fn eval_first_order_builtin(
             }),
         },
         "last" => match args.pop() {
-            Some(RuntimeValue::List(xs)) => Ok(RuntimeValue::Option(
-                xs.into_iter().last().map(Box::new),
-            )),
+            Some(RuntimeValue::List(xs)) => {
+                Ok(RuntimeValue::Option(xs.into_iter().last().map(Box::new)))
+            }
             Some(other) => Err(RuntimeError::TypeError(format!(
                 "last expects (list T), got {}",
                 other.type_label()
@@ -6306,8 +6327,7 @@ fn eval_expr_pure(
                     eval_expr_pure(&decl.expr, app, screen, env, depth + 1)?
                         .coerce_to(&decl.ty, app)
                 } else if let Some(decl) = app.find_derived(name) {
-                    eval_expr_pure(&decl.expr, app, None, env, depth + 1)?
-                        .coerce_to(&decl.ty, app)
+                    eval_expr_pure(&decl.expr, app, None, env, depth + 1)?.coerce_to(&decl.ty, app)
                 } else {
                     Err(RuntimeError::UnknownVariable(name.clone()))
                 }
@@ -6330,12 +6350,12 @@ fn eval_expr_pure(
             })?;
             let mut map = BTreeMap::new();
             for f in fields {
-                let f_decl = rec.find_field(&f.name).ok_or_else(|| {
-                    RuntimeError::InvalidField {
+                let f_decl = rec
+                    .find_field(&f.name)
+                    .ok_or_else(|| RuntimeError::InvalidField {
                         record: type_name.clone(),
                         field: f.name.clone(),
-                    }
-                })?;
+                    })?;
                 let val = eval_expr_pure(&f.value, app, screen, env, depth)?
                     .coerce_to(&f_decl.ty, app)?;
                 map.insert(f.name.clone(), val);
@@ -6349,10 +6369,13 @@ fn eval_expr_pure(
             let val = eval_expr_pure(target, app, screen, env, depth)?;
             match val {
                 RuntimeValue::Record { type_name, fields } => {
-                    fields.get(field).cloned().ok_or(RuntimeError::InvalidField {
-                        record: type_name,
-                        field: field.clone(),
-                    })
+                    fields
+                        .get(field)
+                        .cloned()
+                        .ok_or(RuntimeError::InvalidField {
+                            record: type_name,
+                            field: field.clone(),
+                        })
                 }
                 other => Err(RuntimeError::TypeError(format!(
                     "cannot access field '{field}' on {}",
@@ -6376,12 +6399,12 @@ fn eval_expr_pure(
                 RuntimeError::TypeError(format!("unknown record type '{type_name}'"))
             })?;
             for u in updates {
-                let f_decl = rec.find_field(&u.name).ok_or_else(|| {
-                    RuntimeError::InvalidField {
+                let f_decl = rec
+                    .find_field(&u.name)
+                    .ok_or_else(|| RuntimeError::InvalidField {
                         record: type_name.clone(),
                         field: u.name.clone(),
-                    }
-                })?;
+                    })?;
                 let v = eval_expr_pure(&u.value, app, screen, env, depth)?
                     .coerce_to(&f_decl.ty, app)?;
                 fields.insert(u.name.clone(), v);
@@ -6397,12 +6420,12 @@ fn eval_expr_pure(
             let en = app.find_enum(enum_name).ok_or_else(|| {
                 RuntimeError::TypeError(format!("unknown enum type '{enum_name}'"))
             })?;
-            let v_decl = en.find_variant(variant).ok_or_else(|| {
-                RuntimeError::InvalidVariant {
+            let v_decl = en
+                .find_variant(variant)
+                .ok_or_else(|| RuntimeError::InvalidVariant {
                     enum_name: enum_name.clone(),
                     variant: variant.clone(),
-                }
-            })?;
+                })?;
             let eval_payload = match (&v_decl.payload, payload) {
                 (None, None) => None,
                 (Some(ty), Some(p)) => Some(Box::new(
@@ -6681,14 +6704,8 @@ fn runtime_values_equal(a: &RuntimeValue, b: &RuntimeValue) -> bool {
             _ => false,
         },
         (
-            RuntimeValue::Result {
-                ok: oka,
-                value: va,
-            },
-            RuntimeValue::Result {
-                ok: okb,
-                value: vb,
-            },
+            RuntimeValue::Result { ok: oka, value: va },
+            RuntimeValue::Result { ok: okb, value: vb },
         ) => oka == okb && runtime_values_equal(va, vb),
         _ => false,
     }
@@ -6777,7 +6794,11 @@ fn eval_binary(
                 ));
             }
             let eq = runtime_values_equal(&left, &right);
-            Ok(RuntimeValue::Bool(if op == BinaryOp::Eq { eq } else { !eq }))
+            Ok(RuntimeValue::Bool(if op == BinaryOp::Eq {
+                eq
+            } else {
+                !eq
+            }))
         }
         BinaryOp::And | BinaryOp::Or => unreachable!("handled with short-circuiting"),
     }

@@ -98,11 +98,7 @@ impl CompilerRegistry {
         compiler.compile(app)
     }
 
-    pub fn compile_by_name(
-        &self,
-        target: &str,
-        app: &App,
-    ) -> Result<CompiledBundle, CompileError> {
+    pub fn compile_by_name(&self, target: &str, app: &App) -> Result<CompiledBundle, CompileError> {
         let Some(target_id) = TargetId::parse(target) else {
             return Err(CompileError::UnsupportedTarget(target.to_string()));
         };

@@ -163,11 +163,7 @@ fn style_token_refs_follow_live_theme_overrides() {
     );
 
     client.set_live_number_token_override(TokenCategory::Space, "sm", 20.0);
-    client.set_live_color_token_override(
-        "ink",
-        "#111111".to_string(),
-        "#EEEEEE".to_string(),
-    );
+    client.set_live_color_token_override("ink", "#111111".to_string(), "#EEEEEE".to_string());
     let props = client.effective_props(&panel);
     assert_eq!(
         props.get("gap"),
@@ -386,13 +382,7 @@ fn models_fetch_key_never_embeds_raw_secrets_and_persisted_cache_refreshes_after
         .begin_models_fetch_at(&api_cfg, false, t0)
         .expect("cold fetch");
     assert_eq!(fetch_key, key);
-    assert!(client1.finish_models_fetch_at(
-        &fetch_key,
-        &api_cfg,
-        initial_models.clone(),
-        None,
-        t0
-    ));
+    assert!(client1.finish_models_fetch_at(&fetch_key, &api_cfg, initial_models.clone(), None, t0));
 
     // Verify persisted JSON file contains the safe key and zero secrets.
     let raw_cache =
@@ -1212,11 +1202,7 @@ fn live_component_prop_overrides_apply_to_every_instance_during_drag() {
     let mut targets = client.live_override_targets("a/value", "size");
     targets.sort();
     assert_eq!(targets, vec!["a/value", "b/value"]);
-    client.set_live_node_override(
-        "a/value",
-        "size",
-        ResolvedPropValue::Number { value: 28.0 },
-    );
+    client.set_live_node_override("a/value", "size", ResolvedPropValue::Number { value: 28.0 });
     let tree = client.snapshot.as_ref().unwrap().tree.clone();
     for id in ["a/value", "b/value"] {
         let node = tree.find_by_id(id).expect("component value node");
@@ -1243,7 +1229,10 @@ fn live_component_prop_overrides_apply_to_every_instance_during_drag() {
         client.live_override_targets("a/title", "value"),
         vec!["a/title"]
     );
-    assert_eq!(client.live_override_targets("home", "padding"), vec!["home"]);
+    assert_eq!(
+        client.live_override_targets("home", "padding"),
+        vec!["home"]
+    );
     // Missing props inserted on a component template update all instances live too.
     let mut missing_targets = client.live_override_targets("a/value", "shadow");
     missing_targets.sort();
@@ -1377,17 +1366,31 @@ fn base_live_overrides_propagate_under_previewed_state_without_clobbering_state_
     );
 
     let tree = client.snapshot.as_ref().unwrap().tree.clone();
-    let chip_all = tree.find_by_id("chip_all/chip_btn").expect("chip_all/chip_btn");
+    let chip_all = tree
+        .find_by_id("chip_all/chip_btn")
+        .expect("chip_all/chip_btn");
     let chip_music = tree
         .find_by_id("chip_music/chip_btn")
         .expect("chip_music/chip_btn");
 
     let all_props = client.effective_props(chip_all);
     let music_props = client.effective_props(chip_music);
-    assert_eq!(all_props.get("radius"), Some(&ResolvedPropValue::Number { value: 24.0 }));
-    assert_eq!(music_props.get("radius"), Some(&ResolvedPropValue::Number { value: 24.0 }));
-    assert_eq!(all_props.get("border"), Some(&ResolvedPropValue::Number { value: 2.0 }));
-    assert_eq!(music_props.get("border"), Some(&ResolvedPropValue::Number { value: 2.0 }));
+    assert_eq!(
+        all_props.get("radius"),
+        Some(&ResolvedPropValue::Number { value: 24.0 })
+    );
+    assert_eq!(
+        music_props.get("radius"),
+        Some(&ResolvedPropValue::Number { value: 24.0 })
+    );
+    assert_eq!(
+        all_props.get("border"),
+        Some(&ResolvedPropValue::Number { value: 2.0 })
+    );
+    assert_eq!(
+        music_props.get("border"),
+        Some(&ResolvedPropValue::Number { value: 2.0 })
+    );
     assert_eq!(
         all_props.get("bg"),
         Some(&ResolvedPropValue::Color {
@@ -1562,7 +1565,10 @@ fn preserves_selection_and_edits_when_viewport_switch_hides_node_in_responsive_i
 
     let _ = client.select_node(Some("sidebar".to_string()), None, None);
     assert_eq!(client.selected_node_id.as_deref(), Some("sidebar"));
-    assert_eq!(client.selected_node().map(|n| n.id.as_str()), Some("sidebar"));
+    assert_eq!(
+        client.selected_node().map(|n| n.id.as_str()),
+        Some("sidebar")
+    );
 
     // Switch viewport to narrow (390x800), which flips `(if (>= viewport-width 768) ...)` to
     // the mobile branch so `sidebar` is no longer in the active rendered tree.
@@ -1748,17 +1754,18 @@ fn active_for_loop_item_removal_clears_selection_while_inactive_branch_loop_keep
     });
     assert_eq!(client.selected_node_id.as_deref(), Some("item_text#2"));
 
-    let drop_diff = rt.set_state(
-        "items",
-        RuntimeValue::List(vec![RuntimeValue::Record {
-            type_name: "Item".to_string(),
-            fields: BTreeMap::from([
-                ("id".to_string(), RuntimeValue::Int(1)),
-                ("name".to_string(), RuntimeValue::Str("One".to_string())),
-            ]),
-        }]),
-    )
-    .expect("set state");
+    let drop_diff = rt
+        .set_state(
+            "items",
+            RuntimeValue::List(vec![RuntimeValue::Record {
+                type_name: "Item".to_string(),
+                fields: BTreeMap::from([
+                    ("id".to_string(), RuntimeValue::Int(1)),
+                    ("name".to_string(), RuntimeValue::Str("One".to_string())),
+                ]),
+            }]),
+        )
+        .expect("set state");
     client.apply_server_message(ServerMessage::Diff {
         diff: drop_diff,
         source: None,
@@ -1808,20 +1815,21 @@ fn can_decompose_node_and_decompose_node_cover_scopes_loops_root_and_undo_redo()
         (for :id "row_loop" [r rows]
           (toggle :id "row_tog" :bind flag :label r))))))"##;
 
-    let make_node = |id: &str, kind: &str, source_id: Option<&str>, comp: Option<&str>| RenderNode {
-        id: id.to_string(),
-        source_id: source_id.map(ToOwned::to_owned),
-        component_name: comp.map(ToOwned::to_owned),
-        kind: kind.to_string(),
-        props: Vec::new(),
-        base_props: Vec::new(),
-        states: Vec::new(),
-        active_branch: None,
-        tracks_hover: false,
-        tracks_press: false,
-        tracks_focus: false,
-        children: Vec::new(),
-    };
+    let make_node =
+        |id: &str, kind: &str, source_id: Option<&str>, comp: Option<&str>| RenderNode {
+            id: id.to_string(),
+            source_id: source_id.map(ToOwned::to_owned),
+            component_name: comp.map(ToOwned::to_owned),
+            kind: kind.to_string(),
+            props: Vec::new(),
+            base_props: Vec::new(),
+            states: Vec::new(),
+            active_branch: None,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
+            children: Vec::new(),
+        };
 
     let mut root = make_node("root", "vstack", None, None);
     root.children = vec![

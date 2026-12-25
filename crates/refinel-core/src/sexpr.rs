@@ -384,7 +384,9 @@ fn classify_atom(raw: &str) -> TokenKind {
         _ => {
             if let Ok(i) = raw.parse::<i64>() {
                 TokenKind::Int(i)
-            } else if raw.contains('.') && let Ok(f) = raw.parse::<f64>() {
+            } else if raw.contains('.')
+                && let Ok(f) = raw.parse::<f64>()
+            {
                 TokenKind::Float(f)
             } else {
                 TokenKind::Symbol(raw.to_string())

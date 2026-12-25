@@ -100,16 +100,32 @@ pub fn render_left_tool_rail(
         .items_center()
         .gap(px(6.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(make_btn("left_rail_screens", LeftDrawerKind::Screens, "smartphone"))
+        .child(make_btn(
+            "left_rail_screens",
+            LeftDrawerKind::Screens,
+            "smartphone",
+        ))
         .child(make_btn(
             "left_rail_components",
             LeftDrawerKind::Components,
             "component",
         ))
         .child(div().h(px(6.0)).flex_shrink_0())
-        .child(make_btn("left_rail_styles", LeftDrawerKind::Styles, "paintbrush"))
-        .child(make_btn("left_rail_theme", LeftDrawerKind::Theme, "palette"))
-        .child(make_btn("left_rail_assets", LeftDrawerKind::Assets, "images"))
+        .child(make_btn(
+            "left_rail_styles",
+            LeftDrawerKind::Styles,
+            "paintbrush",
+        ))
+        .child(make_btn(
+            "left_rail_theme",
+            LeftDrawerKind::Theme,
+            "palette",
+        ))
+        .child(make_btn(
+            "left_rail_assets",
+            LeftDrawerKind::Assets,
+            "images",
+        ))
         .into_any_element()
 }
 

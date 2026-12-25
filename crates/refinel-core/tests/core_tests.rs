@@ -776,7 +776,10 @@ fn compiler_registry_registers_and_dispatches_targets() {
     let compose_bundle = registry.compile_by_name("jetpack-compose", &app).unwrap();
     assert_eq!(compose_bundle.target, "compose");
     assert_eq!(
-        compose_bundle.files.get("HomeScreen.kt").map(String::as_str),
+        compose_bundle
+            .files
+            .get("HomeScreen.kt")
+            .map(String::as_str),
         Some("app=CounterApp")
     );
     assert_eq!(
@@ -1871,7 +1874,10 @@ fn align_anchor_defaults_to_top_leading_and_accepts_aliases() {
         AlignAnchor::TOP_LEADING,
         AlignAnchor::new(AxisAlign::Start, AxisAlign::Start)
     );
-    assert_eq!(AlignAnchor::from_keyword(Some("left")), AlignAnchor::LEADING);
+    assert_eq!(
+        AlignAnchor::from_keyword(Some("left")),
+        AlignAnchor::LEADING
+    );
     assert_eq!(
         AlignAnchor::from_keyword(Some("right")),
         AlignAnchor::new(AxisAlign::End, AxisAlign::Center)
@@ -4256,10 +4262,7 @@ fn parse_and_prop_errors_point_at_the_source_line() {
 "#;
     let report = verify_source(on_tap_source);
     assert!(
-        report
-            .diagnostics
-            .iter()
-            .any(|d| d.code == "invalid_prop"),
+        report.diagnostics.iter().any(|d| d.code == "invalid_prop"),
         "got: {:?}",
         report.diagnostics
     );
@@ -4501,25 +4504,44 @@ async fn on_tick_fixed_timestep_catchup_and_when_stop() {
     assert_eq!(runtime.state().get("ticks"), Some(&RuntimeValue::Int(0)));
 
     // Completing 16ms fires exactly 1 step.
-    let diff = runtime.advance_ticks(8.0, &host).await.unwrap().expect("1 step diff");
+    let diff = runtime
+        .advance_ticks(8.0, &host)
+        .await
+        .unwrap()
+        .expect("1 step diff");
     assert_eq!(diff.state_changes.get("ticks"), Some(&RuntimeValue::Int(1)));
     assert_eq!(runtime.state().get("x"), Some(&RuntimeValue::Float(90.0)));
 
     // Two frames elapsed (32ms): catches up 2 steps in one call.
-    runtime.advance_ticks(32.0, &host).await.unwrap().expect("2 step diff");
+    runtime
+        .advance_ticks(32.0, &host)
+        .await
+        .unwrap()
+        .expect("2 step diff");
     assert_eq!(runtime.state().get("ticks"), Some(&RuntimeValue::Int(3)));
     assert_eq!(runtime.state().get("x"), Some(&RuntimeValue::Float(70.0)));
 
     // Huge lag spike (500ms): capped at 4 catch-up steps to avoid runaway jumps.
-    runtime.advance_ticks(500.0, &host).await.unwrap().expect("capped diff");
+    runtime
+        .advance_ticks(500.0, &host)
+        .await
+        .unwrap()
+        .expect("capped diff");
     assert_eq!(runtime.state().get("ticks"), Some(&RuntimeValue::Int(7)));
     assert_eq!(runtime.state().get("x"), Some(&RuntimeValue::Float(30.0)));
 
     // 4 steps requested, but x hits 0.0 on the 3rd step and sets running=false -> stops immediately!
-    runtime.advance_ticks(64.0, &host).await.unwrap().expect("stop mid-catchup");
+    runtime
+        .advance_ticks(64.0, &host)
+        .await
+        .unwrap()
+        .expect("stop mid-catchup");
     assert_eq!(runtime.state().get("ticks"), Some(&RuntimeValue::Int(10)));
     assert_eq!(runtime.state().get("x"), Some(&RuntimeValue::Float(0.0)));
-    assert_eq!(runtime.state().get("running"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(
+        runtime.state().get("running"),
+        Some(&RuntimeValue::Bool(false))
+    );
     assert!(!runtime.has_active_ticks());
 
     // Further time does nothing while :when is false.
@@ -4530,16 +4552,28 @@ async fn on_tick_fixed_timestep_catchup_and_when_stop() {
     let stage = runtime.tree().find_by_id("stage").expect("stage");
     assert_eq!(stage.kind, "zstack");
     assert_eq!(
-        stage.props.iter().find(|p| p.name == "clip").map(|p| p.value.clone()),
+        stage
+            .props
+            .iter()
+            .find(|p| p.name == "clip")
+            .map(|p| p.value.clone()),
         Some(ResolvedPropValue::Bool { value: true })
     );
     let mover = runtime.tree().find_by_id("mover").expect("mover");
     assert_eq!(
-        mover.props.iter().find(|p| p.name == "offset-x").map(|p| p.value.clone()),
+        mover
+            .props
+            .iter()
+            .find(|p| p.name == "offset-x")
+            .map(|p| p.value.clone()),
         Some(ResolvedPropValue::Number { value: 0.0 })
     );
     assert_eq!(
-        mover.props.iter().find(|p| p.name == "offset-y").map(|p| p.value.clone()),
+        mover
+            .props
+            .iter()
+            .find(|p| p.name == "offset-y")
+            .map(|p| p.value.clone()),
         Some(ResolvedPropValue::Number { value: -10.0 })
     );
 }
@@ -5442,7 +5476,10 @@ fn on_tick_verify_rejects_invalid_declarations() {
 "#;
     let report = verify_source(bad_interval);
     assert!(
-        report.diagnostics.iter().any(|d| d.code == "invalid_tick_interval"),
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_tick_interval"),
         "got: {:?}",
         report.diagnostics
     );
@@ -5470,7 +5507,10 @@ fn on_tick_verify_rejects_invalid_declarations() {
 "#;
     let report = verify_source(unknown_action);
     assert!(
-        report.diagnostics.iter().any(|d| d.code == "unknown_action"),
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "unknown_action"),
         "got: {:?}",
         report.diagnostics
     );
@@ -5502,7 +5542,10 @@ fn on_tick_verify_rejects_invalid_declarations() {
 "#;
     let report = verify_source(bad_once_interval);
     assert!(
-        report.diagnostics.iter().any(|d| d.code == "invalid_tick_interval"),
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_tick_interval"),
         "got: {:?}",
         report.diagnostics
     );
@@ -5555,53 +5598,108 @@ async fn on_tick_once_fires_once_cancels_and_restarts_on_key_change() {
     // Unconditional :once fires once after 100ms, then becomes idle.
     assert!(runtime.has_active_ticks());
     assert!(runtime.advance_ticks(50.0, &host).await.unwrap().is_none());
-    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(0)));
+    assert_eq!(
+        runtime.state().get("always-count"),
+        Some(&RuntimeValue::Int(0))
+    );
 
-    runtime.advance_ticks(50.0, &host).await.unwrap().expect("always once fires");
-    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(1)));
+    runtime
+        .advance_ticks(50.0, &host)
+        .await
+        .unwrap()
+        .expect("always once fires");
+    assert_eq!(
+        runtime.state().get("always-count"),
+        Some(&RuntimeValue::Int(1))
+    );
     assert!(!runtime.has_active_ticks());
 
     // Extra time does not re-fire :once.
     assert!(runtime.advance_ticks(500.0, &host).await.unwrap().is_none());
-    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(
+        runtime.state().get("always-count"),
+        Some(&RuntimeValue::Int(1))
+    );
 
     // Changing :key while :when is still true re-arms :once.
-    runtime.dispatch_action("bump-always", &[], &host).await.unwrap();
+    runtime
+        .dispatch_action("bump-always", &[], &host)
+        .await
+        .unwrap();
     assert!(runtime.has_active_ticks());
-    runtime.advance_ticks(100.0, &host).await.unwrap().expect("always once re-fires on key");
-    assert_eq!(runtime.state().get("always-count"), Some(&RuntimeValue::Int(2)));
+    runtime
+        .advance_ticks(100.0, &host)
+        .await
+        .unwrap()
+        .expect("always once re-fires on key");
+    assert_eq!(
+        runtime.state().get("always-count"),
+        Some(&RuntimeValue::Int(2))
+    );
     assert!(!runtime.has_active_ticks());
 
     // Show notice (visible=true, seq=1), wait 200ms, then tap again (seq=2) to extend countdown.
     runtime.dispatch_action("show", &[], &host).await.unwrap();
     assert!(runtime.has_active_ticks());
     assert!(runtime.advance_ticks(200.0, &host).await.unwrap().is_none());
-    assert_eq!(runtime.state().get("visible"), Some(&RuntimeValue::Bool(true)));
+    assert_eq!(
+        runtime.state().get("visible"),
+        Some(&RuntimeValue::Bool(true))
+    );
 
     // Repeated tap bumps :key while visible stays true -> countdown resets to 0.
     runtime.dispatch_action("show", &[], &host).await.unwrap();
     assert!(runtime.advance_ticks(200.0, &host).await.unwrap().is_none());
-    assert_eq!(runtime.state().get("visible"), Some(&RuntimeValue::Bool(true)));
-    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(0)));
+    assert_eq!(
+        runtime.state().get("visible"),
+        Some(&RuntimeValue::Bool(true))
+    );
+    assert_eq!(
+        runtime.state().get("fired-count"),
+        Some(&RuntimeValue::Int(0))
+    );
 
     // Remaining 100ms completes the 300ms window and fires exactly once.
-    runtime.advance_ticks(100.0, &host).await.unwrap().expect("hide fires");
-    assert_eq!(runtime.state().get("visible"), Some(&RuntimeValue::Bool(false)));
-    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(1)));
+    runtime
+        .advance_ticks(100.0, &host)
+        .await
+        .unwrap()
+        .expect("hide fires");
+    assert_eq!(
+        runtime.state().get("visible"),
+        Some(&RuntimeValue::Bool(false))
+    );
+    assert_eq!(
+        runtime.state().get("fired-count"),
+        Some(&RuntimeValue::Int(1))
+    );
     assert!(!runtime.has_active_ticks());
 
     // Manual dismiss cancels pending :once timer; showing again restarts from 0.
     runtime.dispatch_action("show", &[], &host).await.unwrap();
     assert!(runtime.advance_ticks(250.0, &host).await.unwrap().is_none());
-    runtime.dispatch_action("dismiss", &[], &host).await.unwrap();
+    runtime
+        .dispatch_action("dismiss", &[], &host)
+        .await
+        .unwrap();
     assert!(!runtime.has_active_ticks());
     assert!(runtime.advance_ticks(200.0, &host).await.unwrap().is_none());
-    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(
+        runtime.state().get("fired-count"),
+        Some(&RuntimeValue::Int(1))
+    );
 
     runtime.dispatch_action("show", &[], &host).await.unwrap();
     assert!(runtime.advance_ticks(250.0, &host).await.unwrap().is_none());
-    runtime.advance_ticks(50.0, &host).await.unwrap().expect("fires after full 300ms");
-    assert_eq!(runtime.state().get("fired-count"), Some(&RuntimeValue::Int(2)));
+    runtime
+        .advance_ticks(50.0, &host)
+        .await
+        .unwrap()
+        .expect("fires after full 300ms");
+    assert_eq!(
+        runtime.state().get("fired-count"),
+        Some(&RuntimeValue::Int(2))
+    );
 }
 
 #[tokio::test]
@@ -5615,15 +5713,30 @@ async fn runner_example_moves_obstacles_jumps_and_collides() {
 
     // Advance 10 frames: score increments and first obstacle moves left.
     for _ in 0..10 {
-        runtime.advance_ticks(16.0, &host).await.unwrap().expect("step");
+        runtime
+            .advance_ticks(16.0, &host)
+            .await
+            .unwrap()
+            .expect("step");
     }
     assert_eq!(runtime.state().get("score"), Some(&RuntimeValue::Int(10)));
-    assert_eq!(runtime.state().get("game-over"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(
+        runtime.state().get("game-over"),
+        Some(&RuntimeValue::Bool(false))
+    );
 
     // Trigger jump: player rises above ground on subsequent ticks.
     runtime.dispatch_action("jump", &[], &host).await.unwrap();
-    runtime.advance_ticks(16.0, &host).await.unwrap().expect("jump frame");
-    let py = runtime.state().get("player-y").and_then(RuntimeValue::as_f64).unwrap_or(0.0);
+    runtime
+        .advance_ticks(16.0, &host)
+        .await
+        .unwrap()
+        .expect("jump frame");
+    let py = runtime
+        .state()
+        .get("player-y")
+        .and_then(RuntimeValue::as_f64)
+        .unwrap_or(0.0);
     assert!(py > 5.0, "expected player to rise after jump, got {py}");
 
     // Without jumping again, advancing enough frames eventually hits an obstacle -> game over.
@@ -5633,8 +5746,14 @@ async fn runner_example_moves_obstacles_jumps_and_collides() {
         }
         let _ = runtime.advance_ticks(16.0, &host).await.unwrap();
     }
-    assert_eq!(runtime.state().get("game-over"), Some(&RuntimeValue::Bool(true)));
-    assert_eq!(runtime.state().get("running"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(
+        runtime.state().get("game-over"),
+        Some(&RuntimeValue::Bool(true))
+    );
+    assert_eq!(
+        runtime.state().get("running"),
+        Some(&RuntimeValue::Bool(false))
+    );
 }
 
 #[test]
@@ -6227,7 +6346,11 @@ async fn component_states_parse_verify_runtime_rewrite_and_lower() {
 "##;
 
     let report = verify_source(source);
-    assert!(report.valid, "valid component state app: {:?}", report.diagnostics);
+    assert!(
+        report.valid,
+        "valid component state app: {:?}",
+        report.diagnostics
+    );
 
     let app = parse_app(source).expect("parse toggle app");
     let mut rt = Runtime::new(app.clone()).expect("init runtime");
@@ -6240,7 +6363,10 @@ async fn component_states_parse_verify_runtime_rewrite_and_lower() {
     assert_eq!(btn.states[0].name, "on");
     assert!(!btn.states[0].active);
     assert_eq!(
-        btn.props.iter().find(|p| p.name == "label").map(|p| &p.value),
+        btn.props
+            .iter()
+            .find(|p| p.name == "label")
+            .map(|p| &p.value),
         Some(&ResolvedPropValue::String {
             value: "Off".to_string()
         })
@@ -6255,26 +6381,46 @@ async fn component_states_parse_verify_runtime_rewrite_and_lower() {
     assert!(!btn.base_props.is_empty());
 
     // Toggle to active: same component updates label, bg, color while keeping base radius/padding
-    let diff = rt.dispatch_action("toggle", &[], &host).await.expect("toggle");
+    let diff = rt
+        .dispatch_action("toggle", &[], &host)
+        .await
+        .expect("toggle");
     assert!(diff.full_tree.is_none(), "state change patches in place");
     assert_eq!(diff.node_patches.len(), 1);
-    let btn_on = rt.snapshot().tree.find_by_id("toggle_btn").expect("toggle_btn").clone();
+    let btn_on = rt
+        .snapshot()
+        .tree
+        .find_by_id("toggle_btn")
+        .expect("toggle_btn")
+        .clone();
     assert!(btn_on.states[0].active);
     assert_eq!(
-        btn_on.props.iter().find(|p| p.name == "label").map(|p| &p.value),
+        btn_on
+            .props
+            .iter()
+            .find(|p| p.name == "label")
+            .map(|p| &p.value),
         Some(&ResolvedPropValue::String {
             value: "On".to_string()
         })
     );
     assert_eq!(
-        btn_on.props.iter().find(|p| p.name == "bg").map(|p| &p.value),
+        btn_on
+            .props
+            .iter()
+            .find(|p| p.name == "bg")
+            .map(|p| &p.value),
         Some(&ResolvedPropValue::Color {
             light: "#2563EB".to_string(),
             dark: "#60A5FA".to_string()
         })
     );
     assert_eq!(
-        btn_on.props.iter().find(|p| p.name == "radius").map(|p| &p.value),
+        btn_on
+            .props
+            .iter()
+            .find(|p| p.name == "radius")
+            .map(|p| &p.value),
         Some(&ResolvedPropValue::Number { value: 12.0 })
     );
 
@@ -6289,7 +6435,9 @@ async fn component_states_parse_verify_runtime_rewrite_and_lower() {
     )
     .expect("edit base radius");
     let mut rt2 = Runtime::new(updated_app).expect("runtime 2");
-    rt2.dispatch_action("toggle", &[], &host).await.expect("toggle 2");
+    rt2.dispatch_action("toggle", &[], &host)
+        .await
+        .expect("toggle 2");
     assert_eq!(
         rt2.snapshot()
             .tree
@@ -6352,8 +6500,14 @@ async fn component_states_parse_verify_runtime_rewrite_and_lower() {
     assert_eq!(root.children.len(), 1);
     let lowered_if = &root.children[0];
     assert_eq!(lowered_if.kind, refinel_core::ast::ViewKind::If);
-    assert_eq!(lowered_if.children[0].kind, refinel_core::ast::ViewKind::Button);
-    assert_eq!(lowered_if.children[1].kind, refinel_core::ast::ViewKind::Button);
+    assert_eq!(
+        lowered_if.children[0].kind,
+        refinel_core::ast::ViewKind::Button
+    );
+    assert_eq!(
+        lowered_if.children[1].kind,
+        refinel_core::ast::ViewKind::Button
+    );
 
     // Removing a state prop & removing a state work cleanly
     let (after_remove, _) = apply_and_verify(
@@ -6554,12 +6708,25 @@ fn all_examples_roundtrip_through_structured_document_and_printer() {
             .unwrap_or_else(|err| panic!("failed to parse {}: {err:?}", path.display()));
         let doc = DocumentSpec::from_app(&app);
         let json_val = serde_json::to_value(&doc).expect("serialize DocumentSpec");
-        let decoded: DocumentSpec = serde_json::from_value(json_val)
-            .unwrap_or_else(|err| panic!("failed to decode DocumentSpec for {}: {err}", path.display()));
-        assert_eq!(decoded, doc, "JSON roundtrip mismatch for {}", path.display());
+        let decoded: DocumentSpec = serde_json::from_value(json_val).unwrap_or_else(|err| {
+            panic!(
+                "failed to decode DocumentSpec for {}: {err}",
+                path.display()
+            )
+        });
+        assert_eq!(
+            decoded,
+            doc,
+            "JSON roundtrip mismatch for {}",
+            path.display()
+        );
 
-        let printed = render_document(&decoded)
-            .unwrap_or_else(|err| panic!("failed to render DocumentSpec for {}: {err}", path.display()));
+        let printed = render_document(&decoded).unwrap_or_else(|err| {
+            panic!(
+                "failed to render DocumentSpec for {}: {err}",
+                path.display()
+            )
+        });
         let report = verify_source(&printed);
         assert!(
             report.valid,
@@ -6625,7 +6792,9 @@ fn rename_node_updates_animation_references_and_remove_node_clears_dangling_trig
     )
     .expect("rename nodes with animation refs");
 
-    assert!(updated.contains("(box :id \"summary_card\" :animate :pulse :animate-on :tap/confirm_btn"));
+    assert!(
+        updated.contains("(box :id \"summary_card\" :animate :pulse :animate-on :tap/confirm_btn")
+    );
     assert!(updated.contains(":animate-on :submit/note_field"));
     assert!(updated.contains("(animate \"summary_card\")"));
     assert!(!updated.contains("hero_card"));
@@ -6841,7 +7010,8 @@ fn runtime_reload_with_screen_preserves_state_and_emits_name_diffs() {
 
     let app = parse_app(source).expect("parse");
     let mut rt = Runtime::new(app).expect("runtime");
-    rt.set_state("count", RuntimeValue::Int(7)).expect("set state");
+    rt.set_state("count", RuntimeValue::Int(7))
+        .expect("set state");
 
     let (_, renamed_app) = apply_and_verify(
         source,
@@ -6953,7 +7123,10 @@ fn structured_tick_rewrites_and_invalid_prop_hints_work() {
     assert!(!report.valid);
     let msg = &report.diagnostics[0].message;
     assert!(msg.contains("on-tick"), "expected on-tick hint: {msg}");
-    assert!(msg.contains("offset-x"), "expected allowed props in error: {msg}");
+    assert!(
+        msg.contains("offset-x"),
+        "expected allowed props in error: {msg}"
+    );
 }
 
 #[test]
@@ -7006,15 +7179,25 @@ fn language_schema_reference_covers_all_view_kinds_and_topics() {
     let mut seen_ids = std::collections::HashSet::new();
     for spec in refinel_core::schema::STANDARD_NODE_STATES {
         assert!(spec.id.is_ascii() && !spec.id.is_empty());
-        assert!(seen_ids.insert(spec.id), "duplicate standard state id: {}", spec.id);
+        assert!(
+            seen_ids.insert(spec.id),
+            "duplicate standard state id: {}",
+            spec.id
+        );
         assert!(!spec.label_ja.is_empty());
         assert!(!spec.label_en.is_empty());
         assert_eq!(
-            refinel_core::schema::localize_node_state_label(spec.id, refinel_core::schema::UiLocale::Ja),
+            refinel_core::schema::localize_node_state_label(
+                spec.id,
+                refinel_core::schema::UiLocale::Ja
+            ),
             spec.label_ja
         );
         assert_eq!(
-            refinel_core::schema::localize_node_state_label(spec.id, refinel_core::schema::UiLocale::En),
+            refinel_core::schema::localize_node_state_label(
+                spec.id,
+                refinel_core::schema::UiLocale::En
+            ),
             spec.label_en
         );
     }
@@ -7078,7 +7261,11 @@ fn imported_components_expand_params_defaults_slots_and_nested_components() {
     })
     .expect("resolve components");
     let report = resolved.verify(None);
-    assert!(report.valid, "expected valid, got: {:?}", report.diagnostics);
+    assert!(
+        report.valid,
+        "expected valid, got: {:?}",
+        report.diagnostics
+    );
     assert_eq!(resolved.components.len(), 2);
     assert_eq!(resolved.imports, vec!["components/card.rfl"]);
 
@@ -7109,13 +7296,8 @@ fn imported_components_expand_params_defaults_slots_and_nested_components() {
         .tree
         .find_by_id("stats/value")
         .expect("value text rendered");
-    assert!(
-        count_text
-            .props
-            .iter()
-            .any(|prop| prop.name == "value"
-                && matches!(&prop.value, ResolvedPropValue::String { value } if value == "1"))
-    );
+    assert!(count_text.props.iter().any(|prop| prop.name == "value"
+        && matches!(&prop.value, ResolvedPropValue::String { value } if value == "1")));
 }
 
 #[test]
@@ -7224,11 +7406,11 @@ fn component_resolution_reports_file_scoped_errors_and_rejects_invalid_graphs() 
 
 #[test]
 fn component_source_editing_and_import_rewrites_roundtrip() {
-    use refinel_core::document::{ComponentParamSpec, ComponentSpec, ExprSpec, NodeSpec, PropValueSpec};
     use refinel_core::ast::ValueType;
-    use refinel_core::{
-        ComponentParamKind, remove_component_source, upsert_component_source,
+    use refinel_core::document::{
+        ComponentParamSpec, ComponentSpec, ExprSpec, NodeSpec, PropValueSpec,
     };
+    use refinel_core::{ComponentParamKind, remove_component_source, upsert_component_source};
 
     let mut props = BTreeMap::new();
     props.insert(
@@ -7433,7 +7615,11 @@ fn project_rewrite_routes_component_definition_and_call_site_edits() {
         },
     )
     .expect("edit argument-derived prop");
-    assert!(result.main_source.contains(":label \"Updated\""), "{}", result.main_source);
+    assert!(
+        result.main_source.contains(":label \"Updated\""),
+        "{}",
+        result.main_source
+    );
     assert!(
         result.component_files["components/pill.rfl"].contains(":value label"),
         "{:?}",
@@ -7479,12 +7665,8 @@ fn runtime_snapshot_groups_shared_component_definition_props_for_live_preview() 
     let runtime = Runtime::new(app).expect("runtime");
     let snapshot = runtime.snapshot();
     let links = &snapshot.component_prop_links;
-    let a_value = links
-        .get("a/value")
-        .expect("a/value component prop links");
-    let b_value = links
-        .get("b/value")
-        .expect("b/value component prop links");
+    let a_value = links.get("a/value").expect("a/value component prop links");
+    let b_value = links.get("b/value").expect("b/value component prop links");
     assert_eq!(a_value.get("size"), b_value.get("size"));
     assert!(a_value.get("size").is_some());
     // Fixed definition props are shared, while call-site argument-derived props
@@ -7731,7 +7913,10 @@ async fn navigation_shared_state_and_typed_screen_params_end_to_end() {
     assert!(diff.replace_state);
     assert!(diff.full_tree.is_some());
     assert_eq!(rt.active_screen(), "Detail");
-    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(
+        rt.shared_state().get("total-edits"),
+        Some(&RuntimeValue::Int(1))
+    );
     assert_eq!(
         rt.state().get("local-title"),
         Some(&RuntimeValue::Str("draft-1".to_string()))
@@ -7748,7 +7933,10 @@ async fn navigation_shared_state_and_typed_screen_params_end_to_end() {
     assert_eq!(back_diff.can_go_back, Some(false));
     assert_eq!(rt.active_screen(), "Home");
     // Shared state persisted from Detail, and Home's local draft was preserved on the stack.
-    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
+    assert_eq!(
+        rt.shared_state().get("total-edits"),
+        Some(&RuntimeValue::Int(11))
+    );
     assert_eq!(
         rt.shared_state().get("accent-label"),
         Some(&RuntimeValue::Str("Updated".to_string()))
@@ -7765,18 +7953,26 @@ async fn navigation_shared_state_and_typed_screen_params_end_to_end() {
         .expect("replace Settings");
     assert_eq!(rep_diff.screen.as_deref(), Some("Settings"));
     assert!(!rt.can_go_back());
-    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
+    assert_eq!(
+        rt.shared_state().get("total-edits"),
+        Some(&RuntimeValue::Int(11))
+    );
 
     // Direct screen switching to a previously visited parameterized screen restores the
     // remembered real parameter value while keeping shared state.
     let sel_diff = rt.select_screen("Detail").expect("select Detail");
     assert_eq!(sel_diff.screen.as_deref(), Some("Detail"));
     assert_eq!(rt.state().get("note-id"), Some(&RuntimeValue::Int(42)));
-    assert_eq!(rt.shared_state().get("total-edits"), Some(&RuntimeValue::Int(11)));
+    assert_eq!(
+        rt.shared_state().get("total-edits"),
+        Some(&RuntimeValue::Int(11))
+    );
 
     // An unvisited parameterized screen falls back cleanly to typed defaults.
     let mut fresh_rt = Runtime::new(parse_app(source).expect("parse")).expect("fresh runtime");
-    fresh_rt.select_screen("Detail").expect("select unvisited Detail");
+    fresh_rt
+        .select_screen("Detail")
+        .expect("select unvisited Detail");
     assert_eq!(fresh_rt.state().get("note-id"), Some(&RuntimeValue::Int(0)));
 
     // Screen-scoped node IDs: unscoped "header" is ambiguous across Home/Detail/Settings,
@@ -7804,8 +8000,22 @@ async fn navigation_shared_state_and_typed_screen_params_end_to_end() {
     )
     .expect("scoped rewrite");
     let reparsed = parse_app(&scoped).expect("reparse scoped");
-    assert!(reparsed.screens[0].view.find_by_id("header").unwrap().prop("size").is_none());
-    assert!(reparsed.screens[1].view.find_by_id("header").unwrap().prop("size").is_some());
+    assert!(
+        reparsed.screens[0]
+            .view
+            .find_by_id("header")
+            .unwrap()
+            .prop("size")
+            .is_none()
+    );
+    assert!(
+        reparsed.screens[1]
+            .view
+            .find_by_id("header")
+            .unwrap()
+            .prop("size")
+            .is_some()
+    );
 
     // App-level shared state upsert and remove via RewriteOp.
     let (with_shared, app2) = apply_and_verify(
@@ -7849,7 +8059,11 @@ fn verify_rejects_invalid_navigation_and_shared_state_conflicts() {
 "##;
     let rep = verify_source(entry_params);
     assert!(!rep.valid);
-    assert!(rep.diagnostics.iter().any(|d| d.code == "entry_screen_params"));
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code == "entry_screen_params")
+    );
 
     // 2. Unknown target screen and wrong arg type/arity are rejected
     let bad_nav = r##"
@@ -7866,7 +8080,11 @@ fn verify_rejects_invalid_navigation_and_shared_state_conflicts() {
     assert!(!rep.valid);
     assert!(rep.diagnostics.iter().any(|d| d.code == "unknown_screen"));
     assert!(rep.diagnostics.iter().any(|d| d.code == "type_mismatch"));
-    assert!(rep.diagnostics.iter().any(|d| d.code == "immutable_screen_param"));
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code == "immutable_screen_param")
+    );
 
     // 3. Screen state colliding with shared state is rejected
     let dup = r##"
@@ -7968,7 +8186,10 @@ async fn new_ui_components_and_assets_parse_verify_run_rewrite_and_roundtrip() {
             ResolvedPropValue::StringList { values } if values == &vec!["Designer", "Engineer", "PM"]
         )));
 
-    let toggle = snap.tree.find_by_id("enable_toggle").expect("enable_toggle");
+    let toggle = snap
+        .tree
+        .find_by_id("enable_toggle")
+        .expect("enable_toggle");
     assert!(toggle.props.iter().any(|p| p.name == "bind"
         && matches!(
             &p.value,
@@ -7978,12 +8199,18 @@ async fn new_ui_components_and_assets_parse_verify_run_rewrite_and_roundtrip() {
     let diff = rt
         .set_state("enabled", RuntimeValue::Bool(false))
         .expect("set bool state");
-    assert_eq!(diff.state_changes.get("enabled"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(
+        diff.state_changes.get("enabled"),
+        Some(&RuntimeValue::Bool(false))
+    );
 
     let diff = rt
         .set_state("volume", RuntimeValue::Float(75.0))
         .expect("set float state");
-    assert_eq!(diff.state_changes.get("volume"), Some(&RuntimeValue::Float(75.0)));
+    assert_eq!(
+        diff.state_changes.get("volume"),
+        Some(&RuntimeValue::Float(75.0))
+    );
 
     // Asset rewrite ops: upsert, switch node src, remove unused asset
     let (after_upsert, app2) = apply_and_verify(
@@ -8097,11 +8324,7 @@ fn platform_standard_layout_primitives_parse_verify_print_and_run() {
 "##;
 
     let report = verify_source(source);
-    assert!(
-        report.valid,
-        "diagnostics: {:?}",
-        report.diagnostics
-    );
+    assert!(report.valid, "diagnostics: {:?}", report.diagnostics);
 
     let app = parse_app(source).expect("parse");
     let doc = refinel_core::document::DocumentSpec::from_app(&app);
@@ -8110,14 +8333,20 @@ fn platform_standard_layout_primitives_parse_verify_print_and_run() {
     assert!(printed.contains("(spacer :id \"hdr_spacer\")"));
 
     let mut runtime = Runtime::new(app).expect("runtime");
-    let if_node = runtime.tree().find_by_id("optional_banner").expect("if node");
+    let if_node = runtime
+        .tree()
+        .find_by_id("optional_banner")
+        .expect("if node");
     assert!(if_node.children.is_empty());
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let host = MockCapabilityHost::new();
     rt.block_on(runtime.dispatch_action("toggle-banner", &[], &host))
         .expect("toggle-banner");
-    let if_node_on = runtime.tree().find_by_id("optional_banner").expect("if node");
+    let if_node_on = runtime
+        .tree()
+        .find_by_id("optional_banner")
+        .expect("if node");
     assert_eq!(if_node_on.children.len(), 1);
 }
 
@@ -8213,7 +8442,9 @@ fn appearance_and_interaction_features_parse_verify_roundtrip_and_evaluate() {
     assert_eq!(rich.children[1].kind, "span");
 
     // Check interaction tracking flags
-    let hover_card = runtime.find_rendered_node("hover_card").expect("hover_card");
+    let hover_card = runtime
+        .find_rendered_node("hover_card")
+        .expect("hover_card");
     assert!(hover_card.tracks_hover);
     assert!(hover_card.tracks_press);
     assert!(!hover_card.tracks_focus);
@@ -8228,7 +8459,11 @@ fn appearance_and_interaction_features_parse_verify_roundtrip_and_evaluate() {
         .find_rendered_node("hover_status")
         .expect("hover_status");
     assert_eq!(
-        status.props.iter().find(|p| p.name == "value").map(|p| &p.value),
+        status
+            .props
+            .iter()
+            .find(|p| p.name == "value")
+            .map(|p| &p.value),
         Some(&ResolvedPropValue::String {
             value: "Idle".to_string()
         })
@@ -8254,7 +8489,9 @@ fn appearance_and_interaction_features_parse_verify_roundtrip_and_evaluate() {
             value: "Hovered!".to_string()
         })
     );
-    let card_hovered = runtime.find_rendered_node("hover_card").expect("hover_card");
+    let card_hovered = runtime
+        .find_rendered_node("hover_card")
+        .expect("hover_card");
     assert_eq!(
         card_hovered
             .props
@@ -8493,9 +8730,24 @@ fn screen_lifecycle_hooks_parse_verify_print_and_rewrite() {
 "##;
     let bad_report = verify_source(bad_source);
     assert!(!bad_report.valid);
-    assert!(bad_report.diagnostics.iter().any(|d| d.code == "unknown_action"));
-    assert!(bad_report.diagnostics.iter().any(|d| d.code == "action_arity_mismatch"));
-    assert!(bad_report.diagnostics.iter().any(|d| d.code == "type_mismatch"));
+    assert!(
+        bad_report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "unknown_action")
+    );
+    assert!(
+        bad_report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "action_arity_mismatch")
+    );
+    assert!(
+        bad_report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "type_mismatch")
+    );
 
     // Rewrite: rename action, state, function updates on-appear / on-disappear references
     let (renamed, renamed_app) = apply_and_verify(
@@ -8651,7 +8903,10 @@ fn runtime_screen_lifecycle_hooks_initial_navigate_replace_back_and_redirect() {
         .block_on(runtime.dispatch_initial_appear(&host))
         .expect("initial appear")
         .expect("initial appear diff");
-    assert_eq!(init_diff.state_changes.get("visits"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(
+        init_diff.state_changes.get("visits"),
+        Some(&RuntimeValue::Int(1))
+    );
     assert_eq!(
         runtime.state().get("fetched-status"),
         Some(&RuntimeValue::Int(200))
@@ -8673,7 +8928,10 @@ fn runtime_screen_lifecycle_hooks_initial_navigate_replace_back_and_redirect() {
         .block_on(runtime.dispatch_action("go-detail", &[RuntimeValue::Int(42)], &host))
         .expect("go-detail");
     assert_eq!(nav_diff.screen.as_deref(), Some("Detail"));
-    assert_eq!(runtime.state().get("loaded-id"), Some(&RuntimeValue::Int(42)));
+    assert_eq!(
+        runtime.state().get("loaded-id"),
+        Some(&RuntimeValue::Int(42))
+    );
     assert_eq!(
         runtime.shared_state().get("trace"),
         Some(&RuntimeValue::Str(
@@ -8687,7 +8945,10 @@ fn runtime_screen_lifecycle_hooks_initial_navigate_replace_back_and_redirect() {
         .expect("go-back");
     assert_eq!(back_diff.screen.as_deref(), Some("Home"));
     assert_eq!(runtime.state().get("visits"), Some(&RuntimeValue::Int(2)));
-    assert_eq!(runtime.state().get("left-count"), Some(&RuntimeValue::Int(1)));
+    assert_eq!(
+        runtime.state().get("left-count"),
+        Some(&RuntimeValue::Int(1))
+    );
     assert_eq!(
         runtime.shared_state().get("trace"),
         Some(&RuntimeValue::Str(
@@ -8804,7 +9065,9 @@ fn on_change_hooks_for_text_inputs_and_screens_parse_verify_rewrite_and_run() {
     let doc = DocumentSpec::from_app(&app);
     assert_eq!(doc.screens[0].on_change.len(), 2);
     let printed = refinel_core::printer::render_screen_document(&doc.screens[0]).expect("print");
-    assert!(printed.contains("(on-change (make-key query category) (call run-search (make-key query category)))"));
+    assert!(printed.contains(
+        "(on-change (make-key query category) (call run-search (make-key query category)))"
+    ));
     assert!(printed.contains(":on-change (call on-input-edited)"));
 
     let single_obj_screen: ScreenSpec = serde_json::from_value(json!({
@@ -8890,16 +9153,24 @@ fn on_change_hooks_for_text_inputs_and_screens_parse_verify_rewrite_and_run() {
     );
 
     // set_state_with_hooks on `query` triggers on-change
-    rt.block_on(runtime.set_state_with_hooks("query", RuntimeValue::Str("rust".to_string()), &host))
-        .expect("set query");
+    rt.block_on(runtime.set_state_with_hooks(
+        "query",
+        RuntimeValue::Str("rust".to_string()),
+        &host,
+    ))
+    .expect("set query");
     assert_eq!(
         runtime.state().get("search-log"),
         Some(&RuntimeValue::Str("rust|all;".to_string()))
     );
 
     // Setting same value again does NOT re-trigger
-    rt.block_on(runtime.set_state_with_hooks("query", RuntimeValue::Str("rust".to_string()), &host))
-        .expect("set query same");
+    rt.block_on(runtime.set_state_with_hooks(
+        "query",
+        RuntimeValue::Str("rust".to_string()),
+        &host,
+    ))
+    .expect("set query same");
     assert_eq!(
         runtime.state().get("search-log"),
         Some(&RuntimeValue::Str("rust|all;".to_string()))
@@ -9010,7 +9281,10 @@ fn grid_min_max_aspect_ratio_and_viewport_responsive_branching() {
 
     let app = parse_app(source).expect("parse");
     assert!(refinel_core::app_uses_viewport(&app));
-    let grid_node = app.screens[0].view.find_by_id("card_grid").expect("grid node");
+    let grid_node = app.screens[0]
+        .view
+        .find_by_id("card_grid")
+        .expect("grid node");
     assert_eq!(grid_node.kind, ViewKind::Grid);
 
     // Roundtrip through structured DocumentSpec and printer
@@ -9021,14 +9295,21 @@ fn grid_min_max_aspect_ratio_and_viewport_responsive_branching() {
 
     // Runtime evaluation at default desktop viewport (1280x800)
     let mut runtime = Runtime::new(app).expect("runtime");
-    let grid = runtime.tree().find_by_id("card_grid").expect("rendered grid");
+    let grid = runtime
+        .tree()
+        .find_by_id("card_grid")
+        .expect("rendered grid");
     let cols_prop = grid.props.iter().find(|p| p.name == "columns").unwrap();
     assert_eq!(cols_prop.value, ResolvedPropValue::Number { value: 3.0 });
     let sidebar_if = runtime.tree().find_by_id("sidebar_switch").unwrap();
     assert_eq!(sidebar_if.active_branch, Some(true));
     assert_eq!(sidebar_if.children.len(), 1);
     let hero = runtime.tree().find_by_id("hero").unwrap();
-    let ratio_prop = hero.props.iter().find(|p| p.name == "aspect-ratio").unwrap();
+    let ratio_prop = hero
+        .props
+        .iter()
+        .find(|p| p.name == "aspect-ratio")
+        .unwrap();
     match ratio_prop.value {
         ResolvedPropValue::Number { value } => assert!((value - 16.0 / 9.0).abs() < 1e-6),
         ref other => panic!("expected aspect-ratio Number, got {other:?}"),
@@ -9042,11 +9323,20 @@ fn grid_min_max_aspect_ratio_and_viewport_responsive_branching() {
     assert!(diff_tablet.revision > 0);
     let grid_tablet = runtime.tree().find_by_id("card_grid").unwrap();
     assert_eq!(
-        grid_tablet.props.iter().find(|p| p.name == "columns").unwrap().value,
+        grid_tablet
+            .props
+            .iter()
+            .find(|p| p.name == "columns")
+            .unwrap()
+            .value,
         ResolvedPropValue::Number { value: 2.0 }
     );
     assert_eq!(
-        runtime.tree().find_by_id("sidebar_switch").unwrap().active_branch,
+        runtime
+            .tree()
+            .find_by_id("sidebar_switch")
+            .unwrap()
+            .active_branch,
         Some(true)
     );
 
@@ -9058,14 +9348,30 @@ fn grid_min_max_aspect_ratio_and_viewport_responsive_branching() {
     assert!(diff_mobile.full_tree.is_some());
     let grid_mobile = runtime.tree().find_by_id("card_grid").unwrap();
     assert_eq!(
-        grid_mobile.props.iter().find(|p| p.name == "columns").unwrap().value,
+        grid_mobile
+            .props
+            .iter()
+            .find(|p| p.name == "columns")
+            .unwrap()
+            .value,
         ResolvedPropValue::Number { value: 1.0 }
     );
     assert_eq!(
-        runtime.tree().find_by_id("sidebar_switch").unwrap().active_branch,
+        runtime
+            .tree()
+            .find_by_id("sidebar_switch")
+            .unwrap()
+            .active_branch,
         Some(false)
     );
-    assert!(runtime.tree().find_by_id("sidebar_switch").unwrap().children.is_empty());
+    assert!(
+        runtime
+            .tree()
+            .find_by_id("sidebar_switch")
+            .unwrap()
+            .children
+            .is_empty()
+    );
 
     // Action can read viewport-width
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -9102,7 +9408,11 @@ fn grid_min_max_aspect_ratio_and_viewport_responsive_branching() {
 "##;
     let bad_report = verify_source(invalid_source);
     assert!(!bad_report.valid);
-    let codes: Vec<&str> = bad_report.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    let codes: Vec<&str> = bad_report
+        .diagnostics
+        .iter()
+        .map(|d| d.code.as_str())
+        .collect();
     assert!(codes.contains(&"reserved_state_name"), "codes: {codes:?}");
     assert!(codes.contains(&"impure_state_access"), "codes: {codes:?}");
     assert!(codes.contains(&"invalid_prop_value"), "codes: {codes:?}");
@@ -9114,7 +9424,10 @@ fn set_container_layout_and_responsive_viewport_node_states() {
     use refinel_core::schema::{UiLocale, localize_node_state_label};
     use std::collections::BTreeMap;
 
-    assert_eq!(localize_node_state_label("compact", UiLocale::Ja), "狭い画面");
+    assert_eq!(
+        localize_node_state_label("compact", UiLocale::Ja),
+        "狭い画面"
+    );
     assert_eq!(localize_node_state_label("medium", UiLocale::Ja), "中画面");
     assert_eq!(localize_node_state_label("wide", UiLocale::Ja), "広い画面");
 
@@ -9274,14 +9587,24 @@ fn set_container_layout_and_responsive_viewport_node_states() {
     rt2.set_viewport_size(390.0, 844.0).expect("mobile");
     let shell_mobile = rt2.tree().find_by_id("shell").unwrap();
     assert_eq!(
-        shell_mobile.props.iter().find(|p| p.name == "direction").unwrap().value,
+        shell_mobile
+            .props
+            .iter()
+            .find(|p| p.name == "direction")
+            .unwrap()
+            .value,
         ResolvedPropValue::Keyword {
             value: "vertical".to_string()
         }
     );
     let sidebar_mobile = rt2.tree().find_by_id("sidebar").unwrap();
     assert_eq!(
-        sidebar_mobile.props.iter().find(|p| p.name == "visible").unwrap().value,
+        sidebar_mobile
+            .props
+            .iter()
+            .find(|p| p.name == "visible")
+            .unwrap()
+            .value,
         ResolvedPropValue::Bool { value: false }
     );
 }
@@ -9327,7 +9650,12 @@ fn detached_node_resolver_inspects_inactive_responsive_branch_and_detects_enclos
     assert_eq!(detached.states.len(), 1);
     assert!(detached.states[0].active);
     assert_eq!(
-        detached.props.iter().find(|p| p.name == "padding").unwrap().value,
+        detached
+            .props
+            .iter()
+            .find(|p| p.name == "padding")
+            .unwrap()
+            .value,
         ResolvedPropValue::Number { value: 8.0 }
     );
 
@@ -9486,10 +9814,18 @@ async fn wave1_new_views_parse_verify_roundtrip_rewrite_and_runtime() {
     let mut rt = Runtime::new(app).expect("runtime");
     let host = MockCapabilityHost::new();
 
-    let alert_node = rt.tree().find_by_id("confirm_delete").expect("alert rendered");
+    let alert_node = rt
+        .tree()
+        .find_by_id("confirm_delete")
+        .expect("alert rendered");
     assert_eq!(alert_node.kind, "alert");
     assert_eq!(
-        alert_node.props.iter().find(|p| p.name == "bind").unwrap().value,
+        alert_node
+            .props
+            .iter()
+            .find(|p| p.name == "bind")
+            .unwrap()
+            .value,
         ResolvedPropValue::StateBind {
             state_name: "show-alert".to_string(),
             value: "false".to_string(),
@@ -9497,40 +9833,69 @@ async fn wave1_new_views_parse_verify_roundtrip_rewrite_and_runtime() {
     );
 
     // Open alert
-    rt.dispatch_action("open-alert", &[], &host).await.expect("open alert");
+    rt.dispatch_action("open-alert", &[], &host)
+        .await
+        .expect("open alert");
     let alert_open = rt.tree().find_by_id("confirm_delete").unwrap();
     assert_eq!(
-        alert_open.props.iter().find(|p| p.name == "bind").unwrap().value,
+        alert_open
+            .props
+            .iter()
+            .find(|p| p.name == "bind")
+            .unwrap()
+            .value,
         ResolvedPropValue::StateBind {
             state_name: "show-alert".to_string(),
             value: "true".to_string(),
         }
     );
-    let confirm_action = match &alert_open.props.iter().find(|p| p.name == "on-confirm").unwrap().value {
+    let confirm_action = match &alert_open
+        .props
+        .iter()
+        .find(|p| p.name == "on-confirm")
+        .unwrap()
+        .value
+    {
         ResolvedPropValue::Action { name, args } => (name.clone(), args.clone()),
         other => panic!("expected Action, got {other:?}"),
     };
-    let dismiss_action = match &alert_open.props.iter().find(|p| p.name == "on-dismiss").unwrap().value {
+    let dismiss_action = match &alert_open
+        .props
+        .iter()
+        .find(|p| p.name == "on-dismiss")
+        .unwrap()
+        .value
+    {
         ResolvedPropValue::Action { name, args } => (name.clone(), args.clone()),
         other => panic!("expected Action, got {other:?}"),
     };
 
     // Confirm path: resets bound bool state to false and invokes ONLY on-confirm
-    rt.set_state("show-alert", RuntimeValue::Bool(false)).expect("reset state");
+    rt.set_state("show-alert", RuntimeValue::Bool(false))
+        .expect("reset state");
     rt.dispatch_action(&confirm_action.0, &confirm_action.1, &host)
         .await
         .expect("confirm");
-    assert_eq!(rt.state().get("show-alert"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(
+        rt.state().get("show-alert"),
+        Some(&RuntimeValue::Bool(false))
+    );
     assert_eq!(rt.state().get("confirmed"), Some(&RuntimeValue::Int(1)));
     assert_eq!(rt.state().get("dismissed"), Some(&RuntimeValue::Int(0)));
 
     // Re-open and dismiss path: resets bound bool state to false and invokes ONLY on-dismiss
-    rt.dispatch_action("open-alert", &[], &host).await.expect("re-open");
-    rt.set_state("show-alert", RuntimeValue::Bool(false)).expect("reset state");
+    rt.dispatch_action("open-alert", &[], &host)
+        .await
+        .expect("re-open");
+    rt.set_state("show-alert", RuntimeValue::Bool(false))
+        .expect("reset state");
     rt.dispatch_action(&dismiss_action.0, &dismiss_action.1, &host)
         .await
         .expect("dismiss");
-    assert_eq!(rt.state().get("show-alert"), Some(&RuntimeValue::Bool(false)));
+    assert_eq!(
+        rt.state().get("show-alert"),
+        Some(&RuntimeValue::Bool(false))
+    );
     assert_eq!(rt.state().get("confirmed"), Some(&RuntimeValue::Int(1)));
     assert_eq!(rt.state().get("dismissed"), Some(&RuntimeValue::Int(1)));
 
@@ -9569,10 +9934,22 @@ fn wave1_verify_rejects_invalid_views_alert_placement_stepper_types_and_props() 
     let r = verify_source(bad_progress);
     assert!(!r.valid);
     let codes: Vec<&str> = r.diagnostics.iter().map(|d| d.code.as_str()).collect();
-    assert!(codes.contains(&"invalid_prop"), "progress must reject :bg: {codes:?}");
-    assert!(codes.contains(&"invalid_prop_value"), "progress must reject :max 0: {codes:?}");
-    assert!(codes.contains(&"missing_required_prop"), "progress must require :value: {codes:?}");
-    assert!(codes.contains(&"unexpected_children"), "progress must reject children: {codes:?}");
+    assert!(
+        codes.contains(&"invalid_prop"),
+        "progress must reject :bg: {codes:?}"
+    );
+    assert!(
+        codes.contains(&"invalid_prop_value"),
+        "progress must reject :max 0: {codes:?}"
+    );
+    assert!(
+        codes.contains(&"missing_required_prop"),
+        "progress must require :value: {codes:?}"
+    );
+    assert!(
+        codes.contains(&"unexpected_children"),
+        "progress must reject children: {codes:?}"
+    );
 
     // 2. stepper rejects float min/max/step when bound to :int state, and min >= max
     let bad_stepper = r##"
@@ -9590,15 +9967,18 @@ fn wave1_verify_rejects_invalid_views_alert_placement_stepper_types_and_props() 
     assert!(!r.valid);
     let msgs: Vec<&str> = r.diagnostics.iter().map(|d| d.message.as_str()).collect();
     assert!(
-        msgs.iter().any(|m| m.contains("stepper ':min' must be :int")),
+        msgs.iter()
+            .any(|m| m.contains("stepper ':min' must be :int")),
         "expected int mismatch for min: {msgs:?}"
     );
     assert!(
-        msgs.iter().any(|m| m.contains("stepper ':max' must be :int")),
+        msgs.iter()
+            .any(|m| m.contains("stepper ':max' must be :int")),
         "expected int mismatch for max: {msgs:?}"
     );
     assert!(
-        msgs.iter().any(|m| m.contains("stepper ':step' must be :int")),
+        msgs.iter()
+            .any(|m| m.contains("stepper ':step' must be :int")),
         "expected int mismatch for step: {msgs:?}"
     );
     assert!(
@@ -9617,7 +9997,9 @@ fn wave1_verify_rejects_invalid_views_alert_placement_stepper_types_and_props() 
     let r = verify_source(alert_screen_root);
     assert!(!r.valid);
     assert!(
-        r.diagnostics.iter().any(|d| d.code == "invalid_alert_parent"),
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_alert_parent"),
         "expected invalid_alert_parent for screen root: {:?}",
         r.diagnostics
     );
@@ -9633,7 +10015,9 @@ fn wave1_verify_rejects_invalid_views_alert_placement_stepper_types_and_props() 
     let r = verify_source(alert_comp_root);
     assert!(!r.valid);
     assert!(
-        r.diagnostics.iter().any(|d| d.code == "invalid_alert_parent"),
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_alert_parent"),
         "expected invalid_alert_parent for component root: {:?}",
         r.diagnostics
     );
@@ -9688,7 +10072,11 @@ fn wave1_verify_rejects_invalid_views_alert_placement_stepper_types_and_props() 
           (text :id "child" :value "Read docs"))))))
 "##;
     let r = verify_source(good_link_children);
-    assert!(r.valid, "expected valid link with children, got: {:?}", r.diagnostics);
+    assert!(
+        r.valid,
+        "expected valid link with children, got: {:?}",
+        r.diagnostics
+    );
 
     // 5. on-long-press / on-double-tap rejected on button; invalid ime-action / a11y-role rejected
     let bad_props = r##"
@@ -9770,7 +10158,11 @@ fn math_builtins_verify_and_evaluate_edge_cases() {
     (view (text :id "root" :value "math"))))
 "##;
     let rep = verify_source(src);
-    assert!(rep.valid, "math builtins should verify: {:?}", rep.diagnostics);
+    assert!(
+        rep.valid,
+        "math builtins should verify: {:?}",
+        rep.diagnostics
+    );
     let app = parse_app(src).expect("parse");
 
     assert_eq!(
@@ -9790,7 +10182,13 @@ fn math_builtins_verify_and_evaluate_edge_cases() {
         RuntimeValue::Int(2_147_483_647)
     );
     assert_eq!(
-        eval_pure_function(&app, None, "f-floor", &[RuntimeValue::Float(f64::NEG_INFINITY)]).unwrap(),
+        eval_pure_function(
+            &app,
+            None,
+            "f-floor",
+            &[RuntimeValue::Float(f64::NEG_INFINITY)]
+        )
+        .unwrap(),
         RuntimeValue::Int(-2_147_483_648)
     );
 
@@ -9811,7 +10209,13 @@ fn math_builtins_verify_and_evaluate_edge_cases() {
         RuntimeValue::Int(2_147_483_647)
     );
     assert_eq!(
-        eval_pure_function(&app, None, "f-ceil", &[RuntimeValue::Float(f64::NEG_INFINITY)]).unwrap(),
+        eval_pure_function(
+            &app,
+            None,
+            "f-ceil",
+            &[RuntimeValue::Float(f64::NEG_INFINITY)]
+        )
+        .unwrap(),
         RuntimeValue::Int(-2_147_483_648)
     );
 
@@ -9853,19 +10257,43 @@ fn math_builtins_verify_and_evaluate_edge_cases() {
     );
 
     assert_eq!(
-        eval_pure_function(&app, None, "f-pow", &[RuntimeValue::Float(2.0), RuntimeValue::Float(10.0)]).unwrap(),
+        eval_pure_function(
+            &app,
+            None,
+            "f-pow",
+            &[RuntimeValue::Float(2.0), RuntimeValue::Float(10.0)]
+        )
+        .unwrap(),
         RuntimeValue::Float(1024.0)
     );
     assert_eq!(
-        eval_pure_function(&app, None, "f-pow", &[RuntimeValue::Float(-1.0), RuntimeValue::Float(0.5)]).unwrap(),
+        eval_pure_function(
+            &app,
+            None,
+            "f-pow",
+            &[RuntimeValue::Float(-1.0), RuntimeValue::Float(0.5)]
+        )
+        .unwrap(),
         RuntimeValue::Float(0.0)
     );
     assert_eq!(
-        eval_pure_function(&app, None, "f-pow", &[RuntimeValue::Float(1e300), RuntimeValue::Float(2.0)]).unwrap(),
+        eval_pure_function(
+            &app,
+            None,
+            "f-pow",
+            &[RuntimeValue::Float(1e300), RuntimeValue::Float(2.0)]
+        )
+        .unwrap(),
         RuntimeValue::Float(0.0)
     );
     assert_eq!(
-        eval_pure_function(&app, None, "f-pow", &[RuntimeValue::Float(0.0), RuntimeValue::Float(-1.0)]).unwrap(),
+        eval_pure_function(
+            &app,
+            None,
+            "f-pow",
+            &[RuntimeValue::Float(0.0), RuntimeValue::Float(-1.0)]
+        )
+        .unwrap(),
         RuntimeValue::Float(0.0)
     );
     assert_eq!(
@@ -9882,7 +10310,12 @@ fn math_builtins_verify_and_evaluate_edge_cases() {
 "##;
     let bad_rep = verify_source(bad_math);
     assert!(!bad_rep.valid);
-    assert!(bad_rep.diagnostics.iter().all(|d| d.code == "type_mismatch"));
+    assert!(
+        bad_rep
+            .diagnostics
+            .iter()
+            .all(|d| d.code == "type_mismatch")
+    );
 }
 
 #[tokio::test]
@@ -9955,10 +10388,14 @@ async fn wave1_new_capabilities_verify_needs_logic_and_execute_in_mock_host() {
     let mut rt = Runtime::new(app).expect("runtime");
     let host = MockCapabilityHost::new();
 
-    rt.dispatch_action("test-http", &[], &host).await.expect("http");
+    rt.dispatch_action("test-http", &[], &host)
+        .await
+        .expect("http");
     assert_eq!(rt.state().get("last-status"), Some(&RuntimeValue::Int(200)));
 
-    rt.dispatch_action("test-storage", &[], &host).await.expect("storage set/get");
+    rt.dispatch_action("test-storage", &[], &host)
+        .await
+        .expect("storage set/get");
     assert_eq!(
         rt.state().get("stored"),
         Some(&RuntimeValue::Str("abc123".to_string()))
@@ -10094,7 +10531,11 @@ fn phase2_new_views_parse_verify_and_runtime_contracts() {
     let doc = DocumentSpec::from_app(rt.app());
     let rendered = render_document(&doc).expect("render document");
     let roundtrip = verify_source(&rendered);
-    assert!(roundtrip.valid, "roundtrip errors: {:?}", roundtrip.diagnostics);
+    assert!(
+        roundtrip.valid,
+        "roundtrip errors: {:?}",
+        roundtrip.diagnostics
+    );
 }
 
 #[test]
@@ -10108,7 +10549,11 @@ fn phase2_overlay_and_view_placement_errors() {
 "#;
     let r = verify_source(root_sheet);
     assert!(!r.valid);
-    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_parent"));
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_overlay_parent")
+    );
 
     // 2. dialog inside if
     let dialog_in_if = r#"
@@ -10124,7 +10569,11 @@ fn phase2_overlay_and_view_placement_errors() {
 "#;
     let r = verify_source(dialog_in_if);
     assert!(!r.valid);
-    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_ancestor"));
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_overlay_ancestor")
+    );
 
     // 3. sheet inside for
     let sheet_in_for = r#"
@@ -10140,7 +10589,11 @@ fn phase2_overlay_and_view_placement_errors() {
 "#;
     let r = verify_source(sheet_in_for);
     assert!(!r.valid);
-    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_ancestor"));
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_overlay_ancestor")
+    );
 
     // 4. dialog inside tab
     let dialog_in_tab = r#"
@@ -10157,7 +10610,11 @@ fn phase2_overlay_and_view_placement_errors() {
 "#;
     let r = verify_source(dialog_in_tab);
     assert!(!r.valid);
-    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_ancestor"));
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_overlay_ancestor")
+    );
 
     // 5. sheet inside disclosure
     let sheet_in_disc = r#"
@@ -10173,7 +10630,11 @@ fn phase2_overlay_and_view_placement_errors() {
 "#;
     let r = verify_source(sheet_in_disc);
     assert!(!r.valid);
-    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_ancestor"));
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_overlay_ancestor")
+    );
 
     // 6. nested sheet inside dialog
     let sheet_in_dialog = r#"
@@ -10189,7 +10650,11 @@ fn phase2_overlay_and_view_placement_errors() {
 "#;
     let r = verify_source(sheet_in_dialog);
     assert!(!r.valid);
-    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_ancestor"));
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_overlay_ancestor")
+    );
 
     // 7. sheet as component root
     let sheet_comp_root = r#"
@@ -10202,7 +10667,11 @@ fn phase2_overlay_and_view_placement_errors() {
 "#;
     let r = verify_source(sheet_comp_root);
     assert!(!r.valid);
-    assert!(r.diagnostics.iter().any(|d| d.code == "invalid_overlay_parent"));
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "invalid_overlay_parent")
+    );
 
     // 8. duplicate tab :value & non-tab child in tabs
     let bad_tabs = r#"
@@ -10218,7 +10687,11 @@ fn phase2_overlay_and_view_placement_errors() {
 "#;
     let r = verify_source(bad_tabs);
     assert!(!r.valid);
-    assert!(r.diagnostics.iter().any(|d| d.code == "duplicate_tab_value"));
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "duplicate_tab_value")
+    );
     assert!(r.diagnostics.iter().any(|d| d.code == "invalid_tabs_child"));
 }
 
@@ -10255,7 +10728,11 @@ fn phase2_flex_scroll_and_on_refresh_rules() {
 "#;
     let r = verify_source(bad_justify);
     assert!(!r.valid);
-    assert!(r.diagnostics.iter().any(|d| d.code == "flex_in_justified_stack"));
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "flex_in_justified_stack")
+    );
 
     // Reject vertical :flex under unbounded vertical scroll (even through :height :fill)
     let bad_scroll_flex = r#"
@@ -10269,7 +10746,11 @@ fn phase2_flex_scroll_and_on_refresh_rules() {
 "#;
     let r = verify_source(bad_scroll_flex);
     assert!(!r.valid);
-    assert!(r.diagnostics.iter().any(|d| d.code == "flex_in_unbounded_scroll"));
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "flex_in_unbounded_scroll")
+    );
 
     // Reject tabs :position :bottom under unbounded vertical scroll
     let bad_tabs_bottom = r#"
@@ -10283,7 +10764,11 @@ fn phase2_flex_scroll_and_on_refresh_rules() {
 "#;
     let r = verify_source(bad_tabs_bottom);
     assert!(!r.valid);
-    assert!(r.diagnostics.iter().any(|d| d.code == "tabs_bottom_in_unbounded_scroll"));
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "tabs_bottom_in_unbounded_scroll")
+    );
 
     // Reject :on-refresh without vertical scroll
     let bad_refresh = r#"
@@ -10427,7 +10912,10 @@ async fn phase2_derived_topo_sort_verify_runtime_and_rewrite() {
     let snap = rt.snapshot();
     assert!(!snap.state.contains_key("summary"));
     assert!(!snap.state.contains_key("doubled-price"));
-    assert_eq!(snap.derived.get("doubled-price"), Some(&RuntimeValue::Int(200)));
+    assert_eq!(
+        snap.derived.get("doubled-price"),
+        Some(&RuntimeValue::Int(200))
+    );
     assert_eq!(
         snap.derived.get("summary"),
         Some(&RuntimeValue::Str("Total: 660".to_string()))
@@ -10462,7 +10950,11 @@ async fn phase2_derived_topo_sort_verify_runtime_and_rewrite() {
     let r = verify_source(bad_derived);
     assert!(!r.valid);
     assert!(r.diagnostics.iter().any(|d| d.code == "derived_cycle"));
-    assert!(r.diagnostics.iter().any(|d| d.code == "derived_viewport_var"));
+    assert!(
+        r.diagnostics
+            .iter()
+            .any(|d| d.code == "derived_viewport_var")
+    );
     assert!(
         r.diagnostics
             .iter()
@@ -10658,16 +11150,27 @@ fn hybrid_option_disclosure_header_rich_children_and_tab_visual_props_verify_and
             (text :id "tab_bi_body" :value "Billing body")))))))
 "##;
     let report = verify_source(source);
-    assert!(report.valid, "expected valid hybrid app, got: {:?}", report.diagnostics);
+    assert!(
+        report.valid,
+        "expected valid hybrid app, got: {:?}",
+        report.diagnostics
+    );
 
     // Schema reflects container flags and new ViewKinds
     let schema = refinel_core::schema::language_reference_json(None).expect("schema json");
     assert!(schema.is_object());
     assert!(refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::Option).is_container);
-    assert!(refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::DisclosureHeader).is_container);
+    assert!(
+        refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::DisclosureHeader)
+            .is_container
+    );
     assert!(refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::Toggle).is_container);
-    assert!(refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::Checkbox).is_container);
-    assert!(refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::Stepper).is_container);
+    assert!(
+        refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::Checkbox).is_container
+    );
+    assert!(
+        refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::Stepper).is_container
+    );
     assert!(refinel_core::schema::view_kind_spec(refinel_core::ast::ViewKind::Link).is_container);
 
     // Document JSON roundtrip via printer preserves option + disclosure-header + per-tab visual props
@@ -10812,7 +11315,10 @@ async fn decompose_node_all_ten_widgets_verify_and_interact() {
         }],
     )
     .expect("decompose toggle");
-    assert!(!out.contains("(toggle "), "toggle should be replaced: {out}");
+    assert!(
+        !out.contains("(toggle "),
+        "toggle should be replaced: {out}"
+    );
     let mut rt = Runtime::new(app).expect("rt");
     let host = MockCapabilityHost::new();
     let snap = rt.snapshot();
@@ -10945,7 +11451,10 @@ async fn decompose_node_all_ten_widgets_verify_and_interact() {
     let snap = rt.snapshot();
     let (act, args) = node_on_tap_call(find_render_node(&snap.tree, "sb").unwrap()).unwrap();
     rt.dispatch_action(&act, &args, &host).await.unwrap();
-    assert_eq!(rt.state().get("choice"), Some(&RuntimeValue::Str("b".to_string())));
+    assert_eq!(
+        rt.state().get("choice"),
+        Some(&RuntimeValue::Str("b".to_string()))
+    );
 
     // 6. radio-group (option children + dynamic :options)
     let src_rg = r##"
@@ -10977,7 +11486,10 @@ async fn decompose_node_all_ten_widgets_verify_and_interact() {
     let snap = rt.snapshot();
     let (act, args) = node_on_tap_call(find_render_node(&snap.tree, "r_pro").unwrap()).unwrap();
     rt.dispatch_action(&act, &args, &host).await.unwrap();
-    assert_eq!(rt.state().get("plan"), Some(&RuntimeValue::Str("pro".to_string())));
+    assert_eq!(
+        rt.state().get("plan"),
+        Some(&RuntimeValue::Str("pro".to_string()))
+    );
 
     // 7. stepper (:int and :float clamp coercion + dynamic :disabled + :on-change)
     let src_step = r##"
@@ -11010,17 +11522,23 @@ async fn decompose_node_all_ten_widgets_verify_and_interact() {
     let snap = rt.snapshot();
     let (inc_act, inc_args) =
         node_on_tap_call(find_render_node(&snap.tree, "st_int_inc").unwrap()).unwrap();
-    rt.dispatch_action(&inc_act, &inc_args, &host).await.unwrap();
+    rt.dispatch_action(&inc_act, &inc_args, &host)
+        .await
+        .unwrap();
     assert_eq!(rt.state().get("qty"), Some(&RuntimeValue::Int(6)));
     assert_eq!(rt.state().get("ticks"), Some(&RuntimeValue::Int(1)));
     let (flt_inc, flt_args) =
         node_on_tap_call(find_render_node(&snap.tree, "st_flt_inc").unwrap()).unwrap();
-    rt.dispatch_action(&flt_inc, &flt_args, &host).await.unwrap();
+    rt.dispatch_action(&flt_inc, &flt_args, &host)
+        .await
+        .unwrap();
     assert_eq!(rt.state().get("ratio"), Some(&RuntimeValue::Float(0.75)));
     rt.set_state("locked", RuntimeValue::Bool(true)).unwrap();
     let (dec_act, dec_args) =
         node_on_tap_call(find_render_node(&snap.tree, "st_int_dec").unwrap()).unwrap();
-    rt.dispatch_action(&dec_act, &dec_args, &host).await.unwrap();
+    rt.dispatch_action(&dec_act, &dec_args, &host)
+        .await
+        .unwrap();
     assert_eq!(rt.state().get("qty"), Some(&RuntimeValue::Int(6)));
 
     // 8. disclosure (:label and disclosure-header preserving props)
@@ -11057,7 +11575,8 @@ async fn decompose_node_all_ten_widgets_verify_and_interact() {
     let mut rt = Runtime::new(app).unwrap();
     let snap = rt.snapshot();
     assert!(find_render_node(&snap.tree, "d_rich_b").is_none());
-    let (act, args) = node_on_tap_call(find_render_node(&snap.tree, "d_rich_hdr").unwrap()).unwrap();
+    let (act, args) =
+        node_on_tap_call(find_render_node(&snap.tree, "d_rich_hdr").unwrap()).unwrap();
     rt.dispatch_action(&act, &args, &host).await.unwrap();
     let snap = rt.snapshot();
     assert!(find_render_node(&snap.tree, "d_rich_b").is_some());
@@ -11154,9 +11673,8 @@ fn decompose_node_multi_screen_scoping_component_rules_and_multifile_link() {
       (vstack :id "root"
         (Badge :id "b1" :pct 0.5)))))
 "##;
-    let resolved =
-        refinel_core::resolve_app(comp_src, None, |_| Err("no imports".to_string()))
-            .expect("resolve comp app");
+    let resolved = refinel_core::resolve_app(comp_src, None, |_| Err("no imports".to_string()))
+        .expect("resolve comp app");
     let res = refinel_core::apply_rewrite_to_project_scoped(
         &resolved,
         comp_src,
@@ -11225,8 +11743,8 @@ fn decompose_node_multi_screen_scoping_component_rules_and_multifile_link() {
 "##;
     std::fs::write(&comp_file, comp_src_file).unwrap();
     std::fs::write(&main_file, main_src).unwrap();
-    let resolved = refinel_core::resolve_app_from_path(main_src, &main_file)
-        .expect("resolve multifile app");
+    let resolved =
+        refinel_core::resolve_app_from_path(main_src, &main_file).expect("resolve multifile app");
     let mut comp_files = std::collections::BTreeMap::new();
     let comp_key = resolved
         .segments
@@ -11249,10 +11767,14 @@ fn decompose_node_multi_screen_scoping_component_rules_and_multifile_link() {
     assert!(!updated_comp.contains("(progress "));
     assert!(updated_comp.contains(":flex"));
     std::fs::write(&comp_file, updated_comp).unwrap();
-    let re_resolved = refinel_core::resolve_app_from_path(&proj_res.main_source, &main_file)
-        .expect("re-resolve");
+    let re_resolved =
+        refinel_core::resolve_app_from_path(&proj_res.main_source, &main_file).expect("re-resolve");
     let report = refinel_core::verify_app(&re_resolved.virtual_source, &re_resolved.app);
-    assert!(report.valid, "re-resolved multifile app invalid: {:?}", report.diagnostics);
+    assert!(
+        report.valid,
+        "re-resolved multifile app invalid: {:?}",
+        report.diagnostics
+    );
 
     // Multi-screen link decompose adds url/open to main file and targets only the scoped screen
     let proj_link = refinel_core::apply_rewrite_to_project_in_screen(
@@ -11341,16 +11863,40 @@ fn decompose_progress_static_max_and_hstack_default_fill_width() {
         ],
     )
     .expect("decompose progress variants");
-    let pos_line = out.lines().find(|l| l.contains("\"p_pos\"")).expect("p_pos");
-    assert!(!pos_line.contains("<= (to-float"), "dead guard emitted for positive literal max: {pos_line}");
-    assert!(pos_line.contains("(clamp (/ (to-float 0.5) 1.0) 0.0 1.0)"), "unexpected p_pos: {pos_line}");
+    let pos_line = out
+        .lines()
+        .find(|l| l.contains("\"p_pos\""))
+        .expect("p_pos");
+    assert!(
+        !pos_line.contains("<= (to-float"),
+        "dead guard emitted for positive literal max: {pos_line}"
+    );
+    assert!(
+        pos_line.contains("(clamp (/ (to-float 0.5) 1.0) 0.0 1.0)"),
+        "unexpected p_pos: {pos_line}"
+    );
 
-    let zero_line = out.lines().find(|l| l.contains("\"p_zero\"")).expect("p_zero");
-    assert!(zero_line.contains("(> 0.0 0.0)"), "non-positive literal max should use 0.0 ratio: {zero_line}");
-    assert!(!zero_line.contains("/ (to-float 0.5)"), "non-positive literal max should not divide: {zero_line}");
+    let zero_line = out
+        .lines()
+        .find(|l| l.contains("\"p_zero\""))
+        .expect("p_zero");
+    assert!(
+        zero_line.contains("(> 0.0 0.0)"),
+        "non-positive literal max should use 0.0 ratio: {zero_line}"
+    );
+    assert!(
+        !zero_line.contains("/ (to-float 0.5)"),
+        "non-positive literal max should not divide: {zero_line}"
+    );
 
-    let dyn_line = out.lines().find(|l| l.contains("\"p_dyn\"")).expect("p_dyn");
-    assert!(dyn_line.contains("(<= (to-float mx) 0.0)"), "dynamic max must keep guard: {dyn_line}");
+    let dyn_line = out
+        .lines()
+        .find(|l| l.contains("\"p_dyn\""))
+        .expect("p_dyn");
+    assert!(
+        dyn_line.contains("(<= (to-float mx) 0.0)"),
+        "dynamic max must keep guard: {dyn_line}"
+    );
 
     // 2. Decomposed segmented, toggle, stepper emit :width :fill when width is omitted, and keep explicit width
     let layout_src = r##"
@@ -11389,15 +11935,33 @@ fn decompose_progress_static_max_and_hstack_default_fill_width() {
     )
     .expect("decompose layout widgets");
     for id in ["seg_auto", "tg_auto", "st_auto"] {
-        let line = out.lines().find(|l| l.contains(&format!("\"{id}\""))).expect(id);
-        assert!(line.contains(":width :fill"), "{id} must default to :width :fill: {line}");
+        let line = out
+            .lines()
+            .find(|l| l.contains(&format!("\"{id}\"")))
+            .expect(id);
+        assert!(
+            line.contains(":width :fill"),
+            "{id} must default to :width :fill: {line}"
+        );
     }
-    let seg_line = out.lines().find(|l| l.contains("\"seg_auto\"")).expect("seg_auto");
+    let seg_line = out
+        .lines()
+        .find(|l| l.contains("\"seg_auto\""))
+        .expect("seg_auto");
     assert!(
         seg_line.contains(":color \"#111827\""),
         "decomposed segmented with hardcoded light pill bg must emit dark fallback text color: {seg_line}"
     );
-    let fixed_line = out.lines().find(|l| l.contains("\"seg_fixed\"")).expect("seg_fixed");
-    assert!(fixed_line.contains(":width 240"), "explicit width must be preserved: {fixed_line}");
-    assert!(!fixed_line.contains(":width :fill"), "explicit width must not also emit :width :fill: {fixed_line}");
+    let fixed_line = out
+        .lines()
+        .find(|l| l.contains("\"seg_fixed\""))
+        .expect("seg_fixed");
+    assert!(
+        fixed_line.contains(":width 240"),
+        "explicit width must be preserved: {fixed_line}"
+    );
+    assert!(
+        !fixed_line.contains(":width :fill"),
+        "explicit width must not also emit :width :fill: {fixed_line}"
+    );
 }

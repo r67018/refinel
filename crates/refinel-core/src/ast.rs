@@ -55,10 +55,7 @@ pub fn parse_aspect_ratio_str(raw: &str) -> Option<f64> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some((w_str, h_str)) = trimmed
-        .split_once(':')
-        .or_else(|| trimmed.split_once('/'))
-    {
+    if let Some((w_str, h_str)) = trimmed.split_once(':').or_else(|| trimmed.split_once('/')) {
         let w: f64 = w_str.trim().parse().ok()?;
         let h: f64 = h_str.trim().parse().ok()?;
         if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
@@ -89,22 +86,30 @@ pub fn expr_uses_viewport(expr: &Expr) -> bool {
             expr_uses_viewport(base) || updates.iter().any(|u| expr_uses_viewport(&u.value))
         }
         Expr::EnumConstruct { payload, .. } => payload.as_deref().is_some_and(expr_uses_viewport),
-        Expr::Some(inner, _) | Expr::Ok(inner, _) | Expr::Err(inner, _) | Expr::Unary { expr: inner, .. } => {
-            expr_uses_viewport(inner)
-        }
+        Expr::Some(inner, _)
+        | Expr::Ok(inner, _)
+        | Expr::Err(inner, _)
+        | Expr::Unary { expr: inner, .. } => expr_uses_viewport(inner),
         Expr::Let { bindings, body, .. } => {
             bindings.iter().any(|b| expr_uses_viewport(&b.value)) || expr_uses_viewport(body)
         }
-        Expr::Match { scrutinee, arms, .. } => {
-            expr_uses_viewport(scrutinee) || arms.iter().any(|a| expr_uses_viewport(&a.body))
-        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => expr_uses_viewport(scrutinee) || arms.iter().any(|a| expr_uses_viewport(&a.body)),
         Expr::Lambda { body, .. } => expr_uses_viewport(body),
         Expr::Binary { left, right, .. } => expr_uses_viewport(left) || expr_uses_viewport(right),
         Expr::CallCapability { args, .. } | Expr::Call { args, .. } => {
             args.iter().any(expr_uses_viewport)
         }
-        Expr::If { cond, then_expr, else_expr, .. } => {
-            expr_uses_viewport(cond) || expr_uses_viewport(then_expr) || expr_uses_viewport(else_expr)
+        Expr::If {
+            cond,
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            expr_uses_viewport(cond)
+                || expr_uses_viewport(then_expr)
+                || expr_uses_viewport(else_expr)
         }
     }
 }
@@ -119,7 +124,12 @@ pub fn stmt_uses_viewport(stmt: &Stmt) -> bool {
         Stmt::Navigate { args, .. } | Stmt::Replace { args, .. } => {
             args.iter().any(expr_uses_viewport)
         }
-        Stmt::If { cond, then_branch, else_branch, .. } => {
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
             expr_uses_viewport(cond)
                 || stmt_uses_viewport(then_branch)
                 || else_branch.as_deref().is_some_and(stmt_uses_viewport)
@@ -127,9 +137,9 @@ pub fn stmt_uses_viewport(stmt: &Stmt) -> bool {
         Stmt::Let { bindings, body, .. } => {
             bindings.iter().any(|b| expr_uses_viewport(&b.value)) || stmt_uses_viewport(body)
         }
-        Stmt::Match { scrutinee, arms, .. } => {
-            expr_uses_viewport(scrutinee) || arms.iter().any(|a| stmt_uses_viewport(&a.body))
-        }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => expr_uses_viewport(scrutinee) || arms.iter().any(|a| stmt_uses_viewport(&a.body)),
     }
 }
 
@@ -517,9 +527,7 @@ fn stmt_needs_logic_support(stmt: &Stmt) -> bool {
         } => {
             expr_needs_logic_support(cond)
                 || stmt_needs_logic_support(then_branch)
-                || else_branch
-                    .as_deref()
-                    .is_some_and(stmt_needs_logic_support)
+                || else_branch.as_deref().is_some_and(stmt_needs_logic_support)
         }
         Stmt::Let { .. } | Stmt::Match { .. } => true,
     }
@@ -595,9 +603,7 @@ fn view_needs_logic_support(node: &ViewNode) -> bool {
         for prop in &state.props {
             match &prop.value {
                 PropValue::Expr { expr, .. } if expr_needs_logic_support(expr) => return true,
-                PropValue::ActionCall { args, .. }
-                    if args.iter().any(expr_needs_logic_support) =>
-                {
+                PropValue::ActionCall { args, .. } if args.iter().any(expr_needs_logic_support) => {
                     return true;
                 }
                 _ => {}
@@ -1632,18 +1638,18 @@ pub fn expr_uses_interaction_query(expr: &Expr) -> bool {
         | Expr::StrConcat { args: items, .. }
         | Expr::CallCapability { args: items, .. }
         | Expr::Call { args: items, .. } => items.iter().any(expr_uses_interaction_query),
-        Expr::RecordConstruct { fields, .. } => fields
-            .iter()
-            .any(|f| expr_uses_interaction_query(&f.value)),
+        Expr::RecordConstruct { fields, .. } => {
+            fields.iter().any(|f| expr_uses_interaction_query(&f.value))
+        }
         Expr::RecordUpdate { base, updates, .. } => {
             expr_uses_interaction_query(base)
                 || updates
                     .iter()
                     .any(|f| expr_uses_interaction_query(&f.value))
         }
-        Expr::EnumConstruct { payload, .. } => payload
-            .as_deref()
-            .is_some_and(expr_uses_interaction_query),
+        Expr::EnumConstruct { payload, .. } => {
+            payload.as_deref().is_some_and(expr_uses_interaction_query)
+        }
         Expr::Let { bindings, body, .. } => {
             bindings
                 .iter()
@@ -1935,7 +1941,12 @@ impl AlignAnchor {
         let Some(raw) = keyword else {
             return default;
         };
-        match raw.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
+        match raw
+            .trim()
+            .trim_start_matches(':')
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "center" => Self::CENTER,
             "leading" | "left" => Self::new(AxisAlign::Start, AxisAlign::Center),
             "trailing" | "right" => Self::new(AxisAlign::End, AxisAlign::Center),
@@ -2612,9 +2623,7 @@ impl ViewNode {
     pub fn animate_on(&self) -> Option<(&str, &str)> {
         let prop = self.prop("animate-on")?;
         match &prop.value {
-            PropValue::Literal(LiteralValue::Keyword(raw)) => {
-                parse_animation_trigger_keyword(raw)
-            }
+            PropValue::Literal(LiteralValue::Keyword(raw)) => parse_animation_trigger_keyword(raw),
             _ => None,
         }
     }
@@ -2661,18 +2670,23 @@ pub fn collect_animation_trigger_targets(
     source_id: &str,
 ) -> Vec<String> {
     let canonical_source = strip_state_branch_suffix(source_id);
-    fn visit(
-        node: &ViewNode,
-        event: &str,
-        canonical_source: &str,
-        out: &mut Vec<String>,
-    ) {
-        if let Some(id) = node.id.as_deref()
-            && node
+    fn visit(node: &ViewNode, event: &str, canonical_source: &str, out: &mut Vec<String>) {
+        if let Some(id) = node.id.as_deref() {
+            let matches_base = node
                 .animate_on()
-                .is_some_and(|(ev, src)| ev == event && src == canonical_source)
-        {
-            out.push(id.to_string());
+                .is_some_and(|(ev, src)| ev == event && src == canonical_source);
+            let matches_state = node.states.iter().any(|st| {
+                st.prop("animate-on").is_some_and(|prop| match &prop.value {
+                    PropValue::Literal(LiteralValue::Keyword(raw)) => {
+                        parse_animation_trigger_keyword(raw)
+                            .is_some_and(|(ev, src)| ev == event && src == canonical_source)
+                    }
+                    _ => false,
+                })
+            });
+            if matches_base || matches_state {
+                out.push(id.to_string());
+            }
         }
         for child in &node.children {
             visit(child, event, canonical_source, out);
@@ -2721,9 +2735,9 @@ pub fn parse_app(source: &str) -> Result<App, ParseError> {
 /// style metadata while a project has imported component files.
 pub fn parse_styles_from_source(source: &str) -> Result<Vec<StyleDef>, ParseError> {
     let root = parse_sexpr(source)?;
-    let items = root
-        .as_list()
-        .ok_or_else(|| ParseError::ast(source, "top-level form must be a list (app ...)", root.span))?;
+    let items = root.as_list().ok_or_else(|| {
+        ParseError::ast(source, "top-level form must be a list (app ...)", root.span)
+    })?;
     if items.len() < 2 || items[0].as_symbol() != Some("app") {
         return Err(ParseError::ast(
             source,
@@ -2757,9 +2771,9 @@ pub(crate) fn parse_app_from_sexpr_with_components(
     expr: &SExpr,
     external_components: &[SExpr],
 ) -> Result<App, ParseError> {
-    let items = expr
-        .as_list()
-        .ok_or_else(|| ParseError::ast(source, "top-level form must be a list (app ...)", expr.span))?;
+    let items = expr.as_list().ok_or_else(|| {
+        ParseError::ast(source, "top-level form must be a list (app ...)", expr.span)
+    })?;
     if items.len() < 2 || items[0].as_symbol() != Some("app") {
         return Err(ParseError::ast(
             source,
@@ -2869,10 +2883,7 @@ pub(crate) fn parse_app_from_sexpr_with_components(
         ));
     }
 
-    if capabilities
-        .iter()
-        .any(|cap| cap.name.starts_with("http/"))
-    {
+    if capabilities.iter().any(|cap| cap.name.starts_with("http/")) {
         records.extend(builtin_http_records(expr.span));
         enums.extend(builtin_http_enums(expr.span));
     }
@@ -2900,7 +2911,11 @@ pub(crate) fn parse_app_from_sexpr_with_components(
 
 pub(crate) fn parse_import(source: &str, expr: &SExpr) -> Result<ImportDecl, ParseError> {
     let items = expr.as_list().ok_or_else(|| {
-        ParseError::ast(source, "import entry must be (import \"<path>\")", expr.span)
+        ParseError::ast(
+            source,
+            "import entry must be (import \"<path>\")",
+            expr.span,
+        )
     })?;
     if items.len() != 2 || items[0].as_symbol() != Some("import") {
         return Err(ParseError::ast(
@@ -2911,7 +2926,13 @@ pub(crate) fn parse_import(source: &str, expr: &SExpr) -> Result<ImportDecl, Par
     }
     let path = items[1]
         .as_str()
-        .ok_or_else(|| ParseError::ast(source, "import path must be a string literal", items[1].span))?
+        .ok_or_else(|| {
+            ParseError::ast(
+                source,
+                "import path must be a string literal",
+                items[1].span,
+            )
+        })?
         .to_string();
     Ok(ImportDecl {
         path,
@@ -2982,9 +3003,9 @@ fn builtin_http_enums(span: Span) -> Vec<EnumDecl> {
 }
 
 fn parse_capability(source: &str, expr: &SExpr) -> Result<CapabilityDecl, ParseError> {
-    let items = expr
-        .as_list()
-        .ok_or_else(|| ParseError::ast(source, "capability entry must be (use <name>)", expr.span))?;
+    let items = expr.as_list().ok_or_else(|| {
+        ParseError::ast(source, "capability entry must be (use <name>)", expr.span)
+    })?;
     if items.len() != 2 || items[0].as_symbol() != Some("use") {
         return Err(ParseError::ast(
             source,
@@ -3010,13 +3031,16 @@ fn parse_tokens(source: &str, expr: &SExpr) -> Result<Tokens, ParseError> {
     };
 
     for entry in &items[1..] {
-        let e_items = entry
-            .as_list()
-            .ok_or_else(|| ParseError::ast(source, "token definition must be a list", entry.span))?;
-        let head = e_items
-            .first()
-            .and_then(SExpr::as_symbol)
-            .ok_or_else(|| ParseError::ast(source, "expected token kind (color/space/radius)", entry.span))?;
+        let e_items = entry.as_list().ok_or_else(|| {
+            ParseError::ast(source, "token definition must be a list", entry.span)
+        })?;
+        let head = e_items.first().and_then(SExpr::as_symbol).ok_or_else(|| {
+            ParseError::ast(
+                source,
+                "expected token kind (color/space/radius)",
+                entry.span,
+            )
+        })?;
         match head {
             "color" => {
                 if e_items.len() < 3 {
@@ -3041,7 +3065,11 @@ fn parse_tokens(source: &str, expr: &SExpr) -> Result<Tokens, ParseError> {
                     let hex = e_items[2]
                         .as_str()
                         .ok_or_else(|| {
-                            ParseError::ast(source, "color value must be a hex string", e_items[2].span)
+                            ParseError::ast(
+                                source,
+                                "color value must be a hex string",
+                                e_items[2].span,
+                            )
                         })?
                         .to_string();
                     tokens.colors.push(ColorToken {
@@ -3062,7 +3090,11 @@ fn parse_tokens(source: &str, expr: &SExpr) -> Result<Tokens, ParseError> {
                             ParseError::ast(source, "expected :light or :dark", e_items[idx].span)
                         })?;
                         let v = e_items[idx + 1].as_str().ok_or_else(|| {
-                            ParseError::ast(source, "color hex must be a string", e_items[idx + 1].span)
+                            ParseError::ast(
+                                source,
+                                "color hex must be a string",
+                                e_items[idx + 1].span,
+                            )
                         })?;
                         match k {
                             "light" => light = Some((v.to_string(), e_items[idx + 1].span)),
@@ -3113,11 +3145,9 @@ fn parse_tokens(source: &str, expr: &SExpr) -> Result<Tokens, ParseError> {
                         ParseError::ast(source, "token name must be a keyword", e_items[1].span)
                     })?
                     .to_string();
-                let val = e_items[2]
-                    .as_f64()
-                    .ok_or_else(|| {
-                        ParseError::ast(source, "token value must be a number", e_items[2].span)
-                    })?;
+                let val = e_items[2].as_f64().ok_or_else(|| {
+                    ParseError::ast(source, "token value must be a number", e_items[2].span)
+                })?;
                 let tok = NumberToken {
                     name,
                     name_span: e_items[1].span,
@@ -3213,9 +3243,9 @@ fn parse_styles(source: &str, expr: &SExpr) -> Result<Vec<StyleDef>, ParseError>
     let items = expr.as_list().unwrap();
     let mut styles = Vec::new();
     for entry in &items[1..] {
-        let e_items = entry
-            .as_list()
-            .ok_or_else(|| ParseError::ast(source, "style definition must be a list", entry.span))?;
+        let e_items = entry.as_list().ok_or_else(|| {
+            ParseError::ast(source, "style definition must be a list", entry.span)
+        })?;
         if e_items.len() < 2 || e_items[0].as_symbol() != Some("style") {
             return Err(ParseError::ast(
                 source,
@@ -3370,8 +3400,9 @@ fn lower_view_states(
             let mut merged_props = template.props.clone();
             for &state_idx in active_indices.iter() {
                 for override_prop in &template.states[state_idx].props {
-                    if let Some(existing) =
-                        merged_props.iter_mut().find(|p| p.name == override_prop.name)
+                    if let Some(existing) = merged_props
+                        .iter_mut()
+                        .find(|p| p.name == override_prop.name)
                     {
                         *existing = override_prop.clone();
                     } else {
@@ -3810,7 +3841,11 @@ fn parse_record_decl(source: &str, expr: &SExpr) -> Result<RecordDecl, ParseErro
             .as_symbol()
             .or_else(|| f_items[0].as_keyword())
             .ok_or_else(|| {
-                ParseError::ast(source, "record field name must be a symbol", f_items[0].span)
+                ParseError::ast(
+                    source,
+                    "record field name must be a symbol",
+                    f_items[0].span,
+                )
             })?
             .to_string();
         let ty = parse_type(source, &f_items[1])?;
@@ -3877,7 +3912,10 @@ fn parse_enum_decl(source: &str, expr: &SExpr) -> Result<EnumDecl, ParseError> {
                     })?
                     .to_string();
                 let (payload, payload_span) = if v_items.len() == 2 {
-                    (Some(parse_type(source, &v_items[1])?), Some(v_items[1].span))
+                    (
+                        Some(parse_type(source, &v_items[1])?),
+                        Some(v_items[1].span),
+                    )
                 } else {
                     (None, None)
                 };
@@ -3918,9 +3956,7 @@ fn parse_fn_decl(source: &str, expr: &SExpr) -> Result<FnDecl, ParseError> {
     }
     let name = items[1]
         .as_symbol()
-        .ok_or_else(|| {
-            ParseError::ast(source, "function name must be a symbol", items[1].span)
-        })?
+        .ok_or_else(|| ParseError::ast(source, "function name must be a symbol", items[1].span))?
         .to_string();
     let name_span = items[1].span;
 
@@ -4036,7 +4072,10 @@ fn parse_screen(source: &str, expr: &SExpr, ctx: &ViewCtx) -> Result<Screen, Par
     let name_span = items[1].span;
 
     let (params, body_items) = if items[2].as_vector().is_some() {
-        (parse_typed_params(source, &items[2], "screen")?, &items[3..])
+        (
+            parse_typed_params(source, &items[2], "screen")?,
+            &items[3..],
+        )
     } else {
         (Vec::new(), &items[2..])
     };
@@ -4052,9 +4091,9 @@ fn parse_screen(source: &str, expr: &SExpr, ctx: &ViewCtx) -> Result<Screen, Par
     let mut view: Option<ViewNode> = None;
 
     for item in body_items {
-        let sub = item
-            .as_list()
-            .ok_or_else(|| ParseError::ast(source, "screen body entry must be a list", item.span))?;
+        let sub = item.as_list().ok_or_else(|| {
+            ParseError::ast(source, "screen body entry must be a list", item.span)
+        })?;
         let head = sub.first().and_then(SExpr::as_symbol).ok_or_else(|| {
             ParseError::ast(
                 source,
@@ -4373,16 +4412,13 @@ pub(crate) fn parse_type(source: &str, expr: &SExpr) -> Result<ValueType, ParseE
             Ok(ValueType::Named(sym.clone()))
         }
         SExprKind::List(items) => {
-            let head = items
-                .first()
-                .and_then(SExpr::as_symbol)
-                .ok_or_else(|| {
-                    ParseError::ast(
-                        source,
-                        "compound type must be (list T), (option T), or (result T E)",
-                        expr.span,
-                    )
-                })?;
+            let head = items.first().and_then(SExpr::as_symbol).ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    "compound type must be (list T), (option T), or (result T E)",
+                    expr.span,
+                )
+            })?;
             match head {
                 "list" => {
                     if items.len() != 2 {
@@ -4421,9 +4457,7 @@ pub(crate) fn parse_type(source: &str, expr: &SExpr) -> Result<ValueType, ParseE
                 }
                 other => Err(ParseError::ast(
                     source,
-                    format!(
-                        "unknown compound type '{other}' (expected list, option, or result)"
-                    ),
+                    format!("unknown compound type '{other}' (expected list, option, or result)"),
                     items[0].span,
                 )),
             }
@@ -4590,7 +4624,9 @@ fn parse_let_bindings(source: &str, expr: &SExpr) -> Result<Vec<LetBinding>, Par
     while i < vec.len() {
         let name = vec[i]
             .as_symbol()
-            .ok_or_else(|| ParseError::ast(source, "let binding name must be a symbol", vec[i].span))?
+            .ok_or_else(|| {
+                ParseError::ast(source, "let binding name must be a symbol", vec[i].span)
+            })?
             .to_string();
         if name.contains('/') || matches!(name.as_str(), "none" | "true" | "false") {
             return Err(ParseError::ast(
@@ -4675,12 +4711,13 @@ fn parse_pattern(source: &str, expr: &SExpr) -> Result<Pattern, ParseError> {
             }
         }
         SExprKind::List(items) => {
-            let head = items
-                .first()
-                .and_then(SExpr::as_symbol)
-                .ok_or_else(|| {
-                    ParseError::ast(source, "compound pattern must start with a tag symbol", expr.span)
-                })?;
+            let head = items.first().and_then(SExpr::as_symbol).ok_or_else(|| {
+                ParseError::ast(
+                    source,
+                    "compound pattern must start with a tag symbol",
+                    expr.span,
+                )
+            })?;
             match head {
                 "none" => {
                     if items.len() != 1 {
@@ -4767,15 +4804,15 @@ fn parse_pattern(source: &str, expr: &SExpr) -> Result<Pattern, ParseError> {
                 }
             }
         }
-        _ => Err(ParseError::ast(
-            source,
-            "invalid match pattern",
-            expr.span,
-        )),
+        _ => Err(ParseError::ast(source, "invalid match pattern", expr.span)),
     }
 }
 
-fn parse_field_inits(source: &str, items: &[SExpr], context: &str) -> Result<Vec<FieldInit>, ParseError> {
+fn parse_field_inits(
+    source: &str,
+    items: &[SExpr],
+    context: &str,
+) -> Result<Vec<FieldInit>, ParseError> {
     if items.is_empty() || !items.len().is_multiple_of(2) {
         return Err(ParseError::ast(
             source,
@@ -5064,9 +5101,9 @@ pub(crate) fn parse_expr(source: &str, expr: &SExpr) -> Result<Expr, ParseError>
             if items.is_empty() {
                 return Err(ParseError::ast(source, "empty expression ()", expr.span));
             }
-            let head = items[0]
-                .as_symbol()
-                .ok_or_else(|| ParseError::ast(source, "call target must be a symbol", items[0].span))?;
+            let head = items[0].as_symbol().ok_or_else(|| {
+                ParseError::ast(source, "call target must be a symbol", items[0].span)
+            })?;
             match head {
                 "+" | "-" | "*" | "/" | "mod" | "=" | "!=" | "<" | "<=" | ">" | ">=" | "and"
                 | "or" => {
@@ -5458,12 +5495,13 @@ pub(crate) fn parse_view_node(
     let items = expr
         .as_list()
         .ok_or_else(|| ParseError::ast(source, "view node must be a list", expr.span))?;
-    let tag = items
-        .first()
-        .and_then(SExpr::as_symbol)
-        .ok_or_else(|| {
-            ParseError::ast(source, "view node must start with a component symbol", expr.span)
-        })?;
+    let tag = items.first().and_then(SExpr::as_symbol).ok_or_else(|| {
+        ParseError::ast(
+            source,
+            "view node must start with a component symbol",
+            expr.span,
+        )
+    })?;
     if tag == "slot" {
         return crate::component::slot_marker(source, items, expr.span, ctx);
     }
@@ -5777,7 +5815,10 @@ fn parse_view_state_override(source: &str, expr: &SExpr) -> Result<ViewStateOver
             )
         })?
         .trim();
-    let name = name_raw.strip_prefix("state/").unwrap_or(name_raw).to_string();
+    let name = name_raw
+        .strip_prefix("state/")
+        .unwrap_or(name_raw)
+        .to_string();
     let name_span = items[1].span;
     let condition = parse_expr(source, &items[2])?;
     let condition_raw = items[2].span.slice(source).to_string();
@@ -5834,7 +5875,11 @@ fn parse_view_state_override(source: &str, expr: &SExpr) -> Result<ViewStateOver
     })
 }
 
-pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Result<PropValue, ParseError> {
+pub(crate) fn parse_prop_value(
+    source: &str,
+    prop_name: &str,
+    val: &SExpr,
+) -> Result<PropValue, ParseError> {
     if prop_name == "bind" {
         let state_name = val
             .as_symbol()
@@ -5895,9 +5940,7 @@ pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Re
         }
         let action_name = items[1]
             .as_symbol()
-            .ok_or_else(|| {
-                ParseError::ast(source, "action name must be a symbol", items[1].span)
-            })?
+            .ok_or_else(|| ParseError::ast(source, "action name must be a symbol", items[1].span))?
             .to_string();
         let mut args = Vec::new();
         for arg in &items[2..] {
@@ -5982,7 +6025,12 @@ pub(crate) fn parse_prop_value(source: &str, prop_name: &str, val: &SExpr) -> Re
 }
 
 fn parse_gradient_direction_keyword(kw: &str) -> Option<f64> {
-    match kw.trim().trim_start_matches(':').to_ascii_lowercase().as_str() {
+    match kw
+        .trim()
+        .trim_start_matches(':')
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "to-top" | "top" => Some(0.0),
         "to-top-right" | "top-right" => Some(45.0),
         "to-right" | "right" => Some(90.0),

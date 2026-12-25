@@ -8,10 +8,9 @@ use crate::modes::{
 };
 use crate::tasks::{ALL_TASKS, BenchTask, build_task_prompt, find_task, run_task_assertions};
 use clap::{Parser, Subcommand};
+use refinel_codegen::{ComposeCompiler, SwiftUiCompiler};
 use refinel_core::ast::parse_app;
 use refinel_core::{CompilerRegistry, Runtime, Severity, TargetId, verify_source};
-use refinel_target_compose::ComposeCompiler;
-use refinel_target_swiftui::SwiftUiCompiler;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;

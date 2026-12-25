@@ -270,9 +270,7 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
         Command::Verify { file, target, json } => {
             let target_id = match target {
                 Some(ref raw) => Some(TargetId::parse(raw).ok_or_else(|| {
-                    format!(
-                        "unsupported target '{raw}' (supported: swiftui, compose)"
-                    )
+                    format!("unsupported target '{raw}' (supported: swiftui, compose)")
                 })?),
                 None => None,
             };
@@ -321,35 +319,32 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
         }
         Command::Compile { file, target, out } => {
             let target_id = TargetId::parse(&target).ok_or_else(|| {
-                format!(
-                    "unsupported compile target '{target}' (supported: swiftui, compose)"
-                )
+                format!("unsupported compile target '{target}' (supported: swiftui, compose)")
             })?;
             let source = std::fs::read_to_string(&file)
                 .map_err(|e| format!("failed to read '{}': {e}", file.display()))?;
-            let resolved =
-                resolve_app_from_path(&source, &file).map_err(|report| {
-                    report
-                        .diagnostics
-                        .iter()
-                        .map(|diag| {
-                            let diagnostic_file = diag
-                                .file
-                                .as_deref()
-                                .map(|path| file.parent().unwrap_or(Path::new("")).join(path))
-                                .unwrap_or_else(|| file.clone());
-                            format!(
-                                "[{}] {}:{}:{}: {}",
-                                diag.code,
-                                diagnostic_file.display(),
-                                diag.line,
-                                diag.column,
-                                diag.message
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                })?;
+            let resolved = resolve_app_from_path(&source, &file).map_err(|report| {
+                report
+                    .diagnostics
+                    .iter()
+                    .map(|diag| {
+                        let diagnostic_file = diag
+                            .file
+                            .as_deref()
+                            .map(|path| file.parent().unwrap_or(Path::new("")).join(path))
+                            .unwrap_or_else(|| file.clone());
+                        format!(
+                            "[{}] {}:{}:{}: {}",
+                            diag.code,
+                            diagnostic_file.display(),
+                            diag.line,
+                            diag.column,
+                            diag.message
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })?;
             let report = resolved.verify(Some(target_id));
             if !report.valid {
                 for diag in &report.diagnostics {
@@ -446,9 +441,8 @@ async fn run_async(command: Command) -> Result<ExitCode, String> {
                 if src.is_file() {
                     let dst = out.join(rel_path);
                     if let Some(parent) = dst.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            format!("failed to create '{}': {e}", parent.display())
-                        })?;
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create '{}': {e}", parent.display()))?;
                     }
                     std::fs::copy(&src, &dst)
                         .map_err(|e| format!("failed to copy asset '{}': {e}", src.display()))?;
@@ -525,13 +519,9 @@ mod tests {
             }
         }
 
-        let cli_ws = Cli::try_parse_from([
-            "refinel",
-            "studio",
-            "--ws-url",
-            "ws://127.0.0.1:4190/ws",
-        ])
-        .expect("ws-url flag");
+        let cli_ws =
+            Cli::try_parse_from(["refinel", "studio", "--ws-url", "ws://127.0.0.1:4190/ws"])
+                .expect("ws-url flag");
         match cli_ws.command {
             Command::Studio { ws_url, .. } => {
                 assert_eq!(ws_url.as_deref(), Some("ws://127.0.0.1:4190/ws"));

@@ -20,6 +20,7 @@ use gpui::{
     AnyElement, Bounds, Entity, Hsla, MouseButton, ObjectFit, PathBuilder, Pixels, SharedString,
     SharedUri, StyledImage, canvas, div, img, point, prelude::*, px, relative,
 };
+use refinel_core::ast::ViewKind;
 use refinel_core::{RenderNode, ResolvedPropValue, RuntimeValue};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -219,6 +220,7 @@ fn trigger_change_side_effects(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_extended_node(
+    kind: ViewKind,
     node: &RenderNode,
     elem_id: SharedString,
     props: &HashMap<String, ResolvedPropValue>,
@@ -238,22 +240,19 @@ pub(crate) fn render_extended_node(
     bounds_tracker: AnyElement,
     wrap_interactive: impl FnOnce(gpui::Stateful<gpui::Div>) -> gpui::Stateful<gpui::Div>,
 ) -> Option<AnyElement> {
-    let source_id = node
-        .source_id
-        .clone()
-        .unwrap_or_else(|| node.id.clone());
+    let source_id = node.source_id.clone().unwrap_or_else(|| node.id.clone());
     let disabled = bool_val(props.get("disabled")).unwrap_or(false);
     let margin = resolved_margin_edges(props);
     let eff_scale = (effective_node_scale(node, props, opts)
         * transition_frame.map(|f| f.scale).unwrap_or(1.0))
     .clamp(0.0, 10.0);
     let eff_rotate_deg = effective_node_rotate_deg(node, props, opts);
-    let on_change = action_val(props.get("on-change"))
-        .map(|(name, args)| (name.to_string(), args.to_vec()));
+    let on_change =
+        action_val(props.get("on-change")).map(|(name, args)| (name.to_string(), args.to_vec()));
     let has_change_trigger = opts.has_animation_trigger(client, "change", &source_id);
 
-    match node.kind.as_str() {
-        "image" => {
+    match kind {
+        ViewKind::Image => {
             let raw_src = asset_or_src_path(props.get("src")).unwrap_or_default();
             let alt = string_val(props.get("alt")).unwrap_or_default();
             let fit = match keyword_val(props.get("fit"))
@@ -292,7 +291,15 @@ pub(crate) fn render_extended_node(
             d = apply_margin_edges(d, margin);
             d = apply_padding_edges(d, pad);
 
-            d = apply_leaf_sizing(d, "image", props, is_root, parent_is_hstack, false, eff_scale);
+            d = apply_leaf_sizing(
+                d,
+                "image",
+                props,
+                is_root,
+                parent_is_hstack,
+                false,
+                eff_scale,
+            );
             let has_aspect_ratio = aspect_ratio_val(props.get("aspect-ratio")).is_some();
             if !is_root && !has_w && (!has_aspect_ratio || !has_h) {
                 d = d.w(px(200.0 * eff_scale));
@@ -369,7 +376,7 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "toggle" => {
+        ViewKind::Toggle => {
             let label = apply_node_text_transform(
                 &string_val(props.get("label")).unwrap_or_default(),
                 props,
@@ -379,7 +386,9 @@ pub(crate) fn render_extended_node(
                 .as_ref()
                 .map(|(n, v)| bound_bool(client, n, v))
                 .unwrap_or(false);
-            let size_pt = number_val(props.get("size")).unwrap_or(15.0).clamp(10.0, 48.0);
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(15.0)
+                .clamp(10.0, 48.0);
             let weight = RefinelWeight::from_keyword(
                 keyword_val(props.get("weight")),
                 RefinelWeight::Regular,
@@ -393,7 +402,11 @@ pub(crate) fn render_extended_node(
             let track_h = (size_pt * 1.6).clamp(22.0, 32.0);
             let track_w = (track_h * 1.82).round();
             let thumb_d = (track_h - 4.0).max(14.0);
-            let thumb_offset = if checked { track_w - thumb_d - 2.0 } else { 2.0 };
+            let thumb_offset = if checked {
+                track_w - thumb_d - 2.0
+            } else {
+                2.0
+            };
             let track_bg = if checked {
                 accent
             } else if theme.is_dark {
@@ -415,7 +428,15 @@ pub(crate) fn render_extended_node(
             d = apply_margin_edges(d, margin);
             d = apply_padding_edges(d, pad);
 
-            d = apply_leaf_sizing(d, "toggle", props, is_root, parent_is_hstack, false, eff_scale);
+            d = apply_leaf_sizing(
+                d,
+                "toggle",
+                props,
+                is_root,
+                parent_is_hstack,
+                false,
+                eff_scale,
+            );
             if let Some(fill_bg) = bg {
                 d = d.bg(fill_bg);
             }
@@ -423,7 +444,8 @@ pub(crate) fn render_extended_node(
             d = apply_element_shadow(d, props, theme);
             d = wrap_interactive(d);
 
-            if !is_edit_mode && !disabled
+            if !is_edit_mode
+                && !disabled
                 && let Some((state_name, _)) = bound
             {
                 let on_set_state = Rc::clone(&callbacks.on_set_state);
@@ -513,7 +535,7 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "checkbox" => {
+        ViewKind::Checkbox => {
             let label = apply_node_text_transform(
                 &string_val(props.get("label")).unwrap_or_default(),
                 props,
@@ -523,7 +545,9 @@ pub(crate) fn render_extended_node(
                 .as_ref()
                 .map(|(n, v)| bound_bool(client, n, v))
                 .unwrap_or(false);
-            let size_pt = number_val(props.get("size")).unwrap_or(15.0).clamp(10.0, 48.0);
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(15.0)
+                .clamp(10.0, 48.0);
             let weight = RefinelWeight::from_keyword(
                 keyword_val(props.get("weight")),
                 RefinelWeight::Regular,
@@ -556,7 +580,15 @@ pub(crate) fn render_extended_node(
             d = apply_margin_edges(d, margin);
             d = apply_padding_edges(d, pad);
 
-            d = apply_leaf_sizing(d, "checkbox", props, is_root, parent_is_hstack, false, eff_scale);
+            d = apply_leaf_sizing(
+                d,
+                "checkbox",
+                props,
+                is_root,
+                parent_is_hstack,
+                false,
+                eff_scale,
+            );
             if let Some(fill_bg) = bg {
                 d = d.bg(fill_bg);
             }
@@ -564,7 +596,8 @@ pub(crate) fn render_extended_node(
             d = apply_element_shadow(d, props, theme);
             d = wrap_interactive(d);
 
-            if !is_edit_mode && !disabled
+            if !is_edit_mode
+                && !disabled
                 && let Some((state_name, _)) = bound
             {
                 let on_set_state = Rc::clone(&callbacks.on_set_state);
@@ -594,7 +627,11 @@ pub(crate) fn render_extended_node(
                 .justify_center()
                 .flex_shrink_0();
             if checked {
-                box_el = box_el.child(catalog_icon("check", (box_dim * 0.68).max(11.0), gpui::white()));
+                box_el = box_el.child(catalog_icon(
+                    "check",
+                    (box_dim * 0.68).max(11.0),
+                    gpui::white(),
+                ));
             }
 
             d = d.child(bounds_tracker).child(box_el);
@@ -647,7 +684,7 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "slider" => {
+        ViewKind::Slider => {
             let bound = state_bind_val(props.get("bind"));
             let min = number_val(props.get("min")).unwrap_or(0.0) as f64;
             let max = number_val(props.get("max")).unwrap_or(100.0) as f64;
@@ -688,7 +725,15 @@ pub(crate) fn render_extended_node(
             d = apply_margin_edges(d, margin);
             d = apply_padding_edges(d, pad);
 
-            d = apply_leaf_sizing(d, "slider", props, is_root, parent_is_hstack, true, eff_scale);
+            d = apply_leaf_sizing(
+                d,
+                "slider",
+                props,
+                is_root,
+                parent_is_hstack,
+                true,
+                eff_scale,
+            );
             if let Some(fill_bg) = bg {
                 d = d.bg(fill_bg);
             }
@@ -696,7 +741,8 @@ pub(crate) fn render_extended_node(
             d = apply_element_shadow(d, props, theme);
             d = wrap_interactive(d);
 
-            if !is_edit_mode && !disabled
+            if !is_edit_mode
+                && !disabled
                 && let Some((state_name, fallback)) = bound
             {
                 let is_int = state_is_int(client, &state_name, &fallback);
@@ -718,8 +764,7 @@ pub(crate) fn render_extended_node(
                             bounds,
                             pointer_x: ev.position.x,
                             on_change: on_change_cb.clone(),
-                            change_event_source: has_change_trigger
-                                .then(|| src_for_evt.clone()),
+                            change_event_source: has_change_trigger.then(|| src_for_evt.clone()),
                         },
                         window,
                         cx,
@@ -744,24 +789,30 @@ pub(crate) fn render_extended_node(
                     let track_h = 4.0_f32;
 
                     // Inactive track
-                    window.paint_quad(gpui::fill(
-                        Bounds::new(
-                            point(px(track_x0), px(cy - track_h * 0.5)),
-                            gpui::size(px(track_w), px(track_h)),
-                        ),
-                        track_bg,
-                    ).corner_radii(gpui::Corners::all(px(track_h * 0.5))));
+                    window.paint_quad(
+                        gpui::fill(
+                            Bounds::new(
+                                point(px(track_x0), px(cy - track_h * 0.5)),
+                                gpui::size(px(track_w), px(track_h)),
+                            ),
+                            track_bg,
+                        )
+                        .corner_radii(gpui::Corners::all(px(track_h * 0.5))),
+                    );
 
                     // Active fill
                     let fill_w = (track_w * frac).max(0.0);
                     if fill_w > 0.5 {
-                        window.paint_quad(gpui::fill(
-                            Bounds::new(
-                                point(px(track_x0), px(cy - track_h * 0.5)),
-                                gpui::size(px(fill_w), px(track_h)),
-                            ),
-                            accent,
-                        ).corner_radii(gpui::Corners::all(px(track_h * 0.5))));
+                        window.paint_quad(
+                            gpui::fill(
+                                Bounds::new(
+                                    point(px(track_x0), px(cy - track_h * 0.5)),
+                                    gpui::size(px(fill_w), px(track_h)),
+                                ),
+                                accent,
+                            )
+                            .corner_radii(gpui::Corners::all(px(track_h * 0.5))),
+                        );
                     }
 
                     // Thumb
@@ -770,11 +821,7 @@ pub(crate) fn render_extended_node(
                         point(px(cx_pos - knob_r), px(cy - knob_r)),
                         gpui::size(px(knob_r * 2.0), px(knob_r * 2.0)),
                     );
-                    window.paint_shadows(
-                        knob_bounds,
-                        gpui::Corners::all(px(knob_r)),
-                        &knob_shadow,
-                    );
+                    window.paint_shadows(knob_bounds, gpui::Corners::all(px(knob_r)), &knob_shadow);
                     window.paint_quad(
                         gpui::fill(knob_bounds, gpui::white())
                             .corner_radii(gpui::Corners::all(px(knob_r))),
@@ -789,13 +836,15 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "select" => {
+        ViewKind::Select => {
             let bound = state_bind_val(props.get("bind"));
             let current_val = bound.as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
             let options = string_list_val(props.get("options"));
             let placeholder = string_val(props.get("placeholder"))
                 .unwrap_or_else(|| "選択してください".to_string());
-            let size_pt = number_val(props.get("size")).unwrap_or(15.0).clamp(10.0, 48.0);
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(15.0)
+                .clamp(10.0, 48.0);
             let weight = RefinelWeight::from_keyword(
                 keyword_val(props.get("weight")),
                 RefinelWeight::Regular,
@@ -853,7 +902,15 @@ pub(crate) fn render_extended_node(
                 .when(disabled, |el| el.opacity(0.45));
             d = apply_margin_edges(d, margin);
 
-            d = apply_leaf_sizing(d, "select", props, is_root, parent_is_hstack, true, eff_scale);
+            d = apply_leaf_sizing(
+                d,
+                "select",
+                props,
+                is_root,
+                parent_is_hstack,
+                true,
+                eff_scale,
+            );
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1130,14 +1187,16 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "date-picker" => {
+        ViewKind::DatePicker => {
             let bound = state_bind_val(props.get("bind"));
             let current_val = bound.as_ref().map(|(_, v)| v.clone()).unwrap_or_default();
             let min_date = string_val(props.get("min"));
             let max_date = string_val(props.get("max"));
-            let placeholder = string_val(props.get("placeholder"))
-                .unwrap_or_else(|| "日付を選択".to_string());
-            let size_pt = number_val(props.get("size")).unwrap_or(15.0).clamp(10.0, 48.0);
+            let placeholder =
+                string_val(props.get("placeholder")).unwrap_or_else(|| "日付を選択".to_string());
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(15.0)
+                .clamp(10.0, 48.0);
             let weight = RefinelWeight::from_keyword(
                 keyword_val(props.get("weight")),
                 RefinelWeight::Regular,
@@ -1153,9 +1212,8 @@ pub(crate) fn render_extended_node(
                 .map(|(y, m, _)| (y, m))
                 .unwrap_or((2026, 12));
             let open_ym = if !is_edit_mode {
-                opts.open_date_picker.and_then(|(id, y, m)| {
-                    (id == node.id.as_str()).then_some((y, m))
-                })
+                opts.open_date_picker
+                    .and_then(|(id, y, m)| (id == node.id.as_str()).then_some((y, m)))
             } else {
                 None
             };
@@ -1179,7 +1237,15 @@ pub(crate) fn render_extended_node(
                 .when(disabled, |el| el.opacity(0.45));
             d = apply_margin_edges(d, margin);
 
-            d = apply_leaf_sizing(d, "date-picker", props, is_root, parent_is_hstack, true, eff_scale);
+            d = apply_leaf_sizing(
+                d,
+                "date-picker",
+                props,
+                is_root,
+                parent_is_hstack,
+                true,
+                eff_scale,
+            );
             d = wrap_interactive(d);
             d = d.child(bounds_tracker);
 
@@ -1342,12 +1408,12 @@ pub(crate) fn render_extended_node(
                             .when(!selected && in_range, |el| {
                                 el.text_color(theme.text_primary).cursor_pointer()
                             })
-                            .when(!in_range, |el| el.text_color(theme.text_tertiary).opacity(0.4))
+                            .when(!in_range, |el| {
+                                el.text_color(theme.text_tertiary).opacity(0.4)
+                            })
                             .child(format!("{day}"));
 
-                        if in_range
-                            && let Some((state_name, _)) = &bound
-                        {
+                        if in_range && let Some((state_name, _)) = &bound {
                             let sname = state_name.clone();
                             let on_set = Rc::clone(&callbacks.on_set_state);
                             let on_toggle = Rc::clone(&callbacks.on_toggle_date_picker);
@@ -1380,11 +1446,15 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "text-area" => {
+        ViewKind::TextArea => {
             let placeholder = string_val(props.get("placeholder")).unwrap_or_default();
             let bound = state_bind_val(props.get("bind"));
-            let rows = number_val(props.get("rows")).unwrap_or(4.0).clamp(1.0, 24.0);
-            let size_pt = number_val(props.get("size")).unwrap_or(15.0).clamp(8.0, 72.0);
+            let rows = number_val(props.get("rows"))
+                .unwrap_or(4.0)
+                .clamp(1.0, 24.0);
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(15.0)
+                .clamp(8.0, 72.0);
             let italic = bool_val(props.get("italic")).unwrap_or(false);
             let tabular_nums = bool_val(props.get("tabular-nums")).unwrap_or(false);
             let weight = RefinelWeight::from_keyword(
@@ -1423,7 +1493,15 @@ pub(crate) fn render_extended_node(
                 .when(disabled, |el| el.opacity(0.45));
             d = apply_margin_edges(d, margin);
 
-            d = apply_leaf_sizing(d, "text-area", props, is_root, parent_is_hstack, true, eff_scale);
+            d = apply_leaf_sizing(
+                d,
+                "text-area",
+                props,
+                is_root,
+                parent_is_hstack,
+                true,
+                eff_scale,
+            );
             d = apply_border_with_rotation(d, props, eff_rotate_deg, theme);
             d = apply_element_shadow(d, props, theme);
             d = wrap_interactive(d);
@@ -1465,10 +1543,12 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "password-field" => {
+        ViewKind::PasswordField => {
             let placeholder = string_val(props.get("placeholder")).unwrap_or_default();
             let bound = state_bind_val(props.get("bind"));
-            let size_pt = number_val(props.get("size")).unwrap_or(16.0).clamp(8.0, 72.0);
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(16.0)
+                .clamp(8.0, 72.0);
             let italic = bool_val(props.get("italic")).unwrap_or(false);
             let tabular_nums = bool_val(props.get("tabular-nums")).unwrap_or(false);
             let weight = RefinelWeight::from_keyword(
@@ -1570,8 +1650,9 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "spinner" => {
-            let dim = (number_val(props.get("size")).unwrap_or(24.0) * eff_scale).clamp(10.0, 128.0);
+        ViewKind::Spinner => {
+            let dim =
+                (number_val(props.get("size")).unwrap_or(24.0) * eff_scale).clamp(10.0, 128.0);
             let color = color_val(props.get("color"), theme).unwrap_or(theme.accent);
             let bg = color_val(props.get("bg"), theme);
             let pad = resolved_padding_edges(props, 0.0, 0.0);
@@ -1588,7 +1669,15 @@ pub(crate) fn render_extended_node(
             d = apply_margin_edges(d, margin);
             d = apply_padding_edges(d, pad);
 
-            d = apply_leaf_sizing(d, "spinner", props, is_root, parent_is_hstack, false, eff_scale);
+            d = apply_leaf_sizing(
+                d,
+                "spinner",
+                props,
+                is_root,
+                parent_is_hstack,
+                false,
+                eff_scale,
+            );
             if let Some(fill_bg) = bg {
                 d = d.bg(fill_bg);
             }
@@ -1649,20 +1738,18 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "divider" => {
+        ViewKind::Divider => {
             let vertical = keyword_val(props.get("orientation"))
                 .is_some_and(|kw| kw.eq_ignore_ascii_case("vertical"));
-            let thickness = number_val(props.get("thickness")).unwrap_or(1.0).clamp(0.5, 32.0);
+            let thickness = number_val(props.get("thickness"))
+                .unwrap_or(1.0)
+                .clamp(0.5, 32.0);
             let color = color_val(props.get("color"), theme)
                 .unwrap_or_else(|| theme.text_tertiary.opacity(0.32));
             let explicit_w = number_val(props.get("width"));
             let explicit_h = number_val(props.get("height"));
 
-            let mut d = div()
-                .id(elem_id)
-                .relative()
-                .bg(color)
-                .flex_shrink_0();
+            let mut d = div().id(elem_id).relative().bg(color).flex_shrink_0();
             d = apply_margin_edges(d, margin);
 
             if vertical {
@@ -1692,7 +1779,7 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "progress" => {
+        ViewKind::Progress => {
             // `progress` intentionally has NO `:bg`; track uses a neutral theme fill and bar uses `:color`.
             let color = color_val(props.get("color"), theme).unwrap_or(theme.accent);
             let pad = resolved_padding_edges(props, 0.0, 0.0);
@@ -1721,7 +1808,15 @@ pub(crate) fn render_extended_node(
                 .rounded(px(track_r));
             d = apply_margin_edges(d, margin);
             d = apply_padding_edges(d, pad);
-            d = apply_leaf_sizing(d, "progress", props, is_root, parent_is_hstack, true, eff_scale);
+            d = apply_leaf_sizing(
+                d,
+                "progress",
+                props,
+                is_root,
+                parent_is_hstack,
+                true,
+                eff_scale,
+            );
             d = apply_border_with_rotation(d, props, eff_rotate_deg, theme);
             d = apply_element_shadow(d, props, theme);
             d = wrap_interactive(d);
@@ -1747,7 +1842,10 @@ pub(crate) fn render_extended_node(
                         if fill_w > 0.5 {
                             window.paint_quad(
                                 gpui::fill(
-                                    Bounds::new(point(px(ox), px(oy)), gpui::size(px(fill_w), px(bh))),
+                                    Bounds::new(
+                                        point(px(ox), px(oy)),
+                                        gpui::size(px(fill_w), px(bh)),
+                                    ),
                                     color,
                                 )
                                 .corner_radii(radii),
@@ -1783,7 +1881,7 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "segmented" => {
+        ViewKind::Segmented => {
             let bound = state_bind_val(props.get("bind"));
             let current_val = bound
                 .as_ref()
@@ -1817,7 +1915,15 @@ pub(crate) fn render_extended_node(
                 .when(disabled, |el| el.opacity(0.45));
             d = apply_margin_edges(d, margin);
             d = apply_padding_edges(d, pad);
-            d = apply_leaf_sizing(d, "segmented", props, is_root, parent_is_hstack, true, eff_scale);
+            d = apply_leaf_sizing(
+                d,
+                "segmented",
+                props,
+                is_root,
+                parent_is_hstack,
+                true,
+                eff_scale,
+            );
             d = apply_border_with_rotation(d, props, eff_rotate_deg, theme);
             d = apply_element_shadow(d, props, theme);
             d = wrap_interactive(d);
@@ -1952,7 +2058,12 @@ pub(crate) fn render_extended_node(
                         let opt_val = opt_value;
                         seg = seg.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
-                            on_set(sname.clone(), RuntimeValue::Str(opt_val.clone()), window, cx);
+                            on_set(
+                                sname.clone(),
+                                RuntimeValue::Str(opt_val.clone()),
+                                window,
+                                cx,
+                            );
                             if let Some((action, args)) = &on_change_cb {
                                 on_act(action.clone(), args.clone(), window, cx);
                             }
@@ -1990,7 +2101,11 @@ pub(crate) fn render_extended_node(
                                     gpui::FontWeight::MEDIUM
                                 })
                                 .text_size(px(13.0))
-                                .text_color(if selected { active_fg } else { fg.opacity(0.78) })
+                                .text_color(if selected {
+                                    active_fg
+                                } else {
+                                    fg.opacity(0.78)
+                                })
                                 .child(opt_label.clone()),
                         );
 
@@ -2007,7 +2122,12 @@ pub(crate) fn render_extended_node(
                         let opt_val = opt.clone();
                         seg = seg.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
-                            on_set(sname.clone(), RuntimeValue::Str(opt_val.clone()), window, cx);
+                            on_set(
+                                sname.clone(),
+                                RuntimeValue::Str(opt_val.clone()),
+                                window,
+                                cx,
+                            );
                             if let Some((action, args)) = &on_change_cb {
                                 on_act(action.clone(), args.clone(), window, cx);
                             }
@@ -2024,7 +2144,7 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "stepper" => {
+        ViewKind::Stepper => {
             let label = apply_node_text_transform(
                 &string_val(props.get("label")).unwrap_or_default(),
                 props,
@@ -2046,7 +2166,9 @@ pub(crate) fn render_extended_node(
                 .clamp(min, max);
             let value_text = format_stepper_value(current, is_int);
 
-            let size_pt = number_val(props.get("size")).unwrap_or(15.0).clamp(10.0, 48.0);
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(15.0)
+                .clamp(10.0, 48.0);
             let weight = RefinelWeight::from_keyword(
                 keyword_val(props.get("weight")),
                 RefinelWeight::Regular,
@@ -2072,7 +2194,15 @@ pub(crate) fn render_extended_node(
                 .when(disabled, |el| el.opacity(0.45));
             d = apply_margin_edges(d, margin);
             d = apply_padding_edges(d, pad);
-            d = apply_leaf_sizing(d, "stepper", props, is_root, parent_is_hstack, false, eff_scale);
+            d = apply_leaf_sizing(
+                d,
+                "stepper",
+                props,
+                is_root,
+                parent_is_hstack,
+                false,
+                eff_scale,
+            );
             if let Some(fill_bg) = bg {
                 d = d.bg(fill_bg);
             }
@@ -2225,7 +2355,7 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "link" => {
+        ViewKind::Link => {
             let url = string_val(props.get("url")).unwrap_or_default();
             let label = apply_node_text_transform(
                 &string_val(props.get("label")).unwrap_or_default(),
@@ -2269,7 +2399,15 @@ pub(crate) fn render_extended_node(
             d = apply_margin_edges(d, margin);
             d = apply_padding_edges(d, pad);
             d = apply_div_typography_flags(d, italic, tabular_nums);
-            d = apply_leaf_sizing(d, "link", props, is_root, parent_is_hstack, false, eff_scale);
+            d = apply_leaf_sizing(
+                d,
+                "link",
+                props,
+                is_root,
+                parent_is_hstack,
+                false,
+                eff_scale,
+            );
             if let Some(fill_bg) = bg {
                 d = d.bg(fill_bg);
             }
@@ -2330,7 +2468,7 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        "radio-group" => {
+        ViewKind::RadioGroup => {
             let bound = state_bind_val(props.get("bind"));
             let current_val = bound
                 .as_ref()
@@ -2347,7 +2485,9 @@ pub(crate) fn render_extended_node(
             let horizontal = keyword_val(props.get("direction"))
                 .is_some_and(|kw| kw.eq_ignore_ascii_case("horizontal"));
             let gap = number_val(props.get("gap")).unwrap_or(8.0).max(0.0);
-            let size_pt = number_val(props.get("size")).unwrap_or(15.0).clamp(10.0, 48.0);
+            let size_pt = number_val(props.get("size"))
+                .unwrap_or(15.0)
+                .clamp(10.0, 48.0);
             let weight = RefinelWeight::from_keyword(
                 keyword_val(props.get("weight")),
                 RefinelWeight::Regular,
@@ -2406,8 +2546,11 @@ pub(crate) fn render_extended_node(
                     } else {
                         family.clone()
                     };
-                    let opt_weight = RefinelWeight::from_keyword(keyword_val(op.get("weight")), weight);
-                    let opt_size_pt = number_val(op.get("size")).unwrap_or(size_pt).clamp(10.0, 48.0);
+                    let opt_weight =
+                        RefinelWeight::from_keyword(keyword_val(op.get("weight")), weight);
+                    let opt_size_pt = number_val(op.get("size"))
+                        .unwrap_or(size_pt)
+                        .clamp(10.0, 48.0);
                     let selected = opt_value == current_val;
                     let ring_color = if selected {
                         opt_accent
@@ -2426,13 +2569,8 @@ pub(crate) fn render_extended_node(
                         .justify_center()
                         .flex_shrink_0();
                     if selected {
-                        ring = ring.child(
-                            div()
-                                .w(px(10.0))
-                                .h(px(10.0))
-                                .rounded_full()
-                                .bg(opt_accent),
-                        );
+                        ring =
+                            ring.child(div().w(px(10.0)).h(px(10.0)).rounded_full().bg(opt_accent));
                     }
 
                     let mut row = div()
@@ -2487,9 +2625,8 @@ pub(crate) fn render_extended_node(
                         }
                     } else {
                         if let Some(ref icon_name) = opt_icon {
-                            row = row.child(catalog_icon_transformed(
-                                icon_name, 16.0, opt_fg, 1.0, 0.0,
-                            ));
+                            row = row
+                                .child(catalog_icon_transformed(icon_name, 16.0, opt_fg, 1.0, 0.0));
                         }
                         if !opt_label.is_empty() || opt_icon.is_none() {
                             row = row.child(
@@ -2523,7 +2660,12 @@ pub(crate) fn render_extended_node(
                         let src_for_evt = source_id.clone();
                         row = row.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
-                            on_set(sname.clone(), RuntimeValue::Str(next_val.clone()), window, cx);
+                            on_set(
+                                sname.clone(),
+                                RuntimeValue::Str(next_val.clone()),
+                                window,
+                                cx,
+                            );
                             if let Some((action, args)) = &on_change_cb {
                                 on_act(action.clone(), args.clone(), window, cx);
                             }
@@ -2551,13 +2693,7 @@ pub(crate) fn render_extended_node(
                         .justify_center()
                         .flex_shrink_0();
                     if selected {
-                        ring = ring.child(
-                            div()
-                                .w(px(10.0))
-                                .h(px(10.0))
-                                .rounded_full()
-                                .bg(accent),
-                        );
+                        ring = ring.child(div().w(px(10.0)).h(px(10.0)).rounded_full().bg(accent));
                     }
 
                     let mut row = div()
@@ -2594,7 +2730,12 @@ pub(crate) fn render_extended_node(
                         let src_for_evt = source_id.clone();
                         row = row.on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
-                            on_set(sname.clone(), RuntimeValue::Str(next_val.clone()), window, cx);
+                            on_set(
+                                sname.clone(),
+                                RuntimeValue::Str(next_val.clone()),
+                                window,
+                                cx,
+                            );
                             if let Some((action, args)) = &on_change_cb {
                                 on_act(action.clone(), args.clone(), window, cx);
                             }
@@ -2611,7 +2752,27 @@ pub(crate) fn render_extended_node(
             Some(d.into_any_element())
         }
 
-        _ => None,
+        ViewKind::VStack
+        | ViewKind::HStack
+        | ViewKind::ZStack
+        | ViewKind::Box
+        | ViewKind::Grid
+        | ViewKind::Text
+        | ViewKind::Span
+        | ViewKind::Button
+        | ViewKind::TextField
+        | ViewKind::Icon
+        | ViewKind::Spacer
+        | ViewKind::Tabs
+        | ViewKind::Disclosure
+        | ViewKind::Alert
+        | ViewKind::Sheet
+        | ViewKind::Dialog
+        | ViewKind::Tab
+        | ViewKind::DisclosureHeader
+        | ViewKind::Option
+        | ViewKind::If
+        | ViewKind::For => None,
     }
 }
 

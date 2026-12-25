@@ -959,9 +959,7 @@ fn validate_keyframes(keyframes: &[AnimationKeyframe]) -> Result<(), String> {
             ));
         }
         if !(0.0..=MAX_SCALE).contains(&kf.scale) {
-            return Err(format!(
-                "keyframe scale must be between 0 and {MAX_SCALE}"
-            ));
+            return Err(format!("keyframe scale must be between 0 and {MAX_SCALE}"));
         }
     }
     Ok(())
@@ -1086,7 +1084,10 @@ mod tests {
         assert!(parse_keyframes("0% scale=-0.1; 100% scale=1").is_err());
         assert!(parse_keyframes("0% scale=5.5; 100% scale=1").is_err());
 
-        let sr = parse_keyframes("0% opacity=0 scale=0.8 rotate=-15; 100% opacity=100 scale=1.2 rotate=30").unwrap();
+        let sr = parse_keyframes(
+            "0% opacity=0 scale=0.8 rotate=-15; 100% opacity=100 scale=1.2 rotate=30",
+        )
+        .unwrap();
         assert!((sr[0].scale - 0.8).abs() < 1e-5);
         assert!((sr[0].rotate + 15.0).abs() < 1e-5);
         assert!((sr[1].scale - 1.2).abs() < 1e-5);

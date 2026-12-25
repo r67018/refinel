@@ -3,14 +3,14 @@ use crate::mcp::{McpBackend, McpServer, ToolRpcRequest, ToolRpcResponse};
 use crate::protocol::{ClientMessage, ServerMessage};
 use crate::session::DevSession;
 use axum::body::Bytes;
-use axum::extract::{Path as AxumPath, State};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path as AxumPath, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use refinel_core::{RewriteOp, RuntimeValue};
 use futures_util::{SinkExt, StreamExt};
+use refinel_core::{RewriteOp, RuntimeValue};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -81,12 +81,7 @@ async fn asset_handler(
         return StatusCode::NOT_FOUND.into_response();
     };
     match tokio::fs::read(&full_path).await {
-        Ok(bytes) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, mime)],
-            bytes,
-        )
-            .into_response(),
+        Ok(bytes) => (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response(),
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -433,9 +428,8 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                 WorkItem::CreateComponent { name } => {
                     match worker_session.create_starter_component(&name).await {
                         Ok(created_name) => {
-                            let target = crate::protocol::EditTarget::Component {
-                                name: created_name,
-                            };
+                            let target =
+                                crate::protocol::EditTarget::Component { name: created_name };
                             if let Ok((snapshot, source, can_undo, can_redo)) = worker_session
                                 .target_snapshot_with_history(
                                     &target,
@@ -834,10 +828,7 @@ async fn handle_ws(socket: WebSocket, session: Arc<DevSession>, ai_chat: Arc<AiC
                         || node_snap.last_reply.is_some()
                         || node_snap.last_error.is_some()
                     {
-                        send_direct(
-                            &direct_tx,
-                            &ServerMessage::NodeAiState { state: node_snap },
-                        );
+                        send_direct(&direct_tx, &ServerMessage::NodeAiState { state: node_snap });
                     }
                     if let Some(warning) = ai_chat.startup_warning() {
                         send_direct(

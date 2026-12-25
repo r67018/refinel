@@ -1,8 +1,11 @@
 [package]
-name = "refinel-target-swiftui"
+name = "refinel-codegen"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 refinel-core = { path = "../refinel-core" }
+
+[dev-dependencies]
+tokio.workspace = true

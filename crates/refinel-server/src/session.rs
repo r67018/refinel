@@ -6,6 +6,10 @@ use crate::storage::{
     PersistedUndoHistory, StoragePaths, UNDO_HISTORY_SCHEMA_VERSION, UndoHistoryStore,
     canonical_project_path, current_unix_ms,
 };
+#[cfg(feature = "target-compose")]
+use refinel_codegen::ComposeCompiler;
+#[cfg(feature = "target-swiftui")]
+use refinel_codegen::SwiftUiCompiler;
 use refinel_core::ast::{LiteralValue, Screen, ValueType, ViewNode};
 use refinel_core::document::{ComponentSpec, DocumentSpec, PropValueSpec};
 use refinel_core::{
@@ -18,10 +22,6 @@ use refinel_core::{
     parse_scoped_node_id, remove_component_source, resolve_app, resolve_app_from_path,
     upsert_component_source,
 };
-#[cfg(feature = "target-compose")]
-use refinel_target_compose::ComposeCompiler;
-#[cfg(feature = "target-swiftui")]
-use refinel_target_swiftui::SwiftUiCompiler;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -554,12 +554,8 @@ impl DevSession {
         source_path: Option<PathBuf>,
         history_store: Option<UndoHistoryStore>,
     ) -> Result<Arc<Self>, SessionError> {
-        let resolved = resolve_and_verify_from_disk(
-            &source,
-            source_path.as_deref(),
-            None,
-        )
-        .map_err(SessionError::VerificationFailed)?;
+        let resolved = resolve_and_verify_from_disk(&source, source_path.as_deref(), None)
+            .map_err(SessionError::VerificationFailed)?;
         let component_files = resolved.component_files.clone();
         let runtime = Runtime::new(resolved.app.clone())?;
         let initial_has_active_ticks = runtime.has_active_ticks();
@@ -932,7 +928,9 @@ impl DevSession {
         );
         title_props.insert(
             "size".to_string(),
-            refinel_core::document::PropValueSpec::Literal(refinel_core::ast::LiteralValue::Int(16)),
+            refinel_core::document::PropValueSpec::Literal(refinel_core::ast::LiteralValue::Int(
+                16,
+            )),
         );
         title_props.insert(
             "weight".to_string(),
@@ -955,9 +953,7 @@ impl DevSession {
             file: default_component_file_path(name),
             params: vec![refinel_core::document::ComponentParamSpec {
                 name: "title".to_string(),
-                kind: refinel_core::ComponentParamKind::Value(
-                    refinel_core::ast::ValueType::String,
-                ),
+                kind: refinel_core::ComponentParamKind::Value(refinel_core::ast::ValueType::String),
                 default: Some(refinel_core::document::PropValueSpec::Literal(
                     refinel_core::ast::LiteralValue::Str(name.to_string()),
                 )),
@@ -1061,8 +1057,7 @@ impl DevSession {
         source_file: &Path,
         target_rel: &str,
     ) -> Result<String, SessionError> {
-        refinel_core::validate_asset_path(target_rel)
-            .map_err(SessionError::UnsafeOutputPath)?;
+        refinel_core::validate_asset_path(target_rel).map_err(SessionError::UnsafeOutputPath)?;
         let doc = self.doc.lock().await;
         let Some(root) = disk_root_for(doc.source_path.as_deref()) else {
             return Err(SessionError::UnsafeOutputPath(
@@ -1436,12 +1431,11 @@ impl DevSession {
             collect_op_rename_effects(&ops, &previous_screen);
         let mut active_screen = previous_screen;
         for op in &ops {
-            let resolved = resolve_project_state(
-                &new_source,
-                doc.source_path.as_deref(),
-                &working_files,
-            )
-            .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
+            let resolved =
+                resolve_project_state(&new_source, doc.source_path.as_deref(), &working_files)
+                    .map_err(|report| {
+                        SessionError::Rewrite(RewriteError::VerificationFailed(report))
+                    })?;
             let result = if component_scope.is_some() {
                 apply_rewrite_to_project_scoped(
                     &resolved,
@@ -1470,8 +1464,8 @@ impl DevSession {
             None,
         )
         .map_err(SessionError::VerificationFailed)?;
-        let changed = new_source != doc.source
-            || new_resolved.component_files != doc.component_files;
+        let changed =
+            new_source != doc.source || new_resolved.component_files != doc.component_files;
         let diff = doc
             .runtime
             .reload_with_screen(new_resolved.app.clone(), preferred_screen.as_deref())?;
@@ -1580,7 +1574,9 @@ impl DevSession {
             };
             let current_resolved =
                 resolve_project_state(&new_source, doc.source_path.as_deref(), &working_files)
-                    .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
+                    .map_err(|report| {
+                        SessionError::Rewrite(RewriteError::VerificationFailed(report))
+                    })?;
             let file_key = match file.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
                 Some(raw) => {
                     normalize_import_path(None, raw).map_err(SessionError::InvalidComponent)?
@@ -1620,7 +1616,9 @@ impl DevSession {
         for op in &rewrites {
             let resolved =
                 resolve_project_state(&new_source, doc.source_path.as_deref(), &working_files)
-                    .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
+                    .map_err(|report| {
+                        SessionError::Rewrite(RewriteError::VerificationFailed(report))
+                    })?;
             let result = apply_rewrite_to_project_in_screen(
                 &resolved,
                 &new_source,
@@ -1639,11 +1637,14 @@ impl DevSession {
             };
             let current_resolved =
                 resolve_project_state(&new_source, doc.source_path.as_deref(), &working_files)
-                    .map_err(|report| SessionError::Rewrite(RewriteError::VerificationFailed(report)))?;
-            let requested_file = match file.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
-                Some(raw) => Some(
-                    normalize_import_path(None, raw).map_err(SessionError::InvalidComponent)?,
-                ),
+                    .map_err(|report| {
+                        SessionError::Rewrite(RewriteError::VerificationFailed(report))
+                    })?;
+            let requested_file = match file.as_deref().map(str::trim).filter(|raw| !raw.is_empty())
+            {
+                Some(raw) => {
+                    Some(normalize_import_path(None, raw).map_err(SessionError::InvalidComponent)?)
+                }
                 None => None,
             };
             let component = current_resolved
@@ -1849,7 +1850,10 @@ impl DevSession {
             }
         }
 
-        let diff = enrich_diff(doc.runtime.reload(new_resolved.app.clone())?, doc.source_path.as_deref());
+        let diff = enrich_diff(
+            doc.runtime.reload(new_resolved.app.clone())?,
+            doc.source_path.as_deref(),
+        );
         let imported = new_resolved.imports.contains(&file_key);
         let prev_snapshot = doc.snapshot();
         doc.source = new_main;
@@ -1896,9 +1900,9 @@ impl DevSession {
             }
         }
         let requested_file = match file.as_deref().map(str::trim).filter(|raw| !raw.is_empty()) {
-            Some(raw) => Some(
-                normalize_import_path(None, raw).map_err(SessionError::InvalidComponent)?,
-            ),
+            Some(raw) => {
+                Some(normalize_import_path(None, raw).map_err(SessionError::InvalidComponent)?)
+            }
             None => None,
         };
         let component = doc
@@ -1979,7 +1983,10 @@ impl DevSession {
             }
         }
 
-        let diff = enrich_diff(doc.runtime.reload(new_resolved.app.clone())?, doc.source_path.as_deref());
+        let diff = enrich_diff(
+            doc.runtime.reload(new_resolved.app.clone())?,
+            doc.source_path.as_deref(),
+        );
         let imported = new_resolved.imports.contains(&file_key);
         let prev_snapshot = doc.snapshot();
         doc.source = new_main;
@@ -2288,9 +2295,7 @@ impl DevSession {
                 can_redo,
             });
         }
-        if variants_changed
-            && let Some(variants) = doc.variant_snapshots()
-        {
+        if variants_changed && let Some(variants) = doc.variant_snapshots() {
             let _ = self.tx.send(ServerMessage::Variants {
                 active: true,
                 variants,
@@ -2484,10 +2489,7 @@ impl DevSession {
             loop {
                 interval.tick().await;
                 let now = std::time::Instant::now();
-                let elapsed_ms = now
-                    .saturating_duration_since(last_instant)
-                    .as_secs_f64()
-                    * 1000.0;
+                let elapsed_ms = now.saturating_duration_since(last_instant).as_secs_f64() * 1000.0;
                 last_instant = now;
 
                 if session.are_ticks_paused()
@@ -2944,7 +2946,8 @@ impl DevSession {
         let doc = self.doc.lock().await;
         let report = match candidate_source {
             Some(src) => {
-                match resolve_project_state(&src, doc.source_path.as_deref(), &doc.component_files) {
+                match resolve_project_state(&src, doc.source_path.as_deref(), &doc.component_files)
+                {
                     Ok(resolved) => resolved.verify(target_id),
                     Err(report) => report,
                 }
@@ -3753,8 +3756,8 @@ fn restore_undo_history(
     }
 
     let mut had_invalid = false;
-    let has_component_snapshots = !persisted.undo_component_files.is_empty()
-        || !persisted.redo_component_files.is_empty();
+    let has_component_snapshots =
+        !persisted.undo_component_files.is_empty() || !persisted.redo_component_files.is_empty();
     let undo_stack = persisted
         .undo_stack
         .into_iter()

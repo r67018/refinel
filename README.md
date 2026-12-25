@@ -7,8 +7,7 @@ Direct-editable app development platform built around a single OS-agnostic S-exp
 | Path | Role |
 | --- | --- |
 | `crates/refinel-core` | OS-agnostic S-expression parser, target-aware static verifier, abstract `:icon/*` registry, span-preserving structural rewriter, runtime interpreter, token usage counter, and compiler registry |
-| `crates/refinel-target-swiftui` | Independent SwiftUI compiler emitting pure Apple platform Swift files with SF Symbols |
-| `crates/refinel-target-compose` | Independent Android Jetpack Compose compiler emitting unstyled Foundation Kotlin files with Material Symbols |
+| `crates/refinel-codegen` | Unified component-centric native code generator emitting pure SwiftUI Swift files and unstyled Jetpack Compose Kotlin files with co-located cross-platform contracts |
 | `crates/refinel-server` | WebSocket live sync server, 60fps `PreviewPatch` relay, bidirectional `SelectionSync`, drag-time AI lock, monotonic revision guard, unified Undo/Redo, Comparison Mode coordinator, built-in `AiChatEngine`, and MCP JSON-RPC 2.0 server |
 | `crates/refinel-studio` | Cross-platform Rust GPUI desktop Dev Studio with native CoreText/DirectWrite/Parley typography, Lucide vector icons, floating/inset Inspector, layout editing, In-App AI Chat, and Comparison Mode; strictly dev-only and never linked into compiled release apps |
 | `crates/refinel-cli` | `refinel` CLI binary |

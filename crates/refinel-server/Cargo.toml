@@ -10,13 +10,12 @@ all-targets = [
     "target-swiftui",
     "target-compose",
 ]
-target-swiftui = ["dep:refinel-target-swiftui"]
-target-compose = ["dep:refinel-target-compose"]
+target-swiftui = ["dep:refinel-codegen"]
+target-compose = ["dep:refinel-codegen"]
 
 [dependencies]
 refinel-core = { path = "../refinel-core" }
-refinel-target-swiftui = { path = "../refinel-target-swiftui", optional = true }
-refinel-target-compose = { path = "../refinel-target-compose", optional = true }
+refinel-codegen = { path = "../refinel-codegen", optional = true }
 tokio.workspace = true
 axum.workspace = true
 futures-util.workspace = true

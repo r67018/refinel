@@ -3296,9 +3296,7 @@ impl Parser {
                                     refinel_core::ast::GradientColor::Hex(s.clone())
                                 }
                             }
-                            ExprSpec::Field { target, field }
-                                if matches!(target.as_ref(), ExprSpec::Var(v) if v == "color") =>
-                            {
+                            ExprSpec::Field { target, field } if matches!(target.as_ref(), ExprSpec::Var(v) if v == "color") => {
                                 refinel_core::ast::GradientColor::Token {
                                     name: field.clone(),
                                     raw: format!(":color/{field}"),

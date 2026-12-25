@@ -40,6 +40,24 @@ nix develop --command cargo build --workspace
 nix develop --command cargo test --workspace
 ```
 
+### コンポーネント単位の個別検証
+
+特定コンポーネントのみ修正した場合は、他のコンポーネントの契約テストを実行せず、対象コンポーネントだけ Runtime・SwiftUI `swiftc`・Compose `kotlinc` で検証できる。
+
+```sh
+./scripts/test-component.sh --list
+./scripts/test-component.sh button
+./scripts/test-component.sh date-picker zstack if
+```
+
+直接 Cargo を指定する場合、`if` と `for` は `contract::r#if` と `contract::r#for` を指定する:
+
+```sh
+nix develop --command cargo test -p refinel-codegen --test contract_tests -- --exact contract::<component>
+```
+
+Compose コンパイル検証を必須化したい場合は `REFINEL_REQUIRE_COMPOSE_TYPECHECK=1` を付ける。
+
 ### `.rfl` サンプルと CLI 検証
 
 ```sh
@@ -61,7 +79,7 @@ iOS 向け描画や共有ビューを変更した場合は iOS Simulator ビル�
 cd swift/RefinelDevKit && xcodebuild -scheme RefinelDevKit -destination 'generic/platform=iOS Simulator' build OTHER_SWIFT_FLAGS="-warnings-as-errors"
 ```
 
-`refinel-target-swiftui` や `swift/CounterRelease` を変更した場合はリリース用パッケージも確認する。
+`refinel-codegen` や `swift/CounterRelease` を変更した場合はリリース用パッケージも確認する。
 
 ```sh
 cd swift/CounterRelease && swift build -Xswiftc -warnings-as-errors

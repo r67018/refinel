@@ -445,7 +445,9 @@ mod tests {
             recent_files: vec!["/tmp/a.rfl".to_string()],
             ..Default::default()
         };
-        enabled.save_settings(&custom_settings).expect("seed settings");
+        enabled
+            .save_settings(&custom_settings)
+            .expect("seed settings");
         enabled.save_state(&custom_state).expect("seed state");
 
         // When REFINEL_UI_TEST_SCRIPT is set, storage ignores seeded disk files and never writes.
