@@ -5,19 +5,18 @@ use std::f32::consts::{PI, TAU};
 use std::rc::Rc;
 
 thread_local! {
-    static EXPANDED_ICON_PATHS: RefCell<HashMap<String, Rc<Vec<Vec<f32>>>>> =
+    static EXPANDED_ICON_PATHS: RefCell<HashMap<(&'static str, usize), Rc<Vec<Vec<f32>>>>> =
         RefCell::new(HashMap::new());
 }
 
-fn expanded_icon_paths(name: &str, d: &str) -> Rc<Vec<Vec<f32>>> {
+fn expanded_icon_paths(icon_name: &'static str, path_index: usize, d: &str) -> Rc<Vec<Vec<f32>>> {
+    let key = (icon_name, path_index);
     EXPANDED_ICON_PATHS.with(|cache| {
-        if let Some(found) = cache.borrow().get(name) {
+        if let Some(found) = cache.borrow().get(&key) {
             return Rc::clone(found);
         }
         let parsed = Rc::new(refinel_core::expand_icon_path(d));
-        cache
-            .borrow_mut()
-            .insert(name.to_string(), Rc::clone(&parsed));
+        cache.borrow_mut().insert(key, Rc::clone(&parsed));
         parsed
     })
 }
@@ -319,7 +318,7 @@ pub fn paint_catalog_icon_transformed(
     color: Hsla,
     rotate_deg: f32,
 ) -> bool {
-    let Some(entry) = refinel_core::lookup_icon(name) else {
+    let Some(entry) = refinel_core::lookup_lucide_icon(name) else {
         return false;
     };
     let bw = f32::from(bounds.size.width);
@@ -342,8 +341,7 @@ pub fn paint_catalog_icon_transformed(
         point(px(ox + (rx / 24.0) * size), px(oy + (ry / 24.0) * size))
     };
     for (path_index, path) in entry.paths.iter().enumerate() {
-        let cache_key = format!("{}#{path_index}", entry.name);
-        let cmds = expanded_icon_paths(&cache_key, &path.d);
+        let cmds = expanded_icon_paths(entry.name, path_index, path.d);
         let mut stroke_builder = PathBuilder::stroke(px(stroke_w));
         let mut fill_builder = PathBuilder::fill();
         let mut any = false;

@@ -17,11 +17,12 @@ use refinel_core::{
     AlignAnchor, AxisAlign, MainAxisJustify, PropProvenance, RenderNode, ResolvedPropValue,
     RuntimeValue, ScrollAxis, TextWrap,
 };
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f32::consts::PI;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Live geometry record captured from GPUI `canvas()` prepaint for every rendered node.
 #[derive(Debug, Clone)]
@@ -46,6 +47,10 @@ pub struct NodeBoundsRegistry {
     pub nodes: HashMap<String, NodeGeometry>,
     pub paint_order: Vec<String>,
     pub spacing_handles: Vec<(SpacingHandleKind, Bounds<Pixels>)>,
+    any_tracks_hover: bool,
+    any_tracks_press: bool,
+    any_tracks_focus: bool,
+    flags_authoritative: bool,
 }
 
 impl NodeBoundsRegistry {
@@ -53,6 +58,29 @@ impl NodeBoundsRegistry {
         self.nodes.clear();
         self.paint_order.clear();
         self.spacing_handles.clear();
+        self.any_tracks_hover = false;
+        self.any_tracks_press = false;
+        self.any_tracks_focus = false;
+        self.flags_authoritative = true;
+    }
+
+    pub fn reset_for_prepaint(&mut self, bounds: Bounds<Pixels>) {
+        self.canvas_bounds = Some(bounds);
+        self.nodes.clear();
+        self.paint_order.clear();
+        self.spacing_handles.clear();
+        self.any_tracks_hover = false;
+        self.any_tracks_press = false;
+        self.any_tracks_focus = false;
+        self.flags_authoritative = true;
+    }
+
+    pub fn insert_node(&mut self, id: String, geom: NodeGeometry) {
+        self.any_tracks_hover |= geom.tracks_hover;
+        self.any_tracks_press |= geom.tracks_press;
+        self.any_tracks_focus |= geom.tracks_focus;
+        self.paint_order.push(id.clone());
+        self.nodes.insert(id, geom);
     }
 
     pub fn hit_test_spacing_handle(&self, pos: Point<Pixels>) -> Option<SpacingHandleKind> {
@@ -88,15 +116,27 @@ impl NodeBoundsRegistry {
     }
 
     pub fn has_hover_tracking(&self) -> bool {
-        self.nodes.values().any(|g| g.tracks_hover)
+        if self.flags_authoritative {
+            self.any_tracks_hover
+        } else {
+            self.nodes.values().any(|g| g.tracks_hover)
+        }
     }
 
     pub fn has_press_tracking(&self) -> bool {
-        self.nodes.values().any(|g| g.tracks_press)
+        if self.flags_authoritative {
+            self.any_tracks_press
+        } else {
+            self.nodes.values().any(|g| g.tracks_press)
+        }
     }
 
     pub fn has_focus_tracking(&self) -> bool {
-        self.nodes.values().any(|g| g.tracks_focus)
+        if self.flags_authoritative {
+            self.any_tracks_focus
+        } else {
+            self.nodes.values().any(|g| g.tracks_focus)
+        }
     }
 
     pub fn hit_test_hovered_tracked(&self, pos: Point<Pixels>) -> BTreeSet<String> {
@@ -389,6 +429,119 @@ pub struct InlineTextEditRender<'a> {
     pub input: &'a Entity<StudioTextInput>,
 }
 
+pub struct PreparedCanvasTree {
+    props_by_ptr: HashMap<usize, HashMap<String, ResolvedPropValue>>,
+    wants_fill_by_ptr: HashMap<usize, bool>,
+    animation_triggers: HashSet<String>,
+    pub has_overlay_nodes: bool,
+}
+
+impl PreparedCanvasTree {
+    pub fn build(
+        root: &RenderNode,
+        client: &StudioClientState,
+        apply_live_overrides: bool,
+        if_transitions: Option<&IfTransitionCache>,
+    ) -> Self {
+        let mut prepared = Self {
+            props_by_ptr: HashMap::new(),
+            wants_fill_by_ptr: HashMap::new(),
+            animation_triggers: HashSet::new(),
+            has_overlay_nodes: false,
+        };
+        prepared.visit(root, client, apply_live_overrides);
+        if let Some(cache) = if_transitions {
+            for entry in cache.entries.values() {
+                if let Some(ref cached) = entry.cached_child {
+                    prepared.visit(cached, client, apply_live_overrides);
+                }
+            }
+        }
+        prepared
+    }
+
+    fn visit(
+        &mut self,
+        node: &RenderNode,
+        client: &StudioClientState,
+        apply_live_overrides: bool,
+    ) -> bool {
+        let ptr = node as *const RenderNode as usize;
+        let props = node_props(node, client, apply_live_overrides);
+        if let Some(ResolvedPropValue::Keyword { value }) = props.get("animate-on") {
+            let trimmed = value.trim().trim_start_matches(':');
+            if !trimmed.is_empty() {
+                self.animation_triggers.insert(trimmed.to_string());
+            }
+        }
+        if matches!(node.kind.as_str(), "sheet" | "dialog" | "alert") {
+            self.has_overlay_nodes = true;
+        }
+
+        let mut children_want_fill = false;
+        match node.kind.as_str() {
+            "if" => {
+                if let Some(active) = node.children.first() {
+                    children_want_fill = self.visit(active, client, apply_live_overrides);
+                }
+            }
+            "for" => {
+                for child in &node.children {
+                    children_want_fill |= self.visit(child, client, apply_live_overrides);
+                }
+            }
+            _ => {
+                for child in &node.children {
+                    children_want_fill |= self.visit(child, client, apply_live_overrides);
+                }
+            }
+        }
+
+        let visible = bool_val(props.get("visible")) != Some(false);
+        let wants_fill = if !visible {
+            false
+        } else if matches!(node.kind.as_str(), "if" | "for") {
+            children_want_fill
+        } else if is_fill_val(props.get("width")) {
+            true
+        } else {
+            let has_fixed_w =
+                number_val(props.get("width")).is_some() || percent_val(props.get("width")).is_some();
+            !has_fixed_w
+                && matches!(
+                    node.kind.as_str(),
+                    "vstack" | "hstack" | "box" | "zstack" | "grid"
+                )
+                && children_want_fill
+        };
+
+        self.props_by_ptr.insert(ptr, props);
+        self.wants_fill_by_ptr.insert(ptr, wants_fill);
+        wants_fill
+    }
+
+    pub fn props_for(&self, node: &RenderNode) -> Option<&HashMap<String, ResolvedPropValue>> {
+        let ptr = node as *const RenderNode as usize;
+        self.props_by_ptr.get(&ptr)
+    }
+
+    pub fn has_animation_trigger(&self, event: &str, source_id: &str) -> bool {
+        if self.animation_triggers.is_empty() {
+            return false;
+        }
+        self.animation_triggers.iter().any(|entry| {
+            entry
+                .split_once('/')
+                .is_some_and(|(ev, src)| ev == event && src == source_id)
+        })
+    }
+
+    pub fn node_wants_fill_width(&self, node: &RenderNode) -> Option<bool> {
+        let ptr = node as *const RenderNode as usize;
+        self.wants_fill_by_ptr.get(&ptr).copied()
+    }
+}
+
 pub struct CanvasRenderOptions<'a> {
     pub scope_id: &'a str,
     pub allow_editing: bool,
@@ -408,6 +561,7 @@ pub struct CanvasRenderOptions<'a> {
     pub open_date_picker: Option<(&'a str, i32, u32)>,
     pub revealed_passwords: Option<&'a std::collections::HashSet<String>>,
     pub if_transitions: Option<&'a IfTransitionCache>,
+    pub prepared: Option<&'a PreparedCanvasTree>,
     pub is_component_preview: bool,
     pub is_ui_test_active: bool,
 }
@@ -693,6 +847,55 @@ impl<'a> CanvasRenderOptions<'a> {
         let start = *starts.get(node_id)?;
         Some((now - start).max(0.0) as f32)
     }
+
+    pub(crate) fn node_props<'p>(
+        &'p self,
+        node: &RenderNode,
+        client: &StudioClientState,
+    ) -> Cow<'p, HashMap<String, ResolvedPropValue>> {
+        if let Some(prep) = self.prepared
+            && let Some(props) = prep.props_for(node)
+        {
+            return Cow::Borrowed(props);
+        }
+        Cow::Owned(node_props(node, client, self.apply_live_overrides))
+    }
+
+    pub(crate) fn has_animation_trigger(
+        &self,
+        client: &StudioClientState,
+        event: &str,
+        source_id: &str,
+    ) -> bool {
+        if let Some(prep) = self.prepared {
+            return prep.has_animation_trigger(event, source_id);
+        }
+        client.has_animation_trigger(event, source_id)
+    }
+
+    pub(crate) fn subtree_wants_fill_width(
+        &self,
+        children: &[&RenderNode],
+        client: &StudioClientState,
+    ) -> bool {
+        if let Some(prep) = self.prepared {
+            let mut all_cached = true;
+            for child in children {
+                match prep.node_wants_fill_width(child) {
+                    Some(true) => return true,
+                    Some(false) => {}
+                    None => {
+                        all_cached = false;
+                        break;
+                    }
+                }
+            }
+            if all_cached {
+                return false;
+            }
+        }
+        subtree_wants_fill_width(children, client, self.apply_live_overrides)
+    }
 }
 
 /// Parses an optional node animation spec from resolved node properties.
@@ -931,6 +1134,23 @@ pub fn render_canvas_tree(
 ) -> AnyElement {
     let is_edit_mode = opts.allow_editing && client.is_edit_mode();
     let reg_for_canvas = Rc::clone(&bounds_reg);
+    let owned_prepared;
+    let opts_with_prep;
+    let opts = if opts.prepared.is_some() {
+        opts
+    } else {
+        owned_prepared = PreparedCanvasTree::build(
+            root,
+            client,
+            opts.apply_live_overrides,
+            opts.if_transitions,
+        );
+        opts_with_prep = CanvasRenderOptions {
+            prepared: Some(&owned_prepared),
+            ..*opts
+        };
+        &opts_with_prep
+    };
 
     let tree_el = render_node(
         root,
@@ -992,9 +1212,7 @@ pub fn render_canvas_tree(
             canvas(
                 move |bounds, _, _| {
                     let mut reg = reg_for_canvas.borrow_mut();
-                    reg.canvas_bounds = Some(bounds);
-                    reg.paint_order.clear();
-                    reg.spacing_handles.clear();
+                    reg.reset_for_prepaint(bounds);
                 },
                 move |bounds, _, window, _| {
                     if let Some(colors) = component_grid_colors {
@@ -1010,44 +1228,46 @@ pub fn render_canvas_tree(
     // Dedicated modal overlay pass with strict z-order: `sheet` < `dialog` < `alert`
     // (ZERO layout footprint in parent stacks; open overlays remain rendered and canvas-selectable
     // in Edit Mode per Plan M12).
-    let open_sheets = collect_open_sheets(root, client, opts.apply_live_overrides);
-    for (sheet_node, sheet_rtl) in &open_sheets {
-        container = container.child(render_open_sheet_overlay(
-            sheet_node,
-            *sheet_rtl,
-            client,
-            theme,
-            fonts,
-            text_inputs,
-            &bounds_reg,
-            opts,
-            callbacks,
-            is_edit_mode,
-        ));
-    }
-    let open_dialogs = collect_open_dialogs(root, client, opts.apply_live_overrides);
-    for (dialog_node, dialog_rtl) in &open_dialogs {
-        container = container.child(render_open_dialog_overlay(
-            dialog_node,
-            *dialog_rtl,
-            client,
-            theme,
-            fonts,
-            text_inputs,
-            &bounds_reg,
-            opts,
-            callbacks,
-            is_edit_mode,
-        ));
-    }
-    let open_alerts = collect_open_alerts(root, client, opts.apply_live_overrides);
-    if !open_alerts.is_empty() {
-        container = container.child(render_open_alerts_overlay(
-            &open_alerts,
-            theme,
-            callbacks,
-            is_edit_mode,
-        ));
+    if opts.prepared.is_none_or(|p| p.has_overlay_nodes) {
+        let open_sheets = collect_open_sheets(root, client, opts.apply_live_overrides);
+        for (sheet_node, sheet_rtl) in &open_sheets {
+            container = container.child(render_open_sheet_overlay(
+                sheet_node,
+                *sheet_rtl,
+                client,
+                theme,
+                fonts,
+                text_inputs,
+                &bounds_reg,
+                opts,
+                callbacks,
+                is_edit_mode,
+            ));
+        }
+        let open_dialogs = collect_open_dialogs(root, client, opts.apply_live_overrides);
+        for (dialog_node, dialog_rtl) in &open_dialogs {
+            container = container.child(render_open_dialog_overlay(
+                dialog_node,
+                *dialog_rtl,
+                client,
+                theme,
+                fonts,
+                text_inputs,
+                &bounds_reg,
+                opts,
+                callbacks,
+                is_edit_mode,
+            ));
+        }
+        let open_alerts = collect_open_alerts(root, client, opts.apply_live_overrides);
+        if !open_alerts.is_empty() {
+            container = container.child(render_open_alerts_overlay(
+                &open_alerts,
+                theme,
+                callbacks,
+                is_edit_mode,
+            ));
+        }
     }
 
     // Edit Mode overlay pass: runs AFTER `scroll_wrap` prepaint so dashed selection/hover
@@ -2238,15 +2458,14 @@ pub(crate) fn layout_visible_children<'a>(
 pub(crate) fn layout_visible_children_with_transitions<'a>(
     children: &'a [RenderNode],
     client: &StudioClientState,
-    apply_live_overrides: bool,
-    opts: &'a CanvasRenderOptions<'a>,
+    _apply_live_overrides: bool,
+    opts: &CanvasRenderOptions<'a>,
     is_rtl: bool,
 ) -> Vec<(&'a RenderNode, Option<IfTransitionFrame>)> {
     let mut out = Vec::new();
     collect_visible_children_with_transitions(
         children,
         client,
-        apply_live_overrides,
         opts,
         is_rtl,
         &mut out,
@@ -2257,8 +2476,7 @@ pub(crate) fn layout_visible_children_with_transitions<'a>(
 fn collect_visible_children_with_transitions<'a>(
     children: &'a [RenderNode],
     client: &StudioClientState,
-    apply_live_overrides: bool,
-    opts: &'a CanvasRenderOptions<'a>,
+    opts: &CanvasRenderOptions<'a>,
     is_rtl: bool,
     out: &mut Vec<(&'a RenderNode, Option<IfTransitionFrame>)>,
 ) {
@@ -2266,14 +2484,14 @@ fn collect_visible_children_with_transitions<'a>(
         match child.kind.as_str() {
             "if" => {
                 if let Some(cache) = opts.if_transitions {
-                    let props = node_props(child, client, apply_live_overrides);
+                    let props = opts.node_props(child, client);
                     let trans = IfTransitionKind::from_keyword(keyword_val(props.get("transition")));
                     if trans != IfTransitionKind::None {
                         if let Some((resolved, frame)) =
                             cache.resolve_if_child(child, opts.animation_now_ms, is_rtl)
                             && !matches!(resolved.kind.as_str(), "alert" | "sheet" | "dialog")
                         {
-                            let rp = node_props(resolved, client, apply_live_overrides);
+                            let rp = opts.node_props(resolved, client);
                             if bool_val(rp.get("visible")) != Some(false) {
                                 out.push((resolved, frame));
                             }
@@ -2285,7 +2503,6 @@ fn collect_visible_children_with_transitions<'a>(
                     collect_visible_children_with_transitions(
                         std::slice::from_ref(active),
                         client,
-                        apply_live_overrides,
                         opts,
                         is_rtl,
                         out,
@@ -2296,7 +2513,6 @@ fn collect_visible_children_with_transitions<'a>(
                 collect_visible_children_with_transitions(
                     &child.children,
                     client,
-                    apply_live_overrides,
                     opts,
                     is_rtl,
                     out,
@@ -2304,7 +2520,7 @@ fn collect_visible_children_with_transitions<'a>(
             }
             "alert" | "sheet" | "dialog" => {}
             _ => {
-                let child_props = node_props(child, client, apply_live_overrides);
+                let child_props = opts.node_props(child, client);
                 if bool_val(child_props.get("visible")) != Some(false) {
                     out.push((child, None));
                 }
@@ -2750,7 +2966,7 @@ fn render_open_sheet_overlay(
     callbacks: &CanvasCallbacks,
     is_edit_mode: bool,
 ) -> AnyElement {
-    let props = node_props(node, client, opts.apply_live_overrides);
+    let props = opts.node_props(node, client);
     let (_, state_name) = is_alert_open(&props, client);
     let on_dismiss = action_val(props.get("on-dismiss"))
         .map(|(n, a)| (n.to_string(), a.to_vec()));
@@ -2807,8 +3023,7 @@ fn render_open_sheet_overlay(
         move |bounds, _, _| {
             if !node_id.is_empty() {
                 let mut reg = reg_track.borrow_mut();
-                reg.paint_order.push(node_id.clone());
-                reg.nodes.insert(
+                reg.insert_node(
                     node_id.clone(),
                     NodeGeometry {
                         id: node_id.clone(),
@@ -2951,7 +3166,7 @@ fn render_open_dialog_overlay(
     callbacks: &CanvasCallbacks,
     is_edit_mode: bool,
 ) -> AnyElement {
-    let props = node_props(node, client, opts.apply_live_overrides);
+    let props = opts.node_props(node, client);
     let (_, state_name) = is_alert_open(&props, client);
     let dismissible = bool_val(props.get("dismissible")).unwrap_or(true);
     let on_dismiss = action_val(props.get("on-dismiss"))
@@ -3006,8 +3221,7 @@ fn render_open_dialog_overlay(
         move |bounds, _, _| {
             if !node_id.is_empty() {
                 let mut reg = reg_track.borrow_mut();
-                reg.paint_order.push(node_id.clone());
-                reg.nodes.insert(
+                reg.insert_node(
                     node_id.clone(),
                     NodeGeometry {
                         id: node_id.clone(),
@@ -3313,18 +3527,20 @@ pub(crate) fn is_button_interactive(is_edit_mode: bool, disabled: bool) -> bool 
     !is_edit_mode && !disabled
 }
 
+static ENV_UI_TEST_ACTIVE: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var_os(crate::storage::UI_TEST_SCRIPT_ENV).is_some_and(|v| !v.is_empty())
+});
+
 /// Guard for `link` URL opening: Run Mode ONLY, never in UI-test mode, and allowed schemes only.
 pub(crate) fn should_open_link_url(
     url: &str,
     is_edit_mode: bool,
     is_ui_test_active: bool,
 ) -> bool {
-    let env_ui_test = std::env::var_os(crate::storage::UI_TEST_SCRIPT_ENV)
-        .is_some_and(|v| !v.is_empty());
-    !is_edit_mode
-        && !is_ui_test_active
-        && !env_ui_test
-        && refinel_core::is_allowed_external_url(url)
+    if is_edit_mode || is_ui_test_active || *ENV_UI_TEST_ACTIVE {
+        return false;
+    }
+    refinel_core::is_allowed_external_url(url)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3333,6 +3549,7 @@ pub(crate) fn apply_run_mode_gestures(
     node: &RenderNode,
     props: &HashMap<String, ResolvedPropValue>,
     client: &StudioClientState,
+    opts: &CanvasRenderOptions<'_>,
     callbacks: &CanvasCallbacks,
     is_edit_mode: bool,
 ) -> gpui::Stateful<gpui::Div> {
@@ -3366,7 +3583,8 @@ pub(crate) fn apply_run_mode_gestures(
         .source_id
         .clone()
         .unwrap_or_else(|| node.id.clone());
-    let has_tap_trigger = is_container_tappable && client.has_animation_trigger("tap", &source_id);
+    let has_tap_trigger =
+        is_container_tappable && opts.has_animation_trigger(client, "tap", &source_id);
 
     if on_tap.is_none()
         && on_double_tap.is_none()
@@ -3454,8 +3672,7 @@ pub(crate) fn make_child_bounds_tracker(
         move |bounds, _, _| {
             if !node_id.is_empty() {
                 let mut reg = reg_track.borrow_mut();
-                reg.paint_order.push(node_id.clone());
-                reg.nodes.insert(
+                reg.insert_node(
                     node_id.clone(),
                     NodeGeometry {
                         id: node_id.clone(),
@@ -3532,7 +3749,7 @@ pub(crate) fn render_node(
 ) -> AnyElement {
     if node.kind == "if" {
         if let Some(cache) = opts.if_transitions {
-            let props = node_props(node, client, opts.apply_live_overrides);
+            let props = opts.node_props(node, client);
             let trans = IfTransitionKind::from_keyword(keyword_val(props.get("transition")));
             if trans != IfTransitionKind::None {
                 if let Some((resolved, frame)) =
@@ -3626,7 +3843,7 @@ pub(crate) fn render_node(
         return d.into_any_element();
     }
 
-    let props = node_props(node, client, opts.apply_live_overrides);
+    let props = opts.node_props(node, client);
     if bool_val(props.get("visible")) == Some(false) {
         return div().into_any_element();
     }
@@ -3685,8 +3902,7 @@ pub(crate) fn render_node(
         move |bounds, _, _| {
             if !node_id.is_empty() {
                 let mut reg = reg_track.borrow_mut();
-                reg.paint_order.push(node_id.clone());
-                reg.nodes.insert(
+                reg.insert_node(
                     node_id.clone(),
                     NodeGeometry {
                         id: node_id.clone(),
@@ -3751,7 +3967,7 @@ pub(crate) fn render_node(
 
     let elem_id = SharedString::from(format!("node:{}:{}", opts.scope_id, node.id));
     let wrap_container_tap = |el: gpui::Stateful<gpui::Div>| -> gpui::Stateful<gpui::Div> {
-        apply_run_mode_gestures(el, node, &props, client, callbacks, is_edit_mode)
+        apply_run_mode_gestures(el, node, &props, client, opts, callbacks, is_edit_mode)
     };
 
     match effective_kind {
@@ -3798,7 +4014,7 @@ pub(crate) fn render_node(
                 || (parent_is_hstack && flex_val(&props).is_some());
             if !is_root
                 && !has_explicit_w
-                && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
+                && opts.subtree_wants_fill_width(&visible_children, client)
             {
                 d = if parent_is_hstack {
                     d.flex_1().min_w_0()
@@ -3883,7 +4099,7 @@ pub(crate) fn render_node(
                 || (parent_is_hstack && flex_val(&props).is_some());
             if !is_root
                 && !has_explicit_w
-                && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
+                && opts.subtree_wants_fill_width(&visible_children, client)
             {
                 d = if parent_is_hstack {
                     d.flex_1().min_w_0()
@@ -3966,7 +4182,7 @@ pub(crate) fn render_node(
                 || (parent_is_hstack && flex_val(&props).is_some());
             if !is_root
                 && !has_explicit_w
-                && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
+                && opts.subtree_wants_fill_width(&visible_children, client)
             {
                 d = if parent_is_hstack {
                     d.flex_1().min_w_0()
@@ -4048,7 +4264,7 @@ pub(crate) fn render_node(
                 || (parent_is_hstack && flex_val(&props).is_some());
             if !is_root
                 && !has_explicit_w
-                && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
+                && opts.subtree_wants_fill_width(&visible_children, client)
             {
                 d = if parent_is_hstack {
                     d.flex_1().min_w_0()
@@ -4192,7 +4408,7 @@ pub(crate) fn render_node(
                     AxisAlign::Center => row.items_center(),
                 };
                 for (child, child_frame) in row_children {
-                    let child_props = node_props(child, client, opts.apply_live_overrides);
+                    let child_props = opts.node_props(child, client);
                     let child_has_fixed_w = number_val(child_props.get("width")).is_some()
                         || percent_val(child_props.get("width")).is_some();
                     let mut cell = div().w_full().min_w_0().flex().flex_col();
@@ -4250,7 +4466,7 @@ pub(crate) fn render_node(
                 .source_id
                 .clone()
                 .unwrap_or_else(|| node.id.clone());
-            let has_change_trigger = client.has_animation_trigger("change", &source_id);
+            let has_change_trigger = opts.has_animation_trigger(client, "change", &source_id);
             let accent = color_val(props.get("accent"), theme).unwrap_or(theme.accent);
             let fg = color_val(props.get("color"), theme).unwrap_or(theme.text_primary);
             let family = fonts.resolve(props.get("font"));
@@ -4352,7 +4568,7 @@ pub(crate) fn render_node(
             }
 
             for (idx, tab_node) in tab_nodes.iter().enumerate() {
-                let tp = node_props(tab_node, client, opts.apply_live_overrides);
+                let tp = opts.node_props(tab_node, client);
                 let tab_value = string_val(tp.get("value")).unwrap_or_default();
                 let tab_label = string_val(tp.get("label")).unwrap_or_default();
                 let tab_icon = icon_name_val(tp.get("icon"));
@@ -4557,7 +4773,7 @@ pub(crate) fn render_node(
                 .source_id
                 .clone()
                 .unwrap_or_else(|| node.id.clone());
-            let has_change_trigger = client.has_animation_trigger("change", &source_id);
+            let has_change_trigger = opts.has_animation_trigger(client, "change", &source_id);
 
             let mut d = div()
                 .id(elem_id)
@@ -4601,7 +4817,7 @@ pub(crate) fn render_node(
 
             let disc_header = node.children.iter().find(|c| c.kind == "disclosure-header");
             let disc_header_props =
-                disc_header.map(|hdr| node_props(hdr, client, opts.apply_live_overrides));
+                disc_header.map(|hdr| opts.node_props(hdr, client));
             let chevron_color = disc_header_props
                 .as_ref()
                 .and_then(|hp| color_val(hp.get("accent"), theme))
@@ -4940,7 +5156,7 @@ pub(crate) fn render_node(
                 || (parent_is_hstack && flex_val(&props).is_some());
             if !is_root
                 && !has_explicit_w
-                && subtree_wants_fill_width(&visible_children, client, opts.apply_live_overrides)
+                && opts.subtree_wants_fill_width(&visible_children, client)
             {
                 d = if parent_is_hstack {
                     d.flex_1().min_w_0()
@@ -4997,7 +5213,7 @@ pub(crate) fn render_node(
                         if span_node.kind != "span" {
                             continue;
                         }
-                        let sp = node_props(span_node, client, opts.apply_live_overrides);
+                        let sp = opts.node_props(span_node, client);
                         let stxt = string_val(sp.get("value")).unwrap_or_default();
                         if stxt.is_empty() {
                             continue;
@@ -5265,7 +5481,7 @@ pub(crate) fn render_node(
                 .source_id
                 .clone()
                 .unwrap_or_else(|| node.id.clone());
-            let has_tap_trigger = client.has_animation_trigger("tap", &source_id);
+            let has_tap_trigger = opts.has_animation_trigger(client, "tap", &source_id);
             if is_button_interactive(is_edit_mode, disabled)
                 && (action_call.is_some() || has_tap_trigger)
             {
@@ -5610,6 +5826,48 @@ fn collect_text_field_specs_inner(
                 active,
                 scope_id,
                 inherited_rtl,
+                client,
+                theme,
+                fonts,
+                apply_live_overrides,
+                out,
+            );
+        }
+        return;
+    }
+
+    if !matches!(
+        node.kind.as_str(),
+        "text-field" | "text-area" | "password-field"
+    ) {
+        let needs_effective_dir = apply_live_overrides
+            && (!client.live_node_overrides.is_empty()
+                || !client.remote_preview.node_overrides.is_empty()
+                || !client.live_state_overrides.is_empty()
+                || client.preview_node_state.is_some());
+        let dir_rtl = if needs_effective_dir {
+            let props = node_props(node, client, apply_live_overrides);
+            resolve_layout_direction(&props, inherited_rtl)
+        } else {
+            let raw_dir = node
+                .props
+                .iter()
+                .find(|p| p.name == "layout-direction")
+                .map(|p| &p.value);
+            match keyword_val(raw_dir)
+                .map(|s| s.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("rtl") => true,
+                Some("ltr") => false,
+                _ => inherited_rtl,
+            }
+        };
+        for child in &node.children {
+            collect_text_field_specs_inner(
+                child,
+                scope_id,
+                dir_rtl,
                 client,
                 theme,
                 fonts,

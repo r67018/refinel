@@ -32,151 +32,137 @@ impl StudioView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        // 1) Sync chat input styling
-        let chat_style = TextInputStyle {
-            font_family: ui_font_family(),
-            font_weight: FontWeight::NORMAL,
-            font_size: 12.0,
-            text_color: theme.text_primary,
-            placeholder_color: theme.text_tertiary,
-            selection_bg: theme.accent.opacity(0.28),
-            caret_color: theme.accent,
-            bg_color: None,
-            radius: 8.0,
-            pad_x: 9.0,
-            pad_y: 5.5,
-            align: TextHorizontalAlign::Leading,
-            masked: false,
-            multiline: true,
-            enter_inserts_newline: false,
-            max_lines: 5,
-            line_height: None,
-            intrinsic_content_width: None,
-            ..TextInputStyle::default()
-        };
-        self.chat_input.update(cx, |inp, _| {
-            inp.update_style_and_placeholder("画面全体のデザイン変更を依頼", chat_style.clone());
-        });
+        // 1) Sync chat/chrome input styling only when theme or drawer kind changes
+        let chrome_key = (theme.is_dark, self.client.left_drawer);
+        if self.last_synced_chrome_key != Some(chrome_key) {
+            self.last_synced_chrome_key = Some(chrome_key);
+            let chat_style = TextInputStyle {
+                font_family: ui_font_family(),
+                font_weight: FontWeight::NORMAL,
+                font_size: 12.0,
+                text_color: theme.text_primary,
+                placeholder_color: theme.text_tertiary,
+                selection_bg: theme.accent.opacity(0.28),
+                caret_color: theme.accent,
+                bg_color: None,
+                radius: 8.0,
+                pad_x: 9.0,
+                pad_y: 5.5,
+                align: TextHorizontalAlign::Leading,
+                masked: false,
+                multiline: true,
+                enter_inserts_newline: false,
+                max_lines: 5,
+                line_height: None,
+                intrinsic_content_width: None,
+                ..TextInputStyle::default()
+            };
+            self.chat_input.update(cx, |inp, _| {
+                inp.update_style_and_placeholder("画面全体のデザイン変更を依頼", chat_style.clone());
+            });
 
-        let mut node_ai_style = chat_style.clone();
-        node_ai_style.max_lines = 3;
-        self.node_ai_input.update(cx, |inp, _| {
-            inp.update_style_and_placeholder("この要素をAIで調整", node_ai_style);
-        });
-        let mut search_style = chat_style;
-        search_style.font_size = 12.0;
-        search_style.pad_x = 2.0;
-        search_style.pad_y = 3.5;
-        search_style.radius = 7.0;
-        search_style.multiline = false;
-        search_style.max_lines = 1;
-        self.icon_search_input.update(cx, |inp, _| {
-            inp.update_style_and_placeholder("アイコンを検索", search_style.clone());
-        });
-        self.style_search_input.update(cx, |inp, _| {
-            inp.update_style_and_placeholder("スタイルを検索", search_style.clone());
-        });
-        self.trigger_target_search_input.update(cx, |inp, _| {
-            inp.update_style_and_placeholder("ターゲットを検索", search_style.clone());
-        });
-        let drawer_placeholder = match self.client.left_drawer {
-            LeftDrawerKind::Components => "部品名や文字で検索",
-            _ => "画面名や文字で検索",
-        };
-        self.left_drawer_search_input.update(cx, |inp, _| {
-            inp.update_style_and_placeholder(drawer_placeholder, search_style.clone());
-        });
-        self.new_component_input.update(cx, |inp, _| {
-            inp.update_style_and_placeholder("Card", search_style);
-        });
+            let mut node_ai_style = chat_style.clone();
+            node_ai_style.max_lines = 3;
+            self.node_ai_input.update(cx, |inp, _| {
+                inp.update_style_and_placeholder("この要素をAIで調整", node_ai_style);
+            });
+            let mut search_style = chat_style;
+            search_style.font_size = 12.0;
+            search_style.pad_x = 2.0;
+            search_style.pad_y = 3.5;
+            search_style.radius = 7.0;
+            search_style.multiline = false;
+            search_style.max_lines = 1;
+            self.icon_search_input.update(cx, |inp, _| {
+                inp.update_style_and_placeholder("アイコンを検索", search_style.clone());
+            });
+            self.style_search_input.update(cx, |inp, _| {
+                inp.update_style_and_placeholder("スタイルを検索", search_style.clone());
+            });
+            self.trigger_target_search_input.update(cx, |inp, _| {
+                inp.update_style_and_placeholder("ターゲットを検索", search_style.clone());
+            });
+            let drawer_placeholder = match self.client.left_drawer {
+                LeftDrawerKind::Components => "部品名や文字で検索",
+                _ => "画面名や文字で検索",
+            };
+            self.left_drawer_search_input.update(cx, |inp, _| {
+                inp.update_style_and_placeholder(drawer_placeholder, search_style.clone());
+            });
+            self.new_component_input.update(cx, |inp, _| {
+                inp.update_style_and_placeholder("Card", search_style);
+            });
+        }
 
-        let ai_mono_style = TextInputStyle {
-            font_family: self.fonts.mono(),
-            font_weight: FontWeight::NORMAL,
-            font_size: 11.5,
-            text_color: theme.text_primary,
-            placeholder_color: theme.text_tertiary,
-            selection_bg: theme.accent.opacity(0.28),
-            caret_color: theme.accent,
-            bg_color: None,
-            radius: 8.0,
-            pad_x: 9.0,
-            pad_y: 5.0,
-            align: TextHorizontalAlign::Leading,
-            masked: false,
-            multiline: false,
-            enter_inserts_newline: false,
-            max_lines: 1,
-            line_height: None,
-            intrinsic_content_width: None,
-            ..TextInputStyle::default()
-        };
-        let mut ai_key_style = ai_mono_style.clone();
-        ai_key_style.masked = !self.ai_key_visible;
+        if self.client.ai_settings_open || self.last_synced_ai_theme_dark != Some(theme.is_dark) {
+            self.last_synced_ai_theme_dark = Some(theme.is_dark);
+            let ai_mono_style = TextInputStyle {
+                font_family: self.fonts.mono(),
+                font_weight: FontWeight::NORMAL,
+                font_size: 11.5,
+                text_color: theme.text_primary,
+                placeholder_color: theme.text_tertiary,
+                selection_bg: theme.accent.opacity(0.28),
+                caret_color: theme.accent,
+                bg_color: None,
+                radius: 8.0,
+                pad_x: 9.0,
+                pad_y: 5.0,
+                align: TextHorizontalAlign::Leading,
+                masked: false,
+                multiline: false,
+                enter_inserts_newline: false,
+                max_lines: 1,
+                line_height: None,
+                intrinsic_content_width: None,
+                ..TextInputStyle::default()
+            };
+            let mut ai_key_style = ai_mono_style.clone();
+            ai_key_style.masked = !self.ai_key_visible;
 
-        let cmd_focused = self.ai_cli_cmd_input.read(cx).focus_handle(cx).is_focused(window);
-        let cmd_val = self.ai_config_draft.cli_command.clone();
-        self.ai_cli_cmd_input.update(cx, |inp, _| {
-            inp.sync_external(&cmd_val, "claude -p ...", ai_mono_style.clone(), cmd_focused);
-        });
+            let cmd_focused = self.ai_cli_cmd_input.read(cx).focus_handle(cx).is_focused(window);
+            let cmd_val = self.ai_config_draft.cli_command.clone();
+            self.ai_cli_cmd_input.update(cx, |inp, _| {
+                inp.sync_external(&cmd_val, "claude -p ...", ai_mono_style.clone(), cmd_focused);
+            });
 
-        let res_focused = self.ai_cli_resume_input.read(cx).focus_handle(cx).is_focused(window);
-        let res_val = self.ai_config_draft.cli_resume_command.clone();
-        self.ai_cli_resume_input.update(cx, |inp, _| {
-            inp.sync_external(&res_val, "任意", ai_mono_style.clone(), res_focused);
-        });
+            let res_focused = self.ai_cli_resume_input.read(cx).focus_handle(cx).is_focused(window);
+            let res_val = self.ai_config_draft.cli_resume_command.clone();
+            self.ai_cli_resume_input.update(cx, |inp, _| {
+                inp.sync_external(&res_val, "任意", ai_mono_style.clone(), res_focused);
+            });
 
-        let model_focused = self.ai_model_input.read(cx).focus_handle(cx).is_focused(window);
-        let model_val = self.ai_config_draft.active_model().to_string();
-        let model_ph = if self.ai_config_draft.backend == AiBackendKind::CustomCli {
-            "既定"
-        } else {
-            "モデル名を入力または検索"
-        };
-        self.ai_model_input.update(cx, |inp, _| {
-            inp.sync_external(&model_val, model_ph, ai_mono_style.clone(), model_focused);
-        });
+            let model_focused = self.ai_model_input.read(cx).focus_handle(cx).is_focused(window);
+            let model_val = self.ai_config_draft.active_model().to_string();
+            let model_ph = if self.ai_config_draft.backend == AiBackendKind::CustomCli {
+                "既定"
+            } else {
+                "モデル名を入力または検索"
+            };
+            self.ai_model_input.update(cx, |inp, _| {
+                inp.sync_external(&model_val, model_ph, ai_mono_style.clone(), model_focused);
+            });
 
-        let key_focused = self.ai_api_key_input.read(cx).focus_handle(cx).is_focused(window);
-        let key_val = self.ai_api_key_draft.clone();
-        let key_ph = chat_panel::api_key_placeholder(&self.ai_config_draft);
-        self.ai_api_key_input.update(cx, |inp, _| {
-            inp.sync_external(&key_val, key_ph, ai_key_style, key_focused);
-        });
+            let key_focused = self.ai_api_key_input.read(cx).focus_handle(cx).is_focused(window);
+            let key_val = self.ai_api_key_draft.clone();
+            let key_ph = chat_panel::api_key_placeholder(&self.ai_config_draft);
+            self.ai_api_key_input.update(cx, |inp, _| {
+                inp.sync_external(&key_val, key_ph, ai_key_style, key_focused);
+            });
 
-        let url_focused = self.ai_base_url_input.read(cx).focus_handle(cx).is_focused(window);
-        let url_val = self.ai_config_draft.api_base_url.clone();
-        self.ai_base_url_input.update(cx, |inp, _| {
-            inp.sync_external(
-                &url_val,
-                "https://.../v1",
-                ai_mono_style,
-                url_focused,
-            );
-        });
+            let url_focused = self.ai_base_url_input.read(cx).focus_handle(cx).is_focused(window);
+            let url_val = self.ai_config_draft.api_base_url.clone();
+            self.ai_base_url_input.update(cx, |inp, _| {
+                inp.sync_external(
+                    &url_val,
+                    "https://.../v1",
+                    ai_mono_style,
+                    url_focused,
+                );
+            });
+        }
 
         // 1b) Sync responsive viewport dimension inputs
-        let vp_dim_style = TextInputStyle {
-            font_family: self.fonts.mono(),
-            font_weight: FontWeight::MEDIUM,
-            font_size: 11.5,
-            text_color: theme.text_primary,
-            placeholder_color: theme.text_tertiary,
-            selection_bg: theme.accent.opacity(0.28),
-            caret_color: theme.accent,
-            bg_color: None,
-            radius: 7.0,
-            pad_x: 4.0,
-            pad_y: 3.5,
-            align: TextHorizontalAlign::Center,
-            masked: false,
-            multiline: false,
-            enter_inserts_newline: false,
-            max_lines: 1,
-            line_height: None,
-            intrinsic_content_width: None,
-            ..TextInputStyle::default()
-        };
         let (vp_w, vp_h) = self
             .client
             .viewport
@@ -187,19 +173,44 @@ impl StudioView {
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let vp_w_str = vp_w.to_string();
-        self.viewport_width_input.update(cx, |inp, _| {
-            inp.sync_external(&vp_w_str, "幅", vp_dim_style.clone(), vp_w_focused);
-        });
         let vp_h_focused = self
             .viewport_height_input
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let vp_h_str = vp_h.to_string();
-        self.viewport_height_input.update(cx, |inp, _| {
-            inp.sync_external(&vp_h_str, "高さ", vp_dim_style, vp_h_focused);
-        });
+        let vp_key = (theme.is_dark, vp_w, vp_h);
+        if self.last_synced_viewport_dims != Some(vp_key) || vp_w_focused || vp_h_focused {
+            self.last_synced_viewport_dims = Some(vp_key);
+            let vp_dim_style = TextInputStyle {
+                font_family: self.fonts.mono(),
+                font_weight: FontWeight::MEDIUM,
+                font_size: 11.5,
+                text_color: theme.text_primary,
+                placeholder_color: theme.text_tertiary,
+                selection_bg: theme.accent.opacity(0.28),
+                caret_color: theme.accent,
+                bg_color: None,
+                radius: 7.0,
+                pad_x: 4.0,
+                pad_y: 3.5,
+                align: TextHorizontalAlign::Center,
+                masked: false,
+                multiline: false,
+                enter_inserts_newline: false,
+                max_lines: 1,
+                line_height: None,
+                intrinsic_content_width: None,
+                ..TextInputStyle::default()
+            };
+            let vp_w_str = vp_w.to_string();
+            self.viewport_width_input.update(cx, |inp, _| {
+                inp.sync_external(&vp_w_str, "幅", vp_dim_style.clone(), vp_w_focused);
+            });
+            let vp_h_str = vp_h.to_string();
+            self.viewport_height_input.update(cx, |inp, _| {
+                inp.sync_external(&vp_h_str, "高さ", vp_dim_style, vp_h_focused);
+            });
+        }
 
         // 2) Sync canvas `text-field` inputs (main screen + active comparison variants)
         let mut specs = Vec::new();
@@ -520,17 +531,11 @@ impl StudioView {
             {
                 return matches!(existing, ResolvedPropValue::Percent { .. });
             }
-            if self.client.source_code.trim().is_empty() {
-                return false;
-            }
-            return refinel_core::parse_styles_from_source(&self.client.source_code)
-                .ok()
-                .and_then(|styles| {
-                    styles
-                        .into_iter()
-                        .find(|style| style.name == style_name)
-                        .and_then(|style| style.props.into_iter().find(|p| p.name == prop))
-                })
+            let styles = self.client.parsed_styles();
+            return styles
+                .iter()
+                .find(|style| style.name == style_name)
+                .and_then(|style| style.props.iter().find(|p| p.name == prop))
                 .is_some_and(|p| {
                     matches!(
                         p.value,
@@ -2620,7 +2625,7 @@ impl StudioView {
             }
             ActivePointerDrag::CanvasSlider { .. } => {}
             ActivePointerDrag::ViewportResize { .. } => {
-                self.persist_studio_settings_now();
+                self.schedule_studio_settings_save(50);
             }
         }
         cx.notify();

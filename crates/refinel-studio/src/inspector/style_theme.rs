@@ -333,11 +333,8 @@ pub(super) fn render_token_editor(
     col.into_any_element()
 }
 
-pub(super) fn parse_style_defs(client: &StudioClientState) -> Vec<StyleDef> {
-    if client.source_code.trim().is_empty() {
-        return Vec::new();
-    }
-    refinel_core::parse_styles_from_source(&client.source_code).unwrap_or_default()
+pub(super) fn parse_style_defs(client: &StudioClientState) -> std::rc::Rc<[StyleDef]> {
+    client.parsed_styles()
 }
 
 pub(super) fn resolve_style_prop(
@@ -1702,35 +1699,21 @@ pub(super) fn render_assets_editor(
                 && let Some(resolved) = asset.resolved_path.as_deref()
             {
                 let path = std::path::PathBuf::from(resolved);
-                if path.is_file() {
-                    div()
-                        .w(px(36.0))
-                        .h(px(36.0))
-                        .flex_shrink_0()
-                        .rounded(px(7.0))
-                        .overflow_hidden()
-                        .bg(theme.control_fill)
-                        .child(
-                            gpui::img(path)
-                                .w_full()
-                                .h_full()
-                                .rounded(px(7.0))
-                                .object_fit(gpui::ObjectFit::Cover),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .w(px(36.0))
-                        .h(px(36.0))
-                        .flex_shrink_0()
-                        .rounded(px(7.0))
-                        .bg(theme.control_fill)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(catalog_icon("image", 16.0, theme.text_tertiary))
-                        .into_any_element()
-                }
+                div()
+                    .w(px(36.0))
+                    .h(px(36.0))
+                    .flex_shrink_0()
+                    .rounded(px(7.0))
+                    .overflow_hidden()
+                    .bg(theme.control_fill)
+                    .child(
+                        gpui::img(path)
+                            .w_full()
+                            .h_full()
+                            .rounded(px(7.0))
+                            .object_fit(gpui::ObjectFit::Cover),
+                    )
+                    .into_any_element()
             } else {
                 div()
                     .w(px(36.0))

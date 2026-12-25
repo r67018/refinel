@@ -42,8 +42,8 @@ pub use components::{
 };
 pub use document::{AssetSpec, DerivedSpec, NodeStateSpec};
 pub use icons::{
-    IconEntry, IconShape, canonical_icon_name, expand_icon_path, is_known_icon, known_icons,
-    lookup_icon, normalize_icon_name, search_icons,
+    IconEntry, IconPath, IconShape, LucideIcon, canonical_icon_name, expand_icon_path,
+    is_known_icon, known_icons, lookup_icon, lookup_lucide_icon, normalize_icon_name, search_icons,
 };
 pub use rewrite::{
     DECOMPOSABLE_VIEW_KINDS, ProjectRewriteResult, RemoveTarget, RenameTarget, RewriteError,

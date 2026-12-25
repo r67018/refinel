@@ -7,9 +7,9 @@ use crate::canvas_view::{
     apply_run_mode_gestures, apply_size_constraints, aspect_ratio_val, bool_val, color_val,
     default_text_field_content_width, effective_node_rotate_deg, effective_node_scale, flex_val,
     icon_name_val, is_fill_val, keyword_val, layout_visible_children_with_transitions,
-    make_child_bounds_tracker, node_props, number_val, percent_val, render_node,
-    resolved_margin_edges, resolved_padding_edges, should_open_link_url,
-    should_prevent_flex_shrink, state_bind_val, string_val, wrap_child_interactive,
+    make_child_bounds_tracker, number_val, percent_val, render_node, resolved_margin_edges,
+    resolved_padding_edges, should_open_link_url, should_prevent_flex_shrink, state_bind_val,
+    string_val, wrap_child_interactive,
 };
 use crate::fonts::{FontCatalog, RefinelWeight};
 use crate::icons::{catalog_icon, catalog_icon_transformed};
@@ -42,15 +42,7 @@ pub(crate) fn asset_or_src_path(val: Option<&ResolvedPropValue>) -> Option<Strin
 }
 
 fn resolve_local_image_path(client: &StudioClientState, raw_src: &str) -> Option<PathBuf> {
-    if raw_src.starts_with("http://") || raw_src.starts_with("https://") {
-        return None;
-    }
-    let root = client
-        .snapshot
-        .as_ref()
-        .and_then(|s| s.tokens.project_root.as_deref())?;
-    let candidate = PathBuf::from(root).join(raw_src);
-    candidate.is_file().then_some(candidate)
+    client.resolve_cached_local_image_path(raw_src)
 }
 
 pub(crate) fn apply_leaf_sizing(
@@ -257,7 +249,7 @@ pub(crate) fn render_extended_node(
     let eff_rotate_deg = effective_node_rotate_deg(node, props, opts);
     let on_change = action_val(props.get("on-change"))
         .map(|(name, args)| (name.to_string(), args.to_vec()));
-    let has_change_trigger = client.has_animation_trigger("change", &source_id);
+    let has_change_trigger = opts.has_animation_trigger(client, "change", &source_id);
 
     match node.kind.as_str() {
         "image" => {
@@ -309,7 +301,7 @@ pub(crate) fn render_extended_node(
             d = apply_border_with_rotation(d, props, eff_rotate_deg, theme);
             d = apply_element_shadow(d, props, theme);
             d = wrap_interactive(d);
-            d = apply_run_mode_gestures(d, node, props, client, callbacks, is_edit_mode);
+            d = apply_run_mode_gestures(d, node, props, client, opts, callbacks, is_edit_mode);
             d = d.child(bounds_tracker);
 
             let placeholder_bg = theme.recessed_fill;
@@ -815,7 +807,7 @@ pub(crate) fn render_extended_node(
                 option_nodes
                     .iter()
                     .find_map(|opt_node| {
-                        let op = node_props(opt_node, client, opts.apply_live_overrides);
+                        let op = opts.node_props(opt_node, client);
                         let val = string_val(op.get("value")).unwrap_or_default();
                         if val == current_val {
                             string_val(op.get("label")).or(Some(val))
@@ -906,7 +898,7 @@ pub(crate) fn render_extended_node(
 
                 if !option_nodes.is_empty() {
                     for (idx, opt_node) in option_nodes.iter().enumerate() {
-                        let op = node_props(opt_node, client, opts.apply_live_overrides);
+                        let op = opts.node_props(opt_node, client);
                         let opt_value = string_val(op.get("value")).unwrap_or_default();
                         let opt_label = string_val(op.get("label")).unwrap_or_default();
                         let opt_icon = icon_name_val(op.get("icon"));
@@ -1817,7 +1809,7 @@ pub(crate) fn render_extended_node(
                 .collect();
             if !option_nodes.is_empty() {
                 for (idx, opt_node) in option_nodes.iter().enumerate() {
-                    let op = node_props(opt_node, client, opts.apply_live_overrides);
+                    let op = opts.node_props(opt_node, client);
                     let opt_value = string_val(op.get("value")).unwrap_or_default();
                     let opt_label = string_val(op.get("label")).unwrap_or_default();
                     let opt_icon = icon_name_val(op.get("icon"));
@@ -2372,7 +2364,7 @@ pub(crate) fn render_extended_node(
                 .collect();
             if !option_nodes.is_empty() {
                 for (idx, opt_node) in option_nodes.iter().enumerate() {
-                    let op = node_props(opt_node, client, opts.apply_live_overrides);
+                    let op = opts.node_props(opt_node, client);
                     let opt_value = string_val(op.get("value")).unwrap_or_default();
                     let opt_label = string_val(op.get("label")).unwrap_or_default();
                     let opt_icon = icon_name_val(op.get("icon"));

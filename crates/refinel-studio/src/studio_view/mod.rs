@@ -432,9 +432,15 @@ pub struct StudioView {
     initial_models_restored: bool,
     studio_storage: StudioStorage,
     studio_settings: StudioSettings,
+    studio_settings_dirty: bool,
+    pending_studio_settings_save_at: Option<Instant>,
     studio_state: StudioState,
     studio_state_dirty: bool,
     pending_studio_state_save_at: Option<Instant>,
+    storage_write_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    last_synced_chrome_key: Option<(bool, LeftDrawerKind)>,
+    last_synced_ai_theme_dark: Option<bool>,
+    last_synced_viewport_dims: Option<(bool, u32, u32)>,
     last_resolved_is_dark: bool,
     _focus_lost_sub: Subscription,
     _activation_sub: Subscription,
@@ -904,78 +910,111 @@ impl StudioView {
             async {}
         });
 
-        // Spawn a lightweight background ticker that wakes GPUI immediately when backend events
-        // arrive, debounced commits become ready, toasts expire, Option modifier state changes, or
-        // UI test steps advance.
+        // Spawn an event-driven background ticker that wakes GPUI immediately when backend events
+        // arrive and uses adaptive idle polling when no timers or UI tests are active.
+        let backend_notify = backend.event_notify();
         let weak_self = cx.weak_entity();
         window
-            .spawn(cx, async move |cx| loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
+            .spawn(cx, async move |cx| {
+                let mut sleep_dur = Duration::from_millis(16);
+                loop {
+                    let _ = futures_util::future::select(
+                        std::pin::pin!(backend_notify.notified()),
+                        std::pin::pin!(cx.background_executor().timer(sleep_dur)),
+                    )
                     .await;
-                let keep_going = cx.update(|window, cx| {
-                    weak_self.update(cx, |view, cx| {
-                        let mut dirty = view.drain_backend_events(window, cx);
-                        let held = view.resolve_option_held(window);
-                        if view.apply_option_held(held) {
-                            dirty = true;
-                        }
-                        view.sync_ticks_paused();
-                        let now = Instant::now();
-                        let prev_toast = view.client.toast.is_some();
-                        view.client.expire_toast_if_needed(now);
-                        if prev_toast && view.client.toast.is_none() {
-                            dirty = true;
-                        }
-                        let ready = view.client.poll_ready_debounced_commits(now);
-                        for ops in ready {
-                            view.send_commit_ops(ops);
-                            dirty = true;
-                        }
-                        if let Some(next_poll) = view.dev_studio_build_watch
-                            && now >= next_poll
-                        {
-                            if view.dev_studio_build_status_is_failed() {
-                                view.dev_studio_build_watch = None;
-                                view.client.show_toast_with_duration(
-                                    "再ビルドに失敗しました",
-                                    Duration::from_secs(6),
-                                );
+                    let keep_going = cx.update(|window, cx| {
+                        weak_self.update(cx, |view, cx| {
+                            let mut dirty = view.drain_backend_events(window, cx);
+                            let held = view.resolve_option_held(window);
+                            if view.apply_option_held(held) {
                                 dirty = true;
-                            } else {
-                                view.dev_studio_build_watch =
-                                    Some(now + Duration::from_millis(150));
                             }
-                        }
-                        if view
-                            .pending_ai_config_save_at
-                            .is_some_and(|deadline| now >= deadline)
-                        {
-                            view.persist_ai_settings_now(cx);
-                            dirty = true;
-                        }
-                        if view
-                            .pending_studio_state_save_at
-                            .is_some_and(|deadline| now >= deadline)
-                        {
-                            view.persist_studio_state_now();
-                        }
-                        if view.poll_pending_hover_preview(now) {
-                            dirty = true;
-                        }
-                        if view.poll_pending_long_press(now) {
-                            dirty = true;
-                        }
-                        if view.ui_test.as_ref().is_some_and(UiTestDriver::is_active) {
-                            dirty = true;
-                        }
-                        if dirty {
-                            cx.notify();
-                        }
-                    })
-                });
-                if !matches!(keep_going, Ok(Ok(()))) {
-                    break;
+                            view.sync_ticks_paused();
+                            let now = Instant::now();
+                            let prev_toast = view.client.toast.is_some();
+                            view.client.expire_toast_if_needed(now);
+                            if prev_toast && view.client.toast.is_none() {
+                                dirty = true;
+                            }
+                            let ready = view.client.poll_ready_debounced_commits(now);
+                            for ops in ready {
+                                view.send_commit_ops(ops);
+                                dirty = true;
+                            }
+                            if let Some(next_poll) = view.dev_studio_build_watch
+                                && now >= next_poll
+                            {
+                                if view.dev_studio_build_status_is_failed() {
+                                    view.dev_studio_build_watch = None;
+                                    view.client.show_toast_with_duration(
+                                        "再ビルドに失敗しました",
+                                        Duration::from_secs(6),
+                                    );
+                                    dirty = true;
+                                } else {
+                                    view.dev_studio_build_watch =
+                                        Some(now + Duration::from_millis(150));
+                                }
+                            }
+                            if view
+                                .pending_ai_config_save_at
+                                .is_some_and(|deadline| now >= deadline)
+                            {
+                                view.persist_ai_settings_now(cx);
+                                dirty = true;
+                            }
+                            if view
+                                .pending_studio_settings_save_at
+                                .is_some_and(|deadline| now >= deadline)
+                            {
+                                view.spawn_persist_studio_settings(cx);
+                            }
+                            if view
+                                .pending_studio_state_save_at
+                                .is_some_and(|deadline| now >= deadline)
+                            {
+                                view.spawn_persist_studio_state(cx);
+                            }
+                            if view.poll_pending_hover_preview(now) {
+                                dirty = true;
+                            }
+                            if view.poll_pending_long_press(now) {
+                                dirty = true;
+                            }
+                            let ui_test_active = view.is_ui_test_active();
+                            if ui_test_active {
+                                dirty = true;
+                            }
+                            if dirty {
+                                cx.notify();
+                            }
+                            if ui_test_active
+                                || view.backend.has_pending_events()
+                                || view.client.has_pending_debounced_commits()
+                                || view.hover_preview_dwell.is_pending()
+                                || view.pending_long_press.is_some()
+                            {
+                                Duration::from_millis(16)
+                            } else if view.client.is_option_held
+                                || view.client.toast.is_some()
+                                || view.dev_studio_build_watch.is_some()
+                                || view.pending_ai_config_save_at.is_some()
+                                || view.pending_studio_state_save_at.is_some()
+                                || view.pending_studio_settings_save_at.is_some()
+                            {
+                                Duration::from_millis(50)
+                            } else if window.is_window_active() {
+                                Duration::from_millis(100)
+                            } else {
+                                Duration::from_millis(500)
+                            }
+                        })
+                    });
+                    match keep_going {
+                        Ok(Ok(next_sleep)) => sleep_dur = next_sleep,
+                        _ => break,
+                    }
                 }
             })
             .detach();
@@ -1037,9 +1076,15 @@ impl StudioView {
             initial_models_restored: false,
             studio_storage,
             studio_settings,
+            studio_settings_dirty: false,
+            pending_studio_settings_save_at: None,
             studio_state,
             studio_state_dirty: false,
             pending_studio_state_save_at: None,
+            storage_write_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            last_synced_chrome_key: None,
+            last_synced_ai_theme_dark: None,
+            last_synced_viewport_dims: None,
             last_resolved_is_dark: false,
             _focus_lost_sub: focus_lost_sub,
             _activation_sub: activation_sub,
@@ -1428,11 +1473,8 @@ impl StudioView {
         }
     }
 
-    fn persist_studio_settings_now(&mut self) {
-        if !self.studio_storage.is_enabled() || self.is_ui_test_active() {
-            return;
-        }
-        let next = StudioSettings {
+    fn current_studio_settings(&self) -> StudioSettings {
+        StudioSettings {
             schema_version: storage::STUDIO_SETTINGS_SCHEMA_VERSION,
             color_scheme_pref: self.client.color_scheme_pref,
             viewport: self.client.viewport.clone().sanitized(),
@@ -1441,9 +1483,60 @@ impl StudioView {
             mock_mode: self.client.mock_mode,
             ai_advanced_settings_open: self.ai_advanced_settings_open,
             left_drawer_pinned: self.client.left_drawer_pinned,
-        };
+        }
+    }
+
+    pub(super) fn schedule_studio_settings_save(&mut self, delay_ms: u64) {
+        if !self.studio_storage.is_enabled() || self.is_ui_test_active() {
+            return;
+        }
+        let next = self.current_studio_settings();
         if next != self.studio_settings {
             self.studio_settings = next;
+            self.studio_settings_dirty = true;
+            self.pending_studio_settings_save_at =
+                Some(Instant::now() + Duration::from_millis(delay_ms));
+        }
+    }
+
+    fn spawn_persist_studio_settings(&mut self, cx: &mut Context<Self>) {
+        self.pending_studio_settings_save_at = None;
+        if !self.studio_storage.is_enabled() || self.is_ui_test_active() {
+            self.studio_settings_dirty = false;
+            return;
+        }
+        let next = self.current_studio_settings();
+        if !self.studio_settings_dirty && next == self.studio_settings {
+            return;
+        }
+        self.studio_settings = next.clone();
+        self.studio_settings_dirty = false;
+        let storage = self.studio_storage.clone();
+        let lock = std::sync::Arc::clone(&self.storage_write_lock);
+        cx.background_executor()
+            .spawn(async move {
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(err) = storage.save_settings(&next) {
+                    tracing::warn!("failed to save studio settings: {err}");
+                }
+            })
+            .detach();
+    }
+
+    fn persist_studio_settings_now(&mut self) {
+        self.pending_studio_settings_save_at = None;
+        if !self.studio_storage.is_enabled() || self.is_ui_test_active() {
+            self.studio_settings_dirty = false;
+            return;
+        }
+        let next = self.current_studio_settings();
+        if self.studio_settings_dirty || next != self.studio_settings {
+            self.studio_settings = next;
+            self.studio_settings_dirty = false;
+            let _guard = self
+                .storage_write_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Err(err) = self.studio_storage.save_settings(&self.studio_settings) {
                 tracing::warn!("failed to save studio settings: {err}");
             }
@@ -1475,7 +1568,7 @@ impl StudioView {
             self.viewport_stage_scroll
                 .set_offset(point(px(0.0), px(0.0)));
         }
-        self.persist_studio_settings_now();
+        self.schedule_studio_settings_save(50);
     }
 
     fn apply_viewport_dimension_input(
@@ -1506,7 +1599,7 @@ impl StudioView {
                 }
                 self.viewport_last_responsive_size = (next_w, next_h);
                 self.client.viewport = self.client.viewport.with_dimensions(next_w, next_h);
-                self.persist_studio_settings_now();
+                self.schedule_studio_settings_save(200);
                 cx.notify();
                 return;
             }
@@ -1556,6 +1649,26 @@ impl StudioView {
         self.pending_studio_state_save_at = Some(Instant::now() + Duration::from_millis(delay_ms));
     }
 
+    fn spawn_persist_studio_state(&mut self, cx: &mut Context<Self>) {
+        self.pending_studio_state_save_at = None;
+        if !self.studio_storage.is_enabled() || self.is_ui_test_active() {
+            self.studio_state_dirty = false;
+            return;
+        }
+        self.studio_state_dirty = false;
+        let storage = self.studio_storage.clone();
+        let state = self.studio_state.clone();
+        let lock = std::sync::Arc::clone(&self.storage_write_lock);
+        cx.background_executor()
+            .spawn(async move {
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(err) = storage.save_state(&state) {
+                    tracing::warn!("failed to save studio state: {err}");
+                }
+            })
+            .detach();
+    }
+
     fn persist_studio_state_now(&mut self) {
         self.pending_studio_state_save_at = None;
         if !self.studio_storage.is_enabled() || self.is_ui_test_active() {
@@ -1563,6 +1676,10 @@ impl StudioView {
             return;
         }
         self.studio_state_dirty = false;
+        let _guard = self
+            .storage_write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Err(err) = self.studio_storage.save_state(&self.studio_state) {
             tracing::warn!("failed to save studio state: {err}");
         }
@@ -2503,7 +2620,7 @@ impl StudioView {
         self.client.right_dock_tab = RightDockTab::Chat;
         self.chat_popover_offset = (0.0, 0.0);
         self.studio_state.chat_popover_offset = (0.0, 0.0);
-        self.persist_studio_settings_now();
+        self.schedule_studio_settings_save(50);
         self.schedule_studio_state_save(200);
     }
 
@@ -2518,7 +2635,7 @@ impl StudioView {
                     self.popover_offset = (0.0, 0.0);
                     self.studio_state.popover_offset = (0.0, 0.0);
                 }
-                self.persist_studio_settings_now();
+                self.schedule_studio_settings_save(50);
                 self.schedule_studio_state_save(200);
             }
         }

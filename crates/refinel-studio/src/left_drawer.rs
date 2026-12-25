@@ -50,6 +50,10 @@ impl HoverPreviewDwell {
         self.pending = None;
     }
 
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn is_pending_for(&self, row: &DrawerRowKey) -> bool {
         self.pending.as_ref().is_some_and(|(r, _)| r == row)
     }

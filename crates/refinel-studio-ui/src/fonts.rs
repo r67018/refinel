@@ -1,6 +1,6 @@
 use gpui::{FontWeight, SharedString};
 use refinel_core::ResolvedPropValue;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Curated cross-platform custom font families shown in the Inspector custom font picker.
 /// Zero Apple font binaries are bundled; all fonts resolve dynamically via OS font engines.
@@ -251,38 +251,96 @@ fn resolve_preset_family(preset: &str, available: &HashSet<String>) -> SharedStr
 }
 
 /// Builds a fast lookup catalog from GPUI's `TextSystem::all_font_names()`.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct FontCatalog {
     pub exact: HashSet<String>,
     pub lower: HashSet<String>,
     pub sorted_public: Vec<String>,
+    lower_to_exact: HashMap<String, String>,
+    browse_choices: Vec<String>,
+    browse_choices_lower: Vec<String>,
+}
+
+impl Default for FontCatalog {
+    fn default() -> Self {
+        Self::from_names(Vec::new())
+    }
 }
 
 impl FontCatalog {
     pub fn from_names(names: Vec<String>) -> Self {
         let mut exact = HashSet::with_capacity(names.len());
         let mut lower = HashSet::with_capacity(names.len());
+        let mut lower_to_exact = HashMap::with_capacity(names.len());
         let mut sorted_public = Vec::new();
         for name in names {
             if name.is_empty() {
                 continue;
             }
             let is_hidden = name.starts_with('.');
-            lower.insert(name.to_ascii_lowercase());
-            if exact.insert(name.clone()) && !is_hidden {
-                sorted_public.push(name);
+            let name_lower = name.to_ascii_lowercase();
+            lower.insert(name_lower.clone());
+            if exact.insert(name.clone()) {
+                lower_to_exact
+                    .entry(name_lower)
+                    .or_insert_with(|| name.clone());
+                if !is_hidden {
+                    sorted_public.push(name);
+                }
             }
         }
         sorted_public.sort();
+
+        let cap = CURATED_CUSTOM_FONTS.len() + sorted_public.len();
+        let mut browse_choices = Vec::with_capacity(cap);
+        let mut browse_choices_lower = Vec::with_capacity(cap);
+        let mut seen_lower: HashSet<String> = HashSet::with_capacity(cap);
+        for &curated in CURATED_CUSTOM_FONTS {
+            let l = curated.to_ascii_lowercase();
+            if seen_lower.insert(l.clone()) {
+                browse_choices.push(curated.to_string());
+                browse_choices_lower.push(l);
+            }
+        }
+        for name in &sorted_public {
+            let l = name.to_ascii_lowercase();
+            if seen_lower.insert(l.clone()) {
+                browse_choices.push(name.clone());
+                browse_choices_lower.push(l);
+            }
+        }
+
         Self {
             exact,
             lower,
             sorted_public,
+            lower_to_exact,
+            browse_choices,
+            browse_choices_lower,
         }
     }
 
     pub fn resolve(&self, prop: Option<&ResolvedPropValue>) -> SharedString {
-        resolve_font_family(prop, &self.lower, &self.exact)
+        match prop {
+            Some(ResolvedPropValue::Keyword { value }) => {
+                resolve_preset_family(canonical_preset_design(value), &self.exact)
+            }
+            Some(ResolvedPropValue::String { value }) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    return ui_font_family();
+                }
+                if let Some(exact) = self.exact.get(trimmed) {
+                    return SharedString::from(exact.clone());
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if let Some(exact) = self.lower_to_exact.get(&lower) {
+                    return SharedString::from(exact.clone());
+                }
+                ui_font_family()
+            }
+            _ => ui_font_family(),
+        }
     }
 
     pub fn mono(&self) -> SharedString {
@@ -306,43 +364,18 @@ impl FontCatalog {
             return Some(curated);
         }
         let lower = trimmed.to_ascii_lowercase();
-        if self.lower.contains(&lower) {
-            return self
-                .sorted_public
-                .iter()
-                .find(|name| name.eq_ignore_ascii_case(trimmed))
-                .map(String::as_str);
-        }
-        None
+        self.lower_to_exact.get(&lower).map(String::as_str)
     }
 
     /// Returns custom font picker candidates across curated and all installed system fonts.
     /// When `query` is empty or matches `active_custom`, returns the full browse list with curated
     /// fonts first; otherwise filters across every installed font and ranks exact/prefix matches first.
     pub fn filter_choices(&self, query: &str, active_custom: Option<&str>) -> Vec<String> {
-        let mut all: Vec<String> =
-            Vec::with_capacity(CURATED_CUSTOM_FONTS.len() + self.sorted_public.len());
-        let mut seen_lower: HashSet<String> =
-            HashSet::with_capacity(CURATED_CUSTOM_FONTS.len() + self.sorted_public.len());
-
-        for &curated in CURATED_CUSTOM_FONTS {
-            let lower = curated.to_ascii_lowercase();
-            if seen_lower.insert(lower) {
-                all.push(curated.to_string());
-            }
-        }
-        for name in &self.sorted_public {
-            let lower = name.to_ascii_lowercase();
-            if seen_lower.insert(lower) {
-                all.push(name.clone());
-            }
-        }
-
         let trimmed = query.trim();
         let is_browse_mode = trimmed.is_empty()
             || active_custom.is_some_and(|cur| cur.trim().eq_ignore_ascii_case(trimmed));
         if is_browse_mode {
-            let mut browse = all;
+            let mut browse = self.browse_choices.clone();
             if let Some(active) = active_custom.map(str::trim).filter(|s| !s.is_empty())
                 && !browse.iter().any(|c| c.eq_ignore_ascii_case(active))
             {
@@ -353,13 +386,17 @@ impl FontCatalog {
 
         let query_lower = trimmed.to_ascii_lowercase();
         let tokens: Vec<&str> = query_lower.split_whitespace().collect();
-        let mut ranked: Vec<(u8, usize, String)> = Vec::new();
-        for (idx, name) in all.into_iter().enumerate() {
-            let lower = name.to_ascii_lowercase();
+        let mut ranked: Vec<(u8, usize, &str)> = Vec::new();
+        for (idx, (name, lower)) in self
+            .browse_choices
+            .iter()
+            .zip(self.browse_choices_lower.iter())
+            .enumerate()
+        {
             if !tokens.iter().all(|tok| lower.contains(tok)) {
                 continue;
             }
-            let tier = if lower == query_lower {
+            let tier = if lower == &query_lower {
                 0
             } else if lower.starts_with(&query_lower) {
                 1
@@ -371,10 +408,13 @@ impl FontCatalog {
             } else {
                 3
             };
-            ranked.push((tier, idx, name));
+            ranked.push((tier, idx, name.as_str()));
         }
         ranked.sort_by_key(|(tier, idx, _)| (*tier, *idx));
-        ranked.into_iter().map(|(_, _, name)| name).collect()
+        ranked
+            .into_iter()
+            .map(|(_, _, name)| name.to_string())
+            .collect()
     }
 }
 
@@ -449,5 +489,11 @@ mod tests {
 
         // No matches yields empty vec.
         assert!(catalog.filter_choices("no_such_font_xyz", None).is_empty());
+
+        // Default catalog includes curated fonts immediately.
+        let default_browse = FontCatalog::default().filter_choices("", None);
+        for &curated in CURATED_CUSTOM_FONTS {
+            assert!(default_browse.iter().any(|name| name == curated));
+        }
     }
 }

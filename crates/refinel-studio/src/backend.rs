@@ -13,11 +13,14 @@ use refinel_server::{
     VariantSnapshot,
 };
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{Notify, mpsc as tokio_mpsc};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 /// Launch mode for Refinel Studio: direct in-process `Arc<DevSession>` + shared `Arc<AiChatEngine>`
@@ -247,6 +250,8 @@ pub struct StudioClientState {
     /// Runtime resolves style props into concrete values, so this index lets live theme-token
     /// drags update style-inherited properties before the edit is committed.
     style_token_refs: HashMap<(String, String), (TokenCategory, String)>,
+    parsed_styles_cache: RefCell<(String, Rc<[refinel_core::ast::StyleDef]>)>,
+    file_exists_cache: RefCell<HashMap<PathBuf, bool>>,
 
     pending_debounced_commits: HashMap<String, PendingDebouncedCommit>,
     last_preview_broadcast: Instant,
@@ -318,6 +323,8 @@ impl StudioClientState {
             preview_node_state: None,
             remote_preview: PreviewOverlay::default(),
             style_token_refs: HashMap::new(),
+            parsed_styles_cache: RefCell::new((String::new(), Rc::from([]))),
+            file_exists_cache: RefCell::new(HashMap::new()),
             pending_debounced_commits: HashMap::new(),
             last_preview_broadcast: Instant::now() - Duration::from_secs(1),
         }
@@ -1613,6 +1620,10 @@ impl StudioClientState {
             .collect()
     }
 
+    pub fn has_pending_debounced_commits(&self) -> bool {
+        !self.pending_debounced_commits.is_empty()
+    }
+
     pub fn committed_node_prop(&self, node_id: &str, prop_name: &str) -> Option<&ResolvedProp> {
         let tree = &self.snapshot.as_ref()?.tree;
         if let Some((inner_id, state_name)) = parse_state_target_node_id(node_id) {
@@ -1733,35 +1744,35 @@ impl StudioClientState {
         source_id: Option<&str>,
         prop_name: &str,
     ) -> Option<&ResolvedPropValue> {
-        if let Some((inner_id, state_name)) = parse_state_target_node_id(node_id) {
+        self.live_node_prop_override_impl(node_id, source_id, true, prop_name)
+    }
+
+    fn live_node_prop_override_impl(
+        &self,
+        node_id: &str,
+        source_id: Option<&str>,
+        allow_tree_lookup: bool,
+        prop_name: &str,
+    ) -> Option<&ResolvedPropValue> {
+        if node_id.starts_with("@state/")
+            && let Some((inner_id, state_name)) = parse_state_target_node_id(node_id)
+        {
+            if self.live_state_overrides.is_empty() {
+                return None;
+            }
             let target_id = self.resolve_editable_node_id(inner_id);
             return self
                 .live_state_overrides
                 .get(&(target_id, state_name.to_string()))
                 .and_then(|props| props.get(prop_name));
         }
-        let fallback_id = source_id
-            .or_else(|| {
-                self.snapshot
-                    .as_ref()
-                    .and_then(|snap| snap.tree.find_by_id(node_id))
-                    .and_then(|n| n.source_id.as_deref())
-            })
-            .or_else(|| node_id.split_once('#').map(|(prefix, _)| prefix));
-
+        if self.live_node_overrides.is_empty() && self.remote_preview.node_overrides.is_empty() {
+            return None;
+        }
         if let Some(local) = self
             .live_node_overrides
             .get(node_id)
             .and_then(|props| props.get(prop_name))
-        {
-            return Some(local);
-        }
-        if let Some(src) = fallback_id
-            && src != node_id
-            && let Some(local) = self
-                .live_node_overrides
-                .get(src)
-                .and_then(|props| props.get(prop_name))
         {
             return Some(local);
         }
@@ -1773,15 +1784,37 @@ impl StudioClientState {
         {
             return Some(remote);
         }
+        let fallback_id = source_id
+            .or_else(|| {
+                if allow_tree_lookup && node_id.contains('#') {
+                    self.snapshot
+                        .as_ref()
+                        .and_then(|snap| snap.tree.find_by_id(node_id))
+                        .and_then(|n| n.source_id.as_deref())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| node_id.split_once('#').map(|(prefix, _)| prefix));
+
         if let Some(src) = fallback_id
             && src != node_id
-            && let Some(remote) = self
+        {
+            if let Some(local) = self
+                .live_node_overrides
+                .get(src)
+                .and_then(|props| props.get(prop_name))
+            {
+                return Some(local);
+            }
+            if let Some(remote) = self
                 .remote_preview
                 .node_overrides
                 .get(src)
                 .and_then(|props| props.get(prop_name))
-        {
-            return Some(remote);
+            {
+                return Some(remote);
+            }
         }
         None
     }
@@ -1893,7 +1926,7 @@ impl StudioClientState {
             return v.clone();
         }
         if let Some(override_val) =
-            self.live_node_prop_override(&node.id, node.source_id.as_deref(), &prop.name)
+            self.live_node_prop_override_impl(&node.id, node.source_id.as_deref(), false, &prop.name)
         {
             return override_val.clone();
         }
@@ -2046,15 +2079,64 @@ impl StudioClientState {
         }
     }
 
+    pub fn parsed_styles(&self) -> Rc<[refinel_core::ast::StyleDef]> {
+        if let Ok(cache) = self.parsed_styles_cache.try_borrow()
+            && cache.0 == self.source_code
+        {
+            return Rc::clone(&cache.1);
+        }
+        let parsed: Rc<[refinel_core::ast::StyleDef]> = if self.source_code.trim().is_empty() {
+            Rc::from([])
+        } else {
+            refinel_core::parse_styles_from_source(&self.source_code)
+                .map(Rc::from)
+                .unwrap_or_else(|_| Rc::from([]))
+        };
+        if let Ok(mut cache) = self.parsed_styles_cache.try_borrow_mut() {
+            cache.0 = self.source_code.clone();
+            cache.1 = Rc::clone(&parsed);
+        }
+        parsed
+    }
+
+    pub fn cached_is_file(&self, path: &Path) -> bool {
+        if let Ok(cache) = self.file_exists_cache.try_borrow()
+            && let Some(&exists) = cache.get(path)
+        {
+            return exists;
+        }
+        let exists = path.is_file();
+        if let Ok(mut cache) = self.file_exists_cache.try_borrow_mut() {
+            cache.insert(path.to_path_buf(), exists);
+        }
+        exists
+    }
+
+    pub fn resolve_cached_local_image_path(&self, raw_src: &str) -> Option<PathBuf> {
+        if raw_src.starts_with("http://") || raw_src.starts_with("https://") {
+            return None;
+        }
+        let tokens = &self.snapshot.as_ref()?.tokens;
+        if let Some(asset) = tokens
+            .assets
+            .iter()
+            .find(|a| a.path == raw_src || a.resolved_path.as_deref() == Some(raw_src))
+        {
+            return if asset.exists {
+                asset.resolved_path.as_deref().map(PathBuf::from)
+            } else {
+                None
+            };
+        }
+        let root = tokens.project_root.as_deref()?;
+        let candidate = PathBuf::from(root).join(raw_src);
+        self.cached_is_file(&candidate).then_some(candidate)
+    }
+
     fn rebuild_style_token_refs(&mut self) {
         self.style_token_refs.clear();
-        if self.source_code.trim().is_empty() {
-            return;
-        }
-        let Ok(styles) = refinel_core::parse_styles_from_source(&self.source_code) else {
-            return;
-        };
-        for style in &styles {
+        let styles = self.parsed_styles();
+        for style in styles.iter() {
             for prop in &style.props {
                 if let PropValue::TokenRef { category, name, .. } = &prop.value {
                     self.style_token_refs.insert(
@@ -2066,28 +2148,142 @@ impl StudioClientState {
         }
     }
 
+    fn effective_animate_on_matches(&self, node: &RenderNode, event: &str, source_id: &str) -> bool {
+        let matches_kw = |val: &ResolvedPropValue| {
+            let ResolvedPropValue::Keyword { value } = val else {
+                return false;
+            };
+            let trimmed = value.trim().trim_start_matches(':');
+            trimmed
+                .split_once('/')
+                .is_some_and(|(ev, src)| ev == event && src == source_id)
+        };
+        let template_id = editable_node_id(node);
+        let preview_state = if self.is_edit_mode() {
+            self.preview_node_state
+                .as_ref()
+                .filter(|(preview_id, _)| preview_id == template_id)
+                .map(|(_, state_opt)| state_opt.as_deref())
+        } else {
+            None
+        };
+        let active_live_edit_state = if preview_state.is_none()
+            && !node.states.is_empty()
+            && !self.live_state_overrides.is_empty()
+            && self
+                .selected_node_id
+                .as_deref()
+                .map(|sel| self.resolve_editable_node_id(sel))
+                .as_deref()
+                == Some(template_id)
+        {
+            node.states
+                .iter()
+                .find(|st| {
+                    self.live_state_overrides
+                        .get(&(template_id.to_string(), st.name.clone()))
+                        .is_some_and(|props| !props.is_empty())
+                })
+                .map(|st| st.name.as_str())
+        } else {
+            None
+        };
+        let effective_preview_state = preview_state.or_else(|| active_live_edit_state.map(Some));
+
+        let mut found: Option<&ResolvedPropValue> = None;
+        if let Some(state_opt) = effective_preview_state
+            && !node.states.is_empty()
+        {
+            let base = if node.base_props.is_empty() {
+                &node.props
+            } else {
+                &node.base_props
+            };
+            if let Some(p) = base.iter().find(|p| p.name == "animate-on") {
+                found = Some(&p.value);
+            }
+            if let Some(ov) = self.live_node_prop_override_impl(
+                &node.id,
+                node.source_id.as_deref(),
+                false,
+                "animate-on",
+            ) {
+                found = Some(ov);
+            }
+            if let Some(state_name) = state_opt {
+                if let Some(st) = node.states.iter().find(|s| s.name == state_name)
+                    && let Some(p) = st.props.iter().find(|p| p.name == "animate-on")
+                {
+                    found = Some(&p.value);
+                }
+                if let Some(ov) = self
+                    .live_state_overrides
+                    .get(&(template_id.to_string(), state_name.to_string()))
+                    .and_then(|props| props.get("animate-on"))
+                {
+                    found = Some(ov);
+                }
+            } else {
+                for st in &node.states {
+                    if st.active
+                        && (st.condition_source.contains(refinel_core::VIEWPORT_WIDTH_VAR)
+                            || st.condition_source.contains(refinel_core::VIEWPORT_HEIGHT_VAR))
+                        && let Some(p) = st.props.iter().find(|p| p.name == "animate-on")
+                    {
+                        found = Some(&p.value);
+                    }
+                }
+            }
+        } else {
+            if let Some(p) = node.props.iter().find(|p| p.name == "animate-on") {
+                found = Some(&p.value);
+            }
+            if let Some(ov) = self.live_node_prop_override_impl(
+                &node.id,
+                node.source_id.as_deref(),
+                false,
+                "animate-on",
+            ) {
+                found = Some(ov);
+            }
+            for st in &node.states {
+                if st.active {
+                    if let Some(p) = st.props.iter().find(|p| p.name == "animate-on") {
+                        found = Some(&p.value);
+                    }
+                    if !self.live_state_overrides.is_empty()
+                        && let Some(ov) = self
+                            .live_state_overrides
+                            .get(&(template_id.to_string(), st.name.clone()))
+                            .and_then(|props| props.get("animate-on"))
+                    {
+                        found = Some(ov);
+                    }
+                }
+            }
+        }
+        found.is_some_and(matches_kw)
+    }
+
     pub fn has_animation_trigger(&self, event: &str, source_id: &str) -> bool {
         fn matches_trigger(
             node: &RenderNode,
-            expected: &str,
+            event: &str,
+            source_id: &str,
             client: &StudioClientState,
         ) -> bool {
-            let props = client.effective_props(node);
-            if let Some(ResolvedPropValue::Keyword { value }) = props.get("animate-on")
-                && value.trim().trim_start_matches(':') == expected
-            {
+            if client.effective_animate_on_matches(node, event, source_id) {
                 return true;
             }
             node.children
                 .iter()
-                .any(|child| matches_trigger(child, expected, client))
+                .any(|child| matches_trigger(child, event, source_id, client))
         }
 
         let Some(snapshot) = self.snapshot.as_ref() else {
             return false;
         };
-        let expected = format!("{event}/{source_id}");
-        matches_trigger(&snapshot.tree, &expected, self)
+        matches_trigger(&snapshot.tree, event, source_id, self)
     }
 
     /// Applies an incoming `ServerMessage`. Returns an optional immediate reply (`CapabilityResult`).
@@ -2102,6 +2298,7 @@ impl StudioClientState {
                 self.connection_state = ConnectionState::Connected;
                 self.source_code = source;
                 self.rebuild_style_token_refs();
+                self.file_exists_cache.borrow_mut().clear();
                 self.can_undo = can_undo;
                 self.can_redo = can_redo;
                 self.clear_all_live_overrides();
@@ -2143,6 +2340,7 @@ impl StudioClientState {
                 self.connection_state = ConnectionState::Connected;
                 self.source_code = source;
                 self.rebuild_style_token_refs();
+                self.file_exists_cache.borrow_mut().clear();
                 self.can_undo = can_undo;
                 self.can_redo = can_redo;
                 self.clear_all_live_overrides();
@@ -2190,6 +2388,7 @@ impl StudioClientState {
                     self.source_code = source;
                     self.rebuild_style_token_refs();
                 }
+                self.file_exists_cache.borrow_mut().clear();
                 // When viewing a component tab, do not apply screen diffs onto the component tree;
                 // instead request a fresh component preview snapshot from the session.
                 if self.is_component_tab_active()
@@ -2835,11 +3034,33 @@ pub enum BackendEvent {
     Toast(String),
 }
 
+#[derive(Clone)]
+struct BackendEventTx {
+    tx: std_mpsc::Sender<BackendEvent>,
+    has_pending: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl BackendEventTx {
+    fn send(&self, event: BackendEvent) -> Result<(), ()> {
+        self.has_pending.store(true, Ordering::Release);
+        let res = self.tx.send(event);
+        if res.is_ok() {
+            self.notify.notify_one();
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+}
+
 /// Unified backend bridge supporting BOTH zero-hop in-process `Arc<DevSession>` + `AiChatEngine`
 /// AND remote WebSocket attach mode.
 pub struct StudioBackend {
     cmd_tx: tokio_mpsc::UnboundedSender<BackendCommand>,
     event_rx: std_mpsc::Receiver<BackendEvent>,
+    has_pending_events: Arc<AtomicBool>,
+    event_notify: Arc<Notify>,
     mock_mode_flag: Arc<AtomicBool>,
     connected_flag: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
@@ -2857,7 +3078,14 @@ impl StudioBackend {
 
     fn start_in_process(session: Arc<DevSession>, chat_engine: Arc<AiChatEngine>) -> Self {
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
-        let (event_tx, event_rx) = std_mpsc::channel::<BackendEvent>();
+        let (raw_event_tx, event_rx) = std_mpsc::channel::<BackendEvent>();
+        let has_pending_events = Arc::new(AtomicBool::new(false));
+        let event_notify = Arc::new(Notify::new());
+        let event_tx = BackendEventTx {
+            tx: raw_event_tx,
+            has_pending: Arc::clone(&has_pending_events),
+            notify: Arc::clone(&event_notify),
+        };
         let mock_mode_flag = Arc::new(AtomicBool::new(false));
         let connected_flag = Arc::new(AtomicBool::new(true));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -3161,6 +3389,8 @@ impl StudioBackend {
         Self {
             cmd_tx,
             event_rx,
+            has_pending_events,
+            event_notify,
             mock_mode_flag,
             connected_flag,
             shutdown_flag,
@@ -3169,7 +3399,14 @@ impl StudioBackend {
 
     fn start_remote_ws(ws_url: String) -> Self {
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<BackendCommand>();
-        let (event_tx, event_rx) = std_mpsc::channel::<BackendEvent>();
+        let (raw_event_tx, event_rx) = std_mpsc::channel::<BackendEvent>();
+        let has_pending_events = Arc::new(AtomicBool::new(false));
+        let event_notify = Arc::new(Notify::new());
+        let event_tx = BackendEventTx {
+            tx: raw_event_tx,
+            has_pending: Arc::clone(&has_pending_events),
+            notify: Arc::clone(&event_notify),
+        };
         let mock_mode_flag = Arc::new(AtomicBool::new(false));
         let connected_flag = Arc::new(AtomicBool::new(false));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
@@ -3372,10 +3609,20 @@ impl StudioBackend {
         Self {
             cmd_tx,
             event_rx,
+            has_pending_events,
+            event_notify,
             mock_mode_flag,
             connected_flag,
             shutdown_flag,
         }
+    }
+
+    pub fn event_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.event_notify)
+    }
+
+    pub fn has_pending_events(&self) -> bool {
+        self.has_pending_events.load(Ordering::Acquire)
     }
 
     pub fn send(&self, msg: ClientMessage) {
@@ -3472,6 +3719,7 @@ impl StudioBackend {
     }
 
     pub fn drain_events(&self) -> Vec<BackendEvent> {
+        self.has_pending_events.store(false, Ordering::Release);
         let mut events = Vec::new();
         while let Ok(ev) = self.event_rx.try_recv() {
             events.push(ev);
@@ -3488,7 +3736,7 @@ impl Drop for StudioBackend {
 
 async fn dispatch_in_process_message(
     session: &Arc<DevSession>,
-    event_tx: &std_mpsc::Sender<BackendEvent>,
+    event_tx: &BackendEventTx,
     msg: ClientMessage,
 ) {
     match msg {

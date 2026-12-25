@@ -720,6 +720,7 @@ fn motion_test_opts<'a>(
         open_date_picker: None,
         revealed_passwords: None,
         if_transitions: None,
+        prepared: None,
         is_component_preview: false,
         is_ui_test_active: false,
     }
@@ -2056,4 +2057,79 @@ fn hybrid_option_disclosure_header_and_rich_children_flatten_for_edit_mode() {
     ] {
         assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
     }
+}
+
+#[test]
+fn prepared_canvas_tree_matches_client_effective_props_triggers_and_fill_width() {
+    use refinel_core::RenderNode;
+    use refinel_server::ServerMessage;
+
+    let src = r#"(app PreparedTest
+  (record Item (id :int) (title :string))
+  (screen Home
+    (state items (list Item) [(Item :id 1 :title "A") (Item :id 2 :title "B")])
+    (action ping [] (set! items items))
+    (view
+      (vstack :id "root" :width 360
+        (button :id "tap_btn" :label "Go" :on-tap (call ping))
+        (vstack :id "outer_wrap"
+          (box :id "inner_box"
+            (text :id "fill_text" :value "hi" :width :fill :animate-on :tap/tap_btn)))
+        (for :id "row_loop" [it items] :key (. it id)
+          (vstack :id "row_card"
+            (text :id "row_label" :value (. it title) :size 14)))))))"#;
+
+    let app = refinel_core::parse_app(src).expect("parse app");
+    let rt = refinel_core::Runtime::new(app).expect("runtime");
+    let snap = rt.snapshot();
+    let mut client = StudioClientState::new(String::new(), true);
+    client.apply_server_message(ServerMessage::Snapshot {
+        snapshot: snap,
+        source: src.to_string(),
+        can_undo: false,
+        can_redo: false,
+    });
+    // Live override on template source_id should propagate to every loop sibling.
+    client.set_live_node_override(
+        "row_label",
+        "size",
+        ResolvedPropValue::Number { value: 22.0 },
+    );
+
+    let root = &client.snapshot.as_ref().unwrap().tree;
+    let prepared = PreparedCanvasTree::build(root, &client, true, None);
+    assert!(prepared.has_animation_trigger("tap", "tap_btn"));
+    assert!(!prepared.has_animation_trigger("change", "tap_btn"));
+    assert!(!prepared.has_overlay_nodes);
+
+    fn assert_tree_matches(node: &RenderNode, client: &StudioClientState, prep: &PreparedCanvasTree) {
+        assert_eq!(
+            prep.props_for(node),
+            Some(&client.effective_props(node)),
+            "props mismatch for node {}",
+            node.id
+        );
+        for child in &node.children {
+            assert_tree_matches(child, client, prep);
+        }
+    }
+    assert_tree_matches(root, &client, &prepared);
+
+    let outer = root.find_by_id("outer_wrap").expect("outer_wrap");
+    let tap_btn = root.find_by_id("tap_btn").expect("tap_btn");
+    assert_eq!(prepared.node_wants_fill_width(outer), Some(true));
+    assert_eq!(prepared.node_wants_fill_width(tap_btn), Some(false));
+    assert!(subtree_wants_fill_width(&[outer], &client, true));
+    assert!(!subtree_wants_fill_width(&[tap_btn], &client, true));
+
+    let row1 = root.find_by_id("row_label#1").expect("row_label#1");
+    let row2 = root.find_by_id("row_label#2").expect("row_label#2");
+    assert_eq!(
+        prepared.props_for(row1).and_then(|p| p.get("size")),
+        Some(&ResolvedPropValue::Number { value: 22.0 })
+    );
+    assert_eq!(
+        prepared.props_for(row2).and_then(|p| p.get("size")),
+        Some(&ResolvedPropValue::Number { value: 22.0 })
+    );
 }

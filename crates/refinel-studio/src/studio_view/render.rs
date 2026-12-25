@@ -52,37 +52,63 @@ impl StudioView {
         self.reset_node_animation(node_id);
     }
 
-    pub(super) fn update_animation_clock(&mut self, _cx: &mut Context<Self>) {
+    pub(super) fn update_animation_clock(&mut self, _cx: &mut Context<Self>) -> bool {
         let raw_ms = self.raw_animation_ms();
         let now_ms = self.effective_animation_ms(raw_ms);
         self.animation_now_ms = now_ms;
         let Some(snapshot) = self.client.snapshot.as_ref() else {
-            return;
+            return false;
         };
+        let has_live_overrides = !self.client.live_node_overrides.is_empty()
+            || !self.client.live_style_overrides.is_empty()
+            || !self.client.live_state_overrides.is_empty()
+            || !self.client.remote_preview.node_overrides.is_empty();
         let mut animated_active = false;
         let mut stack: Vec<&refinel_core::RenderNode> = vec![&snapshot.tree];
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         while let Some(node) = stack.pop() {
-            let props = self.client.effective_props(node);
-            if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
-                let triggered = props.contains_key("animate-on");
-                let start = if triggered && !self.animation_node_starts.contains_key(&node.id) {
-                    None
-                } else {
-                    Some(
-                        *self
-                            .animation_node_starts
-                            .entry(node.id.clone())
-                            .or_insert(now_ms),
-                    )
-                };
-                seen.push(node.id.clone());
+            if !self.animation_paused && node.kind == "spinner" {
+                animated_active = true;
+            }
+            let might_have_anim = has_live_overrides
+                || node.kind == "progress"
+                || node
+                    .props
+                    .iter()
+                    .any(|p| p.name == "animate" || p.name == "keyframes" || p.name == "animate-on")
+                || node.states.iter().any(|s| {
+                    s.props.iter().any(|p| {
+                        p.name == "animate" || p.name == "keyframes" || p.name == "animate-on"
+                    })
+                });
+            if might_have_anim {
+                let props = self.client.effective_props(node);
                 if !self.animation_paused
-                    && let Some(start) = start
+                    && node.kind == "progress"
+                    && !props.contains_key("value")
                 {
-                    let elapsed = (now_ms - start).max(0.0) as f32;
-                    if !spec.evaluate(elapsed).finished {
-                        animated_active = true;
+                    animated_active = true;
+                }
+                if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
+                    let triggered = props.contains_key("animate-on");
+                    let start = if triggered && !self.animation_node_starts.contains_key(&node.id) {
+                        None
+                    } else {
+                        Some(
+                            *self
+                                .animation_node_starts
+                                .entry(node.id.clone())
+                                .or_insert(now_ms),
+                        )
+                    };
+                    seen.insert(node.id.as_str());
+                    if !self.animation_paused
+                        && let Some(start) = start
+                    {
+                        let elapsed = (now_ms - start).max(0.0) as f32;
+                        if !spec.evaluate(elapsed).finished {
+                            animated_active = true;
+                        }
                     }
                 }
             }
@@ -91,11 +117,12 @@ impl StudioView {
             }
         }
         // Drop entries for nodes that disappeared (e.g. loop items removed or animation removed)
-        self.animation_node_starts.retain(|k, _| seen.contains(k));
-        let _ = self
+        self.animation_node_starts
+            .retain(|k, _| seen.contains(k.as_str()));
+        let if_active = self
             .if_transitions
             .sync_tree(&snapshot.tree, now_ms, &self.client, true);
-        let _ = animated_active;
+        !self.animation_paused && (animated_active || if_active)
     }
 
     pub(super) fn reset_node_animation(&mut self, node_id: &str) {
@@ -291,13 +318,13 @@ impl Render for StudioView {
 
         self.drain_backend_events(window, cx);
         self.sync_selection_transitions(cx);
-        self.update_animation_clock(cx);
         self.poll_pending_long_press(now);
         let held = self.resolve_option_held(window);
         self.apply_option_held(held);
         self.sync_ticks_paused();
         self.sync_inline_text_edit_state(cx);
         self.step_ui_test(window, cx);
+        let has_live_animations = self.update_animation_clock(cx);
 
         let (chrome_theme, preview_theme) = self.resolve_themes(window);
         self.last_resolved_is_dark = preview_theme.is_dark;
@@ -670,6 +697,7 @@ impl Render for StudioView {
                 },
                 revealed_passwords: Some(&self.revealed_passwords),
                 if_transitions: Some(&self.if_transitions),
+                prepared: None,
                 is_component_preview,
                 is_ui_test_active: self.is_ui_test_active(),
             };
@@ -829,7 +857,7 @@ impl Render for StudioView {
                 Rc::new(move |_w, cx| {
                     vh.update(cx, |this, cx| {
                         this.client.color_scheme_pref = this.client.color_scheme_pref.next();
-                        this.persist_studio_settings_now();
+                        this.schedule_studio_settings_save(50);
                         cx.notify();
                     });
                 })
@@ -861,7 +889,7 @@ impl Render for StudioView {
                         this.backend.send(ClientMessage::SetMockMode {
                             enabled: this.client.mock_mode,
                         });
-                        this.persist_studio_settings_now();
+                        this.schedule_studio_settings_save(50);
                         cx.notify();
                     });
                 })
@@ -912,7 +940,7 @@ impl Render for StudioView {
                             this.client.right_dock_tab = RightDockTab::Edit;
                             this.client.edit_panel_open = true;
                         }
-                        this.persist_studio_settings_now();
+                        this.schedule_studio_settings_save(50);
                         this.schedule_studio_state_save(200);
                         cx.notify();
                     });
@@ -1611,7 +1639,7 @@ impl Render for StudioView {
                         this.pending_secret_update = SecretUpdate::Unchanged;
                         this.clear_api_key_draft_input(cx);
                         this.push_ai_draft_to_inputs(cx);
-                        this.persist_studio_settings_now();
+                        this.schedule_studio_settings_save(50);
                         this.request_fetch_ai_models(false, cx);
                         cx.notify();
                     });
@@ -1709,7 +1737,7 @@ impl Render for StudioView {
                         Rc::new(move |_w, cx| {
                             vh.update(cx, |this, cx| {
                                 this.client.left_drawer_pinned = !this.client.left_drawer_pinned;
-                                this.persist_studio_settings_now();
+                                this.schedule_studio_settings_save(50);
                                 cx.notify();
                             });
                         })
@@ -2042,7 +2070,7 @@ impl Render for StudioView {
                                 if this.client.right_dock_tab == RightDockTab::Chat {
                                     this.client.right_dock_tab = RightDockTab::Edit;
                                 }
-                                this.persist_studio_settings_now();
+                                this.schedule_studio_settings_save(50);
                                 this.schedule_studio_state_save(200);
                             }
                             cx.notify();
@@ -2210,7 +2238,7 @@ impl Render for StudioView {
                     Rc::new(move |_w, cx| {
                         vh.update(cx, |this, cx| {
                             this.ai_advanced_settings_open = !this.ai_advanced_settings_open;
-                            this.persist_studio_settings_now();
+                            this.schedule_studio_settings_save(50);
                             cx.notify();
                         });
                     })
@@ -2626,48 +2654,6 @@ impl Render for StudioView {
             root = root.child(dock);
         }
 
-        let has_live_animations = if self.animation_paused {
-            false
-        } else {
-            self.if_transitions.has_active(self.animation_now_ms)
-                || self.client.snapshot.as_ref().is_some_and(|snap| {
-                    let mut stack = vec![&snap.tree];
-                    let mut active = false;
-                    while let Some(node) = stack.pop() {
-                        if node.kind == "spinner" {
-                            active = true;
-                            break;
-                        }
-                        let props = self.client.effective_props(node);
-                        if node.kind == "progress" && !props.contains_key("value") {
-                            active = true;
-                            break;
-                        }
-                        if let Some(spec) = canvas_view::animation_spec_from_props(&props) {
-                            let triggered = props.contains_key("animate-on");
-                            let start = match self.animation_node_starts.get(&node.id).copied() {
-                                Some(start) => start,
-                                None if triggered => {
-                                    for child in &node.children {
-                                        stack.push(child);
-                                    }
-                                    continue;
-                                }
-                                None => self.animation_now_ms,
-                            };
-                            let elapsed = (self.animation_now_ms - start).max(0.0) as f32;
-                            if !spec.evaluate(elapsed).finished {
-                                active = true;
-                                break;
-                            }
-                        }
-                        for child in &node.children {
-                            stack.push(child);
-                        }
-                    }
-                    active
-                })
-        };
         // Request next animation frame only while springs or canvas animations are active (0% idle CPU!)
         if self.motion.should_repaint() || has_live_animations {
             window.request_animation_frame();

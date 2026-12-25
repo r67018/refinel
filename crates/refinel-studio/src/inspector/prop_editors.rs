@@ -650,20 +650,33 @@ pub(super) fn render_font_editor(
         let choices = fonts.filter_choices(query, active_custom.as_deref());
         let row_w = (card_inner_w - 12.0).max(120.0);
 
+        let row_h = 26.0_f32;
+        let gap = 3.0_f32;
+        let row_step = row_h + gap;
+        let viewport_h = 156.0_f32;
+        let total = choices.len();
+        let scroll_y = (-f32::from(ui_state.font_drawer_scroll.offset().y)).max(0.0);
+        let start_idx = ((scroll_y / row_step).floor() as usize).saturating_sub(2);
+        let visible_rows = ((viewport_h / row_step).ceil() as usize) + 5;
+        let end_idx = (start_idx + visible_rows).min(total);
+
         let mut list = div()
             .id(SharedString::from(format!("font_drawer:{key}")))
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .gap(px(3.0))
+            .gap(px(gap))
             .w_full()
-            .max_h(px(156.0))
+            .max_h(px(viewport_h))
             .p(px(6.0))
             .rounded(px(10.0))
             .bg(theme.recessed_fill)
             .overflow_y_scroll()
             .track_scroll(&ui_state.font_drawer_scroll)
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            .on_scroll_wheel(|_, window, cx| {
+                window.refresh();
+                cx.stop_propagation();
+            });
 
         if choices.is_empty() {
             list = list.child(
@@ -678,10 +691,18 @@ pub(super) fn render_font_editor(
                     .child("一致するフォントなし"),
             );
         } else {
-            for font_name in choices {
+            if start_idx > 0 {
+                list = list.child(
+                    div()
+                        .w(px(row_w))
+                        .flex_shrink_0()
+                        .h(px((start_idx as f32 * row_step - gap).max(0.0))),
+                );
+            }
+            for font_name in &choices[start_idx..end_idx] {
                 let selected = active_custom
                     .as_deref()
-                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&font_name));
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(font_name));
                 let on_pick = Rc::clone(&callbacks.on_pick_custom_font);
                 let nid = edit_id.to_string();
                 let pname = prop_name.to_string();
@@ -707,7 +728,7 @@ pub(super) fn render_font_editor(
                     .flex_shrink_0()
                     .gap(px(6.0))
                     .w(px(row_w))
-                    .h(px(26.0))
+                    .h(px(row_h))
                     .px(px(9.0))
                     .rounded(px(8.0))
                     .bg(base_fill)
@@ -731,13 +752,22 @@ pub(super) fn render_font_editor(
                             cx,
                         );
                     })
-                    .child(div().flex_1().min_w_0().truncate().child(font_name));
+                    .child(div().flex_1().min_w_0().truncate().child(font_name.clone()));
                 if selected {
                     item =
                         item.shadow(theme.pill_shadows())
                             .child(lucide_icon(Icon::Check, 12.0, fg));
                 }
                 list = list.child(item);
+            }
+            if end_idx < total {
+                let rem = total - end_idx;
+                list = list.child(
+                    div()
+                        .w(px(row_w))
+                        .flex_shrink_0()
+                        .h(px((rem as f32 * row_step - gap).max(0.0))),
+                );
             }
         }
         col = col.child(list);
@@ -2498,7 +2528,10 @@ pub(super) fn render_icon_editor(
             .bg(theme.recessed_fill)
             .overflow_y_scroll()
             .track_scroll(&ui_state.icon_drawer_scroll)
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            .on_scroll_wheel(|_, window, cx| {
+                window.refresh();
+                cx.stop_propagation();
+            });
 
         if match_count == 0 {
             list = list.child(

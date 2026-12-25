@@ -5,6 +5,8 @@ pub mod data;
 pub use data::{ICONS, IconPath, LucideIcon};
 
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 /// One path shape in an icon's 24x24 viewbox.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -27,23 +29,53 @@ pub fn normalize_icon_name(raw: &str) -> &str {
     trimmed.strip_prefix("icon/").unwrap_or(trimmed)
 }
 
-/// Returns the canonical Lucide icon name for `name` or any of its aliases.
-pub fn canonical_icon_name(name: &str) -> Option<&'static str> {
+static ALIAS_TO_CANONICAL: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
+    let mut map = HashMap::new();
+    for icon in ICONS {
+        for &alias in icon.aliases {
+            map.entry(alias).or_insert(icon.name);
+        }
+    }
+    map
+});
+
+static DEFAULT_SEARCH_ICONS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut seen = HashSet::with_capacity(ICONS.len());
+    let mut out = Vec::with_capacity(ICONS.len());
+    for &name in PRIORITY_ICONS {
+        if let Some(canonical) = canonical_icon_name(name)
+            && seen.insert(canonical)
+        {
+            out.push(canonical);
+        }
+    }
+    for icon in ICONS {
+        if seen.insert(icon.name) {
+            out.push(icon.name);
+        }
+    }
+    out
+});
+
+/// Looks up bundled Lucide icon metadata by canonical name or alias without heap allocation.
+pub fn lookup_lucide_icon(name: &str) -> Option<&'static LucideIcon> {
     let clean = normalize_icon_name(name);
     if clean.is_empty() {
         return None;
     }
-    for icon in ICONS {
-        if icon.name == clean {
-            return Some(icon.name);
-        }
+    if let Ok(idx) = ICONS.binary_search_by(|icon| icon.name.cmp(clean)) {
+        return Some(&ICONS[idx]);
     }
-    for icon in ICONS {
-        if icon.aliases.contains(&clean) {
-            return Some(icon.name);
-        }
-    }
-    None
+    let &canonical = ALIAS_TO_CANONICAL.get(clean)?;
+    ICONS
+        .binary_search_by(|icon| icon.name.cmp(canonical))
+        .ok()
+        .map(|idx| &ICONS[idx])
+}
+
+/// Returns the canonical Lucide icon name for `name` or any of its aliases.
+pub fn canonical_icon_name(name: &str) -> Option<&'static str> {
+    lookup_lucide_icon(name).map(|icon| icon.name)
 }
 
 /// Returns true when `name` or an alias resolves to a bundled Lucide icon.
@@ -58,18 +90,7 @@ pub fn known_icons() -> &'static [&'static str] {
 
 /// Looks up icon geometry by canonical name or alias.
 pub fn lookup_icon(name: &str) -> Option<IconEntry> {
-    let clean = normalize_icon_name(name);
-    if clean.is_empty() {
-        return None;
-    }
-    let mut canonical = ICONS
-        .binary_search_by(|icon| icon.name.cmp(clean))
-        .ok()
-        .map(|idx| &ICONS[idx]);
-    if canonical.is_none() {
-        canonical = ICONS.iter().find(|icon| icon.aliases.contains(&clean));
-    }
-    let icon = canonical?;
+    let icon = lookup_lucide_icon(name)?;
     Some(IconEntry {
         name: icon.name.to_string(),
         aliases: icon.aliases.iter().map(|a| (*a).to_string()).collect(),
@@ -152,19 +173,11 @@ fn japanese_terms(name: &str) -> &'static [&'static str] {
 
 /// Filters the icon catalog by a search query matching canonical names, aliases, and Japanese labels.
 pub fn search_icons(query: &str) -> Vec<&'static str> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        let mut out: Vec<&'static str> = PRIORITY_ICONS
-            .iter()
-            .filter_map(|name| canonical_icon_name(name))
-            .collect();
-        for icon in ICONS {
-            if !out.contains(&icon.name) {
-                out.push(icon.name);
-            }
-        }
-        return out;
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_SEARCH_ICONS.clone();
     }
+    let q = trimmed.to_lowercase();
     let tokens: Vec<&str> = q.split_whitespace().collect();
     ICONS
         .iter()
@@ -356,5 +369,29 @@ mod tests {
         assert!(!entry.paths.is_empty());
         let expanded = expand_icon_path(&entry.paths[0].d);
         assert!(expanded.iter().any(|cmd| cmd[0] == b'C' as f32 || cmd[0] == b'L' as f32));
+    }
+
+    #[test]
+    fn lookup_lucide_icon_and_canonical_match_all_icons_and_aliases() {
+        for icon in ICONS {
+            assert_eq!(lookup_lucide_icon(icon.name).map(|i| i.name), Some(icon.name));
+            assert_eq!(canonical_icon_name(icon.name), Some(icon.name));
+            for &alias in icon.aliases {
+                let expected = ICONS
+                    .iter()
+                    .find(|cand| cand.name == alias)
+                    .or_else(|| ICONS.iter().find(|cand| cand.aliases.contains(&alias)))
+                    .map(|cand| cand.name);
+                assert_eq!(canonical_icon_name(alias), expected);
+                assert_eq!(lookup_lucide_icon(alias).map(|i| i.name), expected);
+            }
+        }
+        let defaults = search_icons("");
+        assert_eq!(defaults.len(), ICONS.len());
+        let unique: HashSet<&str> = defaults.iter().copied().collect();
+        assert_eq!(unique.len(), defaults.len());
+        for (idx, &name) in PRIORITY_ICONS.iter().enumerate() {
+            assert_eq!(defaults[idx], canonical_icon_name(name).unwrap());
+        }
     }
 }
