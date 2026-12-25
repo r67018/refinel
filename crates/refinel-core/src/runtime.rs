@@ -926,7 +926,7 @@ pub struct ResolvedIconShape {
 }
 
 /// Formats an SVG path `d` string into an absolute `M`/`L`/`C`/`Z` path string
-/// using `refinel_icons::expand_icon_path`.
+/// using `crate::icons::expand_icon_path`.
 pub fn format_expanded_icon_path(d: &str) -> String {
     let mut out = String::new();
     for cmd in crate::icons::expand_icon_path(d) {

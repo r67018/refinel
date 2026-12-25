@@ -3,7 +3,7 @@ pub mod ast;
 pub mod component;
 pub mod components;
 pub mod document;
-pub use refinel_icons as icons;
+pub mod icons;
 pub mod printer;
 pub mod rewrite;
 pub mod runtime;

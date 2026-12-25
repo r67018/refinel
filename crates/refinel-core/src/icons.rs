@@ -1,12 +1,25 @@
 //! Lucide icon catalog shared by verifier, Studio, and all compilation targets.
 
-pub mod data;
-
-pub use data::{ICONS, IconPath, LucideIcon};
-
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
+
+const RAW_ICON_CATALOG: &str = include_str!("../data/lucide-icons.tsv");
+
+/// One vector path in an icon's 24x24 viewbox backed by static catalog data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IconPath {
+    pub d: &'static str,
+    pub filled: bool,
+}
+
+/// Bundled Lucide icon metadata backed by static catalog slices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LucideIcon {
+    pub name: &'static str,
+    pub aliases: Box<[&'static str]>,
+    pub paths: Box<[IconPath]>,
+}
 
 /// One path shape in an icon's 24x24 viewbox.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -23,25 +36,104 @@ pub struct IconEntry {
     pub paths: Vec<IconShape>,
 }
 
-/// Normalizes `:icon/name`, `icon/name`, or plain `name` to a lowercase icon slug.
-pub fn normalize_icon_name(raw: &str) -> &str {
-    let trimmed = raw.trim().trim_start_matches(':');
-    trimmed.strip_prefix("icon/").unwrap_or(trimmed)
+struct IconCatalog {
+    icons: Box<[LucideIcon]>,
+    known_names: Box<[&'static str]>,
+    alias_to_index: HashMap<&'static str, usize>,
 }
 
-static ALIAS_TO_CANONICAL: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
-    let mut map = HashMap::new();
-    for icon in ICONS {
-        for &alias in icon.aliases {
-            map.entry(alias).or_insert(icon.name);
+fn parse_catalog(raw: &'static str) -> Result<IconCatalog, String> {
+    let mut icons = Vec::new();
+    let mut known_names = Vec::new();
+    let mut alias_to_index = HashMap::new();
+    let mut prev_name: Option<&'static str> = None;
+
+    for (line_idx, line) in raw.lines().enumerate() {
+        let line_no = line_idx + 1;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
         }
+        let mut fields = line.split('\t');
+        let name = fields
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("line {line_no}: missing icon name"))?;
+        if let Some(prev) = prev_name
+            && name <= prev
+        {
+            return Err(format!(
+                "line {line_no}: icon name '{name}' is not strictly after '{prev}'"
+            ));
+        }
+        prev_name = Some(name);
+
+        let aliases_field = fields
+            .next()
+            .ok_or_else(|| format!("line {line_no}: missing aliases column for '{name}'"))?;
+        let aliases: Box<[&'static str]> = if aliases_field.is_empty() {
+            Box::new([])
+        } else {
+            let mut list = Vec::new();
+            for alias in aliases_field.split(',') {
+                if alias.is_empty() {
+                    return Err(format!("line {line_no}: empty alias for '{name}'"));
+                }
+                list.push(alias);
+            }
+            list.into_boxed_slice()
+        };
+
+        let mut paths = Vec::new();
+        for path_field in fields {
+            let (filled, d) = if let Some(d) = path_field.strip_prefix("S:") {
+                (false, d)
+            } else if let Some(d) = path_field.strip_prefix("F:") {
+                (true, d)
+            } else {
+                return Err(format!(
+                    "line {line_no}: invalid path prefix for '{name}': '{path_field}'"
+                ));
+            };
+            if d.is_empty() {
+                return Err(format!("line {line_no}: empty path data for '{name}'"));
+            }
+            paths.push(IconPath { d, filled });
+        }
+        if paths.is_empty() {
+            return Err(format!("line {line_no}: no paths for '{name}'"));
+        }
+
+        let icon_idx = icons.len();
+        for &alias in &aliases {
+            alias_to_index.entry(alias).or_insert(icon_idx);
+        }
+        known_names.push(name);
+        icons.push(LucideIcon {
+            name,
+            aliases,
+            paths: paths.into_boxed_slice(),
+        });
     }
-    map
+
+    if icons.is_empty() {
+        return Err("icon catalog is empty".to_string());
+    }
+
+    Ok(IconCatalog {
+        icons: icons.into_boxed_slice(),
+        known_names: known_names.into_boxed_slice(),
+        alias_to_index,
+    })
+}
+
+static CATALOG: LazyLock<IconCatalog> = LazyLock::new(|| {
+    parse_catalog(RAW_ICON_CATALOG).expect("embedded lucide-icons.tsv must be valid")
 });
 
 static DEFAULT_SEARCH_ICONS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
-    let mut seen = HashSet::with_capacity(ICONS.len());
-    let mut out = Vec::with_capacity(ICONS.len());
+    let icons = &CATALOG.icons;
+    let mut seen = HashSet::with_capacity(icons.len());
+    let mut out = Vec::with_capacity(icons.len());
     for &name in PRIORITY_ICONS {
         if let Some(canonical) = canonical_icon_name(name)
             && seen.insert(canonical)
@@ -49,7 +141,7 @@ static DEFAULT_SEARCH_ICONS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
             out.push(canonical);
         }
     }
-    for icon in ICONS {
+    for icon in icons.iter() {
         if seen.insert(icon.name) {
             out.push(icon.name);
         }
@@ -57,20 +149,24 @@ static DEFAULT_SEARCH_ICONS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     out
 });
 
+/// Normalizes `:icon/name`, `icon/name`, or plain `name` to a lowercase icon slug.
+pub fn normalize_icon_name(raw: &str) -> &str {
+    let trimmed = raw.trim().trim_start_matches(':');
+    trimmed.strip_prefix("icon/").unwrap_or(trimmed)
+}
+
 /// Looks up bundled Lucide icon metadata by canonical name or alias without heap allocation.
 pub fn lookup_lucide_icon(name: &str) -> Option<&'static LucideIcon> {
     let clean = normalize_icon_name(name);
     if clean.is_empty() {
         return None;
     }
-    if let Ok(idx) = ICONS.binary_search_by(|icon| icon.name.cmp(clean)) {
-        return Some(&ICONS[idx]);
+    let catalog = &*CATALOG;
+    if let Ok(idx) = catalog.icons.binary_search_by(|icon| icon.name.cmp(clean)) {
+        return Some(&catalog.icons[idx]);
     }
-    let &canonical = ALIAS_TO_CANONICAL.get(clean)?;
-    ICONS
-        .binary_search_by(|icon| icon.name.cmp(canonical))
-        .ok()
-        .map(|idx| &ICONS[idx])
+    let &idx = catalog.alias_to_index.get(clean)?;
+    Some(&catalog.icons[idx])
 }
 
 /// Returns the canonical Lucide icon name for `name` or any of its aliases.
@@ -85,7 +181,7 @@ pub fn is_known_icon(name: &str) -> bool {
 
 /// Returns the full catalog of bundled icon names.
 pub fn known_icons() -> &'static [&'static str] {
-    data::KNOWN_ICON_NAMES
+    &CATALOG.known_names
 }
 
 /// Looks up icon geometry by canonical name or alias.
@@ -179,7 +275,8 @@ pub fn search_icons(query: &str) -> Vec<&'static str> {
     }
     let q = trimmed.to_lowercase();
     let tokens: Vec<&str> = q.split_whitespace().collect();
-    ICONS
+    CATALOG
+        .icons
         .iter()
         .filter(|icon| {
             tokens.iter().all(|token| {
@@ -339,13 +436,14 @@ pub fn expand_icon_path(d: &str) -> Vec<Vec<f32>> {
     }
     out
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn catalog_is_large_and_resolves_legacy_aliases() {
-        assert!(known_icons().len() > 1500);
+        assert_eq!(known_icons().len(), 1848);
         assert_eq!(canonical_icon_name(":icon/copy"), Some("copy"));
         assert_eq!(canonical_icon_name("edit"), Some("square-pen"));
         assert_eq!(canonical_icon_name("close"), Some("x"));
@@ -373,25 +471,44 @@ mod tests {
 
     #[test]
     fn lookup_lucide_icon_and_canonical_match_all_icons_and_aliases() {
-        for icon in ICONS {
+        let icons = &CATALOG.icons;
+        for icon in icons.iter() {
             assert_eq!(lookup_lucide_icon(icon.name).map(|i| i.name), Some(icon.name));
             assert_eq!(canonical_icon_name(icon.name), Some(icon.name));
-            for &alias in icon.aliases {
-                let expected = ICONS
+            assert!(!icon.paths.is_empty());
+            for path in icon.paths.iter() {
+                assert!(
+                    !expand_icon_path(path.d).is_empty(),
+                    "expected non-empty expanded path for '{}'",
+                    icon.name
+                );
+            }
+            for &alias in icon.aliases.iter() {
+                let expected = icons
                     .iter()
                     .find(|cand| cand.name == alias)
-                    .or_else(|| ICONS.iter().find(|cand| cand.aliases.contains(&alias)))
+                    .or_else(|| icons.iter().find(|cand| cand.aliases.contains(&alias)))
                     .map(|cand| cand.name);
                 assert_eq!(canonical_icon_name(alias), expected);
                 assert_eq!(lookup_lucide_icon(alias).map(|i| i.name), expected);
             }
         }
         let defaults = search_icons("");
-        assert_eq!(defaults.len(), ICONS.len());
+        assert_eq!(defaults.len(), icons.len());
         let unique: HashSet<&str> = defaults.iter().copied().collect();
         assert_eq!(unique.len(), defaults.len());
         for (idx, &name) in PRIORITY_ICONS.iter().enumerate() {
             assert_eq!(defaults[idx], canonical_icon_name(name).unwrap());
         }
+    }
+
+    #[test]
+    fn parser_rejects_malformed_catalog_inputs() {
+        assert!(parse_catalog("").is_err());
+        assert!(parse_catalog("b\t\tS:M0 0 L1 1\na\t\tS:M0 0 L1 1\n").is_err());
+        assert!(parse_catalog("a\t\tX:M0 0 L1 1\n").is_err());
+        assert!(parse_catalog("a\t\tS:\n").is_err());
+        assert!(parse_catalog("a\t\n").is_err());
+        assert!(parse_catalog("a\tfoo,,bar\tS:M0 0 L1 1\n").is_err());
     }
 }
