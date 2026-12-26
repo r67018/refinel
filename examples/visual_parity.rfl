@@ -1,0 +1,287 @@
+(app VisualParity
+  (tokens
+    (color :background   :light "#F8FAFC" :dark "#0F172A")
+    (color :surface      :light "#FFFFFF" :dark "#1E293B")
+    (color :surface-alt  :light "#E2E8F0" :dark "#334155")
+    (color :field        :light "#F1F5F9" :dark "#334155")
+    (color :text         :light "#0F172A" :dark "#F8FAFC")
+    (color :muted        :light "#475569" :dark "#CBD5E1")
+    (color :primary      :light "#1D4ED8" :dark "#60A5FA")
+    (color :accent       :light "#2563EB" :dark "#2563EB")
+    (color :on-accent    :light "#FFFFFF" :dark "#FFFFFF")
+    (color :grad-start   :light "#1D4ED8" :dark "#1E3A8A")
+    (color :grad-end   :light "#0E7490" :dark "#0C4A6E")
+  (space :tight 8)
+  (space :compact 12)
+  (space :normal 16)
+  (radius :small 8)
+  (radius :medium 12)
+    (radius :large 16))
+
+  (screen SurfaceAndType
+    (action go-surface [] (navigate SurfaceAndType))
+    (action go-controls [] (navigate InteractiveControls))
+    (action go-layout [] (navigate LayoutAndGrid))
+    (action go-rtl [] (navigate RtlAndModal))
+    (view
+      (vstack :id "surface_root" :width :fill :height :fill :ignores-safe-area true :bg :color/background :padding-top 60 :padding-left 20 :padding-right 20 :padding-bottom 20 :gap 16
+        (hstack :id "surface_header" :width :fill :height 48 :bg :color/surface :radius :radius/medium :shadow 4 :padding-x 14 :gap 8 :align :center
+          (text :id "surface_brand" :value "Refinel Visual Parity" :size 15 :weight :semibold :color :color/text)
+          (spacer :id "spacer_1" :height 1)
+          (button :id "surface_nav_surface" :label "Surface" :bg :color/accent :color :color/on-accent :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-surface))
+          (button :id "surface_nav_controls" :label "Controls" :bg :color/surface-alt :color :color/text :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-controls))
+          (button :id "surface_nav_layout" :label "Layout" :bg :color/surface-alt :color :color/text :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-layout))
+          (button :id "surface_nav_rtl" :label "RTL & Modal" :bg :color/surface-alt :color :color/text :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-rtl)))
+
+        (hstack :id "surface_title_row" :width :fill :align :center :gap 12
+          (text :id "surface_title" :value "Surface and typography" :size 24 :weight :bold :color :color/text)
+          (spacer :id "spacer_2" :height 1)
+          (text :id "surface_meta" :value "Tokens for light and dark appearance" :size 13 :weight :medium :color :color/muted))
+
+        (vstack :id "type_card" :width :fill :bg :color/surface :radius :radius/large :shadow 8 :padding 16 :gap 10
+          (hstack :id "type_scale_row" :width :fill :align :center :gap 18
+            (text :id "type_display" :value "Display 28" :size 28 :weight :bold :color :color/text)
+            (text :id "type_heading" :value "Heading 18" :size 18 :weight :semibold :color :color/text)
+            (text :id "type_body" :value "Body 15 Regular" :size 15 :weight :regular :color :color/muted)
+            (text :id "type_caption" :value "Caption 12" :size 12 :weight :medium :color :color/muted)))
+
+        (hstack :id "surface_cards_row" :width :fill :gap 12
+          (hstack :id "surface_card_elevated" :flex 1 :height 88 :bg :color/surface :radius :radius/large :shadow 12 :padding 16 :align :center :gap 12
+            (icon :id "surface_icon_layer" :icon :icon/layers :size 24 :color :color/primary)
+            (text :id "surface_card_elevated_label" :value "Elevated card" :size 16 :weight :semibold :color :color/text)
+            (spacer :id "spacer_3" :height 1)
+            (text :id "surface_card_elevated_metric" :value "Shadow 12" :size 13 :weight :medium :color :color/muted))
+          (hstack :id "surface_card_flat" :flex 1 :height 88 :bg :color/surface-alt :radius :radius/large :padding 16 :align :center :gap 12
+            (icon :id "surface_icon_grid" :icon :icon/grid :size 24 :color :color/primary)
+            (text :id "surface_card_flat_label" :value "Tonal surface" :size 16 :weight :semibold :color :color/text)
+            (spacer :id "spacer_4" :height 1)
+            (text :id "surface_card_flat_metric" :value "Radius 16" :size 13 :weight :medium :color :color/muted)))
+
+        (hstack :id "surface_gradient_hero" :width :fill :height 178 :bg (linear-gradient 135 :color/grad-start (stop :color/grad-end 100%)) :radius :radius/large :shadow 12 :padding 22 :align :center :gap 14
+          (hstack :id "surface_gradient_title_row" :align :center :gap 8
+            (icon :id "surface_icon_star" :icon :icon/star :size 22 :color :color/on-accent)
+            (text :id "surface_gradient_title" :value "Gradient hero surface" :size 22 :weight :bold :color :color/on-accent))
+          (spacer :id "spacer_5" :height 1)
+          (hstack :id "surface_gradient_badges" :gap 10 :align :center
+            (icon :id "surface_icon_check" :icon :icon/check :size 22 :color :color/on-accent)
+            (icon :id "surface_icon_heart" :icon :icon/heart :size 22 :color :color/on-accent)
+            (icon :id "surface_icon_bell" :icon :icon/bell :size 22 :color :color/on-accent)
+            (icon :id "surface_icon_info" :icon :icon/info :size 22 :color :color/on-accent))))))
+
+  (screen InteractiveControls
+    (state notify :bool true)
+    (state digest :bool false)
+    (state volume :int 60)
+    (state seats :int 2)
+    (state billing :string "Monthly")
+    (state plan :string "Team")
+    (state note :string "Design review")
+    (state detail-tab :string "summary")
+    (action go-surface [] (navigate SurfaceAndType))
+    (action go-controls [] (navigate InteractiveControls))
+    (action go-layout [] (navigate LayoutAndGrid))
+    (action go-rtl [] (navigate RtlAndModal))
+    (view
+      (vstack :id "controls_root" :width :fill :height :fill :ignores-safe-area true :bg :color/background :padding-top 60 :padding-left 20 :padding-right 20 :padding-bottom 20 :gap 16
+        (hstack :id "controls_header" :width :fill :height 48 :bg :color/surface :radius :radius/medium :shadow 4 :padding-x 14 :gap 8 :align :center
+          (text :id "controls_brand" :value "Refinel Visual Parity" :size 15 :weight :semibold :color :color/text)
+          (spacer :id "spacer_6" :height 1)
+          (button :id "controls_nav_surface" :label "Surface" :bg :color/surface-alt :color :color/text :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-surface))
+          (button :id "controls_nav_controls" :label "Controls" :bg :color/accent :color :color/on-accent :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-controls))
+          (button :id "controls_nav_layout" :label "Layout" :bg :color/surface-alt :color :color/text :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-layout))
+          (button :id "controls_nav_rtl" :label "RTL & Modal" :bg :color/surface-alt :color :color/text :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-rtl)))
+
+        (hstack :id "controls_body" :width :fill :gap 16 :align :top
+          (vstack :id "controls_left" :flex 1 :gap 12
+            (vstack :id "controls_switches_card" :width :fill :bg :color/surface :radius :radius/large :shadow 8 :padding 14 :gap 10
+              (toggle :id "notify_toggle" :label "Product updates" :bind notify :accent :color/primary :color :color/text :width :fill)
+              (checkbox :id "digest_checkbox" :label "Weekly digest" :bind digest :accent :color/primary :color :color/text))
+            (vstack :id "controls_sliders_card" :width :fill :bg :color/surface :radius :radius/large :shadow 8 :padding 14 :gap 10
+              (hstack :id "volume_label_row" :width :fill :align :center
+                (text :id "volume_label" :value "Volume" :size 13 :weight :medium :color :color/muted)
+                (spacer :id "spacer_7" :height 1)
+                (text :id "volume_value" :value (str volume "%") :size 14 :weight :semibold :color :color/text))
+              (slider :id "volume_slider" :bind volume :min 0 :max 100 :step 5 :accent :color/primary :width :fill)
+              (hstack :id "seats_row" :width :fill :align :center :gap 12
+                (text :id "seats_label" :value "Seats" :size 13 :weight :medium :color :color/muted)
+                (spacer :id "spacer_8" :height 1)
+                (stepper :id "seats_stepper" :label "" :bind seats :min 0 :max 9 :accent :color/primary :color :color/text :width 150)))
+            (vstack :id "controls_tabs_card" :width :fill :bg :color/surface :radius :radius/large :shadow 8 :padding 12
+              (tabs :id "detail_tabs" :bind detail-tab :position :top :accent :color/primary :color :color/text :bg :color/surface :radius :radius/medium :width :fill
+                (tab :id "tab_summary" :value "summary" :label "Summary"
+                  (vstack :id "summary_body" :width :fill :gap 8 :padding-top 8
+                    (hstack :id "summary_notify_row" :width :fill :align :center
+                      (text :id "summary_notify_label" :value "Updates" :size 13 :color :color/muted)
+                      (spacer :id "spacer_9" :height 1)
+                      (text :id "summary_notify_value" :value (if notify "On" "Off") :size 14 :weight :semibold :color :color/text))
+                    (hstack :id "summary_volume_row" :width :fill :align :center
+                      (text :id "summary_volume_label" :value "Volume" :size 13 :color :color/muted)
+                      (spacer :id "spacer_10" :height 1)
+                      (text :id "summary_volume_value" :value (str volume "%") :size 14 :weight :semibold :color :color/text))
+                    (hstack :id "summary_seats_row" :width :fill :align :center
+                      (text :id "summary_seats_label" :value "Seats" :size 13 :color :color/muted)
+                      (spacer :id "spacer_11" :height 1)
+                      (text :id "summary_seats_value" :value (str seats) :size 14 :weight :semibold :color :color/text))))
+                (tab :id "tab_delivery" :value "delivery" :label "Delivery"
+                  (vstack :id "delivery_body" :width :fill :gap 8 :padding-top 8
+                    (hstack :id "delivery_plan_row" :width :fill :align :center
+                      (text :id "delivery_plan_label" :value "Plan" :size 13 :color :color/muted)
+                      (spacer :id "spacer_12" :height 1)
+                      (text :id "delivery_plan_value" :value plan :size 14 :weight :semibold :color :color/text))
+                    (hstack :id "delivery_billing_row" :width :fill :align :center
+                      (text :id "delivery_billing_label" :value "Billing" :size 13 :color :color/muted)
+                      (spacer :id "spacer_13" :height 1)
+                      (text :id "delivery_billing_value" :value billing :size 14 :weight :semibold :color :color/text))
+                    (hstack :id "delivery_note_row" :width :fill :align :center
+                      (text :id "delivery_note_label" :value "Note" :size 13 :color :color/muted)
+                      (spacer :id "spacer_14" :height 1)
+                      (text :id "delivery_note_value" :value note :size 14 :weight :semibold :color :color/text)))))))
+
+          (vstack :id "controls_right" :width 340 :gap 12
+            (vstack :id "controls_fields_card" :width :fill :bg :color/surface :radius :radius/large :shadow 8 :padding 14 :gap 10
+              (text-field :id "note_field" :bind note :placeholder "Note title" :bg :color/field :color :color/text :radius :radius/small :width :fill)
+              (select :id "plan_select" :bind plan :options ["Starter" "Team" "Scale"] :bg :color/field :color :color/text :accent :color/primary :radius :radius/small :width :fill)
+              (segmented :id "billing_segmented" :bind billing :options ["Monthly" "Yearly"] :bg :color/field :color :color/text :accent :color/accent :radius :radius/small :width :fill))
+            (vstack :id "controls_progress_card" :width :fill :bg :color/surface :radius :radius/large :shadow 8 :padding 14 :gap 10
+              (hstack :id "progress_label_row" :width :fill :align :center
+                (text :id "progress_label" :value "Completion" :size 13 :weight :medium :color :color/muted)
+                (spacer :id "spacer_15" :height 1)
+                (text :id "progress_value" :value (str volume "%") :size 14 :weight :semibold :color :color/text))
+              (progress :id "volume_progress" :value (to-float volume) :max 100.0 :color :color/primary :width :fill :height 10 :radius 5)
+              (hstack :id "progress_state_row" :width :fill :align :center :gap 8
+                (text :id "progress_state_label" :value "Live state" :size 13 :color :color/muted)
+                (spacer :id "spacer_16" :height 1)
+                (text :id "progress_state_value" :value (str billing " · " plan) :size 13 :weight :medium :color :color/text))))))))
+
+  (screen LayoutAndGrid
+    (state details-open :bool true)
+    (action go-surface [] (navigate SurfaceAndType))
+    (action go-controls [] (navigate InteractiveControls))
+    (action go-layout [] (navigate LayoutAndGrid))
+    (action go-rtl [] (navigate RtlAndModal))
+    (view
+      (vstack :id "layout_root" :width :fill :height :fill :ignores-safe-area true :bg :color/background :padding-top 60 :padding-left 20 :padding-right 20 :padding-bottom 20 :gap 16
+        (hstack :id "layout_header" :width :fill :height 48 :bg :color/surface :radius :radius/medium :shadow 4 :padding-x 14 :gap 8 :align :center
+          (text :id "layout_brand" :value "Refinel Visual Parity" :size 15 :weight :semibold :color :color/text)
+          (spacer :id "spacer_17" :height 1)
+          (button :id "layout_nav_surface" :label "Surface" :bg :color/surface-alt :color :color/text :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-surface))
+          (button :id "layout_nav_controls" :label "Controls" :bg :color/surface-alt :color :color/text :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-controls))
+          (button :id "layout_nav_layout" :label "Layout" :bg :color/accent :color :color/on-accent :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-layout))
+          (button :id "layout_nav_rtl" :label "RTL & Modal" :bg :color/surface-alt :color :color/text :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-rtl)))
+
+        (hstack :id "layout_body" :width :fill :gap 16 :align :top
+          (vstack :id "layout_left" :flex 2 :gap 12
+            (vstack :id "layout_flex_card" :width :fill :bg :color/surface :radius :radius/large :shadow 8 :padding 14 :gap 10
+              (hstack :id "layout_flex_row" :width :fill :height 76 :gap 10 :align :center
+                (hstack :id "flex_item_one" :flex 1 :height 52 :bg :color/surface-alt :radius :radius/medium :align :center
+                  (text :id "flex_item_one_label" :value "Flex 1" :size 14 :weight :semibold :color :color/text))
+                (hstack :id "flex_item_two" :flex 2 :height 52 :bg :color/accent :radius :radius/medium :align :center
+                  (text :id "flex_item_two_label" :value "Flex 2" :size 14 :weight :semibold :color :color/on-accent))
+                (hstack :id "flex_item_three" :flex 1 :height 52 :bg :color/surface-alt :radius :radius/medium :align :center
+                  (text :id "flex_item_three_label" :value "Flex 1" :size 14 :weight :semibold :color :color/text))))
+            (vstack :id "layout_justify_card" :width :fill :bg :color/surface :radius :radius/large :shadow 8 :padding 14 :gap 10
+              (hstack :id "layout_justify_row" :width :fill :height 52 :justify :space-between :align :center :gap 8 :bg :color/field :radius :radius/medium :padding-x 12
+                (hstack :id "justify_start" :width 92 :height 34 :bg :color/surface :radius :radius/small :align :center
+                  (text :id "justify_start_label" :value "Start" :size 13 :weight :semibold :color :color/text))
+                (hstack :id "justify_middle" :width 104 :height 34 :bg :color/accent :radius :radius/small :align :center
+                  (text :id "justify_middle_label" :value "Middle" :size 13 :weight :semibold :color :color/on-accent))
+                (hstack :id "justify_end" :width 76 :height 34 :bg :color/surface :radius :radius/small :align :center
+                  (text :id "justify_end_label" :value "End" :size 13 :weight :semibold :color :color/text))))
+            (vstack :id "layout_percent_card" :width :fill :bg :color/surface :radius :radius/large :shadow 8 :padding 14 :gap 10
+              (vstack :id "layout_percent_col" :width :fill :bg :color/field :radius :radius/medium :padding 12 :gap 8 :align :leading
+                (hstack :id "percent_sixty" :width 60% :height 32 :bg :color/accent :radius :radius/small :padding-x 10 :align :center
+                  (text :id "percent_sixty_label" :value "60% wide" :size 13 :weight :semibold :color :color/on-accent))
+                (hstack :id "percent_thirty_five" :width 35% :height 32 :bg :color/surface :radius :radius/small :padding-x 10 :align :center
+                  (text :id "percent_thirty_five_label" :value "35% wide" :size 13 :weight :semibold :color :color/text)))))
+          (vstack :id "layout_right" :flex 1 :gap 12
+            (vstack :id "layout_grid_card" :width :fill :bg :color/surface :radius :radius/large :shadow 8 :padding 14 :gap 10
+              (hstack :id "layout_grid_heading_row" :width :fill :align :center
+                (text :id "layout_grid_heading" :value "Two-column grid" :size 15 :weight :semibold :color :color/text)
+                (spacer :id "spacer_18" :height 1)
+                (text :id "layout_grid_meta" :value "Columns 2" :size 12 :weight :medium :color :color/muted))
+              (grid :id "layout_grid" :columns 2 :column-gap 8 :row-gap 8 :width :fill
+                (hstack :id "grid_cell_one" :width :fill :height 48 :bg :color/field :radius :radius/medium :align :center
+                  (text :id "grid_cell_one_label" :value "Cell 1" :size 13 :weight :medium :color :color/text))
+                (hstack :id "grid_cell_two" :width :fill :height 48 :bg :color/field :radius :radius/medium :align :center
+                  (text :id "grid_cell_two_label" :value "Cell 2" :size 13 :weight :medium :color :color/text))
+                (hstack :id "grid_cell_three" :width :fill :height 48 :bg :color/field :radius :radius/medium :align :center
+                  (text :id "grid_cell_three_label" :value "Cell 3" :size 13 :weight :medium :color :color/text))
+                (hstack :id "grid_cell_four" :width :fill :height 48 :bg :color/field :radius :radius/medium :align :center
+                  (text :id "grid_cell_four_label" :value "Cell 4" :size 13 :weight :medium :color :color/text))))
+            (vstack :id "layout_disclosure_card" :width :fill :bg :color/surface :radius :radius/large :shadow 8 :padding 14
+              (disclosure :id "layout_disclosure" :bind details-open :label "Spacing details" :gap 10 :width :fill :bg :color/surface :radius :radius/medium :accent :color/primary :color :color/text
+                (vstack :id "layout_disclosure_body" :width :fill :gap 8
+                  (hstack :id "disclosure_padding_row" :width :fill :align :center
+                    (text :id "disclosure_padding_label" :value "Padding" :size 13 :color :color/muted)
+                    (spacer :id "spacer_19" :height 1)
+                    (text :id "disclosure_padding_value" :value "14 pt" :size 13 :weight :semibold :color :color/text))
+                  (hstack :id "disclosure_gap_row" :width :fill :align :center
+                    (text :id "disclosure_gap_label" :value "Row gap" :size 13 :color :color/muted)
+                    (spacer :id "spacer_20" :height 1)
+                    (text :id "disclosure_gap_value" :value "8 pt" :size 13 :weight :semibold :color :color/text))
+                  (hstack :id "disclosure_columns_row" :width :fill :align :center
+                    (text :id "disclosure_columns_label" :value "Grid" :size 13 :color :color/muted)
+                    (spacer :id "spacer_21" :height 1)
+                    (text :id "disclosure_columns_value" :value "2 × 2" :size 13 :weight :semibold :color :color/text))))))))))
+
+  (screen RtlAndModal
+    (state show-dialog :bool false)
+    (state show-sheet :bool false)
+    (state live-updates :bool true)
+    (action go-surface [] (navigate SurfaceAndType))
+    (action go-controls [] (navigate InteractiveControls))
+    (action go-layout [] (navigate LayoutAndGrid))
+    (action go-rtl [] (navigate RtlAndModal))
+    (action open-dialog [] (set! show-dialog true))
+    (action close-dialog [] (set! show-dialog false))
+    (action open-sheet [] (set! show-sheet true))
+    (action close-sheet [] (set! show-sheet false))
+    (action confirm-dialog [] (do (set! show-dialog false) (set! show-sheet false)))
+    (view
+      (vstack :id "rtl_root" :width :fill :height :fill :ignores-safe-area true :bg :color/background :padding-top 60 :padding-left 20 :padding-right 20 :padding-bottom 20 :gap 16
+        (hstack :id "rtl_header" :width :fill :height 48 :bg :color/surface :radius :radius/medium :shadow 4 :padding-x 14 :gap 8 :align :center
+          (text :id "rtl_brand" :value "Refinel Visual Parity" :size 15 :weight :semibold :color :color/text)
+          (spacer :id "spacer_22" :height 1)
+          (button :id "rtl_nav_surface" :label "Surface" :bg :color/surface-alt :color :color/text :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-surface))
+          (button :id "rtl_nav_controls" :label "Controls" :bg :color/surface-alt :color :color/text :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-controls))
+          (button :id "rtl_nav_layout" :label "Layout" :bg :color/surface-alt :color :color/text :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-layout))
+          (button :id "rtl_nav_rtl" :label "RTL & Modal" :bg :color/accent :color :color/on-accent :radius :radius/small :padding-x 12 :padding-y 8 :on-tap (call go-rtl)))
+
+        (vstack :id "rtl_layout_card" :width :fill :bg :color/surface :radius :radius/large :shadow 8 :padding 16 :gap 12 :layout-direction :rtl
+          (hstack :id "rtl_heading_row" :width :fill :align :center :gap 10
+            (icon :id "rtl_heading_icon" :icon :icon/globe :size 22 :color :color/primary)
+            (text :id "rtl_heading" :value "Right-to-left reading order" :size 18 :weight :semibold :color :color/text))
+          (hstack :id "rtl_row" :width :fill :height 72 :bg :color/field :radius :radius/medium :padding 12 :gap 12 :align :center :justify :space-between :layout-direction :rtl
+            (hstack :id "rtl_start" :width 104 :height 40 :bg :color/accent :radius :radius/small :align :center
+              (text :id "rtl_start_label" :value "Start" :size 13 :weight :semibold :color :color/on-accent))
+            (hstack :id "rtl_middle" :width 124 :height 40 :bg :color/surface :radius :radius/small :align :center
+              (text :id "rtl_middle_label" :value "Middle" :size 13 :weight :semibold :color :color/text))
+            (hstack :id "rtl_end" :width 88 :height 40 :bg :color/accent :radius :radius/small :align :center
+              (text :id "rtl_end_label" :value "End" :size 13 :weight :semibold :color :color/on-accent)))
+          )
+
+        (hstack :id "rtl_actions_row" :width :fill :gap 12 :align :center
+          (button :id "open_dialog_btn" :label "Show dialog" :icon :icon/info :bg :color/accent :color :color/on-accent :radius :radius/medium :padding-x 16 :padding-y 10 :on-tap (call open-dialog))
+          (button :id "open_sheet_btn" :label "Show sheet" :icon :icon/settings :bg :color/surface-alt :color :color/text :radius :radius/medium :padding-x 16 :padding-y 10 :on-tap (call open-sheet))
+          (spacer :id "spacer_23" :height 1)
+          (text :id "rtl_mode_note" :value "Overlay states update immediately" :size 13 :weight :medium :color :color/muted))
+
+        (vstack :id "rtl_surface_row" :width :fill :gap 12
+          (hstack :id "rtl_modal_status_card" :width :fill :height 72 :bg :color/surface :radius :radius/large :shadow 8 :padding 16 :align :center :gap 10
+            (icon :id "rtl_status_icon" :icon :icon/check :size 20 :color :color/primary)
+            (text :id "rtl_status_label" :value (if show-dialog "Dialog is open" (if show-sheet "Sheet is open" "No overlay open")) :size 15 :weight :semibold :color :color/text)
+            (spacer :id "spacer_24" :height 1)
+            (text :id "rtl_status_meta" :value (if live-updates "Live updates on" "Live updates paused") :size 13 :weight :medium :color :color/muted)))
+
+        (dialog :id "confirm_dialog" :bind show-dialog :dismissible true :bg :color/surface :padding 24 :radius 20 :width 380 :gap 16
+          (text :id "confirm_dialog_title" :value "Apply the visual review?" :size 18 :weight :bold :color :color/text)
+          (hstack :id "confirm_dialog_actions" :width :fill :gap 10 :justify :end :align :center
+            (button :id "confirm_dialog_cancel" :label "Cancel" :bg :color/surface-alt :color :color/text :radius :radius/medium :padding-x 16 :padding-y 10 :on-tap (call close-dialog))
+            (button :id "confirm_dialog_ok" :label "Continue" :bg :color/accent :color :color/on-accent :radius :radius/medium :padding-x 16 :padding-y 10 :on-tap (call confirm-dialog))))
+
+        (sheet :id "detail_sheet" :bind show-sheet :bg :color/surface :padding 24 :radius 24 :gap 16
+          (hstack :id "detail_sheet_header" :width :fill :align :center :gap 10
+            (text :id "detail_sheet_title" :value "Quick settings" :size 18 :weight :bold :color :color/text)
+            (spacer :id "spacer_25" :height 1)
+            (button :id "detail_sheet_close" :label "Done" :bg :color/surface-alt :color :color/text :radius :radius/medium :padding-x 14 :padding-y 8 :on-tap (call close-sheet)))
+          (toggle :id "sheet_live_toggle" :label "Live updates" :bind live-updates :accent :color/primary :color :color/text :width :fill))))))

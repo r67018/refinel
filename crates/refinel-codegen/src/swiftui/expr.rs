@@ -1,15 +1,13 @@
 use refinel_core::ast::{
-    App, BinaryOp, Expr, FunctionScope, LiteralValue, Pattern, PropValue, TokenCategory, UnaryOp,
-    ValueType, ViewNode, is_builtin_pure_fn,
+    App, Expr, FunctionScope, LiteralValue, Pattern, PropValue, TokenCategory, ValueType,
 };
-use refinel_core::{
-    AlignAnchor, AxisAlign, CompileError, VIEWPORT_HEIGHT_VAR, VIEWPORT_WIDTH_VAR, infer_expr_type,
+use refinel_core::sem_ir::{
+    SemCmpKind, SemCmpOp, SemExpr, SemFloatBinOp, SemIntBinOp, lower_expr, lower_expr_coerced,
 };
+use refinel_core::{AlignAnchor, AxisAlign, CompileError, VIEWPORT_HEIGHT_VAR, VIEWPORT_WIDTH_VAR};
 use std::collections::HashMap;
 
-use super::ast::{
-    SwiftExpr, SwiftIdent, SwiftInterpPart, SwiftMod, SwiftStmt, SwiftSwitchPattern, SwiftView,
-};
+use super::ast::{SwiftExpr, SwiftIdent, SwiftMod, SwiftStmt, SwiftSwitchPattern, SwiftView};
 use super::modifiers::*;
 use super::screen::EmitCtx;
 
@@ -214,16 +212,8 @@ pub(crate) fn emit_expr_coerced(
     expected: Option<&ValueType>,
     ctx: &EmitCtx<'_>,
 ) -> Result<SwiftExpr, CompileError> {
-    let code = emit_expr(expr, env, expected, ctx)?;
-    if expected == Some(&ValueType::Float)
-        && infer_expr_type(ctx.app, ctx.screen, expr, env, None) == Some(ValueType::Int)
-    {
-        if let Expr::Int(i, _) = expr {
-            return Ok(SwiftExpr::LitDouble(*i as f64));
-        }
-        return Ok(SwiftExpr::call("Double", vec![(None, code)]));
-    }
-    Ok(code)
+    let sem = lower_expr_coerced(ctx.app, ctx.screen, expr, env, expected);
+    emit_sem_expr(&sem, ctx)
 }
 
 pub(crate) fn emit_expr(
@@ -232,12 +222,24 @@ pub(crate) fn emit_expr(
     expected: Option<&ValueType>,
     ctx: &EmitCtx<'_>,
 ) -> Result<SwiftExpr, CompileError> {
+    let sem = lower_expr(ctx.app, ctx.screen, expr, env, expected);
+    emit_sem_expr(&sem, ctx)
+}
+
+fn swift_runtime_call(name: &str, args: Vec<SwiftExpr>) -> SwiftExpr {
+    SwiftExpr::call(
+        format!("RefinelRuntime.{name}"),
+        args.into_iter().map(|a| (None, a)).collect(),
+    )
+}
+
+fn emit_sem_expr(expr: &SemExpr, ctx: &EmitCtx<'_>) -> Result<SwiftExpr, CompileError> {
     match expr {
-        Expr::Int(i, _) => Ok(SwiftExpr::LitInt(*i)),
-        Expr::Float(f, _) => Ok(SwiftExpr::LitDouble(*f)),
-        Expr::Bool(b, _) => Ok(SwiftExpr::LitBool(*b)),
-        Expr::Str(s, _) => Ok(SwiftExpr::LitStr(s.clone())),
-        Expr::Var(name, _) => {
+        SemExpr::Int(i) => Ok(SwiftExpr::LitInt(*i)),
+        SemExpr::Float(f) => Ok(SwiftExpr::LitDouble(*f)),
+        SemExpr::Bool(b) => Ok(SwiftExpr::LitBool(*b)),
+        SemExpr::Str(s) => Ok(SwiftExpr::LitStr(s.clone())),
+        SemExpr::Var(name) => {
             if name == VIEWPORT_WIDTH_VAR {
                 return Ok(SwiftExpr::sym("refinelViewportWidth"));
             }
@@ -265,84 +267,65 @@ pub(crate) fn emit_expr(
             }
             Ok(SwiftExpr::Ident(ident))
         }
-        Expr::ListLiteral { items, elem_ty, .. } => {
-            let resolved_elem = elem_ty.as_ref().or_else(|| match expected {
-                Some(ValueType::List(inner)) => Some(inner.as_ref()),
-                _ => None,
-            });
+        SemExpr::List { items, elem_ty } => {
             if items.is_empty() {
-                if let Some(et) = resolved_elem {
+                if let Some(et) = elem_ty {
                     return Ok(SwiftExpr::EmptyTypedList(swift_type(et)));
                 }
                 return Ok(SwiftExpr::ListLit(Vec::new()));
             }
             let mut parts = Vec::with_capacity(items.len());
             for item in items {
-                parts.push(emit_expr_coerced(item, env, resolved_elem, ctx)?);
+                parts.push(emit_sem_expr(item, ctx)?);
             }
             Ok(SwiftExpr::ListLit(parts))
         }
-        Expr::RecordConstruct {
-            type_name, fields, ..
-        } => {
+        SemExpr::RecordConstruct { type_name, fields } => {
             let rec = ctx
                 .app
                 .find_record(type_name)
                 .ok_or_else(|| CompileError::Internal(format!("unknown record '{type_name}'")))?;
-            let field_map: HashMap<&str, &Expr> =
-                fields.iter().map(|f| (f.name.as_str(), &f.value)).collect();
-            let mut args = Vec::with_capacity(rec.fields.len());
-            for f_decl in &rec.fields {
-                let val_expr = field_map.get(f_decl.name.as_str()).ok_or_else(|| {
-                    CompileError::Internal(format!(
-                        "missing field '{}' on record '{type_name}'",
-                        f_decl.name
-                    ))
-                })?;
-                let val_code = emit_expr_coerced(val_expr, env, Some(&f_decl.ty), ctx)?;
-                args.push((swift_ident(&f_decl.name), val_code));
+            let mut args = Vec::with_capacity(fields.len());
+            for (fname, val) in fields {
+                args.push((swift_ident(fname), emit_sem_expr(val, ctx)?));
             }
             Ok(SwiftExpr::RecordCall {
                 callee: swift_type_ident(&rec.name),
                 fields: args,
             })
         }
-        Expr::FieldAccess { target, field, .. } => {
-            let t_code = emit_expr(target, env, None, ctx)?;
+        SemExpr::FieldAccess { target, field } => {
+            let t_code = emit_sem_expr(target, ctx)?;
             Ok(t_code.member(swift_ident(field)))
         }
-        Expr::RecordUpdate { base, updates, .. } => {
-            let base_ty = infer_expr_type(ctx.app, ctx.screen, base, env, expected);
-            let rec = match &base_ty {
-                Some(ValueType::Named(n)) => ctx.app.find_record(n),
-                _ => None,
-            };
-            let base_code = emit_expr(base, env, base_ty.as_ref(), ctx)?;
+        SemExpr::RecordUpdate {
+            base,
+            updates,
+            ret_ty,
+        } => {
+            let base_code = emit_sem_expr(base, ctx)?;
             let mut stmts = vec![SwiftStmt::Var {
                 name: "__r".to_string(),
                 ty: None,
                 value: Some(base_code),
             }];
-            for u in updates {
-                let f_ty = rec.and_then(|r| r.find_field(&u.name)).map(|f| &f.ty);
-                let val_code = emit_expr_coerced(&u.value, env, f_ty, ctx)?;
+            for (fname, val) in updates {
                 stmts.push(SwiftStmt::Assign {
-                    target: SwiftExpr::sym("__r").member(swift_ident(&u.name)),
+                    target: SwiftExpr::sym("__r").member(swift_ident(fname)),
                     op: "=",
-                    value: val_code,
+                    value: emit_sem_expr(val, ctx)?,
                 });
             }
             stmts.push(SwiftStmt::Return(Some(SwiftExpr::sym("__r"))));
             Ok(SwiftExpr::Iife {
-                ret_ty: base_ty.as_ref().map(swift_type),
+                ret_ty: ret_ty.as_ref().map(swift_type),
                 body: stmts,
             })
         }
-        Expr::EnumConstruct {
+        SemExpr::EnumConstruct {
             enum_name,
             variant,
             payload,
-            ..
         } => {
             let en = ctx
                 .app
@@ -353,25 +336,17 @@ pub(crate) fn emit_expr(
             })?;
             let ty_ident = swift_type_ident(&en.name);
             let var_ident = swift_ident(&v_decl.name);
-            match (&v_decl.payload, payload) {
-                (None, None) => Ok(SwiftExpr::sym(ty_ident).member(var_ident)),
-                (Some(p_ty), Some(p_expr)) => {
-                    let p_code = emit_expr_coerced(p_expr, env, Some(p_ty), ctx)?;
+            match payload {
+                None => Ok(SwiftExpr::sym(ty_ident).member(var_ident)),
+                Some(p) => {
+                    let p_code = emit_sem_expr(p, ctx)?;
                     Ok(SwiftExpr::sym(ty_ident).method(var_ident, vec![(None, p_code)]))
                 }
-                _ => Err(CompileError::Internal(format!(
-                    "enum payload mismatch for '{enum_name}/{variant}'"
-                ))),
             }
         }
-        Expr::Some(inner, _) => {
-            let exp_inner = match expected {
-                Some(ValueType::Option(t)) => Some(t.as_ref()),
-                _ => None,
-            };
-            let inner_ty = infer_expr_type(ctx.app, ctx.screen, inner, env, exp_inner);
-            let inner_code = emit_expr_coerced(inner, env, exp_inner, ctx)?;
-            match inner_ty.as_ref().or(exp_inner) {
+        SemExpr::Some { inner, inner_ty } => {
+            let inner_code = emit_sem_expr(inner, ctx)?;
+            match inner_ty {
                 Some(t) => Ok(SwiftExpr::call_expr(
                     SwiftExpr::GenericMember {
                         base: "Optional",
@@ -383,107 +358,88 @@ pub(crate) fn emit_expr(
                 None => Ok(SwiftExpr::call("Optional.some", vec![(None, inner_code)])),
             }
         }
-        Expr::None { ty, .. } => {
-            let inner = ty.as_ref().or_else(|| match expected {
-                Some(ValueType::Option(t)) => Some(t.as_ref()),
-                _ => None,
-            });
-            match inner {
-                Some(t) => Ok(SwiftExpr::TypedNil(swift_type(t))),
-                None => Ok(SwiftExpr::Nil),
-            }
+        SemExpr::None { inner_ty } => match inner_ty {
+            Some(t) => Ok(SwiftExpr::TypedNil(swift_type(t))),
+            None => Ok(SwiftExpr::Nil),
+        },
+        SemExpr::Ok {
+            inner,
+            ok_ty,
+            err_ty,
+        } => {
+            let inner_code = emit_sem_expr(inner, ctx)?;
+            let ot = ok_ty.clone().unwrap_or(ValueType::Int);
+            let et = err_ty.clone().unwrap_or(ValueType::String);
+            Ok(SwiftExpr::call_expr(
+                SwiftExpr::GenericMember {
+                    base: "RefinelResult",
+                    type_args: vec![swift_type(&ot), swift_type(&et)],
+                    member: "ok",
+                },
+                vec![(None, inner_code)],
+            ))
         }
-        Expr::Ok(inner, _) => {
-            let (exp_ok, exp_err) = match expected {
-                Some(ValueType::Result { ok, err }) => (Some(ok.as_ref()), Some(err.as_ref())),
-                _ => (None, None),
-            };
-            let inner_code = emit_expr_coerced(inner, env, exp_ok, ctx)?;
-            let ok_ty = exp_ok
-                .cloned()
-                .or_else(|| infer_expr_type(ctx.app, ctx.screen, inner, env, None));
-            match (ok_ty, exp_err) {
-                (Some(ot), Some(et)) => Ok(SwiftExpr::call_expr(
-                    SwiftExpr::GenericMember {
-                        base: "RefinelResult",
-                        type_args: vec![swift_type(&ot), swift_type(et)],
-                        member: "ok",
-                    },
-                    vec![(None, inner_code)],
-                )),
-                _ => Ok(SwiftExpr::dot_call("ok", vec![(None, inner_code)])),
-            }
+        SemExpr::Err {
+            inner,
+            ok_ty,
+            err_ty,
+        } => {
+            let inner_code = emit_sem_expr(inner, ctx)?;
+            let ot = ok_ty.clone().unwrap_or(ValueType::String);
+            let et = err_ty.clone().unwrap_or(ValueType::String);
+            Ok(SwiftExpr::call_expr(
+                SwiftExpr::GenericMember {
+                    base: "RefinelResult",
+                    type_args: vec![swift_type(&ot), swift_type(&et)],
+                    member: "err",
+                },
+                vec![(None, inner_code)],
+            ))
         }
-        Expr::Err(inner, _) => {
-            let (exp_ok, exp_err) = match expected {
-                Some(ValueType::Result { ok, err }) => (Some(ok.as_ref()), Some(err.as_ref())),
-                _ => (None, None),
-            };
-            let inner_code = emit_expr_coerced(inner, env, exp_err, ctx)?;
-            let err_ty = exp_err
-                .cloned()
-                .or_else(|| infer_expr_type(ctx.app, ctx.screen, inner, env, None));
-            match (exp_ok, err_ty) {
-                (Some(ot), Some(et)) => Ok(SwiftExpr::call_expr(
-                    SwiftExpr::GenericMember {
-                        base: "RefinelResult",
-                        type_args: vec![swift_type(ot), swift_type(&et)],
-                        member: "err",
-                    },
-                    vec![(None, inner_code)],
-                )),
-                _ => Ok(SwiftExpr::dot_call("err", vec![(None, inner_code)])),
-            }
-        }
-        Expr::Let { bindings, body, .. } => {
-            let mut local_env = env.clone();
+        SemExpr::Let {
+            bindings,
+            body,
+            ret_ty,
+        } => {
             let mut local_names: Vec<&str> = ctx.local_names.to_vec();
             let mut stmts = Vec::with_capacity(bindings.len() + 1);
-            for b in bindings {
+            for (name, val) in bindings {
                 let cur_ctx = EmitCtx {
                     local_names: &local_names,
                     ..*ctx
                 };
-                let b_ty = infer_expr_type(ctx.app, ctx.screen, &b.value, &local_env, None);
-                let b_code = emit_expr(&b.value, &local_env, b_ty.as_ref(), &cur_ctx)?;
+                let val_code = emit_sem_expr(val, &cur_ctx)?;
                 stmts.push(SwiftStmt::Let {
-                    name: swift_ident(&b.name),
+                    name: swift_ident(name),
                     ty: None,
-                    value: b_code,
+                    value: val_code,
                 });
-                if let Some(ty) = b_ty {
-                    local_env.insert(b.name.as_str(), ty);
-                }
-                local_names.push(b.name.as_str());
+                local_names.push(name.as_str());
             }
             let body_ctx = EmitCtx {
                 local_names: &local_names,
                 ..*ctx
             };
-            let ret_ty = expected
-                .cloned()
-                .or_else(|| infer_expr_type(ctx.app, ctx.screen, body, &local_env, None));
-            let body_code = emit_expr_coerced(body, &local_env, ret_ty.as_ref(), &body_ctx)?;
+            let body_code = emit_sem_expr(body, &body_ctx)?;
             stmts.push(SwiftStmt::Return(Some(body_code)));
             Ok(SwiftExpr::Iife {
                 ret_ty: ret_ty.as_ref().map(swift_type),
                 body: stmts,
             })
         }
-        Expr::Match {
-            scrutinee, arms, ..
+        SemExpr::Match {
+            scrutinee,
+            scrutinee_ty,
+            arms,
+            ret_ty,
         } => {
-            let scrut_ty = infer_expr_type(ctx.app, ctx.screen, scrutinee, env, None);
-            let scrut_code = emit_expr(scrutinee, env, scrut_ty.as_ref(), ctx)?;
-            let ret_ty = expected
-                .cloned()
-                .or_else(|| infer_expr_type(ctx.app, ctx.screen, expr, env, expected));
+            let scrut_code = emit_sem_expr(scrutinee, ctx)?;
             let mut cases = Vec::with_capacity(arms.len());
             for arm in arms {
-                let mut arm_env = env.clone();
-                let mut arm_locals: Vec<&str> = ctx.local_names.to_vec();
+                let mut arm_env = HashMap::new();
                 let pat =
-                    emit_swift_pattern(&arm.pattern, scrut_ty.as_ref(), &mut arm_env, ctx.app);
+                    emit_swift_pattern(&arm.pattern, scrutinee_ty.as_ref(), &mut arm_env, ctx.app);
+                let mut arm_locals: Vec<&str> = ctx.local_names.to_vec();
                 let mut case_body = Vec::new();
                 if let Some(name) = swift_pattern_binding_name(&arm.pattern) {
                     arm_locals.push(name);
@@ -493,7 +449,7 @@ pub(crate) fn emit_expr(
                     local_names: &arm_locals,
                     ..*ctx
                 };
-                let body_code = emit_expr_coerced(&arm.body, &arm_env, ret_ty.as_ref(), &arm_ctx)?;
+                let body_code = emit_sem_expr(&arm.body, &arm_ctx)?;
                 case_body.push(SwiftStmt::Return(Some(body_code)));
                 cases.push((pat, case_body));
             }
@@ -505,83 +461,179 @@ pub(crate) fn emit_expr(
                 }],
             })
         }
-        Expr::Lambda { .. } => Err(CompileError::Internal(
-            "inline lambda cannot appear outside higher-order pure call".to_string(),
+        SemExpr::Lambda { params, body, .. } => {
+            let pure_ctx = EmitCtx {
+                auto_await: false,
+                ..*ctx
+            };
+            let mut body_locals: Vec<&str> = ctx.local_names.to_vec();
+            for p in params {
+                body_locals.push(p.name.as_str());
+            }
+            let body_ctx = EmitCtx {
+                local_names: &body_locals,
+                ..pure_ctx
+            };
+            let body_code = emit_sem_expr(body, &body_ctx)?;
+            let params_sig = if params.len() == 1 {
+                let p = &params[0];
+                let p_ident = swift_ident(&p.name);
+                Some(match &p.ty {
+                    Some(t) => format!("({p_ident}: {})", swift_type(t)),
+                    None => p_ident,
+                })
+            } else {
+                Some(
+                    params
+                        .iter()
+                        .map(|p| swift_ident(&p.name))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
+            };
+            Ok(SwiftExpr::Closure {
+                params: params_sig,
+                ret_ty: None,
+                body: vec![SwiftStmt::Expr(body_code)],
+                multiline: false,
+            })
+        }
+        SemExpr::FnRef { scope, name, arity } => {
+            let callee = swift_fn_ref(*scope, name, ctx.screen.is_some());
+            let body = match arity {
+                1 => SwiftExpr::call(callee, vec![(None, SwiftExpr::sym("$0"))]),
+                2 => SwiftExpr::call(
+                    callee,
+                    vec![(None, SwiftExpr::sym("$0")), (None, SwiftExpr::sym("$1"))],
+                ),
+                _ => {
+                    return Err(CompileError::Internal(format!(
+                        "unsupported callback arity {arity} for '{name}'"
+                    )));
+                }
+            };
+            Ok(SwiftExpr::Closure {
+                params: None,
+                ret_ty: None,
+                body: vec![SwiftStmt::Expr(body)],
+                multiline: false,
+            })
+        }
+        SemExpr::IntBin { op, left, right } => {
+            let fname = match op {
+                SemIntBinOp::Add => "intAdd",
+                SemIntBinOp::Sub => "intSub",
+                SemIntBinOp::Mul => "intMul",
+                SemIntBinOp::Div => "intDiv",
+                SemIntBinOp::Mod => "intMod",
+            };
+            Ok(swift_runtime_call(
+                fname,
+                vec![emit_sem_expr(left, ctx)?, emit_sem_expr(right, ctx)?],
+            ))
+        }
+        SemExpr::IntNeg(inner) => Ok(swift_runtime_call(
+            "intNeg",
+            vec![emit_sem_expr(inner, ctx)?],
         )),
-        Expr::Unary { op, expr, .. } => {
-            let inner = emit_expr(expr, env, None, ctx)?;
-            let op_str = match op {
-                UnaryOp::Not => "!",
-                UnaryOp::Neg => "-",
+        SemExpr::FloatBin { op, left, right } => {
+            let fname = match op {
+                SemFloatBinOp::Add => "floatAdd",
+                SemFloatBinOp::Sub => "floatSub",
+                SemFloatBinOp::Mul => "floatMul",
+                SemFloatBinOp::Div => "floatDiv",
             };
-            Ok(SwiftExpr::unary(op_str, inner))
+            Ok(swift_runtime_call(
+                fname,
+                vec![emit_sem_expr(left, ctx)?, emit_sem_expr(right, ctx)?],
+            ))
         }
-        Expr::Binary {
-            op, left, right, ..
+        SemExpr::FloatNeg(inner) => Ok(swift_runtime_call(
+            "floatNeg",
+            vec![emit_sem_expr(inner, ctx)?],
+        )),
+        SemExpr::FloatFromInt(inner) => Ok(swift_runtime_call(
+            "intToFloat",
+            vec![emit_sem_expr(inner, ctx)?],
+        )),
+        SemExpr::FloatToInt(inner) => Ok(swift_runtime_call(
+            "floatToInt",
+            vec![emit_sem_expr(inner, ctx)?],
+        )),
+        SemExpr::Cmp {
+            op,
+            kind,
+            left,
+            right,
         } => {
-            let lt = infer_expr_type(ctx.app, ctx.screen, left, env, None);
-            let rt = infer_expr_type(ctx.app, ctx.screen, right, env, lt.as_ref());
-            let promote_float = matches!(
-                (&lt, &rt),
-                (Some(ValueType::Int), Some(ValueType::Float))
-                    | (Some(ValueType::Float), Some(ValueType::Int))
-            );
-
-            let mut l_code = emit_expr(left, env, lt.as_ref(), ctx)?;
-            let mut r_code = emit_expr(right, env, rt.as_ref().or(lt.as_ref()), ctx)?;
-            if promote_float {
-                if lt == Some(ValueType::Int) {
-                    l_code = SwiftExpr::call("Double", vec![(None, l_code)]);
-                }
-                if rt == Some(ValueType::Int) {
-                    r_code = SwiftExpr::call("Double", vec![(None, r_code)]);
-                }
-            }
-
-            let op_str = match op {
-                BinaryOp::Add => "+",
-                BinaryOp::Sub => "-",
-                BinaryOp::Mul => "*",
-                BinaryOp::Div => "/",
-                BinaryOp::Mod => "%",
-                BinaryOp::Eq => "==",
-                BinaryOp::Neq => "!=",
-                BinaryOp::Lt => "<",
-                BinaryOp::Lte => "<=",
-                BinaryOp::Gt => ">",
-                BinaryOp::Gte => ">=",
-                BinaryOp::And => "&&",
-                BinaryOp::Or => "||",
-            };
-            Ok(SwiftExpr::binary(op_str, l_code, r_code))
-        }
-        Expr::StrConcat { args, .. } => {
-            if args.is_empty() {
-                return Ok(SwiftExpr::LitStr(String::new()));
-            }
-            let mut parts = Vec::with_capacity(args.len());
-            for arg in args {
-                match arg {
-                    Expr::Str(s, _) => parts.push(SwiftInterpPart::Lit(s.clone())),
-                    other => {
-                        let inner = emit_expr(other, env, None, ctx)?;
-                        let other_ty = infer_expr_type(ctx.app, ctx.screen, other, env, None);
-                        if matches!(other_ty, Some(ValueType::Bool)) {
-                            parts.push(SwiftInterpPart::Expr(SwiftExpr::call(
-                                "String",
-                                vec![(None, inner)],
-                            )));
-                        } else {
-                            parts.push(SwiftInterpPart::Expr(inner));
-                        }
+            let fname = match kind {
+                SemCmpKind::Int => format!("int{}", op.suffix()),
+                SemCmpKind::Float => format!("float{}", op.suffix()),
+                SemCmpKind::String => format!("str{}", op.suffix()),
+                SemCmpKind::Bool => {
+                    if op.is_eq() {
+                        format!("bool{}", op.suffix())
+                    } else {
+                        "eq".to_string()
                     }
                 }
-            }
-            Ok(SwiftExpr::StrInterp(parts))
+                SemCmpKind::Generic => match op {
+                    SemCmpOp::Eq => "eq".to_string(),
+                    SemCmpOp::Neq => "neq".to_string(),
+                    _ => "eq".to_string(),
+                },
+            };
+            Ok(swift_runtime_call(
+                &fname,
+                vec![emit_sem_expr(left, ctx)?, emit_sem_expr(right, ctx)?],
+            ))
         }
-        Expr::InteractionQuery {
-            kind, target_id, ..
-        } => {
+        SemExpr::Logic { op, left, right } => {
+            let l = emit_sem_expr(left, ctx)?;
+            let r = emit_sem_expr(right, ctx)?;
+            match op {
+                refinel_core::SemLogicOp::And => Ok(SwiftExpr::logical_and(l, r)),
+                refinel_core::SemLogicOp::Or => Ok(SwiftExpr::logical_or(l, r)),
+            }
+        }
+        SemExpr::LogicNot(inner) => Ok(swift_runtime_call(
+            "boolNot",
+            vec![emit_sem_expr(inner, ctx)?],
+        )),
+        SemExpr::StrConcat { parts } => {
+            let mut out = Vec::with_capacity(parts.len());
+            for p in parts {
+                out.push(emit_sem_expr(p, ctx)?);
+            }
+            Ok(swift_runtime_call(
+                "strConcat",
+                vec![SwiftExpr::ListLit(out)],
+            ))
+        }
+        SemExpr::Builtin { func, args } => {
+            let mut call_args = Vec::with_capacity(args.len());
+            for a in args {
+                call_args.push(emit_sem_expr(a, ctx)?);
+            }
+            Ok(swift_runtime_call(func.runtime_name(), call_args))
+        }
+        SemExpr::CallCapability { capability, args } => {
+            emit_capability_swift(capability, args, ctx)
+        }
+        SemExpr::CallFn { scope, name, args } => {
+            let Some(scope) = scope else {
+                return Err(CompileError::Internal(format!(
+                    "unknown function '{name}' cannot be compiled"
+                )));
+            };
+            let mut call_args = Vec::with_capacity(args.len());
+            for a in args {
+                call_args.push((None, emit_sem_expr(a, ctx)?));
+            }
+            let callee = swift_fn_ref(*scope, name, ctx.screen.is_some());
+            Ok(SwiftExpr::call(callee, call_args))
+        }
+        SemExpr::InteractionQuery { kind, target_id } => {
             let target_expr = match target_id {
                 Some(tid) => emit_swift_view_id_expr(tid, ctx.loop_entries),
                 None => ctx
@@ -598,90 +650,55 @@ pub(crate) fn emit_expr(
                     Ok(SwiftExpr::sym("__refinelPressed")
                         .method("contains", vec![(None, target_expr)]))
                 }
-                refinel_core::InteractionQueryKind::Focused => {
-                    Ok(
-                        SwiftExpr::binary("==", SwiftExpr::sym("__refinelFocused"), target_expr)
-                            .grouped(),
-                    )
-                }
+                refinel_core::InteractionQueryKind::Focused => Ok(swift_runtime_call(
+                    "strEq",
+                    vec![SwiftExpr::sym("__refinelFocused"), target_expr],
+                )),
             }
         }
-        Expr::If {
+        SemExpr::If {
             cond,
             then_expr,
             else_expr,
             ..
         } => {
-            let branch_ty = expected
-                .cloned()
-                .or_else(|| infer_expr_type(ctx.app, ctx.screen, expr, env, expected));
-            let c = emit_expr(cond, env, Some(&ValueType::Bool), ctx)?;
-            let t = emit_expr_coerced(then_expr, env, branch_ty.as_ref(), ctx)?;
-            let e = emit_expr_coerced(else_expr, env, branch_ty.as_ref(), ctx)?;
+            let c = emit_sem_expr(cond, ctx)?;
+            let t = emit_sem_expr(then_expr, ctx)?;
+            let e = emit_sem_expr(else_expr, ctx)?;
             Ok(SwiftExpr::ternary(c, t, e))
-        }
-        Expr::CallCapability {
-            capability, args, ..
-        } => emit_capability_swift(capability, args, env, ctx),
-        Expr::Call { name, args, .. } => {
-            if is_builtin_pure_fn(name) {
-                emit_builtin_swift(name, args, env, expected, ctx)
-            } else if let Some((scope, f_decl)) = ctx.app.resolve_function(ctx.screen, name) {
-                let mut call_args = Vec::with_capacity(args.len());
-                for (arg, param) in args.iter().zip(f_decl.params.iter()) {
-                    call_args.push((None, emit_expr_coerced(arg, env, Some(&param.ty), ctx)?));
-                }
-                let callee = swift_fn_ref(scope, &f_decl.name, ctx.screen.is_some());
-                Ok(SwiftExpr::call(callee, call_args))
-            } else {
-                Err(CompileError::Internal(format!(
-                    "unknown function '{name}' cannot be compiled"
-                )))
-            }
         }
     }
 }
 
 fn emit_capability_swift(
     capability: &str,
-    args: &[Expr],
-    env: &HashMap<&str, ValueType>,
+    args: &[SemExpr],
     ctx: &EmitCtx<'_>,
 ) -> Result<SwiftExpr, CompileError> {
     let maybe_await =
         |call: SwiftExpr| -> SwiftExpr { if ctx.auto_await { call.awaited() } else { call } };
-    let headers_ty = ValueType::List(Box::new(ValueType::Named("HttpHeader".to_string())));
-    match capability {
-        "clipboard/copy" => {
-            let arg0 = args.first().ok_or_else(|| {
-                CompileError::Internal("clipboard/copy requires 1 argument".to_string())
-            })?;
-            let arg_code = emit_expr(arg0, env, Some(&ValueType::String), ctx)?;
-            Ok(maybe_await(SwiftExpr::call(
-                "RefinelClipboard.copy",
-                vec![(None, arg_code)],
-            )))
-        }
-        "haptics/impact" => {
-            let arg0 = args.first().ok_or_else(|| {
-                CompileError::Internal("haptics/impact requires 1 argument".to_string())
-            })?;
-            let arg_code = emit_expr(arg0, env, Some(&ValueType::String), ctx)?;
-            Ok(SwiftExpr::call(
-                "RefinelHaptics.impact",
-                vec![(None, arg_code)],
+    let arg_expr = |idx: usize| -> Result<SwiftExpr, CompileError> {
+        let arg = args.get(idx).ok_or_else(|| {
+            CompileError::Internal(format!(
+                "capability '{capability}' missing argument {}",
+                idx + 1
             ))
-        }
-        "biometrics/authenticate" => {
-            let arg0 = args.first().ok_or_else(|| {
-                CompileError::Internal("biometrics/authenticate requires 1 argument".to_string())
-            })?;
-            let arg_code = emit_expr(arg0, env, Some(&ValueType::String), ctx)?;
-            Ok(maybe_await(SwiftExpr::call(
-                "RefinelBiometrics.authenticate",
-                vec![(None, arg_code)],
-            )))
-        }
+        })?;
+        emit_sem_expr(arg, ctx)
+    };
+    match capability {
+        "clipboard/copy" => Ok(maybe_await(SwiftExpr::call(
+            "RefinelClipboard.copy",
+            vec![(None, arg_expr(0)?)],
+        ))),
+        "haptics/impact" => Ok(SwiftExpr::call(
+            "RefinelHaptics.impact",
+            vec![(None, arg_expr(0)?)],
+        )),
+        "biometrics/authenticate" => Ok(maybe_await(SwiftExpr::call(
+            "RefinelBiometrics.authenticate",
+            vec![(None, arg_expr(0)?)],
+        ))),
         "http/get" | "http/delete" => {
             if args.is_empty() || args.len() > 2 {
                 return Err(CompileError::Internal(format!(
@@ -693,13 +710,9 @@ fn emit_capability_swift(
             } else {
                 "RefinelHttp.delete"
             };
-            let url_code = emit_expr(&args[0], env, Some(&ValueType::String), ctx)?;
-            let mut call_args = vec![(None, url_code)];
-            if let Some(headers) = args.get(1) {
-                call_args.push((
-                    Some("headers"),
-                    emit_expr(headers, env, Some(&headers_ty), ctx)?,
-                ));
+            let mut call_args = vec![(None, arg_expr(0)?)];
+            if args.len() > 1 {
+                call_args.push((Some("headers"), arg_expr(1)?));
             }
             Ok(maybe_await(SwiftExpr::call(callee, call_args)))
         }
@@ -715,60 +728,35 @@ fn emit_capability_swift(
                 "http/put-json" => "RefinelHttp.putJson",
                 _ => "RefinelHttp.patchJson",
             };
-            let url_code = emit_expr(&args[0], env, Some(&ValueType::String), ctx)?;
-            let body_code = emit_expr(&args[1], env, Some(&ValueType::String), ctx)?;
-            let mut call_args = vec![(None, url_code), (None, body_code)];
-            if let Some(headers) = args.get(2) {
-                call_args.push((
-                    Some("headers"),
-                    emit_expr(headers, env, Some(&headers_ty), ctx)?,
-                ));
+            let mut call_args = vec![(None, arg_expr(0)?), (None, arg_expr(1)?)];
+            if args.len() > 2 {
+                call_args.push((Some("headers"), arg_expr(2)?));
             }
             Ok(maybe_await(SwiftExpr::call(callee, call_args)))
         }
-        "storage/get" => {
-            let arg0 = args.first().ok_or_else(|| {
-                CompileError::Internal("storage/get requires 1 argument".to_string())
-            })?;
-            let key_code = emit_expr(arg0, env, Some(&ValueType::String), ctx)?;
-            Ok(maybe_await(SwiftExpr::call(
-                "RefinelStorage.get",
-                vec![(None, key_code)],
-            )))
-        }
+        "storage/get" => Ok(maybe_await(SwiftExpr::call(
+            "RefinelStorage.get",
+            vec![(None, arg_expr(0)?)],
+        ))),
         "storage/set" => {
-            let (Some(key), Some(val)) = (args.first(), args.get(1)) else {
+            if args.len() < 2 {
                 return Err(CompileError::Internal(
                     "storage/set requires 2 arguments".to_string(),
                 ));
-            };
-            let key_code = emit_expr(key, env, Some(&ValueType::String), ctx)?;
-            let val_code = emit_expr(val, env, Some(&ValueType::String), ctx)?;
+            }
             Ok(maybe_await(SwiftExpr::call(
                 "RefinelStorage.set",
-                vec![(None, key_code), (None, val_code)],
+                vec![(None, arg_expr(0)?), (None, arg_expr(1)?)],
             )))
         }
-        "storage/remove" => {
-            let arg0 = args.first().ok_or_else(|| {
-                CompileError::Internal("storage/remove requires 1 argument".to_string())
-            })?;
-            let key_code = emit_expr(arg0, env, Some(&ValueType::String), ctx)?;
-            Ok(maybe_await(SwiftExpr::call(
-                "RefinelStorage.remove",
-                vec![(None, key_code)],
-            )))
-        }
-        "url/open" => {
-            let arg0 = args.first().ok_or_else(|| {
-                CompileError::Internal("url/open requires 1 argument".to_string())
-            })?;
-            let url_code = emit_expr(arg0, env, Some(&ValueType::String), ctx)?;
-            Ok(maybe_await(SwiftExpr::call(
-                "RefinelUrl.open",
-                vec![(None, url_code)],
-            )))
-        }
+        "storage/remove" => Ok(maybe_await(SwiftExpr::call(
+            "RefinelStorage.remove",
+            vec![(None, arg_expr(0)?)],
+        ))),
+        "url/open" => Ok(maybe_await(SwiftExpr::call(
+            "RefinelUrl.open",
+            vec![(None, arg_expr(0)?)],
+        ))),
         "device/uuid" => Ok(maybe_await(SwiftExpr::call("RefinelDevice.uuid", vec![]))),
         "clock/now-ms" => Ok(maybe_await(SwiftExpr::call("RefinelClock.nowMs", vec![]))),
         other => Err(CompileError::Internal(format!(
@@ -791,561 +779,6 @@ pub(crate) fn swift_fn_ref(scope: FunctionScope, name: &str, in_screen: bool) ->
     }
 }
 
-pub(crate) fn emit_swift_unary_cb(
-    cb: &Expr,
-    param_ty: Option<&ValueType>,
-    expected_ret: Option<&ValueType>,
-    env: &HashMap<&str, ValueType>,
-    ctx: &EmitCtx<'_>,
-) -> Result<SwiftExpr, CompileError> {
-    let pure_ctx = EmitCtx {
-        auto_await: false,
-        ..*ctx
-    };
-    match cb {
-        Expr::Lambda { params, body, .. } => {
-            let p = &params[0];
-            let eff_ty = p.ty.as_ref().or(param_ty).cloned();
-            let mut body_env = env.clone();
-            if let Some(t) = &eff_ty {
-                body_env.insert(p.name.as_str(), t.clone());
-            }
-            let mut body_locals: Vec<&str> = ctx.local_names.to_vec();
-            body_locals.push(p.name.as_str());
-            let body_ctx = EmitCtx {
-                local_names: &body_locals,
-                ..pure_ctx
-            };
-            let body_code = emit_expr_coerced(body, &body_env, expected_ret, &body_ctx)?;
-            let p_ident = swift_ident(&p.name);
-            let p_sig = match eff_ty {
-                Some(t) => format!("({p_ident}: {})", swift_type(&t)),
-                None => p_ident,
-            };
-            Ok(SwiftExpr::Closure {
-                params: Some(p_sig),
-                ret_ty: None,
-                body: vec![SwiftStmt::Expr(body_code)],
-                multiline: false,
-            })
-        }
-        Expr::Var(fn_name, _) => {
-            let Some((scope, f_decl)) = ctx.app.resolve_function(ctx.screen, fn_name) else {
-                return Err(CompileError::Internal(format!(
-                    "unknown pure function callback '{fn_name}'"
-                )));
-            };
-            let callee = swift_fn_ref(scope, &f_decl.name, ctx.screen.is_some());
-            Ok(SwiftExpr::Closure {
-                params: None,
-                ret_ty: None,
-                body: vec![SwiftStmt::Expr(SwiftExpr::call(
-                    callee,
-                    vec![(None, SwiftExpr::sym("$0"))],
-                ))],
-                multiline: false,
-            })
-        }
-        _ => Err(CompileError::Internal(
-            "expected lambda or pure function callback".to_string(),
-        )),
-    }
-}
-
-pub(crate) fn emit_swift_binary_cb(
-    cb: &Expr,
-    p1_ty: Option<&ValueType>,
-    p2_ty: Option<&ValueType>,
-    expected_ret: Option<&ValueType>,
-    env: &HashMap<&str, ValueType>,
-    ctx: &EmitCtx<'_>,
-) -> Result<SwiftExpr, CompileError> {
-    let pure_ctx = EmitCtx {
-        auto_await: false,
-        ..*ctx
-    };
-    match cb {
-        Expr::Lambda { params, body, .. } => {
-            let p1 = &params[0];
-            let p2 = &params[1];
-            let t1 = p1.ty.as_ref().or(p1_ty).cloned();
-            let t2 = p2.ty.as_ref().or(p2_ty).cloned();
-            let mut body_env = env.clone();
-            if let Some(t) = &t1 {
-                body_env.insert(p1.name.as_str(), t.clone());
-            }
-            if let Some(t) = &t2 {
-                body_env.insert(p2.name.as_str(), t.clone());
-            }
-            let mut body_locals: Vec<&str> = ctx.local_names.to_vec();
-            body_locals.push(p1.name.as_str());
-            body_locals.push(p2.name.as_str());
-            let body_ctx = EmitCtx {
-                local_names: &body_locals,
-                ..pure_ctx
-            };
-            let body_code = emit_expr_coerced(body, &body_env, expected_ret, &body_ctx)?;
-            Ok(SwiftExpr::Closure {
-                params: Some(format!(
-                    "{}, {}",
-                    swift_ident(&p1.name),
-                    swift_ident(&p2.name)
-                )),
-                ret_ty: None,
-                body: vec![SwiftStmt::Expr(body_code)],
-                multiline: false,
-            })
-        }
-        Expr::Var(fn_name, _) => {
-            let Some((scope, f_decl)) = ctx.app.resolve_function(ctx.screen, fn_name) else {
-                return Err(CompileError::Internal(format!(
-                    "unknown pure function callback '{fn_name}'"
-                )));
-            };
-            let callee = swift_fn_ref(scope, &f_decl.name, ctx.screen.is_some());
-            Ok(SwiftExpr::Closure {
-                params: None,
-                ret_ty: None,
-                body: vec![SwiftStmt::Expr(SwiftExpr::call(
-                    callee,
-                    vec![(None, SwiftExpr::sym("$0")), (None, SwiftExpr::sym("$1"))],
-                ))],
-                multiline: false,
-            })
-        }
-        _ => Err(CompileError::Internal(
-            "expected binary lambda or pure function callback".to_string(),
-        )),
-    }
-}
-
-pub(crate) fn emit_builtin_swift(
-    name: &str,
-    args: &[Expr],
-    env: &HashMap<&str, ValueType>,
-    expected: Option<&ValueType>,
-    ctx: &EmitCtx<'_>,
-) -> Result<SwiftExpr, CompileError> {
-    match name {
-        "abs" => Ok(SwiftExpr::call(
-            "Swift.abs",
-            vec![(None, emit_expr(&args[0], env, expected, ctx)?)],
-        )),
-        "min" | "max" => {
-            let lt = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
-            let rt = infer_expr_type(ctx.app, ctx.screen, &args[1], env, None);
-            let target = if lt == Some(ValueType::Float) || rt == Some(ValueType::Float) {
-                Some(ValueType::Float)
-            } else {
-                None
-            };
-            let a = emit_expr_coerced(&args[0], env, target.as_ref(), ctx)?;
-            let b = emit_expr_coerced(&args[1], env, target.as_ref(), ctx)?;
-            let callee = if name == "min" {
-                "Swift.min"
-            } else {
-                "Swift.max"
-            };
-            Ok(SwiftExpr::call(callee, vec![(None, a), (None, b)]))
-        }
-        "clamp" => {
-            let t0 = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
-            let t1 = infer_expr_type(ctx.app, ctx.screen, &args[1], env, None);
-            let t2 = infer_expr_type(ctx.app, ctx.screen, &args[2], env, None);
-            let target = if t0 == Some(ValueType::Float)
-                || t1 == Some(ValueType::Float)
-                || t2 == Some(ValueType::Float)
-            {
-                Some(ValueType::Float)
-            } else {
-                None
-            };
-            let x = emit_expr_coerced(&args[0], env, target.as_ref(), ctx)?;
-            let lo = emit_expr_coerced(&args[1], env, target.as_ref(), ctx)?;
-            let hi = emit_expr_coerced(&args[2], env, target.as_ref(), ctx)?;
-            Ok(SwiftExpr::call(
-                "RefinelRuntime.clamp",
-                vec![(None, x), (None, lo), (None, hi)],
-            ))
-        }
-        "floor" | "ceil" | "round" | "sqrt" => {
-            let a = emit_expr_coerced(&args[0], env, Some(&ValueType::Float), ctx)?;
-            Ok(SwiftExpr::call(
-                format!("RefinelRuntime.{name}"),
-                vec![(None, a)],
-            ))
-        }
-        "pow" => {
-            let base = emit_expr_coerced(&args[0], env, Some(&ValueType::Float), ctx)?;
-            let exp = emit_expr_coerced(&args[1], env, Some(&ValueType::Float), ctx)?;
-            Ok(SwiftExpr::call(
-                "RefinelRuntime.pow",
-                vec![(None, base), (None, exp)],
-            ))
-        }
-        "to-float" => Ok(SwiftExpr::call(
-            "Double",
-            vec![(None, emit_expr(&args[0], env, None, ctx)?)],
-        )),
-        "to-int" => Ok(SwiftExpr::call(
-            "Int",
-            vec![(None, emit_expr(&args[0], env, None, ctx)?)],
-        )),
-        "trim" => {
-            let s = emit_expr(&args[0], env, Some(&ValueType::String), ctx)?;
-            Ok(s.method(
-                "trimmingCharacters",
-                vec![(Some("in"), SwiftExpr::DotCase("whitespacesAndNewlines"))],
-            ))
-        }
-        "lower" => {
-            Ok(emit_expr(&args[0], env, Some(&ValueType::String), ctx)?
-                .method("lowercased", vec![]))
-        }
-        "upper" => {
-            Ok(emit_expr(&args[0], env, Some(&ValueType::String), ctx)?
-                .method("uppercased", vec![]))
-        }
-        "starts-with?" => {
-            let s = emit_expr(&args[0], env, Some(&ValueType::String), ctx)?;
-            let p = emit_expr(&args[1], env, Some(&ValueType::String), ctx)?;
-            Ok(s.method("hasPrefix", vec![(None, p)]))
-        }
-        "ends-with?" => {
-            let s = emit_expr(&args[0], env, Some(&ValueType::String), ctx)?;
-            let p = emit_expr(&args[1], env, Some(&ValueType::String), ctx)?;
-            Ok(s.method("hasSuffix", vec![(None, p)]))
-        }
-        "contains?" => {
-            let coll_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
-            if coll_ty == Some(ValueType::String) {
-                let s = emit_expr(&args[0], env, Some(&ValueType::String), ctx)?;
-                let sub = emit_expr(&args[1], env, Some(&ValueType::String), ctx)?;
-                Ok(SwiftExpr::call(
-                    "RefinelRuntime.strContains",
-                    vec![(None, s), (None, sub)],
-                ))
-            } else {
-                let elem_ty = match &coll_ty {
-                    Some(ValueType::List(t)) => Some(t.as_ref()),
-                    _ => None,
-                };
-                let xs = emit_expr(&args[0], env, coll_ty.as_ref(), ctx)?;
-                let item = emit_expr_coerced(&args[1], env, elem_ty, ctx)?;
-                Ok(xs.method("contains", vec![(None, item)]))
-            }
-        }
-        "replace" => {
-            let s = emit_expr(&args[0], env, Some(&ValueType::String), ctx)?;
-            let from = emit_expr(&args[1], env, Some(&ValueType::String), ctx)?;
-            let to = emit_expr(&args[2], env, Some(&ValueType::String), ctx)?;
-            Ok(s.method(
-                "replacingOccurrences",
-                vec![(Some("of"), from), (Some("with"), to)],
-            ))
-        }
-        "split" => {
-            let s = emit_expr(&args[0], env, Some(&ValueType::String), ctx)?;
-            let sep = emit_expr(&args[1], env, Some(&ValueType::String), ctx)?;
-            Ok(SwiftExpr::call(
-                "RefinelRuntime.split",
-                vec![(None, s), (None, sep)],
-            ))
-        }
-        "join" => {
-            let list_ty = ValueType::List(Box::new(ValueType::String));
-            let xs = emit_expr(&args[0], env, Some(&list_ty), ctx)?;
-            let sep = emit_expr(&args[1], env, Some(&ValueType::String), ctx)?;
-            Ok(xs.method("joined", vec![(Some("separator"), sep)]))
-        }
-        "parse-int" => Ok(SwiftExpr::call(
-            "RefinelRuntime.parseInt",
-            vec![(
-                None,
-                emit_expr(&args[0], env, Some(&ValueType::String), ctx)?,
-            )],
-        )),
-        "parse-float" => Ok(SwiftExpr::call(
-            "RefinelRuntime.parseFloat",
-            vec![(
-                None,
-                emit_expr(&args[0], env, Some(&ValueType::String), ctx)?,
-            )],
-        )),
-        "len" => {
-            let arg_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
-            let a = emit_expr(&args[0], env, arg_ty.as_ref(), ctx)?;
-            if arg_ty == Some(ValueType::String) {
-                Ok(a.grouped().member("unicodeScalars").member("count"))
-            } else {
-                Ok(a.member("count"))
-            }
-        }
-        "substring" => {
-            let s = emit_expr(&args[0], env, Some(&ValueType::String), ctx)?;
-            let start = emit_expr(&args[1], env, Some(&ValueType::Int), ctx)?;
-            let end = emit_expr(&args[2], env, Some(&ValueType::Int), ctx)?;
-            Ok(SwiftExpr::call(
-                "RefinelRuntime.substring",
-                vec![(None, s), (None, start), (None, end)],
-            ))
-        }
-        "index-of" => {
-            let s = emit_expr(&args[0], env, Some(&ValueType::String), ctx)?;
-            let needle = emit_expr(&args[1], env, Some(&ValueType::String), ctx)?;
-            Ok(SwiftExpr::call(
-                "RefinelRuntime.indexOf",
-                vec![(None, s), (None, needle)],
-            ))
-        }
-        "empty?" => Ok(emit_expr(&args[0], env, None, ctx)?.member("isEmpty")),
-        "first" | "last" => {
-            let exp_list = match expected {
-                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
-                _ => None,
-            };
-            Ok(emit_expr(&args[0], env, exp_list.as_ref(), ctx)?.member(name))
-        }
-        "nth" => {
-            let exp_list = match expected {
-                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
-                _ => None,
-            };
-            let xs = emit_expr(&args[0], env, exp_list.as_ref(), ctx)?;
-            let idx = emit_expr(&args[1], env, Some(&ValueType::Int), ctx)?;
-            Ok(SwiftExpr::call(
-                "RefinelRuntime.nth",
-                vec![(None, xs), (None, idx)],
-            ))
-        }
-        "append" => {
-            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, expected);
-            let elem_ty = match list_ty.as_ref().or(expected) {
-                Some(ValueType::List(t)) => Some(t.as_ref()),
-                _ => None,
-            };
-            let xs = emit_expr(&args[0], env, list_ty.as_ref().or(expected), ctx)?;
-            let item = emit_expr_coerced(&args[1], env, elem_ty, ctx)?;
-            Ok(SwiftExpr::call(
-                "RefinelRuntime.append",
-                vec![(None, xs), (None, item)],
-            ))
-        }
-        "concat" => {
-            let a = emit_expr(&args[0], env, expected, ctx)?;
-            let b = emit_expr(&args[1], env, expected, ctx)?;
-            Ok(SwiftExpr::binary("+", a, b).grouped())
-        }
-        "reverse" => {
-            let xs = emit_expr(&args[0], env, expected, ctx)?;
-            Ok(SwiftExpr::call(
-                "Array",
-                vec![(None, xs.method("reversed", vec![]))],
-            ))
-        }
-        "take" | "drop" => {
-            let xs = emit_expr(&args[0], env, expected, ctx)?;
-            let n = emit_expr(&args[1], env, Some(&ValueType::Int), ctx)?;
-            Ok(SwiftExpr::call(
-                format!("RefinelRuntime.{name}"),
-                vec![(None, xs), (None, n)],
-            ))
-        }
-        "map" => {
-            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
-            let elem_ty = match &list_ty {
-                Some(ValueType::List(t)) => Some(t.as_ref()),
-                _ => None,
-            };
-            let out_elem = match expected {
-                Some(ValueType::List(t)) => Some(t.as_ref()),
-                _ => None,
-            };
-            let xs = emit_expr(&args[0], env, list_ty.as_ref(), ctx)?;
-            let cb = emit_swift_unary_cb(&args[1], elem_ty, out_elem, env, ctx)?;
-            Ok(xs.method("map", vec![(None, cb)]))
-        }
-        "filter" => {
-            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, expected);
-            let elem_ty = match list_ty.as_ref().or(expected) {
-                Some(ValueType::List(t)) => Some(t.as_ref()),
-                _ => None,
-            };
-            let xs = emit_expr(&args[0], env, list_ty.as_ref().or(expected), ctx)?;
-            let cb = emit_swift_unary_cb(&args[1], elem_ty, Some(&ValueType::Bool), env, ctx)?;
-            Ok(xs.method("filter", vec![(None, cb)]))
-        }
-        "find" => {
-            let exp_list = match expected {
-                Some(ValueType::Option(t)) => Some(ValueType::List(t.clone())),
-                _ => None,
-            };
-            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, exp_list.as_ref());
-            let elem_ty = match list_ty.as_ref().or(exp_list.as_ref()) {
-                Some(ValueType::List(t)) => Some(t.as_ref()),
-                _ => None,
-            };
-            let xs = emit_expr(&args[0], env, list_ty.as_ref().or(exp_list.as_ref()), ctx)?;
-            let cb = emit_swift_unary_cb(&args[1], elem_ty, Some(&ValueType::Bool), env, ctx)?;
-            Ok(xs.method("first", vec![(Some("where"), cb)]))
-        }
-        "any?" => {
-            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
-            let elem_ty = match &list_ty {
-                Some(ValueType::List(t)) => Some(t.as_ref()),
-                _ => None,
-            };
-            let xs = emit_expr(&args[0], env, list_ty.as_ref(), ctx)?;
-            let cb = emit_swift_unary_cb(&args[1], elem_ty, Some(&ValueType::Bool), env, ctx)?;
-            Ok(xs.method("contains", vec![(Some("where"), cb)]))
-        }
-        "all?" => {
-            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
-            let elem_ty = match &list_ty {
-                Some(ValueType::List(t)) => Some(t.as_ref()),
-                _ => None,
-            };
-            let xs = emit_expr(&args[0], env, list_ty.as_ref(), ctx)?;
-            let cb = emit_swift_unary_cb(&args[1], elem_ty, Some(&ValueType::Bool), env, ctx)?;
-            Ok(xs.method("allSatisfy", vec![(None, cb)]))
-        }
-        "sort-by" | "sort-by-desc" => {
-            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, expected);
-            let elem_ty = match list_ty.as_ref().or(expected) {
-                Some(ValueType::List(t)) => Some(t.as_ref()),
-                _ => None,
-            };
-            let xs = emit_expr(&args[0], env, list_ty.as_ref().or(expected), ctx)?;
-            let cb = emit_swift_unary_cb(&args[1], elem_ty, None, env, ctx)?;
-            let callee = if name == "sort-by" {
-                "RefinelRuntime.sortBy"
-            } else {
-                "RefinelRuntime.sortByDesc"
-            };
-            Ok(SwiftExpr::call(callee, vec![(None, xs), (None, cb)]))
-        }
-        "fold" => {
-            let list_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
-            let elem_ty = match &list_ty {
-                Some(ValueType::List(t)) => Some(t.as_ref()),
-                _ => None,
-            };
-            let init_ty = infer_expr_type(ctx.app, ctx.screen, &args[1], env, expected);
-            let acc_ty = init_ty.as_ref().or(expected);
-            let xs = emit_expr(&args[0], env, list_ty.as_ref(), ctx)?;
-            let init = emit_expr_coerced(&args[1], env, acc_ty, ctx)?;
-            let cb = emit_swift_binary_cb(&args[2], acc_ty, elem_ty, acc_ty, env, ctx)?;
-            Ok(xs.method("reduce", vec![(None, init), (None, cb)]))
-        }
-        "is-ok" => Ok(emit_expr(&args[0], env, None, ctx)?.member("isOk")),
-        "is-err" => Ok(emit_expr(&args[0], env, None, ctx)?.member("isErr")),
-        "is-some" => {
-            Ok(
-                SwiftExpr::binary("!=", emit_expr(&args[0], env, None, ctx)?, SwiftExpr::Nil)
-                    .grouped(),
-            )
-        }
-        "is-none" => {
-            Ok(
-                SwiftExpr::binary("==", emit_expr(&args[0], env, None, ctx)?, SwiftExpr::Nil)
-                    .grouped(),
-            )
-        }
-        "unwrap-or" => {
-            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
-            match &src_ty {
-                Some(ValueType::Result { ok, .. }) => {
-                    let r = emit_expr(&args[0], env, src_ty.as_ref(), ctx)?;
-                    let def = emit_expr_coerced(&args[1], env, Some(ok.as_ref()), ctx)?;
-                    Ok(r.method("unwrapOr", vec![(None, def)]))
-                }
-                _ => {
-                    let inner_ty = match &src_ty {
-                        Some(ValueType::Option(t)) => Some(t.as_ref()),
-                        _ => expected,
-                    };
-                    let o = emit_expr(&args[0], env, src_ty.as_ref(), ctx)?;
-                    let def = emit_expr_coerced(&args[1], env, inner_ty, ctx)?;
-                    Ok(SwiftExpr::call(
-                        "RefinelRuntime.optionUnwrapOr",
-                        vec![(None, o), (None, def)],
-                    ))
-                }
-            }
-        }
-        "map-ok" => {
-            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
-            let ok_ty = match &src_ty {
-                Some(ValueType::Result { ok, .. }) => Some(ok.as_ref()),
-                _ => None,
-            };
-            let exp_ok = match expected {
-                Some(ValueType::Result { ok, .. }) => Some(ok.as_ref()),
-                _ => None,
-            };
-            let r = emit_expr(&args[0], env, src_ty.as_ref(), ctx)?;
-            let cb = emit_swift_unary_cb(&args[1], ok_ty, exp_ok, env, ctx)?;
-            Ok(r.method("mapOk", vec![(None, cb)]))
-        }
-        "map-err" => {
-            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
-            let err_ty = match &src_ty {
-                Some(ValueType::Result { err, .. }) => Some(err.as_ref()),
-                _ => None,
-            };
-            let exp_err = match expected {
-                Some(ValueType::Result { err, .. }) => Some(err.as_ref()),
-                _ => None,
-            };
-            let r = emit_expr(&args[0], env, src_ty.as_ref(), ctx)?;
-            let cb = emit_swift_unary_cb(&args[1], err_ty, exp_err, env, ctx)?;
-            Ok(r.method("mapErr", vec![(None, cb)]))
-        }
-        "map-some" => {
-            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
-            let inner_ty = match &src_ty {
-                Some(ValueType::Option(t)) => Some(t.as_ref()),
-                _ => None,
-            };
-            let exp_inner = match expected {
-                Some(ValueType::Option(t)) => Some(t.as_ref()),
-                _ => None,
-            };
-            let o = emit_expr(&args[0], env, src_ty.as_ref(), ctx)?;
-            let cb = emit_swift_unary_cb(&args[1], inner_ty, exp_inner, env, ctx)?;
-            Ok(SwiftExpr::call(
-                "RefinelRuntime.optionMap",
-                vec![(None, o), (None, cb)],
-            ))
-        }
-        "and-then" => {
-            let src_ty = infer_expr_type(ctx.app, ctx.screen, &args[0], env, None);
-            match &src_ty {
-                Some(ValueType::Result { ok, .. }) => {
-                    let r = emit_expr(&args[0], env, src_ty.as_ref(), ctx)?;
-                    let cb = emit_swift_unary_cb(&args[1], Some(ok.as_ref()), expected, env, ctx)?;
-                    Ok(r.method("andThen", vec![(None, cb)]))
-                }
-                _ => {
-                    let inner_ty = match &src_ty {
-                        Some(ValueType::Option(t)) => Some(t.as_ref()),
-                        _ => None,
-                    };
-                    let o = emit_expr(&args[0], env, src_ty.as_ref(), ctx)?;
-                    let cb = emit_swift_unary_cb(&args[1], inner_ty, expected, env, ctx)?;
-                    Ok(SwiftExpr::call(
-                        "RefinelRuntime.optionAndThen",
-                        vec![(None, o), (None, cb)],
-                    ))
-                }
-            }
-        }
-        other => Err(CompileError::Internal(format!(
-            "unsupported pure built-in '{other}' in swiftui target"
-        ))),
-    }
-}
-
 pub(crate) fn capability_is_async(capability: &str) -> bool {
     matches!(
         capability,
@@ -1364,13 +797,6 @@ pub(crate) fn capability_is_async(capability: &str) -> bool {
             | "device/uuid"
             | "clock/now-ms"
     )
-}
-
-pub(crate) fn prop_keyword<'a>(node: &'a ViewNode, prop_name: &str) -> Option<&'a str> {
-    node.prop(prop_name).and_then(|p| match &p.value {
-        PropValue::Literal(LiteralValue::Keyword(kw)) => Some(kw.as_str()),
-        _ => None,
-    })
 }
 
 pub(crate) fn swift_known_sf_symbol(icon_name: &str) -> Option<&'static str> {

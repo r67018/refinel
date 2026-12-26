@@ -13,13 +13,56 @@ use refinel_core::view_ir::*;
 
 pub struct DatePickerComponent;
 
-impl NativeComponent for DatePickerComponent {
-    type Ir<'a> = DatePickerIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct DatePickerReceipt {
+    pub bind: crate::PropReceipt,
+    pub min: crate::PropReceipt,
+    pub max: crate::PropReceipt,
+    pub placeholder: crate::PropReceipt,
+    pub on_change: crate::PropReceipt,
+    pub disabled: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+    pub accent: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::DatePicker];
+fn date_picker_swiftui_receipt(ir: &DatePickerIr<'_>) -> DatePickerReceipt {
+    DatePickerReceipt {
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        min: crate::emit::swiftui::emit_prop_receipt(&ir.min),
+        max: crate::emit::swiftui::emit_prop_receipt(&ir.max),
+        placeholder: crate::emit::swiftui::emit_prop_receipt(&ir.placeholder),
+        on_change: crate::emit::swiftui::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::swiftui::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+        accent: crate::emit::swiftui::emit_prop_receipt(&ir.accent),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn date_picker_compose_receipt(ir: &DatePickerIr<'_>) -> DatePickerReceipt {
+    DatePickerReceipt {
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        min: crate::emit::compose::emit_prop_receipt(&ir.min),
+        max: crate::emit::compose::emit_prop_receipt(&ir.max),
+        placeholder: crate::emit::compose::emit_prop_receipt(&ir.placeholder),
+        on_change: crate::emit::compose::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::compose::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+        accent: crate::emit::compose::emit_prop_receipt(&ir.accent),
+    }
+}
+
+impl DatePickerComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &DatePickerIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -143,8 +186,8 @@ impl NativeComponent for DatePickerComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &DatePickerIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -342,14 +385,14 @@ impl NativeComponent for DatePickerComponent {
                         ret_ty: "Boolean",
                         body: vec![
                             KotlinStmt::IfElse {
-                                cond: KotlinExpr::binary(
+                                cond: KotlinExpr::ui_binary(
                                     "&&",
-                                    KotlinExpr::binary(
+                                    KotlinExpr::ui_binary(
                                         "!=",
                                         KotlinExpr::sym("__dpMinMillis"),
                                         KotlinExpr::Null,
                                     ),
-                                    KotlinExpr::binary(
+                                    KotlinExpr::ui_binary(
                                         "<",
                                         KotlinExpr::sym("utcTimeMillis"),
                                         KotlinExpr::sym("__dpMinMillis"),
@@ -364,14 +407,14 @@ impl NativeComponent for DatePickerComponent {
                                 brace_single: false,
                             },
                             KotlinStmt::IfElse {
-                                cond: KotlinExpr::binary(
+                                cond: KotlinExpr::ui_binary(
                                     "&&",
-                                    KotlinExpr::binary(
+                                    KotlinExpr::ui_binary(
                                         "!=",
                                         KotlinExpr::sym("__dpMaxMillis"),
                                         KotlinExpr::Null,
                                     ),
-                                    KotlinExpr::binary(
+                                    KotlinExpr::ui_binary(
                                         ">",
                                         KotlinExpr::sym("utcTimeMillis"),
                                         KotlinExpr::sym("__dpMaxMillis"),
@@ -400,14 +443,14 @@ impl NativeComponent for DatePickerComponent {
                             KotlinStmt::val("minY", year_of("__dpMinMillis")),
                             KotlinStmt::val("maxY", year_of("__dpMaxMillis")),
                             KotlinStmt::IfElse {
-                                cond: KotlinExpr::binary(
+                                cond: KotlinExpr::ui_binary(
                                     "&&",
-                                    KotlinExpr::binary(
+                                    KotlinExpr::ui_binary(
                                         "!=",
                                         KotlinExpr::sym("minY"),
                                         KotlinExpr::Null,
                                     ),
-                                    KotlinExpr::binary(
+                                    KotlinExpr::ui_binary(
                                         "<",
                                         KotlinExpr::sym("year"),
                                         KotlinExpr::sym("minY"),
@@ -422,14 +465,14 @@ impl NativeComponent for DatePickerComponent {
                                 brace_single: false,
                             },
                             KotlinStmt::IfElse {
-                                cond: KotlinExpr::binary(
+                                cond: KotlinExpr::ui_binary(
                                     "&&",
-                                    KotlinExpr::binary(
+                                    KotlinExpr::ui_binary(
                                         "!=",
                                         KotlinExpr::sym("maxY"),
                                         KotlinExpr::Null,
                                     ),
-                                    KotlinExpr::binary(
+                                    KotlinExpr::ui_binary(
                                         ">",
                                         KotlinExpr::sym("year"),
                                         KotlinExpr::sym("maxY"),
@@ -659,7 +702,7 @@ impl NativeComponent for DatePickerComponent {
                 )),
                 ComposeBodyItem::Node(trigger_box),
                 ComposeBodyItem::Node(ComposeNode::IfElse {
-                    cond: KotlinExpr::binary(
+                    cond: KotlinExpr::ui_binary(
                         "&&",
                         KotlinExpr::sym(&open_var),
                         KotlinExpr::not_grouped(disabled_expr),
@@ -674,7 +717,7 @@ impl NativeComponent for DatePickerComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "date_picker_bounds_and_disabled",
             rfl: r##"(app DatePickerContractApp
@@ -720,5 +763,35 @@ impl NativeComponent for DatePickerComponent {
             swift_must_contain: &["RefinelDatePickerView(", ".disabled(locked)"],
             compose_must_contain: &["DatePickerDialog(", "enabled = !(locked)"],
         }]
+    }
+}
+
+impl NativeComponent for DatePickerComponent {
+    type Ir<'a> = DatePickerIr<'a>;
+    type Receipt = DatePickerReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::DatePicker];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, date_picker_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, date_picker_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

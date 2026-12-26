@@ -1,4 +1,4 @@
-use crate::component_trait::NativeComponent;
+use crate::component_trait::{ChildItemComponent, NativeComponent};
 use crate::compose::ast::{
     ComposeArgValue, ComposeBodyItem, ComposeComponentOut, ComposeDep, ComposeLambda,
     ComposeModChain, ComposeNode, KotlinArg, KotlinExpr, KotlinStmt, KotlinWhenCond,
@@ -16,13 +16,47 @@ use std::collections::HashMap;
 
 pub struct TabsComponent;
 
-impl NativeComponent for TabsComponent {
-    type Ir<'a> = TabsIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct TabsReceipt {
+    pub bind: crate::PropReceipt,
+    pub position: crate::PropReceipt,
+    pub on_change: crate::PropReceipt,
+    pub accent: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Tabs];
+fn tabs_swiftui_receipt(ir: &TabsIr<'_>) -> TabsReceipt {
+    TabsReceipt {
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        position: crate::emit::swiftui::emit_prop_receipt(&ir.position),
+        on_change: crate::emit::swiftui::emit_prop_receipt(&ir.on_change),
+        accent: crate::emit::swiftui::emit_prop_receipt(&ir.accent),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn tabs_compose_receipt(ir: &TabsIr<'_>) -> TabsReceipt {
+    TabsReceipt {
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        position: crate::emit::compose::emit_prop_receipt(&ir.position),
+        on_change: crate::emit::compose::emit_prop_receipt(&ir.on_change),
+        accent: crate::emit::compose::emit_prop_receipt(&ir.accent),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+    }
+}
+
+impl TabsComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &TabsIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -35,25 +69,19 @@ impl NativeComponent for TabsComponent {
             on_change,
             accent,
             typography,
-            tabs,
+            tab_items,
         } = ir;
         let ctx = c.ctx;
         let app = ctx.app;
         let env = c.env;
         let actions = c.actions;
-        let is_root = c.is_root;
         let node_id = c.node_id;
         let (_raw, state_ref, _binding_expr) = emit_swift_state_bind_prop(ctx, bind, "tabs")?;
         let is_bottom_default = position.static_keyword() == Some("bottom");
         let has_accent = accent.is_present();
         let accent_val = emit_prop_color(ctx, accent, env, SwiftExpr::sym("Color.accentColor"))?;
-        let tab_pairs: Vec<(&TabIr<'a>, &NormalizedNode<'a>)> = tabs
-            .iter()
-            .filter_map(|t| match &t.kind {
-                ViewIrKind::Tab(tir) => Some((tir, t)),
-                _ => None,
-            })
-            .collect();
+        let tab_pairs: Vec<(&TabIr<'a>, &ChildItemIr<'a, TabIr<'a>>)> =
+            tab_items.iter().map(|t| (&t.ir, t)).collect();
         let any_tab_has_accent =
             has_accent || tab_pairs.iter().any(|(tir, _)| tir.accent.is_present());
         let tab_label_size = emit_prop_size_with_inherited_swift(ctx, &typography.size, 14, env)?;
@@ -86,6 +114,7 @@ impl NativeComponent for TabsComponent {
         let mut tab_static_disabled: Vec<Option<bool>> = Vec::with_capacity(tab_pairs.len());
         let mut tab_accents: Vec<Option<SwiftExpr>> = Vec::with_capacity(tab_pairs.len());
         for (tir, _) in &tab_pairs {
+            let _tab_receipt = tab_swiftui_receipt(tir);
             let val_expr =
                 emit_prop_string(ctx, &tir.value, env, SwiftExpr::LitStr(String::new()))?;
             tab_vals.push(val_expr);
@@ -128,7 +157,7 @@ impl NativeComponent for TabsComponent {
                 for (idx, acc_opt) in tab_accents.iter().enumerate() {
                     if let Some(acc) = acc_opt {
                         stmts.push(SwiftStmt::IfElse {
-                            cond: SwiftExpr::binary(
+                            cond: SwiftExpr::ui_binary(
                                 "==",
                                 SwiftExpr::sym(&active_tab_var),
                                 tab_vals[idx].clone(),
@@ -157,12 +186,12 @@ impl NativeComponent for TabsComponent {
                 value: state_ref.clone(),
             }];
             let mut match_cond =
-                SwiftExpr::binary("==", SwiftExpr::sym("__cur"), tab_vals[0].clone());
+                SwiftExpr::ui_binary("==", SwiftExpr::sym("__cur"), tab_vals[0].clone());
             for v in &tab_vals[1..] {
-                match_cond = SwiftExpr::binary(
+                match_cond = SwiftExpr::ui_binary(
                     "||",
                     match_cond,
-                    SwiftExpr::binary("==", SwiftExpr::sym("__cur"), v.clone()),
+                    SwiftExpr::ui_binary("==", SwiftExpr::sym("__cur"), v.clone()),
                 );
             }
             active_stmts.push(SwiftStmt::IfElse {
@@ -183,7 +212,7 @@ impl NativeComponent for TabsComponent {
                     None => {
                         if let Some(dis_expr) = &tab_disabled[idx] {
                             active_stmts.push(SwiftStmt::IfElse {
-                                cond: SwiftExpr::unary("!", dis_expr.clone().grouped()),
+                                cond: SwiftExpr::ui_unary("!", dis_expr.clone().grouped()),
                                 then_body: vec![SwiftStmt::Return(Some(val_lit.clone()))],
                                 else_body: None,
                                 inline_single: true,
@@ -209,16 +238,20 @@ impl NativeComponent for TabsComponent {
                 .enumerate()
                 .filter_map(
                     |(idx, val_lit)| match (tab_static_disabled[idx], &tab_disabled[idx]) {
-                        (Some(true), _) => Some(SwiftExpr::binary(
+                        (Some(true), _) => Some(SwiftExpr::ui_binary(
                             "==",
                             SwiftExpr::sym("__next"),
                             val_lit.clone(),
                         )),
                         (Some(false), _) => None,
                         (None, Some(dis_expr)) => Some(
-                            SwiftExpr::binary(
+                            SwiftExpr::ui_binary(
                                 "&&",
-                                SwiftExpr::binary("==", SwiftExpr::sym("__next"), val_lit.clone()),
+                                SwiftExpr::ui_binary(
+                                    "==",
+                                    SwiftExpr::sym("__next"),
+                                    val_lit.clone(),
+                                ),
                                 dis_expr.clone().grouped(),
                             )
                             .grouped(),
@@ -231,7 +264,7 @@ impl NativeComponent for TabsComponent {
             if let Some(first_term) = disabled_guard_terms.first() {
                 let mut guard_cond = first_term.clone();
                 for t in &disabled_guard_terms[1..] {
-                    guard_cond = SwiftExpr::binary("||", guard_cond, t.clone());
+                    guard_cond = SwiftExpr::ui_binary("||", guard_cond, t.clone());
                 }
                 set_stmts.push(SwiftStmt::IfElse {
                     cond: guard_cond,
@@ -250,7 +283,7 @@ impl NativeComponent for TabsComponent {
                 assign_body.push(replay_bump_stmt(target));
             }
             set_stmts.push(SwiftStmt::IfElse {
-                cond: SwiftExpr::binary("!=", state_ref.clone(), SwiftExpr::sym("__next")),
+                cond: SwiftExpr::ui_binary("!=", state_ref.clone(), SwiftExpr::sym("__next")),
                 then_body: assign_body,
                 else_body: None,
                 inline_single: false,
@@ -283,89 +316,6 @@ impl NativeComponent for TabsComponent {
                     ],
                 },
             }));
-
-            let build_native_tab_view =
-                |lower: &mut SwiftLowerCtx<'_, 'a>| -> Result<SwiftView, CompileError> {
-                    let mut tv_items = Vec::with_capacity(tab_pairs.len());
-                    for (idx, (tir, _)) in tab_pairs.iter().enumerate() {
-                        let val_lit = &tab_vals[idx];
-                        let tab_has_tr = tir
-                            .children
-                            .iter()
-                            .any(|ch| lower.norm_if_transition_spec(ch).is_some());
-                        let wrap_body = tir.children.len() != 1
-                            || tab_has_tr
-                            || matches!(
-                                tir.children[0].effective_kind,
-                                ViewKind::If | ViewKind::For
-                            );
-                        let mut tab_view = if wrap_body {
-                            let mut v_items = Vec::with_capacity(tir.children.len());
-                            for child in &tir.children {
-                                v_items.push(SwiftBodyItem::View(lower.lower_norm_child(
-                                    child,
-                                    &tab_child_ctx,
-                                    env,
-                                    false,
-                                )?));
-                            }
-                            let child_refs: Vec<&NormalizedNode<'a>> =
-                                tir.children.iter().collect();
-                            let tr_mods =
-                                lower.child_transition_animations(&tab_child_ctx, &child_refs)?;
-                            SwiftView::block_call(
-                                "VStack",
-                                vec![
-                                    (Some("alignment"), SwiftExpr::DotCase("leading")),
-                                    (Some("spacing"), SwiftExpr::LitInt(0)),
-                                ],
-                                v_items,
-                            )
-                            .with_modifiers(tr_mods)
-                        } else {
-                            lower.lower_norm_child(&tir.children[0], &tab_child_ctx, env, false)?
-                        };
-                        let label_view = TabComponent::emit_swift_tab_item_label(
-                            tir,
-                            val_lit,
-                            typography,
-                            &tab_label_font,
-                            &tab_label_fg,
-                            tab_has_font,
-                            tab_has_color,
-                            &tab_typo_mods,
-                            ctx,
-                            env,
-                        )?;
-                        tab_view = tab_view.with_modifiers([
-                            SwiftMod::closure(
-                                "tabItem",
-                                vec![],
-                                None,
-                                vec![SwiftBodyItem::View(label_view)],
-                            ),
-                            SwiftMod::call("tag", vec![(None, val_lit.clone())]),
-                        ]);
-                        tv_items.push(SwiftBodyItem::View(tab_view));
-                    }
-                    let mut tv_mods = Vec::new();
-                    if !is_root && !norm.style.height.is_present() {
-                        // Prevent nested TabView inside VStack/ScrollView from collapsing to 0 height.
-                        tv_mods.push(SwiftMod::call(
-                            "frame",
-                            vec![(Some("minHeight"), SwiftExpr::LitInt(160))],
-                        ));
-                    }
-                    if let Some(acc) = &active_accent_expr {
-                        tv_mods.push(SwiftMod::call("tint", vec![(None, acc.clone())]));
-                    }
-                    Ok(SwiftView::block_call(
-                        "TabView",
-                        vec![(Some("selection"), SwiftExpr::sym(&tab_binding_var))],
-                        tv_items,
-                    )
-                    .with_modifiers(tv_mods))
-                };
 
             let build_segmented_tab_picker = || -> Result<SwiftView, CompileError> {
                 let mut picker_items = Vec::with_capacity(tab_pairs.len());
@@ -452,7 +402,11 @@ impl NativeComponent for TabsComponent {
                         .with_modifiers(tr_mods)
                     };
                     branches.push((
-                        SwiftExpr::binary("==", SwiftExpr::sym(&active_tab_var), val_lit.clone()),
+                        SwiftExpr::ui_binary(
+                            "==",
+                            SwiftExpr::sym(&active_tab_var),
+                            val_lit.clone(),
+                        ),
                         vec![SwiftBodyItem::View(branch_view)],
                     ));
                 }
@@ -479,10 +433,84 @@ impl NativeComponent for TabsComponent {
                 }
             };
 
+            let build_custom_tab_view = |lower: &mut SwiftLowerCtx<'_, 'a>,
+                                         is_bottom: bool|
+             -> Result<SwiftView, CompileError> {
+                let mut header_items = Vec::with_capacity(tab_pairs.len());
+                for (idx, (tir, tnorm)) in tab_pairs.iter().enumerate() {
+                    let val_lit = &tab_vals[idx];
+                    let tab_id_expr = emit_swift_view_id_expr(tnorm.id, lower.loop_entries);
+                    let label_view = TabComponent::emit_swift_tab_item_label(
+                        tir,
+                        val_lit,
+                        typography,
+                        &tab_label_font,
+                        &tab_label_fg,
+                        tab_has_font,
+                        tab_has_color,
+                        &tab_typo_mods,
+                        ctx,
+                        env,
+                    )?;
+                    let action = SwiftExpr::Closure {
+                        params: None,
+                        ret_ty: None,
+                        body: vec![SwiftStmt::Assign {
+                            target: SwiftExpr::sym(&tab_binding_var).member("wrappedValue"),
+                            op: "=",
+                            value: val_lit.clone(),
+                        }],
+                        multiline: false,
+                    };
+                    let mut button = SwiftView::block_call(
+                        "Button",
+                        vec![(Some("action"), action)],
+                        vec![SwiftBodyItem::View(label_view)],
+                    )
+                    .with_modifiers([
+                        SwiftMod::call("buttonStyle", vec![(None, SwiftExpr::DotCase("plain"))]),
+                        SwiftMod::call(
+                            "frame",
+                            vec![(Some("maxWidth"), SwiftExpr::DotCase("infinity"))],
+                        ),
+                        SwiftMod::call("id", vec![(None, tab_id_expr)]),
+                    ]);
+                    if let Some(dis) = &tab_disabled[idx] {
+                        button = button.with_modifiers([SwiftMod::call(
+                            "disabled",
+                            vec![(None, dis.clone())],
+                        )]);
+                    }
+                    header_items.push(SwiftBodyItem::View(button));
+                }
+                let header = SwiftView::block_call(
+                    "HStack",
+                    vec![(Some("spacing"), SwiftExpr::LitInt(0))],
+                    header_items,
+                );
+                let body = build_tab_body(lower, is_bottom)?;
+                let mut items = Vec::new();
+                if is_bottom {
+                    items.push(SwiftBodyItem::View(body));
+                    items.push(SwiftBodyItem::View(header));
+                } else {
+                    items.push(SwiftBodyItem::View(header));
+                    items.push(SwiftBodyItem::View(body));
+                }
+                Ok(SwiftView::block_call(
+                    "VStack",
+                    vec![
+                        (Some("alignment"), SwiftExpr::DotCase("leading")),
+                        (Some("spacing"), SwiftExpr::LitInt(0)),
+                    ],
+                    items,
+                ))
+            };
+
             let build_for_edge = |lower: &mut SwiftLowerCtx<'_, 'a>,
                                   is_bottom: bool|
              -> Result<SwiftView, CompileError> {
-                let native = build_native_tab_view(lower)?;
+                let custom = build_custom_tab_view(lower, is_bottom)?;
                 let picker = build_segmented_tab_picker()?;
                 let body = build_tab_body(lower, is_bottom)?;
                 if is_bottom {
@@ -499,8 +527,8 @@ impl NativeComponent for TabsComponent {
                         ],
                     );
                     Ok(SwiftView::PlatformIf {
-                        cond: "os(iOS)",
-                        then_body: vec![SwiftBodyItem::View(native)],
+                        cond: "os(macOS) || targetEnvironment(macCatalyst)",
+                        then_body: vec![SwiftBodyItem::View(custom)],
                         else_body: Some(vec![SwiftBodyItem::View(fallback)]),
                         modifiers: Vec::new(),
                         hang_modifiers: false,
@@ -515,8 +543,8 @@ impl NativeComponent for TabsComponent {
                         vec![SwiftBodyItem::View(picker), SwiftBodyItem::View(body)],
                     );
                     Ok(SwiftView::PlatformIf {
-                        cond: "os(macOS)",
-                        then_body: vec![SwiftBodyItem::View(native)],
+                        cond: "os(macOS) || targetEnvironment(macCatalyst)",
+                        then_body: vec![SwiftBodyItem::View(custom)],
                         else_body: Some(vec![SwiftBodyItem::View(fallback)]),
                         modifiers: Vec::new(),
                         hang_modifiers: false,
@@ -555,8 +583,8 @@ impl NativeComponent for TabsComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &TabsIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -570,13 +598,11 @@ impl NativeComponent for TabsComponent {
             on_change,
             accent,
             typography,
-            tabs,
+            tab_items,
         } = ir;
         let ctx = c.ctx;
         let env = c.env;
         let key_suffix = c.key_suffix;
-        let child_scroll_v = c.child_scroll_v;
-        let child_scroll_h = c.child_scroll_h;
         let node_id = c.node_id;
         let (_raw_name, state_ident) = emit_compose_state_bind_prop(bind, "tabs")?;
         let state_sym = KotlinExpr::sym(&state_ident);
@@ -587,13 +613,8 @@ impl NativeComponent for TabsComponent {
             KotlinExpr::sym("RefinelTokens.defaultForeground"),
             env,
         )?;
-        let tab_pairs: Vec<(&TabIr<'a>, &NormalizedNode<'a>)> = tabs
-            .iter()
-            .filter_map(|t| match &t.kind {
-                ViewIrKind::Tab(tir) => Some((tir, t)),
-                _ => None,
-            })
-            .collect();
+        let tab_pairs: Vec<(&TabIr<'a>, &ChildItemIr<'a, TabIr<'a>>)> =
+            tab_items.iter().map(|t| (&t.ir, t)).collect();
         let parent_has_accent = accent.is_present();
         let any_tab_has_accent =
             parent_has_accent || tab_pairs.iter().any(|(tir, _)| tir.accent.is_present());
@@ -644,6 +665,7 @@ impl NativeComponent for TabsComponent {
         let mut tab_dis_exprs = Vec::with_capacity(tab_pairs.len());
         let mut tab_accent_exprs = Vec::with_capacity(tab_pairs.len());
         for (tir, _) in &tab_pairs {
+            let _tab_receipt = tab_swiftui_receipt(tir);
             let val_lit = emit_prop_string(
                 &ctx.emit,
                 &tir.value,
@@ -681,7 +703,7 @@ impl NativeComponent for TabsComponent {
                 method: "indexOfFirst".to_string(),
                 args: vec![],
                 params: None,
-                body: vec![KotlinStmt::Expr(KotlinExpr::unary(
+                body: vec![KotlinStmt::Expr(KotlinExpr::ui_unary(
                     "!",
                     KotlinExpr::sym("it"),
                 ))],
@@ -692,14 +714,14 @@ impl NativeComponent for TabsComponent {
             args: vec![],
             params: None,
             body: vec![KotlinStmt::Expr(KotlinExpr::if_else(
-                KotlinExpr::binary(">=", KotlinExpr::sym("it"), KotlinExpr::LitInt(0)),
+                KotlinExpr::ui_binary(">=", KotlinExpr::sym("it"), KotlinExpr::LitInt(0)),
                 KotlinExpr::sym("it"),
                 KotlinExpr::LitInt(0),
             ))],
             multiline: false,
         };
         let active_idx_expr = KotlinExpr::if_else(
-            KotlinExpr::binary(">=", matched_sym, KotlinExpr::LitInt(0)),
+            KotlinExpr::ui_binary(">=", matched_sym, KotlinExpr::LitInt(0)),
             KotlinExpr::sym(matched_var.clone()),
             first_enabled_idx,
         )
@@ -764,15 +786,9 @@ impl NativeComponent for TabsComponent {
                     ) {
                         continue;
                     }
-                    children.push(ComposeBodyItem::Node(lower.lower_norm_child(
-                        child,
-                        env,
-                        key_suffix,
-                        false,
-                        Some(ViewKind::VStack),
-                        child_scroll_v,
-                        child_scroll_h,
-                    )?));
+                    children.push(ComposeBodyItem::Node(
+                        lower.lower_norm_child(child, env, key_suffix, false)?,
+                    ));
                 }
                 let tab_col = ComposeNode::Call {
                     callee: "Column".to_string(),
@@ -850,7 +866,7 @@ impl NativeComponent for TabsComponent {
                         ComposeArgValue::Lambda(ComposeLambda {
                             params: Some("__tabPositions".to_string()),
                             body: vec![ComposeBodyItem::Node(ComposeNode::IfElse {
-                                cond: KotlinExpr::binary(
+                                cond: KotlinExpr::ui_binary(
                                     "<",
                                     active_sym.clone(),
                                     KotlinExpr::sym("__tabPositions.size"),
@@ -872,7 +888,7 @@ impl NativeComponent for TabsComponent {
                 }
                 let mut tab_items = Vec::with_capacity(tab_pairs.len());
                 for (i, (tir, tnorm)) in tab_pairs.iter().enumerate() {
-                    let tp = TabComponent::resolve_compose_props(
+                    let (tp, _tab_receipt) = TabComponent::resolve_compose_props(
                         tir, tnorm, &ctx.emit, env, lower, &size, &weight, &family, &fg, typography,
                     )?;
                     let tab_acc = &tab_accent_exprs[i];
@@ -889,7 +905,7 @@ impl NativeComponent for TabsComponent {
                             .grouped()
                             .method("copy", vec![(Some("alpha"), KotlinExpr::LitFloat(0.35))]),
                         KotlinExpr::if_else(
-                            KotlinExpr::binary("==", active_sym.clone(), idx_expr.clone()),
+                            KotlinExpr::ui_binary("==", active_sym.clone(), idx_expr.clone()),
                             tab_acc.clone(),
                             tp.tab_fg
                                 .clone()
@@ -903,7 +919,7 @@ impl NativeComponent for TabsComponent {
                         vec![
                             (
                                 Some("selected"),
-                                ComposeArgValue::Expr(KotlinExpr::binary(
+                                ComposeArgValue::Expr(KotlinExpr::ui_binary(
                                     "==",
                                     active_sym.clone(),
                                     idx_expr,
@@ -999,7 +1015,7 @@ impl NativeComponent for TabsComponent {
                 box_mod.push_expr_call("fillMaxWidth", vec![]);
                 let mut nav_items = Vec::with_capacity(tab_pairs.len());
                 for (i, (tir, tnorm)) in tab_pairs.iter().enumerate() {
-                    let tp = TabComponent::resolve_compose_props(
+                    let (tp, _tab_receipt) = TabComponent::resolve_compose_props(
                         tir, tnorm, &ctx.emit, env, lower, &size, &weight, &family, &fg, typography,
                     )?;
                     let tab_acc = &tab_accent_exprs[i];
@@ -1016,7 +1032,7 @@ impl NativeComponent for TabsComponent {
                             .grouped()
                             .method("copy", vec![(Some("alpha"), KotlinExpr::LitFloat(0.35))]),
                         KotlinExpr::if_else(
-                            KotlinExpr::binary("==", active_sym.clone(), idx_expr.clone()),
+                            KotlinExpr::ui_binary("==", active_sym.clone(), idx_expr.clone()),
                             tab_acc.clone(),
                             tp.tab_fg
                                 .clone()
@@ -1027,7 +1043,7 @@ impl NativeComponent for TabsComponent {
                     let mut n_args = vec![
                         (
                             Some("selected"),
-                            ComposeArgValue::Expr(KotlinExpr::binary(
+                            ComposeArgValue::Expr(KotlinExpr::ui_binary(
                                 "==",
                                 active_sym.clone(),
                                 idx_expr,
@@ -1206,7 +1222,7 @@ impl NativeComponent for TabsComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "tabs_switching_binding",
             rfl: r##"(app TabsContractApp
@@ -1246,6 +1262,36 @@ impl NativeComponent for TabsComponent {
     }
 }
 
+impl NativeComponent for TabsComponent {
+    type Ir<'a> = TabsIr<'a>;
+    type Receipt = TabsReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Tabs];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, tabs_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, tabs_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
+    }
+}
+
 pub(crate) struct ComposeTabProps {
     pub(crate) tab_tag: KotlinExpr,
     pub(crate) tab_label: Option<KotlinExpr>,
@@ -1278,6 +1324,35 @@ impl TabComponent {
             parent_text_transform
         };
         apply_swift_text_transform_for_prop(ctx, effective_tt, env, raw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_compose_props<'a>(
+        tir: &TabIr<'a>,
+        tnorm: &ChildItemIr<'a, TabIr<'a>>,
+        emit: &crate::compose::usage::EmitCtx<'a>,
+        env: &HashMap<&'a str, ValueType>,
+        c: &ComposeLowerCtx<'_, 'a>,
+        parent_size: &KotlinExpr,
+        parent_weight: &KotlinExpr,
+        parent_family: &KotlinExpr,
+        parent_fg: &KotlinExpr,
+        parent_typo: &ResolvedTypographySpec<'a>,
+    ) -> Result<(ComposeTabProps, TabReceipt), CompileError> {
+        let out = Self::resolve_compose_props_inner(
+            tir,
+            tnorm,
+            emit,
+            env,
+            c,
+            parent_size,
+            parent_weight,
+            parent_family,
+            parent_fg,
+            parent_typo,
+        )?;
+        Ok((out, tab_compose_receipt(tir)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1403,9 +1478,9 @@ impl TabComponent {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resolve_compose_props<'a>(
+    fn resolve_compose_props_inner<'a>(
         tir: &TabIr<'a>,
-        tnorm: &NormalizedNode<'a>,
+        tnorm: &ChildItemIr<'a, TabIr<'a>>,
         emit: &crate::compose::usage::EmitCtx<'a>,
         env: &HashMap<&'a str, ValueType>,
         c: &ComposeLowerCtx<'_, 'a>,
@@ -1476,58 +1551,54 @@ impl TabComponent {
 
 use refinel_core::ast::ValueType;
 
-impl NativeComponent for TabComponent {
+#[derive(Debug, Clone, Copy)]
+pub struct TabReceipt {
+    pub value: crate::PropReceipt,
+    pub label: crate::PropReceipt,
+    pub icon: crate::PropReceipt,
+    pub disabled: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub text_transform: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+    pub accent: crate::PropReceipt,
+}
+
+fn tab_swiftui_receipt(ir: &TabIr<'_>) -> TabReceipt {
+    TabReceipt {
+        value: crate::emit::swiftui::emit_prop_receipt(&ir.value),
+        label: crate::emit::swiftui::emit_prop_receipt(&ir.label),
+        icon: crate::emit::swiftui::emit_prop_receipt(&ir.icon),
+        disabled: crate::emit::swiftui::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        text_transform: crate::emit::swiftui::emit_prop_receipt(&ir.typography.text_transform),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+        accent: crate::emit::swiftui::emit_prop_receipt(&ir.accent),
+    }
+}
+
+fn tab_compose_receipt(ir: &TabIr<'_>) -> TabReceipt {
+    TabReceipt {
+        value: crate::emit::compose::emit_prop_receipt(&ir.value),
+        label: crate::emit::compose::emit_prop_receipt(&ir.label),
+        icon: crate::emit::compose::emit_prop_receipt(&ir.icon),
+        disabled: crate::emit::compose::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        text_transform: crate::emit::compose::emit_prop_receipt(&ir.typography.text_transform),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+        accent: crate::emit::compose::emit_prop_receipt(&ir.accent),
+    }
+}
+
+impl ChildItemComponent for TabComponent {
     type Ir<'a> = TabIr<'a>;
-
+    type Receipt = TabReceipt;
     const KINDS: &'static [ViewKind] = &[ViewKind::Tab];
-
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
-        _norm: &NormalizedNode<'a>,
-        _c: &mut SwiftLowerCtx<'_, 'a>,
-    ) -> Result<SwiftComponentOut, CompileError> {
-        let TabIr {
-            value,
-            label,
-            icon,
-            disabled,
-            accent,
-            typography,
-            children,
-        } = ir;
-        let _has_content = value.is_present()
-            || label.is_present()
-            || icon.is_present()
-            || disabled.is_present()
-            || accent.is_present()
-            || typography.size.is_present()
-            || !children.is_empty();
-        Ok(SwiftComponentOut::Structural(SwiftView::None))
-    }
-
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
-        _norm: &NormalizedNode<'a>,
-        _c: &mut ComposeLowerCtx<'_, 'a>,
-    ) -> Result<ComposeComponentOut, CompileError> {
-        let TabIr {
-            value,
-            label,
-            icon,
-            disabled,
-            accent,
-            typography,
-            children,
-        } = ir;
-        let _has_content = value.is_present()
-            || label.is_present()
-            || icon.is_present()
-            || disabled.is_present()
-            || accent.is_present()
-            || typography.size.is_present()
-            || !children.is_empty();
-        Ok(ComposeComponentOut::Structural(ComposeNode::Empty))
-    }
 
     fn contract_tests() -> &'static [ComponentContract] {
         &[ComponentContract {

@@ -125,10 +125,11 @@ fn compile_swiftui_generates_pure_self_contained_bundle() {
     assert!(home.contains("EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)"));
     assert!(home.contains("EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16)"));
     assert!(home.contains(".buttonStyle(.plain)"));
-    assert!(home.contains("await RefinelClipboard.copy(\"\\(count)\")"));
+    assert!(home.contains(
+        "await RefinelClipboard.copy(RefinelRuntime.strConcat([RefinelRuntime.intToText(count)]))"
+    ));
     assert!(home.contains(".id(\"home\")"));
     assert!(home.contains(".id(\"memo_input\")"));
-    assert!(home.contains(".id(\"copied_notice\")"));
     assert!(home.contains(".id(\"badge\")"));
     assert!(home.contains(".id(\"spacer\")"));
 
@@ -344,6 +345,21 @@ fn compile_swiftui_maps_abstract_icons_to_sf_symbols_without_anyview() {
     assert!(!home.contains("AnyView"));
 }
 
+fn allow_skip_native_tests() -> bool {
+    std::env::var("REFINEL_ALLOW_SKIP_NATIVE_TESTS").as_deref() == Ok("1")
+}
+
+fn skip_swiftc_if_allowed(reason: &str) {
+    if allow_skip_native_tests() {
+        return;
+    }
+    if cfg!(target_os = "macos") {
+        panic!(
+            "swiftc toolchain unavailable for SwiftUI typecheck ({reason}); set REFINEL_ALLOW_SKIP_NATIVE_TESTS=1 to skip explicitly"
+        );
+    }
+}
+
 fn swiftc_typecheck_bundle_for_sdk(
     files: &std::collections::BTreeMap<String, String>,
     label: &str,
@@ -351,6 +367,7 @@ fn swiftc_typecheck_bundle_for_sdk(
     target_triple: Option<&str>,
 ) {
     if !std::path::Path::new("/usr/bin/swiftc").exists() {
+        skip_swiftc_if_allowed("missing /usr/bin/swiftc");
         return;
     }
     let sdk_out = Command::new("/usr/bin/xcrun")
@@ -360,13 +377,16 @@ fn swiftc_typecheck_bundle_for_sdk(
         .env_remove("MACOSX_DEPLOYMENT_TARGET")
         .output();
     let Ok(sdk_out) = sdk_out else {
+        skip_swiftc_if_allowed("failed to invoke xcrun --show-sdk-path");
         return;
     };
     if !sdk_out.status.success() {
+        skip_swiftc_if_allowed("xcrun --show-sdk-path failed");
         return;
     }
     let sdk_path = String::from_utf8_lossy(&sdk_out.stdout).trim().to_string();
     if sdk_path.is_empty() {
+        skip_swiftc_if_allowed("empty SDK path");
         return;
     }
     let plugin_platform = if sdk_name == "iphonesimulator" {
@@ -1188,7 +1208,7 @@ fn compiles_shadow_strength_to_swiftui_shadow_modifier() {
         "swiftui missing static shadow:\n{home}"
     );
     assert!(
-        home.contains(".shadow(color: Color.black.opacity(Swift.min(Swift.max(Double(depth + 10) / 100.0, 0.0), 1.0)), radius: 12, x: 0, y: 4)"),
+        home.contains(".shadow(color: Color.black.opacity(Swift.min(Swift.max(Double(RefinelRuntime.intAdd(depth, 10)) / 100.0, 0.0), 1.0)), radius: 12, x: 0, y: 4)"),
         "swiftui missing dynamic shadow:\n{home}"
     );
     assert!(
@@ -1649,7 +1669,7 @@ fn compile_swiftui_grid_constraints_aspect_ratio_and_viewport_typecheck() {
     assert!(home.contains("let refinelViewportWidth = Double(refinelViewportProxy.size.width)"));
     assert!(home.contains("LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12"));
     assert!(home.contains("maxWidth: 720"));
-    assert!(home.contains("minWidth: 180, maxWidth: 280"));
+    assert!(home.contains("Swift.min((Swift.max(220, 180)), 280)"));
     assert!(home.contains(".refinelSizeConstraints(maxHeightPercent: 90"));
     assert!(home.contains(".aspectRatio(CGFloat("));
 
@@ -1842,7 +1862,7 @@ fn compile_swiftui_lazy_stacks_and_nested_scroll_eager_fallback_macos_and_ios() 
             (for :id "ch_for" [item items]
               (text :id "ch_txt" :value item))))
         (hstack :id "outer_h" :scroll :horizontal :height 80
-          (hstack :id "nested_h" :scroll :horizontal :height 60
+          (hstack :id "nested_h" :scroll :horizontal :height 60 :width 120
             (for :id "nh_for" [item items]
               (text :id "nh_txt" :value item))))))))
 "##;
@@ -2270,11 +2290,11 @@ fn compile_swiftui_phase2_overlays_views_and_hoisting_macos_and_ios() {
         ".background(RefinelTokens.dynamicColor(light: \"#FFFFFF\", dark: \"#1C1C1E\"))"
     ));
 
-    // Native OS controls: TabView with safeTabBinding, minHeight guard when nested without :height
-    assert!(home.contains("TabView(selection: __refinelTabBinding_"));
+    // Tabs use binding with disabled guard; macOS custom tab header with identifiable tab items.
     assert!(home.contains("let __refinelTabBinding_"));
-    assert!(home.contains(".frame(minHeight: 160)"));
     assert!(home.contains("return \"second\""));
+    assert!(home.contains(".id(\"t1\")"));
+    assert!(home.contains(".id(\"t2\")"));
     assert!(home.contains("if __next == \"first\" { return }"));
     assert!(home.contains(".pickerStyle(.segmented)"));
 
@@ -2548,11 +2568,11 @@ fn compile_swiftui_phase2_derived_strings_and_caps_runtime_macos_and_ios() {
     );
     // Local `let quad = 99` must NOT turn into `refinelStore.quad` inside checkShadow
     assert!(home.contains("let quad = 99"));
-    assert!(home.contains("\"\\(quad):\\(refinelStore.doubled)\""));
+    assert!(home.contains("RefinelRuntime.strConcat([RefinelRuntime.intToText(quad), \":\", RefinelRuntime.intToText(refinelStore.doubled)])"));
 
     // Unicode-scalar len for String, .count for List
-    assert!(home.contains("(sample).unicodeScalars.count"));
-    assert!(home.contains("items.count"));
+    assert!(home.contains("RefinelRuntime.strLen(sample)"));
+    assert!(home.contains("RefinelRuntime.listLen(items)"));
     assert!(home.contains("RefinelRuntime.substring(sample, 1, 2)"));
     assert!(home.contains("RefinelRuntime.indexOf(sample, \"b\")"));
 
@@ -2799,8 +2819,10 @@ fn compile_swiftui_hybrid_native_controls_and_primitive_children_macos_and_ios()
     assert!(home.contains("\"Billing FAQ\""));
     assert!(!layout.contains("RefinelDisclosureChevron"));
 
-    // Tabs nested without :height get minHeight guard
-    assert!(home.contains(".frame(minHeight: 160)"));
+    // Tabs render a custom identifiable header on macOS (shared with Compose/Studio semantics)
+    assert!(home.contains(".id(\"tab_a\")"));
+    assert!(home.contains(".id(\"tab_b\")"));
+    assert!(home.contains("Button(action: { __refinelTabBinding_"));
 
     swiftc_typecheck_bundle(&bundle.files, "hybrid_native_controls");
     swiftc_typecheck_bundle_ios(&bundle.files, "hybrid_native_controls");

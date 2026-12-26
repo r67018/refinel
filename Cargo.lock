@@ -4654,6 +4654,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "refinel-parity"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "refinel-codegen",
+ "refinel-core",
+ "refinel-studio",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "refinel-server"
 version = "0.1.0"
 dependencies = [

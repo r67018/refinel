@@ -12,20 +12,85 @@
 
 pub mod specs;
 
-use crate::ast::{LiteralValue, PropEntry, PropValue, ViewKind, ViewNode, ViewStateOverride};
+use crate::animation::AnimationSpec;
+use crate::ast::{Expr, LiteralValue, PropEntry, PropValue, ViewKind, ViewNode, ViewStateOverride};
 use std::borrow::Cow;
 
 pub use specs::*;
 
+/// Finite stack axis shared by placement and lazy-list metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackAxis {
+    Vertical,
+    Horizontal,
+}
+
+impl StackAxis {
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            StackAxis::Vertical => "vertical",
+            StackAxis::Horizontal => "horizontal",
+        }
+    }
+}
+
+/// Finite, precomputed layout site of a normalized node within its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    Root,
+    StackItem {
+        axis: StackAxis,
+        parent_uses_flex: bool,
+    },
+    OverlayChild,
+    GridCell,
+    LazyListItem {
+        axis: StackAxis,
+    },
+    InlineSpan,
+}
+
+/// Finite, precomputed scroll environment inherited from ancestors.
+///
+/// `lazy_axis` records the axis when this node itself is emitted as a lazy
+/// list container (matching the legacy `lazy_kind` decision).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScrollEnv {
+    pub ancestor_scroll_v: bool,
+    pub ancestor_scroll_h: bool,
+    pub lazy_axis: Option<StackAxis>,
+}
+
+/// A typed child item owned by its parent IR (option, tab, span, alert, sheet, dialog).
+#[derive(Debug, Clone)]
+pub struct ChildItemIr<'a, T> {
+    pub id: &'a str,
+    pub raw_kind: ViewKind,
+    pub style: CommonStyle<'a>,
+    pub placement: Placement,
+    pub scroll_env: ScrollEnv,
+    pub ir: T,
+}
+
+/// Screen-level normalized root and hoisted modal overlays.
+#[derive(Debug, Clone)]
+pub struct NormalizedScreen<'a> {
+    pub root: NormalizedNode<'a>,
+    pub sheets: Vec<ChildItemIr<'a, SheetIr<'a>>>,
+    pub dialogs: Vec<ChildItemIr<'a, DialogIr<'a>>>,
+}
+
 /// A reference to a `:bind` property, which is forbidden inside `(when ...)` state overrides.
 #[derive(Debug, Clone, Copy)]
 pub struct BindProp<'a> {
+    name: &'static str,
     entry: Option<&'a PropEntry>,
 }
 
 impl<'a> BindProp<'a> {
     pub fn from_node(node: &'a ViewNode, name: &'static str) -> Self {
         Self {
+            name,
             entry: node.prop(name),
         }
     }
@@ -36,6 +101,10 @@ impl<'a> BindProp<'a> {
 
     pub fn entry(&self) -> Option<&'a PropEntry> {
         self.entry
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
     }
 
     pub fn state_name(&self) -> Option<&'a str> {
@@ -73,6 +142,19 @@ impl<'a> StatefulProp<'a> {
 
     pub fn is_present(&self) -> bool {
         self.base.is_some() || self.states.iter().any(|s| s.prop(self.name).is_some())
+    }
+
+    pub fn base_entry(&self) -> Option<&'a PropEntry> {
+        self.base
+    }
+
+    pub fn base_value(&self) -> Option<&'a PropValue> {
+        self.base.map(|p| &p.value)
+    }
+
+    pub(crate) fn set_base(&mut self, entry: &'a PropEntry) {
+        self.base = Some(entry);
+        self.states = &[];
     }
 
     pub fn has_state_override(&self) -> bool {
@@ -356,6 +438,18 @@ pub struct CommonStyle<'a> {
     pub default_padding: DefaultPadding,
     pub default_radius_pt: f64,
     pub always_clip: bool,
+    pub id: &'a str,
+    pub effective_kind: ViewKind,
+    pub placement: Placement,
+    pub scroll_env: ScrollEnv,
+    pub states: &'a [ViewStateOverride],
+    pub tracks_hover: bool,
+    pub tracks_press: bool,
+    pub tracks_focus: bool,
+    pub has_percent_size: bool,
+    pub children_need_parent_size: bool,
+    pub has_flex_control_flow: bool,
+    pub if_transition_spec: Option<(&'a str, f64)>,
     pub visible: StatefulProp<'a>,
     pub flex: StatefulProp<'a>,
     pub layout_direction: StatefulProp<'a>,
@@ -427,9 +521,10 @@ pub struct CommonStyle<'a> {
     pub a11y_label: StatefulProp<'a>,
     pub a11y_hidden: StatefulProp<'a>,
     pub a11y_role: StatefulProp<'a>,
-    /// Underlying AST node consumed by target-specific shared modifier pipeline helpers.
-    #[doc(hidden)]
-    pub raw_node: &'a ViewNode,
+    pub scroll: StatefulProp<'a>,
+    pub wrap: StatefulProp<'a>,
+    pub align: StatefulProp<'a>,
+    pub transition: StatefulProp<'a>,
 }
 
 impl<'a> CommonStyle<'a> {
@@ -588,7 +683,589 @@ impl<'a> CommonStyle<'a> {
             a11y_label: StatefulProp::from_node(node, "a11y-label"),
             a11y_hidden: StatefulProp::from_node(node, "a11y-hidden"),
             a11y_role: StatefulProp::from_node(node, "a11y-role"),
-            raw_node: node,
+            id: node.id.as_deref().unwrap_or(""),
+            effective_kind: specs::effective_view_kind(node),
+            placement: Placement::Root,
+            scroll_env: ScrollEnv::default(),
+            states: &node.states,
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
+            has_percent_size: false,
+            children_need_parent_size: false,
+            has_flex_control_flow: false,
+            if_transition_spec: None,
+            scroll: StatefulProp::from_node(node, "scroll"),
+            wrap: StatefulProp::from_node(node, "wrap"),
+            align: StatefulProp::from_node(node, "align"),
+            transition: StatefulProp::from_node(node, "transition"),
+        }
+    }
+}
+
+impl<'a> CommonStyle<'a> {
+    /// Returns the typed stateful property for a property name.
+    pub fn stateful(&self, name: &str) -> Option<StatefulProp<'a>> {
+        match name {
+            "visible" => Some(self.visible),
+            "flex" => Some(self.flex),
+            "layout-direction" => Some(self.layout_direction),
+            "padding" => Some(self.padding),
+            "padding-x" => Some(self.padding_x),
+            "padding-y" => Some(self.padding_y),
+            "padding-top" => Some(self.padding_top),
+            "padding-right" => Some(self.padding_right),
+            "padding-bottom" => Some(self.padding_bottom),
+            "padding-left" => Some(self.padding_left),
+            "margin" => Some(self.margin),
+            "margin-x" => Some(self.margin_x),
+            "margin-y" => Some(self.margin_y),
+            "margin-top" => Some(self.margin_top),
+            "margin-right" => Some(self.margin_right),
+            "margin-bottom" => Some(self.margin_bottom),
+            "margin-left" => Some(self.margin_left),
+            "width" => Some(self.width),
+            "height" => Some(self.height),
+            "min-width" => Some(self.min_width),
+            "max-width" => Some(self.max_width),
+            "min-height" => Some(self.min_height),
+            "max-height" => Some(self.max_height),
+            "aspect-ratio" => Some(self.aspect_ratio),
+            "offset-x" => Some(self.offset_x),
+            "offset-y" => Some(self.offset_y),
+            "bg" => Some(self.bg),
+            "backdrop-blur" => Some(self.backdrop_blur),
+            "blur" => Some(self.blur),
+            "border" => Some(self.border),
+            "border-top" => Some(self.border_top),
+            "border-right" => Some(self.border_right),
+            "border-bottom" => Some(self.border_bottom),
+            "border-left" => Some(self.border_left),
+            "border-color" => Some(self.border_color),
+            "border-style" => Some(self.border_style),
+            "radius" => Some(self.radius),
+            "radius-top" => Some(self.radius_top),
+            "radius-bottom" => Some(self.radius_bottom),
+            "radius-top-left" => Some(self.radius_top_left),
+            "radius-top-right" => Some(self.radius_top_right),
+            "radius-bottom-right" => Some(self.radius_bottom_right),
+            "radius-bottom-left" => Some(self.radius_bottom_left),
+            "shadow" => Some(self.shadow),
+            "shadow-color" => Some(self.shadow_color),
+            "shadow-x" => Some(self.shadow_x),
+            "shadow-y" => Some(self.shadow_y),
+            "shadow-blur" => Some(self.shadow_blur),
+            "shadow-spread" => Some(self.shadow_spread),
+            "opacity" => Some(self.opacity),
+            "scale" => Some(self.scale),
+            "rotate" => Some(self.rotate),
+            "z-index" => Some(self.z_index),
+            "clip" => Some(self.clip),
+            "ignores-safe-area" => Some(self.ignores_safe_area),
+            "on-tap" => Some(self.on_tap),
+            "on-long-press" => Some(self.on_long_press),
+            "on-double-tap" => Some(self.on_double_tap),
+            "animate" => Some(self.animate),
+            "animate-on" => Some(self.animate_on),
+            "duration" => Some(self.duration),
+            "delay" => Some(self.delay),
+            "loop" => Some(self.loop_mode),
+            "easing" => Some(self.easing),
+            "keyframes" => Some(self.keyframes),
+            "transition-duration" => Some(self.transition_duration),
+            "transition-easing" => Some(self.transition_easing),
+            "style" => Some(self.style_ref),
+            "a11y-label" => Some(self.a11y_label),
+            "a11y-hidden" => Some(self.a11y_hidden),
+            "a11y-role" => Some(self.a11y_role),
+            "scroll" => Some(self.scroll),
+            "wrap" => Some(self.wrap),
+            "align" => Some(self.align),
+            "transition" => Some(self.transition),
+            _ => None,
+        }
+    }
+
+    /// Returns the base property entry for a property name, if present.
+    pub fn prop(&self, name: &str) -> Option<&'a PropEntry> {
+        self.stateful(name).and_then(|p| p.base_entry())
+    }
+
+    /// Returns the stateful property for a property name, falling back to an empty prop.
+    pub fn stateful_or_empty(&self, name: &'static str) -> StatefulProp<'a> {
+        self.stateful(name)
+            .unwrap_or_else(|| StatefulProp::empty(name))
+    }
+
+    fn set_prop_base(&mut self, name: &str, entry: &'a PropEntry) -> bool {
+        match name {
+            "visible" => {
+                self.visible.set_base(entry);
+                true
+            }
+            "flex" => {
+                self.flex.set_base(entry);
+                true
+            }
+            "layout-direction" => {
+                self.layout_direction.set_base(entry);
+                true
+            }
+            "padding" => {
+                self.padding.set_base(entry);
+                true
+            }
+            "padding-x" => {
+                self.padding_x.set_base(entry);
+                true
+            }
+            "padding-y" => {
+                self.padding_y.set_base(entry);
+                true
+            }
+            "padding-top" => {
+                self.padding_top.set_base(entry);
+                true
+            }
+            "padding-right" => {
+                self.padding_right.set_base(entry);
+                true
+            }
+            "padding-bottom" => {
+                self.padding_bottom.set_base(entry);
+                true
+            }
+            "padding-left" => {
+                self.padding_left.set_base(entry);
+                true
+            }
+            "margin" => {
+                self.margin.set_base(entry);
+                true
+            }
+            "margin-x" => {
+                self.margin_x.set_base(entry);
+                true
+            }
+            "margin-y" => {
+                self.margin_y.set_base(entry);
+                true
+            }
+            "margin-top" => {
+                self.margin_top.set_base(entry);
+                true
+            }
+            "margin-right" => {
+                self.margin_right.set_base(entry);
+                true
+            }
+            "margin-bottom" => {
+                self.margin_bottom.set_base(entry);
+                true
+            }
+            "margin-left" => {
+                self.margin_left.set_base(entry);
+                true
+            }
+            "width" => {
+                self.width.set_base(entry);
+                true
+            }
+            "height" => {
+                self.height.set_base(entry);
+                true
+            }
+            "min-width" => {
+                self.min_width.set_base(entry);
+                true
+            }
+            "max-width" => {
+                self.max_width.set_base(entry);
+                true
+            }
+            "min-height" => {
+                self.min_height.set_base(entry);
+                true
+            }
+            "max-height" => {
+                self.max_height.set_base(entry);
+                true
+            }
+            "aspect-ratio" => {
+                self.aspect_ratio.set_base(entry);
+                true
+            }
+            "offset-x" => {
+                self.offset_x.set_base(entry);
+                true
+            }
+            "offset-y" => {
+                self.offset_y.set_base(entry);
+                true
+            }
+            "bg" => {
+                self.bg.set_base(entry);
+                true
+            }
+            "backdrop-blur" => {
+                self.backdrop_blur.set_base(entry);
+                true
+            }
+            "blur" => {
+                self.blur.set_base(entry);
+                true
+            }
+            "border" => {
+                self.border.set_base(entry);
+                true
+            }
+            "border-top" => {
+                self.border_top.set_base(entry);
+                true
+            }
+            "border-right" => {
+                self.border_right.set_base(entry);
+                true
+            }
+            "border-bottom" => {
+                self.border_bottom.set_base(entry);
+                true
+            }
+            "border-left" => {
+                self.border_left.set_base(entry);
+                true
+            }
+            "border-color" => {
+                self.border_color.set_base(entry);
+                true
+            }
+            "border-style" => {
+                self.border_style.set_base(entry);
+                true
+            }
+            "radius" => {
+                self.radius.set_base(entry);
+                true
+            }
+            "radius-top" => {
+                self.radius_top.set_base(entry);
+                true
+            }
+            "radius-bottom" => {
+                self.radius_bottom.set_base(entry);
+                true
+            }
+            "radius-top-left" => {
+                self.radius_top_left.set_base(entry);
+                true
+            }
+            "radius-top-right" => {
+                self.radius_top_right.set_base(entry);
+                true
+            }
+            "radius-bottom-right" => {
+                self.radius_bottom_right.set_base(entry);
+                true
+            }
+            "radius-bottom-left" => {
+                self.radius_bottom_left.set_base(entry);
+                true
+            }
+            "shadow" => {
+                self.shadow.set_base(entry);
+                true
+            }
+            "shadow-color" => {
+                self.shadow_color.set_base(entry);
+                true
+            }
+            "shadow-x" => {
+                self.shadow_x.set_base(entry);
+                true
+            }
+            "shadow-y" => {
+                self.shadow_y.set_base(entry);
+                true
+            }
+            "shadow-blur" => {
+                self.shadow_blur.set_base(entry);
+                true
+            }
+            "shadow-spread" => {
+                self.shadow_spread.set_base(entry);
+                true
+            }
+            "opacity" => {
+                self.opacity.set_base(entry);
+                true
+            }
+            "scale" => {
+                self.scale.set_base(entry);
+                true
+            }
+            "rotate" => {
+                self.rotate.set_base(entry);
+                true
+            }
+            "z-index" => {
+                self.z_index.set_base(entry);
+                true
+            }
+            "clip" => {
+                self.clip.set_base(entry);
+                true
+            }
+            "ignores-safe-area" => {
+                self.ignores_safe_area.set_base(entry);
+                true
+            }
+            "on-tap" => {
+                self.on_tap.set_base(entry);
+                true
+            }
+            "on-long-press" => {
+                self.on_long_press.set_base(entry);
+                true
+            }
+            "on-double-tap" => {
+                self.on_double_tap.set_base(entry);
+                true
+            }
+            "animate" => {
+                self.animate.set_base(entry);
+                true
+            }
+            "animate-on" => {
+                self.animate_on.set_base(entry);
+                true
+            }
+            "duration" => {
+                self.duration.set_base(entry);
+                true
+            }
+            "delay" => {
+                self.delay.set_base(entry);
+                true
+            }
+            "loop" => {
+                self.loop_mode.set_base(entry);
+                true
+            }
+            "easing" => {
+                self.easing.set_base(entry);
+                true
+            }
+            "keyframes" => {
+                self.keyframes.set_base(entry);
+                true
+            }
+            "transition-duration" => {
+                self.transition_duration.set_base(entry);
+                true
+            }
+            "transition-easing" => {
+                self.transition_easing.set_base(entry);
+                true
+            }
+            "style" => {
+                self.style_ref.set_base(entry);
+                true
+            }
+            "a11y-label" => {
+                self.a11y_label.set_base(entry);
+                true
+            }
+            "a11y-hidden" => {
+                self.a11y_hidden.set_base(entry);
+                true
+            }
+            "a11y-role" => {
+                self.a11y_role.set_base(entry);
+                true
+            }
+            "scroll" => {
+                self.scroll.set_base(entry);
+                true
+            }
+            "wrap" => {
+                self.wrap.set_base(entry);
+                true
+            }
+            "align" => {
+                self.align.set_base(entry);
+                true
+            }
+            "transition" => {
+                self.transition.set_base(entry);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn stateful_prop(&self, name: &'static str) -> StatefulProp<'a> {
+        self.stateful(name)
+            .unwrap_or_else(|| StatefulProp::empty(name))
+    }
+
+    pub fn animate_on(&self) -> Option<(&'a str, &'a str)> {
+        self.animate_on_event()
+    }
+
+    /// Creates a merged style with state props applied as base entries and no state overrides.
+    pub fn with_state_props(&self, props: &'a [PropEntry]) -> Self {
+        let mut out = *self;
+        out.states = &[];
+        for entry in props {
+            out.set_prop_base(entry.name.as_str(), entry);
+        }
+        out
+    }
+
+    /// Resolves the animation spec from the base animation props on this style.
+    pub fn animation_spec(&self) -> Option<AnimationSpec> {
+        let kw = |name: &str| -> Option<String> {
+            self.prop(name).and_then(|p| match &p.value {
+                PropValue::Literal(LiteralValue::Keyword(k)) => Some(k.clone()),
+                _ => None,
+            })
+        };
+        let text = |name: &str| -> Option<String> {
+            self.prop(name).and_then(|p| match &p.value {
+                PropValue::Literal(LiteralValue::Str(s)) => Some(s.clone()),
+                _ => None,
+            })
+        };
+        let easing_raw = self.prop("easing").and_then(|p| match &p.value {
+            PropValue::Literal(LiteralValue::Keyword(k)) => Some(k.clone()),
+            PropValue::Literal(LiteralValue::Str(s)) => Some(s.clone()),
+            _ => None,
+        });
+        let num = |name: &str| -> Option<f64> {
+            self.prop(name).and_then(|p| match &p.value {
+                PropValue::Literal(LiteralValue::Int(i)) => Some(*i as f64),
+                PropValue::Literal(LiteralValue::Float(f)) => Some(*f),
+                _ => None,
+            })
+        };
+        AnimationSpec::from_raw(
+            kw("animate").as_deref(),
+            text("keyframes").as_deref(),
+            num("duration"),
+            num("delay"),
+            kw("loop").as_deref(),
+            easing_raw.as_deref(),
+        )
+    }
+
+    /// Resolves the `:animate-on` trigger keyword, if present.
+    pub fn animate_on_event(&self) -> Option<(&'a str, &'a str)> {
+        let prop = self.prop("animate-on")?;
+        match &prop.value {
+            PropValue::Literal(LiteralValue::Keyword(raw)) => {
+                crate::ast::parse_animation_trigger_keyword(raw)
+            }
+            _ => None,
+        }
+    }
+
+    /// Creates an empty common style for implicit container roots.
+    pub fn empty(
+        default_padding: DefaultPadding,
+        default_radius_pt: f64,
+        always_clip: bool,
+    ) -> Self {
+        Self {
+            default_padding,
+            default_radius_pt,
+            always_clip,
+            visible: StatefulProp::empty("visible"),
+            flex: StatefulProp::empty("flex"),
+            layout_direction: StatefulProp::empty("layout-direction"),
+            padding: StatefulProp::empty("padding"),
+            padding_x: StatefulProp::empty("padding-x"),
+            padding_y: StatefulProp::empty("padding-y"),
+            padding_top: StatefulProp::empty("padding-top"),
+            padding_right: StatefulProp::empty("padding-right"),
+            padding_bottom: StatefulProp::empty("padding-bottom"),
+            padding_left: StatefulProp::empty("padding-left"),
+            margin: StatefulProp::empty("margin"),
+            margin_x: StatefulProp::empty("margin-x"),
+            margin_y: StatefulProp::empty("margin-y"),
+            margin_top: StatefulProp::empty("margin-top"),
+            margin_right: StatefulProp::empty("margin-right"),
+            margin_bottom: StatefulProp::empty("margin-bottom"),
+            margin_left: StatefulProp::empty("margin-left"),
+            width: StatefulProp::empty("width"),
+            height: StatefulProp::empty("height"),
+            min_width: StatefulProp::empty("min-width"),
+            max_width: StatefulProp::empty("max-width"),
+            min_height: StatefulProp::empty("min-height"),
+            max_height: StatefulProp::empty("max-height"),
+            aspect_ratio: StatefulProp::empty("aspect-ratio"),
+            offset_x: StatefulProp::empty("offset-x"),
+            offset_y: StatefulProp::empty("offset-y"),
+            bg: StatefulProp::empty("bg"),
+            backdrop_blur: StatefulProp::empty("backdrop-blur"),
+            blur: StatefulProp::empty("blur"),
+            border: StatefulProp::empty("border"),
+            border_top: StatefulProp::empty("border-top"),
+            border_right: StatefulProp::empty("border-right"),
+            border_bottom: StatefulProp::empty("border-bottom"),
+            border_left: StatefulProp::empty("border-left"),
+            border_color: StatefulProp::empty("border-color"),
+            border_style: StatefulProp::empty("border-style"),
+            radius: StatefulProp::empty("radius"),
+            radius_top: StatefulProp::empty("radius-top"),
+            radius_bottom: StatefulProp::empty("radius-bottom"),
+            radius_top_left: StatefulProp::empty("radius-top-left"),
+            radius_top_right: StatefulProp::empty("radius-top-right"),
+            radius_bottom_right: StatefulProp::empty("radius-bottom-right"),
+            radius_bottom_left: StatefulProp::empty("radius-bottom-left"),
+            shadow: StatefulProp::empty("shadow"),
+            shadow_color: StatefulProp::empty("shadow-color"),
+            shadow_x: StatefulProp::empty("shadow-x"),
+            shadow_y: StatefulProp::empty("shadow-y"),
+            shadow_blur: StatefulProp::empty("shadow-blur"),
+            shadow_spread: StatefulProp::empty("shadow-spread"),
+            opacity: StatefulProp::empty("opacity"),
+            scale: StatefulProp::empty("scale"),
+            rotate: StatefulProp::empty("rotate"),
+            z_index: StatefulProp::empty("z-index"),
+            clip: StatefulProp::empty("clip"),
+            ignores_safe_area: StatefulProp::empty("ignores-safe-area"),
+            on_tap: StatefulProp::empty("on-tap"),
+            on_long_press: StatefulProp::empty("on-long-press"),
+            on_double_tap: StatefulProp::empty("on-double-tap"),
+            animate: StatefulProp::empty("animate"),
+            animate_on: StatefulProp::empty("animate-on"),
+            duration: StatefulProp::empty("duration"),
+            delay: StatefulProp::empty("delay"),
+            loop_mode: StatefulProp::empty("loop"),
+            easing: StatefulProp::empty("easing"),
+            keyframes: StatefulProp::empty("keyframes"),
+            transition_duration: StatefulProp::empty("transition-duration"),
+            transition_easing: StatefulProp::empty("transition-easing"),
+            style_ref: StatefulProp::empty("style"),
+            a11y_label: StatefulProp::empty("a11y-label"),
+            a11y_hidden: StatefulProp::empty("a11y-hidden"),
+            a11y_role: StatefulProp::empty("a11y-role"),
+            id: "",
+            effective_kind: ViewKind::VStack,
+            placement: Placement::Root,
+            scroll_env: ScrollEnv::default(),
+            states: &[],
+            tracks_hover: false,
+            tracks_press: false,
+            tracks_focus: false,
+            has_percent_size: false,
+            children_need_parent_size: false,
+            has_flex_control_flow: false,
+            if_transition_spec: None,
+            scroll: StatefulProp::empty("scroll"),
+            wrap: StatefulProp::empty("wrap"),
+            align: StatefulProp::empty("align"),
+            transition: StatefulProp::empty("transition"),
         }
     }
 }
@@ -602,23 +1279,153 @@ pub struct NormalizedNode<'a> {
     pub effective_kind: ViewKind,
     pub style: CommonStyle<'a>,
     pub kind: ViewIrKind<'a>,
+    pub placement: Placement,
+    pub scroll_env: ScrollEnv,
+    pub hoisted_alerts: Vec<ChildItemIr<'a, AlertIr<'a>>>,
+    pub states: &'a [ViewStateOverride],
+    pub tracks_hover: bool,
+    pub tracks_press: bool,
+    pub tracks_focus: bool,
 }
 
 impl<'a> NormalizedNode<'a> {
     /// Normalize a single AST [`ViewNode`] into its typed [`NormalizedNode`] representation.
     pub fn from_view_node(node: &'a ViewNode, is_root: bool) -> Self {
-        let effective_kind = effective_view_kind(node);
-        let (default_padding, default_radius_pt, always_clip) =
-            canonical_surface_defaults(node, effective_kind, is_root);
-        let style = CommonStyle::from_node(node, default_padding, default_radius_pt, always_clip);
-        let kind = build_view_ir_kind(node, effective_kind);
-        Self {
-            id: node.id.as_deref().unwrap_or(""),
-            is_root,
-            raw_kind: node.kind,
-            effective_kind,
-            style,
-            kind,
+        specs::normalize_standalone_node(node, is_root)
+    }
+
+    pub fn prop(&self, name: &str) -> Option<&'a PropEntry> {
+        self.style.prop(name)
+    }
+
+    pub fn stateful_prop(&self, name: &'static str) -> StatefulProp<'a> {
+        self.style
+            .stateful(name)
+            .unwrap_or_else(|| StatefulProp::empty(name))
+    }
+
+    pub fn animate_on(&self) -> Option<(&'a str, &'a str)> {
+        self.style.animate_on_event()
+    }
+
+    pub fn condition(&self) -> Option<&'a Expr> {
+        match &self.kind {
+            ViewIrKind::If(ir) => ir.condition,
+            _ => None,
         }
+    }
+
+    /// Returns direct child normalized nodes in document order.
+    pub fn children(&self) -> Vec<&NormalizedNode<'a>> {
+        let mut out = Vec::new();
+        match &self.kind {
+            ViewIrKind::VStack(ir) | ViewIrKind::HStack(ir) => out.extend(ir.children.iter()),
+            ViewIrKind::Box(ir) | ViewIrKind::ZStack(ir) => out.extend(ir.children.iter()),
+            ViewIrKind::Grid(ir) => out.extend(ir.children.iter()),
+            ViewIrKind::Toggle(ir) => out.extend(ir.children.iter()),
+            ViewIrKind::Checkbox(ir) => out.extend(ir.children.iter()),
+            ViewIrKind::Stepper(ir) => out.extend(ir.children.iter()),
+            ViewIrKind::Link(ir) => out.extend(ir.children.iter()),
+            ViewIrKind::Button(ir) => {
+                if let ButtonContentIr::Children(children) = &ir.content {
+                    out.extend(children.iter());
+                }
+            }
+            ViewIrKind::Select(ir) => {
+                for item in &ir.option_items {
+                    out.extend(item.ir.children.iter());
+                }
+            }
+            ViewIrKind::Segmented(ir) => {
+                for item in &ir.option_items {
+                    out.extend(item.ir.children.iter());
+                }
+            }
+            ViewIrKind::RadioGroup(ir) => {
+                for item in &ir.option_items {
+                    out.extend(item.ir.children.iter());
+                }
+            }
+            ViewIrKind::Tabs(ir) => {
+                for item in &ir.tab_items {
+                    out.extend(item.ir.children.iter());
+                }
+            }
+            ViewIrKind::Disclosure(ir) => {
+                if let Some(header) = &ir.header {
+                    out.extend(header.ir.children.iter());
+                }
+                out.extend(ir.body_children.iter());
+            }
+            ViewIrKind::If(ir) => {
+                if let Some(branch) = ir.then_branch.as_deref() {
+                    out.push(branch);
+                }
+                if let Some(branch) = ir.else_branch.as_deref() {
+                    out.push(branch);
+                }
+            }
+            ViewIrKind::For(ir) => {
+                if let Some(body) = ir.body.as_deref() {
+                    out.push(body);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub fn has_flex_with_control_flow(&self) -> bool {
+        if self.style.flex.is_present() {
+            return true;
+        }
+        if matches!(self.effective_kind, ViewKind::If | ViewKind::For) {
+            return self
+                .children()
+                .into_iter()
+                .any(NormalizedNode::has_flex_with_control_flow);
+        }
+        false
+    }
+
+    pub fn has_percent_size(&self) -> bool {
+        let percent = |name: &str| self.prop(name).and_then(|p| p.percent()).is_some();
+        percent("width")
+            || percent("height")
+            || percent("min-width")
+            || percent("max-width")
+            || percent("min-height")
+            || percent("max-height")
+            || self
+                .children()
+                .into_iter()
+                .any(NormalizedNode::has_percent_size)
+    }
+
+    pub fn children_need_parent_size(&self) -> bool {
+        self.children()
+            .into_iter()
+            .any(NormalizedNode::has_percent_size)
+    }
+
+    pub fn with_state_props(&self, props: &'a [PropEntry]) -> Self {
+        let mut out = self.clone();
+        out.style = self.style.with_state_props(props);
+        out.states = &[];
+        out
+    }
+}
+
+impl<'a> NormalizedScreen<'a> {
+    pub fn from_screen(screen: &'a crate::ast::Screen) -> Self {
+        specs::normalize_screen_view(&screen.view)
+    }
+
+    pub fn from_view_node(node: &'a ViewNode, is_root: bool) -> Self {
+        let mut screen = specs::normalize_screen_view(node);
+        if !is_root {
+            screen.root.is_root = false;
+        }
+        screen
     }
 }

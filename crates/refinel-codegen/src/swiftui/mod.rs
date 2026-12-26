@@ -30,6 +30,7 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
     if !report.valid {
         return Err(CompileError::VerificationFailed(report));
     }
+    crate::ensure_target_property_support(app, TargetId::SwiftUi)?;
     let resolved = app.prepare_for_compile();
     let app = &resolved;
 
@@ -58,10 +59,8 @@ pub fn compile_swiftui(app: &App) -> Result<CompiledBundle, CompileError> {
         permissions = cap_perms;
     }
 
-    // 3. RefinelLogic.swift (only when app defines records, enums, pure functions, or uses pure logic)
-    if app.needs_logic_support() {
-        files.insert("RefinelLogic.swift".to_string(), emit_logic_file(app)?);
-    }
+    // 3. RefinelLogic.swift (always emitted; RefinelRuntime provides all pure semantics)
+    files.insert("RefinelLogic.swift".to_string(), emit_logic_file(app)?);
 
     // 3b. RefinelAppStore.swift (when app uses shared states, multiple screens, or navigation)
     let use_app_store = app_uses_store(app);

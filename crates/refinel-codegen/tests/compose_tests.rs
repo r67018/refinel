@@ -116,7 +116,7 @@ fn compiles_counter_example_to_unstyled_jetpack_compose() {
 
     let screen = &bundle.files["HomeScreen.kt"];
     // State & coroutine wiring
-    assert!(screen.contains("var count by remember { mutableStateOf<Int>(0) }"));
+    assert!(screen.contains("var count by remember { mutableStateOf<Long>(0L) }"));
     assert!(screen.contains("var copied by remember { mutableStateOf<Boolean>(false) }"));
     assert!(screen.contains("var memo by remember { mutableStateOf<String>(\"\") }"));
     assert!(screen.contains("val coroutineScope = rememberCoroutineScope()"));
@@ -301,7 +301,7 @@ fn compiles_tasks_example_with_logic_records_enums_and_screen_pure_fns() {
     assert!(logic.contains("data object Completed : Filter"));
     assert!(logic.contains("sealed interface ValidationError"));
     assert!(logic.contains("data object Empty : ValidationError"));
-    assert!(logic.contains("data class TooLong(val value: Int) : ValidationError"));
+    assert!(logic.contains("data class TooLong(val value: Long) : ValidationError"));
     assert!(logic.contains("object RefinelLogic"));
     assert!(logic.contains("fun validateTitle("));
     assert!(logic.contains("fun addTask("));
@@ -318,7 +318,7 @@ fn compiles_tasks_example_with_logic_records_enums_and_screen_pure_fns() {
     assert!(screen.contains("private fun formatSummary("));
     assert!(screen.contains("private fun formatError("));
     assert!(screen.contains("private fun formatTaskLines("));
-    assert!(screen.contains("fun toggleItem(targetId: Int)"));
+    assert!(screen.contains("fun toggleItem(targetId: Long)"));
     assert!(screen.contains("RefinelLogic.validateTitle("));
     assert!(screen.contains("RefinelClipboard.copy(context,"));
     assert!(screen.contains("when ("));
@@ -545,16 +545,16 @@ fn compile_compose_maps_fill_to_scope_weight_and_parent_axis_fill() {
 
     assert!(
         screen.contains(
-            "Modifier.fillMaxSize().safeDrawingPadding().padding(0.dp).testTag(\"root\")"
+            "Modifier.fillMaxSize().safeDrawingPadding().testTag(\"root\").padding(0.dp)"
         )
     );
-    assert!(screen.contains("Modifier.fillMaxWidth().padding(0.dp).testTag(\"v_fill\")"));
-    assert!(screen.contains("Modifier.weight(1f).padding(0.dp).testTag(\"v_grow\")"));
-    assert!(screen.contains("Modifier.weight(1f).padding(0.dp).testTag(\"h_grow\")"));
-    assert!(screen.contains("Modifier.fillMaxHeight().padding(0.dp).testTag(\"h_fill\")"));
+    assert!(screen.contains("Modifier.fillMaxWidth().testTag(\"v_fill\").padding(0.dp)"));
+    assert!(screen.contains("Modifier.weight(1f).testTag(\"v_grow\").padding(0.dp)"));
+    assert!(screen.contains("Modifier.weight(1f).testTag(\"h_grow\").padding(0.dp)"));
+    assert!(screen.contains("Modifier.fillMaxHeight().testTag(\"h_fill\").padding(0.dp)"));
     assert!(
         screen.contains(
-            "Modifier.fillMaxWidth().fillMaxHeight().padding(0.dp).testTag(\"grid_fill\")"
+            "Modifier.fillMaxWidth().fillMaxHeight().testTag(\"grid_fill\").padding(0.dp)"
         )
     );
     assert!(!screen.contains("width(:fill"));
@@ -785,14 +785,14 @@ fn compiles_animations_to_unified_keyframe_helper_and_checks_structure() {
         "every animated node must emit one unified keyframe modifier\n{screen}"
     );
     let expected_chains = [
-        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, 0f, 0f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 350, delayMs = 50, loop = "once", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f))).testTag("title")"#,
-        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 1f, 0f, 0f), RefinelKeyframe(50f, 0.55f, 0f, 0f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 1200, delayMs = 0, loop = "infinite", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f))).testTag("cta")"#,
-        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, 0f, 18f), RefinelKeyframe(60f, 1f, 0f, -4f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 600, delayMs = 80, loop = "alternate", curve = RefinelCubicBezier(0.2f, 0.9f, 0.1f, 1f))).testTag("card")"#,
-        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, 0f, 18f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 340, delayMs = 0, loop = "once", curve = RefinelCubicBezier(0.64f, 0f, 0.78f, 0f))).testTag("slide")"#,
-        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 1f, 0f, 0f), RefinelKeyframe(50f, 1f, 0f, -6f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 900, delayMs = 0, loop = "infinite", curve = RefinelCubicBezier(0.34f, 1.56f, 0.64f, 1f))).testTag("floaty")"#,
-        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, 0f, 0f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 300, delayMs = 0, loop = "once", curve = RefinelCubicBezier(0.65f, 0f, 0.35f, 1f))).testTag("ease_io")"#,
-        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, -12f, 0f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 340, delayMs = 0, loop = "once", curve = RefinelCubicBezier(0f, 0f, 1f, 1f))).testTag("item_label#${__key0}")"#,
-        r#".then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 1f, 0f, 0f), RefinelKeyframe(50f, 0.88f, 0f, -10f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 1400, delayMs = 0, loop = "infinite", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f))).testTag("notice_box")"#,
+        r#".testTag("title").then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, 0f, 0f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 350, delayMs = 50, loop = "once", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f)))"#,
+        r#".testTag("cta").padding(horizontal = 16.dp, vertical = 10.dp).then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 1f, 0f, 0f), RefinelKeyframe(50f, 0.55f, 0f, 0f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 1200, delayMs = 0, loop = "infinite", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f)))"#,
+        r#".testTag("card").padding(0.dp).then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, 0f, 18f), RefinelKeyframe(60f, 1f, 0f, -4f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 600, delayMs = 80, loop = "alternate", curve = RefinelCubicBezier(0.2f, 0.9f, 0.1f, 1f)))"#,
+        r#".testTag("slide").then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, 0f, 18f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 340, delayMs = 0, loop = "once", curve = RefinelCubicBezier(0.64f, 0f, 0.78f, 0f)))"#,
+        r#".testTag("floaty").then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 1f, 0f, 0f), RefinelKeyframe(50f, 1f, 0f, -6f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 900, delayMs = 0, loop = "infinite", curve = RefinelCubicBezier(0.34f, 1.56f, 0.64f, 1f)))"#,
+        r#".testTag("ease_io").then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, 0f, 0f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 300, delayMs = 0, loop = "once", curve = RefinelCubicBezier(0.65f, 0f, 0.35f, 1f)))"#,
+        r#".testTag("item_label#${__key0}").then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 0f, -12f, 0f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 340, delayMs = 0, loop = "once", curve = RefinelCubicBezier(0f, 0f, 1f, 1f)))"#,
+        r#".testTag("notice_box").padding(0.dp).then(refinelAnimated(keyframes = listOf(RefinelKeyframe(0f, 1f, 0f, 0f), RefinelKeyframe(50f, 0.88f, 0f, -10f), RefinelKeyframe(100f, 1f, 0f, 0f)), durationMs = 1400, delayMs = 0, loop = "infinite", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f)))"#,
     ];
     for expected in expected_chains {
         assert!(
@@ -965,11 +965,13 @@ fn compiles_actions_that_replay_node_animations() {
         screen.contains("__refinelAnimTicks[\"card\"] = (__refinelAnimTicks[\"card\"] ?: 0) + 1")
     );
     assert!(screen.contains(
-        "loop = \"infinite\", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f), replayKey = __refinelAnimTicks[\"card\"] ?: 0)).testTag(\"card\")"
+        "loop = \"infinite\", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f), replayKey = __refinelAnimTicks[\"card\"] ?: 0))"
     ));
     assert!(screen.contains(
-        "loop = \"once\", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f), replayKey = __refinelAnimTicks[\"cta\"] ?: 0)).testTag(\"cta\")"
+        "loop = \"once\", curve = RefinelCubicBezier(0.33f, 1f, 0.68f, 1f), replayKey = __refinelAnimTicks[\"cta\"] ?: 0))"
     ));
+    assert!(screen.contains(".testTag(\"card\")"));
+    assert!(screen.contains(".testTag(\"cta\")"));
 }
 
 const SHADOW_RFL: &str = r##"(app ShadowApp
@@ -1116,7 +1118,7 @@ fn compile_compose_navigation_shared_state_and_typed_params() {
     assert!(bundle.files.contains_key("NotesApp.kt"));
 
     let store = &bundle.files["RefinelAppStore.kt"];
-    assert!(store.contains("data class Detail(val noteId: Int) : RefinelRoute"));
+    assert!(store.contains("data class Detail(val noteId: Long) : RefinelRoute"));
     assert!(store.contains("val notesState = mutableStateOf<List<Note>>"));
     assert!(store.contains("fun navigate(route: RefinelRoute)"));
     assert!(store.contains("fun replace(route: RefinelRoute)"));
@@ -1125,14 +1127,19 @@ fn compile_compose_navigation_shared_state_and_typed_params() {
     assert!(store.contains("fun openSettings()"));
 
     let detail = &bundle.files["DetailScreen.kt"];
-    assert!(detail.contains("fun DetailScreen(__refinelStore: RefinelAppStore, noteId: Int)"));
+    assert!(detail.contains("fun DetailScreen(__refinelStore: RefinelAppStore, noteId: Long)"));
     assert!(detail.contains("var notes by __refinelStore.notesState"));
     assert!(detail.contains("__refinelStore.back()"));
     assert!(detail.contains("__refinelStore.goHome()"));
 
     let entry = &bundle.files["NotesApp.kt"];
-    assert!(entry.contains("is RefinelRoute.Detail -> DetailScreen(store, route.noteId)"));
-    assert!(entry.contains("Modifier.layout { _, _ -> layout(0, 0) {} }"));
+    assert!(
+        entry.contains(
+            "is RefinelRoute.Detail -> DetailScreen(store, route.noteId, isActive = isTop)"
+        )
+    );
+    let home = &bundle.files["HomeScreen.kt"];
+    assert!(home.contains(".clearAndSetSemantics {}"));
     compose_typecheck_bundle(&bundle.files, "navigation_notes");
 }
 
@@ -1172,7 +1179,7 @@ fn compile_compose_supports_platform_standard_layout_primitives() {
     let screen = &bundle.files["HomeScreen.kt"];
 
     assert!(screen.contains("Arrangement.SpaceBetween"));
-    assert!(screen.contains("Spacer(modifier = Modifier.weight(1f))"));
+    assert!(screen.contains("Spacer(modifier = Modifier.weight(1f).testTag(\"sp\"))"));
     assert!(screen.contains("FlowRow("));
     assert!(screen.contains(".verticalScroll(rememberScrollState())"));
     assert!(screen.contains(".clickable { inc() }"));
@@ -1952,9 +1959,9 @@ fn compile_compose_math_builtins_and_seven_new_capabilities() {
     );
 
     let logic = &bundle.files["RefinelLogic.kt"];
-    assert!(logic.contains("fun clampToInt32(x: Double): Int"));
-    assert!(logic.contains("fun floor(x: Double): Int = clampToInt32(kotlin.math.floor(x))"));
-    assert!(logic.contains("fun ceil(x: Double): Int = clampToInt32(kotlin.math.ceil(x))"));
+    assert!(logic.contains("fun clampToInt32(x: Double): Long"));
+    assert!(logic.contains("fun floor(x: Double): Long = clampToInt32(kotlin.math.floor(x))"));
+    assert!(logic.contains("fun ceil(x: Double): Long = clampToInt32(kotlin.math.ceil(x))"));
     assert!(logic.contains("val t = kotlin.math.truncate(x)"));
     assert!(logic.contains("kotlin.math.abs(x - t) >= 0.5"));
     assert!(logic.contains("kotlin.math.sign(x)"));
@@ -2489,8 +2496,8 @@ fn compile_compose_phase2_flex_rtl_pull_refresh_and_spacer_guard() {
     assert!(screen.contains("try { doRefresh() } finally {"));
 
     // Explicit-sized Spacer skips implicit .weight(1f); unsized Spacer gets .weight(1f)
-    assert!(screen.contains("Spacer(modifier = Modifier.width(16.dp))"));
-    assert!(screen.contains("Spacer(modifier = Modifier.weight(1f))"));
+    assert!(screen.contains("Spacer(modifier = Modifier.width(16.dp).testTag(\"fixed_sp\"))"));
+    assert!(screen.contains("Spacer(modifier = Modifier.weight(1f).testTag(\"auto_sp\"))"));
     compose_typecheck_bundle(&bundle.files, "flex_rtl_pull_refresh");
 }
 
@@ -2572,12 +2579,12 @@ fn compile_compose_phase2_derived_topo_order_b1_b3_and_unicode_strings_and_caps(
 
     // B3: RefinelAppStore emits private var accessors even though app.actions is empty,
     // and emits app deriveds in topo order (appDoubled BEFORE appSum), qualifying RefinelLogic.doubleIt!
-    assert!(store.contains("private var base: Int"));
+    assert!(store.contains("private var base: Long"));
     let app_doubled_pos = store
-        .find("val appDoubled: Int\n        get() = RefinelLogic.doubleIt(base)")
+        .find("val appDoubled: Long\n        get() = RefinelLogic.doubleIt(base)")
         .expect("appDoubled on store");
     let app_sum_pos = store
-        .find("val appSum: Int\n        get() = appDoubled + 1")
+        .find("val appSum: Long\n        get() = RefinelRuntime.intAdd(appDoubled, 1L)")
         .expect("appSum on store");
     assert!(
         app_doubled_pos < app_sum_pos,
@@ -2590,7 +2597,9 @@ fn compile_compose_phase2_derived_topo_order_b1_b3_and_unicode_strings_and_caps(
         .find("var lastTs by remember")
         .expect("screen state decl");
     let local_total_pos = screen
-        .find("fun __derived_localTotal(): Int = __refinelStore.appSum + 10")
+        .find(
+            "fun __derived_localTotal(): Long = RefinelRuntime.intAdd(__refinelStore.appSum, 10L)",
+        )
         .expect("screen localTotal derived");
     let summary_pos = screen
         .find("fun __derived_summary(): String =")
@@ -2620,11 +2629,11 @@ fn compile_compose_phase2_derived_topo_order_b1_b3_and_unicode_strings_and_caps(
     assert!(screen.contains("__derived_summary()"));
 
     // Unicode-scalar string runtime helpers in RefinelLogic.kt
-    assert!(logic.contains("fun strLen(s: String): Int = s.codePointCount(0, s.length)"));
-    assert!(logic.contains("fun substring(s: String, start: Int, end: Int): String"));
-    assert!(logic.contains("s.offsetByCodePoints(0, lo)"));
-    assert!(logic.contains("fun indexOf(s: String, needle: String): Int"));
-    assert!(logic.contains("s.codePointCount(0, utf16Idx)"));
+    assert!(logic.contains("fun strLen(s: String): Long = s.codePointCount(0, s.length).toLong()"));
+    assert!(logic.contains("fun substring(s: String, start: Long, end: Long): String"));
+    assert!(logic.contains("s.offsetByCodePoints(0, lo.toInt())"));
+    assert!(logic.contains("fun indexOf(s: String, needle: String): Long"));
+    assert!(logic.contains("s.codePointCount(0, utf16Idx).toLong()"));
 
     // New capabilities: device/uuid & clock/now-ms
     assert_eq!(bundle.permissions, vec!["device/uuid", "clock/now-ms"]);
@@ -2682,8 +2691,8 @@ fn compile_compose_phase2c_clip_and_offset_modifiers() {
         .expect("zero-radius clip");
     assert!(shadow_pos < clip_pos, "shadow must come before clip");
     assert!(screen.contains(".offset(x = -6.dp, y = 14.dp)"));
-    assert!(screen.contains(".offset(x = (dx).dp, y = 20.dp)"));
-    assert!(screen.contains(".offset(x = (dx).dp, y = 0.dp)"));
+    assert!(screen.contains(".offset(x = (RefinelRuntime.clampLongToInt32(dx)).dp, y = 20.dp)"));
+    assert!(screen.contains(".offset(x = (RefinelRuntime.clampLongToInt32(dx)).dp, y = 0.dp)"));
     assert!(
         screen
             .contains(".then(if (clipped) Modifier.clip(RoundedCornerShape(0.dp)) else Modifier)")

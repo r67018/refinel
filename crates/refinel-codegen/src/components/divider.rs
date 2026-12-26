@@ -12,13 +12,32 @@ use refinel_core::view_ir::*;
 
 pub struct DividerComponent;
 
-impl NativeComponent for DividerComponent {
-    type Ir<'a> = DividerIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct DividerReceipt {
+    pub orientation: crate::PropReceipt,
+    pub thickness: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Divider];
+fn divider_swiftui_receipt(ir: &DividerIr<'_>) -> DividerReceipt {
+    DividerReceipt {
+        orientation: crate::emit::swiftui::emit_prop_receipt(&ir.orientation),
+        thickness: crate::emit::swiftui::emit_prop_receipt(&ir.thickness),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.color),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn divider_compose_receipt(ir: &DividerIr<'_>) -> DividerReceipt {
+    DividerReceipt {
+        orientation: crate::emit::compose::emit_prop_receipt(&ir.orientation),
+        thickness: crate::emit::compose::emit_prop_receipt(&ir.thickness),
+        color: crate::emit::compose::emit_prop_receipt(&ir.color),
+    }
+}
+
+impl DividerComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &DividerIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -81,8 +100,8 @@ impl NativeComponent for DividerComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &DividerIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -147,7 +166,7 @@ impl NativeComponent for DividerComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "divider_thickness_and_color",
             rfl: r##"(app DividerContractApp
@@ -169,5 +188,35 @@ impl NativeComponent for DividerComponent {
             swift_must_contain: &[".id(\"sep\")", ".frame(height: 2)"],
             compose_must_contain: &[".testTag(\"sep\")", "height(2.dp)"],
         }]
+    }
+}
+
+impl NativeComponent for DividerComponent {
+    type Ir<'a> = DividerIr<'a>;
+    type Receipt = DividerReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Divider];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, divider_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, divider_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

@@ -136,6 +136,7 @@ fn state_is_int(client: &StudioClientState, state_name: &str, fallback: &str) ->
     fallback.parse::<i64>().is_ok()
 }
 
+#[allow(dead_code)]
 pub(crate) fn compute_stepper_next_value(
     current: f64,
     delta: f64,
@@ -143,16 +144,7 @@ pub(crate) fn compute_stepper_next_value(
     max: f64,
     is_int: bool,
 ) -> Option<RuntimeValue> {
-    let clamped = (current + delta).clamp(min, max);
-    if is_int {
-        let cur_i = current.round() as i64;
-        let next_i = clamped.round() as i64;
-        (next_i != cur_i).then_some(RuntimeValue::Int(next_i))
-    } else {
-        let next_f = (clamped * 1_000_000.0).round() / 1_000_000.0;
-        let cur_f = (current * 1_000_000.0).round() / 1_000_000.0;
-        ((next_f - cur_f).abs() > 1e-9).then_some(RuntimeValue::Float(next_f))
-    }
+    refinel_core::interaction::compute_stepper_next_value(current, delta, min, max, is_int)
 }
 
 pub(crate) fn format_stepper_value(value: f64, is_int: bool) -> String {

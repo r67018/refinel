@@ -1,6 +1,10 @@
 //! Typed per-component IR structs covering all 36 built-in [`ViewKind`] variants.
 
-use super::{BindProp, DefaultPadding, NormalizedNode, ResolvedTypographySpec, StatefulProp};
+use super::{
+    BindProp, ChildItemIr, CommonStyle, DefaultPadding, NormalizedNode, NormalizedScreen,
+    Placement, ResolvedTypographySpec, ScrollEnv, StackAxis, StatefulProp,
+};
+use crate::ast::collect_view_interaction_targets;
 use crate::ast::{Expr, ForLoop, LiteralValue, PropValue, ViewKind, ViewNode};
 
 /// Returns the effective [`ViewKind`] after applying `:direction` on stacks.
@@ -162,7 +166,6 @@ pub enum ViewIrKind<'a> {
     Box(BoxIr<'a>),
     Grid(GridIr<'a>),
     Text(TextIr<'a>),
-    Span(SpanIr<'a>),
     Button(ButtonIr<'a>),
     TextField(TextFieldIr<'a>),
     TextArea(TextAreaIr<'a>),
@@ -180,15 +183,9 @@ pub enum ViewIrKind<'a> {
     Progress(ProgressIr<'a>),
     Segmented(SegmentedIr<'a>),
     Stepper(StepperIr<'a>),
-    Alert(AlertIr<'a>),
-    Sheet(SheetIr<'a>),
-    Dialog(DialogIr<'a>),
     Tabs(TabsIr<'a>),
-    Tab(TabIr<'a>),
     RadioGroup(RadioGroupIr<'a>),
     Disclosure(DisclosureIr<'a>),
-    DisclosureHeader(DisclosureHeaderIr<'a>),
-    Option(OptionIr<'a>),
     Link(LinkIr<'a>),
     If(IfIr<'a>),
     For(ForIr<'a>),
@@ -203,10 +200,53 @@ fn keyword_prop<'a>(node: &'a ViewNode, name: &str) -> Option<&'a str> {
     }
 }
 
-fn normalize_children(children: &[ViewNode]) -> Vec<NormalizedNode<'_>> {
+fn normalize_children<'a>(children: &'a [ViewNode]) -> Vec<NormalizedNode<'a>> {
     children
         .iter()
+        .filter(|child| {
+            !matches!(
+                child.kind,
+                ViewKind::Alert
+                    | ViewKind::Sheet
+                    | ViewKind::Dialog
+                    | ViewKind::Option
+                    | ViewKind::Tab
+                    | ViewKind::Span
+                    | ViewKind::DisclosureHeader
+            )
+        })
         .map(|child| NormalizedNode::from_view_node(child, false))
+        .collect()
+}
+
+fn child_item<'a, T>(node: &'a ViewNode, ir: T) -> ChildItemIr<'a, T> {
+    let effective_kind = effective_view_kind(node);
+    let (default_padding, default_radius_pt, always_clip) =
+        canonical_surface_defaults(node, effective_kind, false);
+    let style = CommonStyle::from_node(node, default_padding, default_radius_pt, always_clip);
+    ChildItemIr {
+        id: node.id.as_deref().unwrap_or(""),
+        raw_kind: node.kind,
+        style,
+        placement: Placement::Root,
+        scroll_env: ScrollEnv::default(),
+        ir,
+    }
+}
+
+fn normalize_option_items<'a>(children: &'a [ViewNode]) -> Vec<ChildItemIr<'a, OptionIr<'a>>> {
+    children
+        .iter()
+        .filter(|child| child.kind == ViewKind::Option)
+        .map(|child| child_item(child, OptionIr::from_node(child)))
+        .collect()
+}
+
+fn normalize_tab_items<'a>(children: &'a [ViewNode]) -> Vec<ChildItemIr<'a, TabIr<'a>>> {
+    children
+        .iter()
+        .filter(|child| child.kind == ViewKind::Tab)
+        .map(|child| child_item(child, TabIr::from_node(child)))
         .collect()
 }
 
@@ -221,7 +261,6 @@ pub(crate) fn build_view_ir_kind<'a>(
         ViewKind::Box => ViewIrKind::Box(BoxIr::from_node(node)),
         ViewKind::Grid => ViewIrKind::Grid(GridIr::from_node(node)),
         ViewKind::Text => ViewIrKind::Text(TextIr::from_node(node)),
-        ViewKind::Span => ViewIrKind::Span(SpanIr::from_node(node)),
         ViewKind::Button => ViewIrKind::Button(ButtonIr::from_node(node)),
         ViewKind::TextField => ViewIrKind::TextField(TextFieldIr::from_node(node)),
         ViewKind::TextArea => ViewIrKind::TextArea(TextAreaIr::from_node(node)),
@@ -239,20 +278,19 @@ pub(crate) fn build_view_ir_kind<'a>(
         ViewKind::Progress => ViewIrKind::Progress(ProgressIr::from_node(node)),
         ViewKind::Segmented => ViewIrKind::Segmented(SegmentedIr::from_node(node)),
         ViewKind::Stepper => ViewIrKind::Stepper(StepperIr::from_node(node)),
-        ViewKind::Alert => ViewIrKind::Alert(AlertIr::from_node(node)),
-        ViewKind::Sheet => ViewIrKind::Sheet(SheetIr::from_node(node)),
-        ViewKind::Dialog => ViewIrKind::Dialog(DialogIr::from_node(node)),
         ViewKind::Tabs => ViewIrKind::Tabs(TabsIr::from_node(node)),
-        ViewKind::Tab => ViewIrKind::Tab(TabIr::from_node(node)),
         ViewKind::RadioGroup => ViewIrKind::RadioGroup(RadioGroupIr::from_node(node)),
         ViewKind::Disclosure => ViewIrKind::Disclosure(DisclosureIr::from_node(node)),
-        ViewKind::DisclosureHeader => {
-            ViewIrKind::DisclosureHeader(DisclosureHeaderIr::from_node(node))
-        }
-        ViewKind::Option => ViewIrKind::Option(OptionIr::from_node(node)),
         ViewKind::Link => ViewIrKind::Link(LinkIr::from_node(node)),
         ViewKind::If => ViewIrKind::If(IfIr::from_node(node)),
         ViewKind::For => ViewIrKind::For(ForIr::from_node(node)),
+        ViewKind::Span
+        | ViewKind::Option
+        | ViewKind::Tab
+        | ViewKind::DisclosureHeader
+        | ViewKind::Alert
+        | ViewKind::Sheet
+        | ViewKind::Dialog => ViewIrKind::VStack(StackIr::empty()),
     }
 }
 
@@ -359,7 +397,7 @@ pub struct TextIr<'a> {
     pub align: StatefulProp<'a>,
     pub max_lines: StatefulProp<'a>,
     pub wrap: StatefulProp<'a>,
-    pub spans: Vec<NormalizedNode<'a>>,
+    pub spans: Vec<ChildItemIr<'a, SpanIr<'a>>>,
 }
 
 impl<'a> TextIr<'a> {
@@ -390,7 +428,12 @@ impl<'a> TextIr<'a> {
             align: StatefulProp::from_node(node, "align"),
             max_lines: StatefulProp::from_node(node, "max-lines"),
             wrap: StatefulProp::from_node(node, "wrap"),
-            spans: normalize_children(&node.children),
+            spans: node
+                .children
+                .iter()
+                .filter(|child| child.kind == ViewKind::Span)
+                .map(|child| child_item(child, SpanIr::from_node(child)))
+                .collect(),
         }
     }
 }
@@ -809,7 +852,7 @@ pub struct SelectIr<'a> {
     pub accent: StatefulProp<'a>,
     pub align: StatefulProp<'a>,
     pub typography: ResolvedTypographySpec<'a>,
-    pub option_children: Vec<NormalizedNode<'a>>,
+    pub option_items: Vec<ChildItemIr<'a, OptionIr<'a>>>,
 }
 
 impl<'a> SelectIr<'a> {
@@ -837,7 +880,7 @@ impl<'a> SelectIr<'a> {
             accent: StatefulProp::from_node(node, "accent"),
             align: StatefulProp::from_node(node, "align"),
             typography: ResolvedTypographySpec::from_node(node, 16.0, "regular"),
-            option_children: normalize_children(&node.children),
+            option_items: normalize_option_items(&node.children),
         }
     }
 }
@@ -953,7 +996,7 @@ pub struct SegmentedIr<'a> {
     pub disabled: StatefulProp<'a>,
     pub accent: StatefulProp<'a>,
     pub color: StatefulProp<'a>,
-    pub option_children: Vec<NormalizedNode<'a>>,
+    pub option_items: Vec<ChildItemIr<'a, OptionIr<'a>>>,
 }
 
 impl<'a> SegmentedIr<'a> {
@@ -974,7 +1017,7 @@ impl<'a> SegmentedIr<'a> {
             disabled: StatefulProp::from_node(node, "disabled"),
             accent: StatefulProp::from_node(node, "accent"),
             color: StatefulProp::from_node(node, "color"),
-            option_children: normalize_children(&node.children),
+            option_items: normalize_option_items(&node.children),
         }
     }
 }
@@ -1116,7 +1159,7 @@ pub struct TabsIr<'a> {
     pub on_change: StatefulProp<'a>,
     pub accent: StatefulProp<'a>,
     pub typography: ResolvedTypographySpec<'a>,
-    pub tabs: Vec<NormalizedNode<'a>>,
+    pub tab_items: Vec<ChildItemIr<'a, TabIr<'a>>>,
 }
 
 impl<'a> TabsIr<'a> {
@@ -1138,7 +1181,7 @@ impl<'a> TabsIr<'a> {
             on_change: StatefulProp::from_node(node, "on-change"),
             accent: StatefulProp::from_node(node, "accent"),
             typography: ResolvedTypographySpec::from_node(node, 14.0, "medium"),
-            tabs: normalize_children(&node.children),
+            tab_items: normalize_tab_items(&node.children),
         }
     }
 }
@@ -1191,7 +1234,7 @@ pub struct RadioGroupIr<'a> {
     pub disabled: StatefulProp<'a>,
     pub accent: StatefulProp<'a>,
     pub typography: ResolvedTypographySpec<'a>,
-    pub option_children: Vec<NormalizedNode<'a>>,
+    pub option_items: Vec<ChildItemIr<'a, OptionIr<'a>>>,
 }
 
 impl<'a> RadioGroupIr<'a> {
@@ -1219,7 +1262,7 @@ impl<'a> RadioGroupIr<'a> {
             disabled: StatefulProp::from_node(node, "disabled"),
             accent: StatefulProp::from_node(node, "accent"),
             typography: ResolvedTypographySpec::from_node(node, 15.0, "regular"),
-            option_children: normalize_children(&node.children),
+            option_items: normalize_option_items(&node.children),
         }
     }
 }
@@ -1234,7 +1277,7 @@ pub struct DisclosureIr<'a> {
     pub gap: StatefulProp<'a>,
     pub accent: StatefulProp<'a>,
     pub typography: ResolvedTypographySpec<'a>,
-    pub header: Option<Box<NormalizedNode<'a>>>,
+    pub header: Option<Box<ChildItemIr<'a, DisclosureHeaderIr<'a>>>>,
     pub body_children: Vec<NormalizedNode<'a>>,
 }
 
@@ -1258,8 +1301,20 @@ impl<'a> DisclosureIr<'a> {
         let mut body_children = Vec::new();
         for child in &node.children {
             if child.kind == ViewKind::DisclosureHeader && header.is_none() {
-                header = Some(Box::new(NormalizedNode::from_view_node(child, false)));
-            } else {
+                header = Some(Box::new(child_item(
+                    child,
+                    DisclosureHeaderIr::from_node(child),
+                )));
+            } else if !matches!(
+                child.kind,
+                ViewKind::Alert
+                    | ViewKind::Sheet
+                    | ViewKind::Dialog
+                    | ViewKind::Option
+                    | ViewKind::Tab
+                    | ViewKind::Span
+                    | ViewKind::DisclosureHeader
+            ) {
                 body_children.push(NormalizedNode::from_view_node(child, false));
             }
         }
@@ -1431,4 +1486,528 @@ impl<'a> ForIr<'a> {
                 .map(|c| Box::new(NormalizedNode::from_view_node(c, false))),
         }
     }
+}
+
+impl StackIr<'_> {
+    pub fn empty() -> StackIr<'static> {
+        StackIr {
+            direction: StatefulProp::empty("direction"),
+            align: StatefulProp::empty("align"),
+            justify: StatefulProp::empty("justify"),
+            gap: StatefulProp::empty("gap"),
+            wrap: StatefulProp::empty("wrap"),
+            scroll: StatefulProp::empty("scroll"),
+            on_refresh: StatefulProp::empty("on-refresh"),
+            children: Vec::new(),
+        }
+    }
+}
+
+fn implicit_container_node<'a>() -> NormalizedNode<'a> {
+    NormalizedNode {
+        id: "",
+        is_root: true,
+        raw_kind: ViewKind::VStack,
+        effective_kind: ViewKind::VStack,
+        style: CommonStyle::empty(DefaultPadding::Zero, 0.0, false),
+        kind: ViewIrKind::VStack(StackIr::empty()),
+        placement: Placement::Root,
+        scroll_env: ScrollEnv::default(),
+        hoisted_alerts: Vec::new(),
+        states: &[],
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
+    }
+}
+
+fn build_node_ir<'a>(node: &'a ViewNode, is_root: bool) -> NormalizedNode<'a> {
+    let effective_kind = effective_view_kind(node);
+    let (default_padding, default_radius_pt, always_clip) =
+        canonical_surface_defaults(node, effective_kind, is_root);
+    let style = CommonStyle::from_node(node, default_padding, default_radius_pt, always_clip);
+    let kind = build_view_ir_kind(node, effective_kind);
+    let hoisted_alerts = node
+        .children
+        .iter()
+        .filter(|child| child.kind == ViewKind::Alert)
+        .map(|child| child_item(child, AlertIr::from_node(child)))
+        .collect();
+    NormalizedNode {
+        id: node.id.as_deref().unwrap_or(""),
+        is_root,
+        raw_kind: node.kind,
+        effective_kind,
+        style,
+        kind,
+        placement: Placement::Root,
+        scroll_env: ScrollEnv::default(),
+        hoisted_alerts,
+        states: &node.states,
+        tracks_hover: false,
+        tracks_press: false,
+        tracks_focus: false,
+    }
+}
+
+fn stack_wrap_is_true(wrap: &StatefulProp<'_>) -> bool {
+    wrap.base_or_none_bool().unwrap_or_else(|| {
+        wrap.base_or_none_keyword()
+            .is_some_and(|k| k.eq_ignore_ascii_case("wrap"))
+    })
+}
+
+fn if_transition_spec_typed<'a>(node: &NormalizedNode<'a>) -> Option<(&'a str, f64)> {
+    if node.effective_kind != ViewKind::If {
+        return None;
+    }
+    let branches = node.children().len();
+    if branches != 1 && branches != 2 {
+        return None;
+    }
+    let p = node.prop("transition")?;
+    let tr = match &p.value {
+        PropValue::Literal(LiteralValue::Keyword(kw)) => kw.as_str(),
+        _ => return None,
+    };
+    if tr == "none" {
+        return None;
+    }
+    let dur_ms = match node.prop("duration").map(|p| &p.value) {
+        Some(PropValue::Literal(LiteralValue::Int(i))) => (*i as f64).max(1.0),
+        Some(PropValue::Literal(LiteralValue::Float(f))) => f.max(1.0),
+        _ => 250.0,
+    };
+    Some((tr, dur_ms))
+}
+
+fn stack_child_context<'a>(
+    node: &NormalizedNode<'a>,
+    inherited: ScrollEnv,
+) -> (Placement, ScrollEnv, Option<StackAxis>) {
+    let axis = match node.effective_kind {
+        ViewKind::VStack => StackAxis::Vertical,
+        ViewKind::HStack => StackAxis::Horizontal,
+        _ => StackAxis::Vertical,
+    };
+    let scroll_axis = node.style.scroll.base_scroll_axis();
+    let child_scroll = ScrollEnv {
+        ancestor_scroll_v: inherited.ancestor_scroll_v
+            || matches!(
+                scroll_axis,
+                crate::ast::ScrollAxis::Vertical | crate::ast::ScrollAxis::Both
+            ),
+        ancestor_scroll_h: inherited.ancestor_scroll_h
+            || matches!(
+                scroll_axis,
+                crate::ast::ScrollAxis::Horizontal | crate::ast::ScrollAxis::Both
+            ),
+        lazy_axis: None,
+    };
+    let (wrap, direction_has_override) = match &node.kind {
+        ViewIrKind::VStack(ir) | ViewIrKind::HStack(ir) => (
+            stack_wrap_is_true(&ir.wrap),
+            ir.direction.has_state_override(),
+        ),
+        _ => (false, false),
+    };
+    let children = node.children();
+    let has_child_transition = children
+        .iter()
+        .any(|ch| if_transition_spec_typed(ch).is_some());
+    let has_direct_for = children.iter().any(|ch| ch.effective_kind == ViewKind::For);
+    let use_lazy = !wrap
+        && !direction_has_override
+        && !has_child_transition
+        && has_direct_for
+        && match (node.effective_kind, scroll_axis) {
+            (ViewKind::VStack, crate::ast::ScrollAxis::Vertical)
+                if !inherited.ancestor_scroll_v =>
+            {
+                true
+            }
+            (ViewKind::HStack, crate::ast::ScrollAxis::Horizontal)
+                if !inherited.ancestor_scroll_h =>
+            {
+                true
+            }
+            _ => false,
+        };
+    let use_flex = !use_lazy
+        && !wrap
+        && !direction_has_override
+        && children.iter().any(|ch| ch.has_flex_with_control_flow());
+    let placement = match node.effective_kind {
+        ViewKind::VStack | ViewKind::HStack => {
+            if use_lazy {
+                Placement::LazyListItem { axis }
+            } else {
+                Placement::StackItem {
+                    axis,
+                    parent_uses_flex: use_flex,
+                }
+            }
+        }
+        ViewKind::Grid => Placement::GridCell,
+        ViewKind::Box | ViewKind::ZStack => Placement::OverlayChild,
+        ViewKind::Toggle | ViewKind::Checkbox | ViewKind::Stepper | ViewKind::Link => {
+            Placement::StackItem {
+                axis: StackAxis::Horizontal,
+                parent_uses_flex: false,
+            }
+        }
+        _ => Placement::OverlayChild,
+    };
+    let own_lazy = if use_lazy { Some(axis) } else { None };
+    (placement, child_scroll, own_lazy)
+}
+
+fn finalize_node<'a>(
+    node: &mut NormalizedNode<'a>,
+    placement: Placement,
+    inherited: ScrollEnv,
+    inter: &crate::ast::InteractionTargetSet,
+) {
+    let is_control_flow = matches!(node.effective_kind, ViewKind::If | ViewKind::For);
+    let (child_placement, child_scroll, own_lazy) = stack_child_context(node, inherited);
+    node.placement = placement;
+    node.scroll_env = if is_control_flow {
+        inherited
+    } else {
+        ScrollEnv {
+            ancestor_scroll_v: inherited.ancestor_scroll_v,
+            ancestor_scroll_h: inherited.ancestor_scroll_h,
+            lazy_axis: own_lazy,
+        }
+    };
+    node.tracks_hover = inter.hovered.contains(node.id);
+    node.tracks_press = inter.pressed.contains(node.id);
+    node.tracks_focus = inter.focused.contains(node.id);
+    let if_spec = if_transition_spec_typed(node);
+    node.style.placement = node.placement;
+    node.style.scroll_env = node.scroll_env;
+    node.style.id = node.id;
+    node.style.effective_kind = node.effective_kind;
+    node.style.states = node.states;
+    node.style.tracks_hover = node.tracks_hover;
+    node.style.tracks_press = node.tracks_press;
+    node.style.tracks_focus = node.tracks_focus;
+    for alert in &mut node.hoisted_alerts {
+        alert.placement = Placement::OverlayChild;
+        alert.scroll_env = ScrollEnv::default();
+        alert.style.placement = Placement::OverlayChild;
+        alert.style.scroll_env = ScrollEnv::default();
+    }
+    let transparent_placement = if is_control_flow {
+        placement
+    } else {
+        child_placement
+    };
+    let transparent_scroll = if is_control_flow {
+        inherited
+    } else {
+        child_scroll
+    };
+    match &mut node.kind {
+        ViewIrKind::VStack(ir) | ViewIrKind::HStack(ir) => {
+            for child in &mut ir.children {
+                finalize_node(child, transparent_placement, transparent_scroll, inter);
+            }
+        }
+        ViewIrKind::Box(ir) | ViewIrKind::ZStack(ir) => {
+            for child in &mut ir.children {
+                finalize_node(child, transparent_placement, transparent_scroll, inter);
+            }
+        }
+        ViewIrKind::Grid(ir) => {
+            for child in &mut ir.children {
+                finalize_node(child, transparent_placement, transparent_scroll, inter);
+            }
+        }
+        ViewIrKind::Toggle(ir) => {
+            for child in &mut ir.children {
+                finalize_node(child, transparent_placement, transparent_scroll, inter);
+            }
+        }
+        ViewIrKind::Checkbox(ir) => {
+            for child in &mut ir.children {
+                finalize_node(child, transparent_placement, transparent_scroll, inter);
+            }
+        }
+        ViewIrKind::Stepper(ir) => {
+            for child in &mut ir.children {
+                finalize_node(child, transparent_placement, transparent_scroll, inter);
+            }
+        }
+        ViewIrKind::Link(ir) => {
+            for child in &mut ir.children {
+                finalize_node(child, transparent_placement, transparent_scroll, inter);
+            }
+        }
+        ViewIrKind::Button(ir) => {
+            if let ButtonContentIr::Children(children) = &mut ir.content {
+                for child in children {
+                    finalize_node(child, transparent_placement, transparent_scroll, inter);
+                }
+            }
+        }
+        ViewIrKind::Select(ir) => {
+            for item in &mut ir.option_items {
+                finalize_option_item(item, transparent_scroll, inter);
+            }
+        }
+        ViewIrKind::Segmented(ir) => {
+            for item in &mut ir.option_items {
+                finalize_option_item(item, transparent_scroll, inter);
+            }
+        }
+        ViewIrKind::RadioGroup(ir) => {
+            for item in &mut ir.option_items {
+                finalize_option_item(item, transparent_scroll, inter);
+            }
+        }
+        ViewIrKind::Tabs(ir) => {
+            for item in &mut ir.tab_items {
+                item.placement = Placement::OverlayChild;
+                item.scroll_env = transparent_scroll;
+                item.style.placement = item.placement;
+                item.style.scroll_env = item.scroll_env;
+                for child in &mut item.ir.children {
+                    finalize_node(
+                        child,
+                        Placement::StackItem {
+                            axis: StackAxis::Vertical,
+                            parent_uses_flex: false,
+                        },
+                        transparent_scroll,
+                        inter,
+                    );
+                }
+            }
+        }
+        ViewIrKind::Disclosure(ir) => {
+            if let Some(header) = &mut ir.header {
+                header.placement = Placement::OverlayChild;
+                header.scroll_env = transparent_scroll;
+                header.style.placement = header.placement;
+                header.style.scroll_env = header.scroll_env;
+                for child in &mut header.ir.children {
+                    finalize_node(
+                        child,
+                        Placement::StackItem {
+                            axis: StackAxis::Horizontal,
+                            parent_uses_flex: false,
+                        },
+                        transparent_scroll,
+                        inter,
+                    );
+                }
+            }
+            for child in &mut ir.body_children {
+                finalize_node(
+                    child,
+                    Placement::StackItem {
+                        axis: StackAxis::Vertical,
+                        parent_uses_flex: false,
+                    },
+                    transparent_scroll,
+                    inter,
+                );
+            }
+        }
+        ViewIrKind::Text(ir) => {
+            for span in &mut ir.spans {
+                span.placement = Placement::InlineSpan;
+                span.scroll_env = transparent_scroll;
+                span.style.placement = span.placement;
+                span.style.scroll_env = span.scroll_env;
+            }
+        }
+        ViewIrKind::If(ir) => {
+            if let Some(branch) = ir.then_branch.as_deref_mut() {
+                finalize_node(branch, placement, inherited, inter);
+            }
+            if let Some(branch) = ir.else_branch.as_deref_mut() {
+                finalize_node(branch, placement, inherited, inter);
+            }
+        }
+        ViewIrKind::For(ir) => {
+            if let Some(body) = ir.body.as_deref_mut() {
+                finalize_node(body, placement, inherited, inter);
+            }
+        }
+        _ => {}
+    }
+    let children = node.children();
+    let any_child_percent = children.iter().any(|c| c.style.has_percent_size);
+    let any_child_flex = children.iter().any(|c| c.style.has_flex_control_flow);
+    drop(children);
+    let self_percent = [
+        "width",
+        "height",
+        "min-width",
+        "max-width",
+        "min-height",
+        "max-height",
+    ]
+    .iter()
+    .any(|name| node.prop(name).and_then(|p| p.percent()).is_some());
+    node.style.children_need_parent_size = any_child_percent;
+    node.style.has_percent_size = self_percent || any_child_percent;
+    node.style.has_flex_control_flow = node.style.flex.is_present()
+        || (matches!(node.effective_kind, ViewKind::If | ViewKind::For) && any_child_flex);
+    node.style.if_transition_spec = if_spec;
+}
+
+fn finalize_option_item<'a>(
+    item: &mut ChildItemIr<'a, OptionIr<'a>>,
+    inherited: ScrollEnv,
+    inter: &crate::ast::InteractionTargetSet,
+) {
+    item.placement = Placement::OverlayChild;
+    item.scroll_env = ScrollEnv {
+        ancestor_scroll_v: inherited.ancestor_scroll_v,
+        ancestor_scroll_h: inherited.ancestor_scroll_h,
+        lazy_axis: None,
+    };
+    item.style.placement = item.placement;
+    item.style.scroll_env = item.scroll_env;
+    let child_placement = if item.ir.children.len() > 1 {
+        Placement::StackItem {
+            axis: StackAxis::Horizontal,
+            parent_uses_flex: false,
+        }
+    } else {
+        Placement::OverlayChild
+    };
+    for child in &mut item.ir.children {
+        finalize_node(child, child_placement, item.scroll_env, inter);
+    }
+}
+
+fn collect_screen_overlay_nodes<'a>(
+    node: &'a ViewNode,
+    sheets: &mut Vec<&'a ViewNode>,
+    dialogs: &mut Vec<&'a ViewNode>,
+) {
+    match node.kind {
+        ViewKind::Sheet => {
+            sheets.push(node);
+            return;
+        }
+        ViewKind::Dialog => {
+            dialogs.push(node);
+            return;
+        }
+        _ => {}
+    }
+    for child in &node.children {
+        collect_screen_overlay_nodes(child, sheets, dialogs);
+    }
+}
+
+fn finalize_overlay_children<'a>(
+    children: &mut [NormalizedNode<'a>],
+    inter: &crate::ast::InteractionTargetSet,
+) {
+    for child in children {
+        finalize_node(
+            child,
+            Placement::StackItem {
+                axis: StackAxis::Vertical,
+                parent_uses_flex: false,
+            },
+            ScrollEnv::default(),
+            inter,
+        );
+    }
+}
+
+pub(crate) fn normalize_screen_view<'a>(view: &'a ViewNode) -> NormalizedScreen<'a> {
+    let inter = collect_view_interaction_targets(view);
+    let mut sheet_raw = Vec::new();
+    let mut dialog_raw = Vec::new();
+    collect_screen_overlay_nodes(view, &mut sheet_raw, &mut dialog_raw);
+
+    let root_is_child_only = matches!(
+        view.kind,
+        ViewKind::Alert
+            | ViewKind::Sheet
+            | ViewKind::Dialog
+            | ViewKind::Option
+            | ViewKind::Tab
+            | ViewKind::Span
+            | ViewKind::DisclosureHeader
+    );
+    let mut root = if root_is_child_only {
+        let mut root = implicit_container_node();
+        if view.kind == ViewKind::Alert {
+            root.hoisted_alerts
+                .push(child_item(view, AlertIr::from_node(view)));
+        }
+        root
+    } else {
+        build_node_ir(view, true)
+    };
+    finalize_node(&mut root, Placement::Root, ScrollEnv::default(), &inter);
+
+    let sheets = sheet_raw
+        .into_iter()
+        .map(|raw| {
+            let mut item = child_item(raw, SheetIr::from_node(raw));
+            item.placement = Placement::OverlayChild;
+            item.scroll_env = ScrollEnv::default();
+            item.style.placement = item.placement;
+            item.style.scroll_env = item.scroll_env;
+            finalize_overlay_children(&mut item.ir.children, &inter);
+            item
+        })
+        .collect();
+    let dialogs = dialog_raw
+        .into_iter()
+        .map(|raw| {
+            let mut item = child_item(raw, DialogIr::from_node(raw));
+            item.placement = Placement::OverlayChild;
+            item.scroll_env = ScrollEnv::default();
+            item.style.placement = item.placement;
+            item.style.scroll_env = item.scroll_env;
+            finalize_overlay_children(&mut item.ir.children, &inter);
+            item
+        })
+        .collect();
+    NormalizedScreen {
+        root,
+        sheets,
+        dialogs,
+    }
+}
+
+pub(crate) fn normalize_standalone_node<'a>(
+    view: &'a ViewNode,
+    is_root: bool,
+) -> NormalizedNode<'a> {
+    let inter = crate::ast::InteractionTargetSet::default();
+    let is_child_only = matches!(
+        view.kind,
+        ViewKind::Alert
+            | ViewKind::Sheet
+            | ViewKind::Dialog
+            | ViewKind::Option
+            | ViewKind::Tab
+            | ViewKind::Span
+            | ViewKind::DisclosureHeader
+    );
+    let mut root = if is_child_only {
+        let mut root = implicit_container_node();
+        root.is_root = is_root;
+        if view.kind == ViewKind::Alert {
+            root.hoisted_alerts
+                .push(child_item(view, AlertIr::from_node(view)));
+        }
+        root
+    } else {
+        build_node_ir(view, is_root)
+    };
+    finalize_node(&mut root, Placement::Root, ScrollEnv::default(), &inter);
+    root
 }

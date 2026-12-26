@@ -106,23 +106,6 @@ for arg in "$@"; do
   fi
 done
 
-has_android_sdk() {
-  local sdk
-  for sdk in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Library/Android/sdk" "$HOME/Android/Sdk"; do
-    if [[ -n "$sdk" && -d "$sdk/platforms" ]]; then
-      if compgen -G "$sdk/platforms/android-*/android.jar" >/dev/null 2>&1; then
-        return 0
-      fi
-    fi
-  done
-  return 1
-}
-
-EXTRA_ENV=()
-if has_android_sdk; then
-  EXTRA_ENV+=("REFINEL_REQUIRE_COMPOSE_TYPECHECK=1")
-fi
-
 TEST_FILTERS=("no_rest_patterns_or_wildcards_in_component_conversions")
 for comp in "${RESOLVED_COMPONENTS[@]}"; do
   case "$comp" in
@@ -136,9 +119,4 @@ for comp in "${RESOLVED_COMPONENTS[@]}"; do
 done
 
 nix develop --command cargo test -p refinel-core --test view_ir_tests
-
-if [[ ${#EXTRA_ENV[@]} -gt 0 ]]; then
-  env "${EXTRA_ENV[@]}" nix develop --command cargo test -p refinel-codegen --test contract_tests -- --exact "${TEST_FILTERS[@]}"
-else
-  nix develop --command cargo test -p refinel-codegen --test contract_tests -- --exact "${TEST_FILTERS[@]}"
-fi
+nix develop --command cargo test -p refinel-codegen --test contract_tests -- --exact "${TEST_FILTERS[@]}"

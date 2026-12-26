@@ -15,13 +15,59 @@ use refinel_core::view_ir::*;
 
 pub struct LinkComponent;
 
-impl NativeComponent for LinkComponent {
-    type Ir<'a> = LinkIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct LinkReceipt {
+    pub url: crate::PropReceipt,
+    pub label: crate::PropReceipt,
+    pub icon: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+    pub italic: crate::PropReceipt,
+    pub tabular_nums: crate::PropReceipt,
+    pub text_transform: crate::PropReceipt,
+    pub underline: crate::PropReceipt,
+    pub strikethrough: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Link];
+fn link_swiftui_receipt(ir: &LinkIr<'_>) -> LinkReceipt {
+    LinkReceipt {
+        url: crate::emit::swiftui::emit_prop_receipt(&ir.url),
+        label: crate::emit::swiftui::emit_prop_receipt(&ir.label),
+        icon: crate::emit::swiftui::emit_prop_receipt(&ir.icon),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+        italic: crate::emit::swiftui::emit_prop_receipt(&ir.typography.italic),
+        tabular_nums: crate::emit::swiftui::emit_prop_receipt(&ir.typography.tabular_nums),
+        text_transform: crate::emit::swiftui::emit_prop_receipt(&ir.typography.text_transform),
+        underline: crate::emit::swiftui::emit_prop_receipt(&ir.typography.underline),
+        strikethrough: crate::emit::swiftui::emit_prop_receipt(&ir.typography.strikethrough),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn link_compose_receipt(ir: &LinkIr<'_>) -> LinkReceipt {
+    LinkReceipt {
+        url: crate::emit::compose::emit_prop_receipt(&ir.url),
+        label: crate::emit::compose::emit_prop_receipt(&ir.label),
+        icon: crate::emit::compose::emit_prop_receipt(&ir.icon),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+        italic: crate::emit::compose::emit_prop_receipt(&ir.typography.italic),
+        tabular_nums: crate::emit::compose::emit_prop_receipt(&ir.typography.tabular_nums),
+        text_transform: crate::emit::compose::emit_prop_receipt(&ir.typography.text_transform),
+        underline: crate::emit::compose::emit_prop_receipt(&ir.typography.underline),
+        strikethrough: crate::emit::compose::emit_prop_receipt(&ir.typography.strikethrough),
+    }
+}
+
+impl LinkComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &LinkIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -110,7 +156,7 @@ impl NativeComponent for LinkComponent {
                                 }),
                                 SwiftBodyItem::View(icon_view),
                                 SwiftBodyItem::View(SwiftView::IfElse {
-                                    cond: SwiftExpr::unary(
+                                    cond: SwiftExpr::ui_unary(
                                         "!",
                                         SwiftExpr::sym("__refinelLinkLabel.isEmpty"),
                                     ),
@@ -152,8 +198,8 @@ impl NativeComponent for LinkComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &LinkIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -170,8 +216,6 @@ impl NativeComponent for LinkComponent {
         let ctx = c.ctx;
         let env = c.env;
         let key_suffix = c.key_suffix;
-        let child_scroll_v = c.child_scroll_v;
-        let child_scroll_h = c.child_scroll_h;
         if !url.is_present() {
             return Err(CompileError::Internal("link node missing :url".to_string()));
         }
@@ -246,15 +290,9 @@ impl NativeComponent for LinkComponent {
         let out = if !children.is_empty() {
             let mut body_items = Vec::with_capacity(children.len());
             for child in children {
-                body_items.push(ComposeBodyItem::Node(c.lower_norm_child(
-                    child,
-                    env,
-                    key_suffix,
-                    false,
-                    Some(ViewKind::HStack),
-                    child_scroll_v,
-                    child_scroll_h,
-                )?));
+                body_items.push(ComposeBodyItem::Node(
+                    c.lower_norm_child(child, env, key_suffix, false)?,
+                ));
             }
             let mut deps = base_deps;
             deps.push(ComposeDep::Row);
@@ -346,7 +384,7 @@ impl NativeComponent for LinkComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "external_link_with_label_and_icon",
             rfl: r##"(app LinkContractApp
@@ -366,5 +404,35 @@ impl NativeComponent for LinkComponent {
             swift_must_contain: &["Link(destination:", "RefinelExternalURL.validated("],
             compose_must_contain: &["LocalUriHandler", "refinelIsAllowedExternalUrl("],
         }]
+    }
+}
+
+impl NativeComponent for LinkComponent {
+    type Ir<'a> = LinkIr<'a>;
+    type Receipt = LinkReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Link];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, link_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, link_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

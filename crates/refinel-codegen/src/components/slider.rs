@@ -15,13 +15,47 @@ use refinel_core::view_ir::*;
 
 pub struct SliderComponent;
 
-impl NativeComponent for SliderComponent {
-    type Ir<'a> = SliderIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct SliderReceipt {
+    pub bind: crate::PropReceipt,
+    pub min: crate::PropReceipt,
+    pub max: crate::PropReceipt,
+    pub step: crate::PropReceipt,
+    pub on_change: crate::PropReceipt,
+    pub disabled: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+    pub accent: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Slider];
+fn slider_swiftui_receipt(ir: &SliderIr<'_>) -> SliderReceipt {
+    SliderReceipt {
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        min: crate::emit::swiftui::emit_prop_receipt(&ir.min),
+        max: crate::emit::swiftui::emit_prop_receipt(&ir.max),
+        step: crate::emit::swiftui::emit_prop_receipt(&ir.step),
+        on_change: crate::emit::swiftui::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::swiftui::emit_prop_receipt(&ir.disabled),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.color),
+        accent: crate::emit::swiftui::emit_prop_receipt(&ir.accent),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn slider_compose_receipt(ir: &SliderIr<'_>) -> SliderReceipt {
+    SliderReceipt {
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        min: crate::emit::compose::emit_prop_receipt(&ir.min),
+        max: crate::emit::compose::emit_prop_receipt(&ir.max),
+        step: crate::emit::compose::emit_prop_receipt(&ir.step),
+        on_change: crate::emit::compose::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::compose::emit_prop_receipt(&ir.disabled),
+        color: crate::emit::compose::emit_prop_receipt(&ir.color),
+        accent: crate::emit::compose::emit_prop_receipt(&ir.accent),
+    }
+}
+
+impl SliderComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &SliderIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -95,7 +129,7 @@ impl NativeComponent for SliderComponent {
         };
         let mut slider_args = vec![
             (Some("value"), binding_expr),
-            (Some("in"), SwiftExpr::binary("...", min_expr, max_expr)),
+            (Some("in"), SwiftExpr::ui_binary("...", min_expr, max_expr)),
         ];
         if step.is_present() {
             let step_expr =
@@ -137,8 +171,8 @@ impl NativeComponent for SliderComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &SliderIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -224,12 +258,12 @@ impl NativeComponent for SliderComponent {
             run_body.push(ComposeBodyItem::stmt(KotlinStmt::val(
                 "__sSteps",
                 KotlinExpr::if_else(
-                    KotlinExpr::binary(">", s_step.clone(), KotlinExpr::LitFloat(0.0)),
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(">", s_step.clone(), KotlinExpr::LitFloat(0.0)),
+                    KotlinExpr::ui_binary(
                         "-",
-                        KotlinExpr::binary(
+                        KotlinExpr::ui_binary(
                             "/",
-                            KotlinExpr::binary("-", s_max.clone(), s_min.clone()),
+                            KotlinExpr::ui_binary("-", s_max.clone(), s_min.clone()),
                             s_step.clone(),
                         )
                         .grouped()
@@ -247,18 +281,18 @@ impl NativeComponent for SliderComponent {
             vec![(None, s_min.clone()), (None, s_max.clone())],
         );
         let val_calc = if step_expr.is_some() {
-            let snapped = KotlinExpr::binary(
+            let snapped = KotlinExpr::ui_binary(
                 "+",
                 s_min.clone(),
-                KotlinExpr::binary(
+                KotlinExpr::ui_binary(
                     "*",
                     KotlinExpr::call(
                         "kotlin.math.round",
                         vec![(
                             None,
-                            KotlinExpr::binary(
+                            KotlinExpr::ui_binary(
                                 "/",
-                                KotlinExpr::binary("-", raw_sym, s_min.clone()),
+                                KotlinExpr::ui_binary("-", raw_sym, s_min.clone()),
                                 s_step.clone(),
                             ),
                         )],
@@ -274,7 +308,7 @@ impl NativeComponent for SliderComponent {
             KotlinStmt::val(
                 "__v",
                 KotlinExpr::if_else(
-                    KotlinExpr::binary(">", s_step, KotlinExpr::LitFloat(0.0)),
+                    KotlinExpr::ui_binary(">", s_step, KotlinExpr::LitFloat(0.0)),
                     snapped,
                     clamped_raw,
                 ),
@@ -285,7 +319,7 @@ impl NativeComponent for SliderComponent {
         let assign_stmt = if is_int {
             KotlinStmt::assign(
                 state_sym.clone(),
-                KotlinExpr::call("kotlin.math.round", vec![(None, v_sym)]).method("toInt", vec![]),
+                KotlinExpr::call("kotlin.math.round", vec![(None, v_sym)]).method("toLong", vec![]),
             )
         } else {
             KotlinStmt::assign(state_sym.clone(), v_sym.method("toDouble", vec![]))
@@ -310,7 +344,7 @@ impl NativeComponent for SliderComponent {
             ),
             (
                 Some("valueRange"),
-                ComposeArgValue::Expr(KotlinExpr::binary("..", s_min, s_max)),
+                ComposeArgValue::Expr(KotlinExpr::ui_binary("..", s_min, s_max)),
             ),
         ];
         if step_expr.is_some() {
@@ -382,7 +416,7 @@ impl NativeComponent for SliderComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "slider_range_step_and_disabled",
             rfl: r##"(app SliderContractApp
@@ -426,5 +460,35 @@ impl NativeComponent for SliderComponent {
             swift_must_contain: &["Slider(", ".disabled(locked)"],
             compose_must_contain: &["Slider(", "enabled = !(locked)"],
         }]
+    }
+}
+
+impl NativeComponent for SliderComponent {
+    type Ir<'a> = SliderIr<'a>;
+    type Receipt = SliderReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Slider];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, slider_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, slider_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

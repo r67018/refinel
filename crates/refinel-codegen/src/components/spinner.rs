@@ -12,13 +12,29 @@ use refinel_core::view_ir::*;
 
 pub struct SpinnerComponent;
 
-impl NativeComponent for SpinnerComponent {
-    type Ir<'a> = SpinnerIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct SpinnerReceipt {
+    pub size: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Spinner];
+fn spinner_swiftui_receipt(ir: &SpinnerIr<'_>) -> SpinnerReceipt {
+    SpinnerReceipt {
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.size),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.color),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn spinner_compose_receipt(ir: &SpinnerIr<'_>) -> SpinnerReceipt {
+    SpinnerReceipt {
+        size: crate::emit::compose::emit_prop_receipt(&ir.size),
+        color: crate::emit::compose::emit_prop_receipt(&ir.color),
+    }
+}
+
+impl SpinnerComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &SpinnerIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -46,8 +62,8 @@ impl NativeComponent for SpinnerComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &SpinnerIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -80,7 +96,7 @@ impl NativeComponent for SpinnerComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "spinner_size_color_and_a11y",
             rfl: r##"(app SpinnerContractApp
@@ -100,5 +116,35 @@ impl NativeComponent for SpinnerComponent {
             swift_must_contain: &["ProgressView()", ".id(\"loading\")"],
             compose_must_contain: &["CircularProgressIndicator(", ".testTag(\"loading\")"],
         }]
+    }
+}
+
+impl NativeComponent for SpinnerComponent {
+    type Ir<'a> = SpinnerIr<'a>;
+    type Receipt = SpinnerReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Spinner];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, spinner_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, spinner_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

@@ -4,14 +4,17 @@ pub mod component;
 pub mod components;
 pub mod document;
 pub mod icons;
+pub mod interaction;
 pub mod printer;
 pub mod rewrite;
 pub mod runtime;
 pub mod schema;
+pub mod sem_ir;
 pub mod sexpr;
 pub mod shadow;
 pub mod span;
 pub mod target;
+pub mod target_support;
 pub mod verify;
 pub mod view_ir;
 
@@ -47,6 +50,10 @@ pub use icons::{
     IconEntry, IconPath, IconShape, LucideIcon, canonical_icon_name, expand_icon_path,
     is_known_icon, known_icons, lookup_icon, lookup_lucide_icon, normalize_icon_name, search_icons,
 };
+pub use interaction::{
+    ControlInteraction, clamp_iso_date, compute_slider_value, compute_stepper_next_value,
+    truncate_text_scalars,
+};
 pub use rewrite::{
     DECOMPOSABLE_VIEW_KINDS, ProjectRewriteResult, RemoveTarget, RenameTarget, RewriteError,
     RewriteOp, UpsertTarget, apply_and_verify, apply_rewrite_to_project,
@@ -66,12 +73,17 @@ pub use runtime::{
     render_detached_node_from_source, resolve_icon_shapes,
 };
 pub use schema::{IGNORES_SAFE_AREA_KEYWORDS, TEXT_TRANSFORM_KEYWORDS, apply_text_transform};
+pub use sem_ir::{
+    SemBuiltin, SemCmpKind, SemCmpOp, SemExpr, SemFloatBinOp, SemIntBinOp, SemLogicOp, lower_expr,
+    lower_expr_coerced,
+};
 pub use sexpr::{SExpr, SExprKind, parse_sexpr};
 pub use shadow::{
     SHADOW_BLUR_RADIUS, SHADOW_MAX_STRENGTH, SHADOW_OFFSET_Y, shadow_alpha, shadow_strength,
 };
 pub use span::{LineCol, Span, span_to_line_col};
 pub use target::{CompileError, CompiledBundle, CompilerRegistry, TargetCompiler, TargetId};
+pub use target_support::{TargetSupport, prop_target_support};
 pub use verify::{
     CapabilitySignature, Diagnostic, Severity, VerifyReport, capability_supported_on,
     expr_contains_any_capability, expr_contains_async_capability, infer_expr_type,

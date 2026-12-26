@@ -11965,3 +11965,275 @@ fn decompose_progress_static_max_and_hstack_default_fill_width() {
         "explicit width must not also emit :width :fill: {fixed_line}"
     );
 }
+
+#[test]
+fn verify_rejects_nested_unbounded_same_axis_scroll_containers() {
+    let vertical_bad = r#"(app NestedScrollV
+  (screen Home
+    (view
+      (vstack :id "outer" :scroll :vertical
+        (vstack :id "inner" :scroll :vertical
+          (text :id "body" :value "Nested"))))))"#;
+    let repo = verify_source(vertical_bad);
+    assert!(
+        !repo.valid,
+        "expected nested vertical scroll rejection: {:?}",
+        repo.diagnostics
+    );
+    assert!(
+        repo.diagnostics
+            .iter()
+            .any(|d| d.code == "nested_scroll_unbounded")
+    );
+
+    let vertical_ok = r#"(app NestedScrollVOk
+  (screen Home
+    (view
+      (vstack :id "outer" :scroll :vertical
+        (vstack :id "inner" :scroll :vertical :height 80
+          (text :id "body" :value "Nested"))))))"#;
+    let repo_ok = verify_source(vertical_ok);
+    assert!(
+        repo_ok.valid,
+        "finite inner vertical scroll should verify: {:?}",
+        repo_ok.diagnostics
+    );
+
+    let horizontal_bad = r#"(app NestedScrollH
+  (screen Home
+    (view
+      (hstack :id "outer" :scroll :horizontal
+        (hstack :id "inner" :scroll :horizontal
+          (text :id "body" :value "Nested"))))))"#;
+    let hrepo = verify_source(horizontal_bad);
+    assert!(
+        !hrepo.valid,
+        "expected nested horizontal scroll rejection: {:?}",
+        hrepo.diagnostics
+    );
+    assert!(
+        hrepo
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "nested_scroll_unbounded")
+    );
+
+    let horizontal_ok = r#"(app NestedScrollHOk
+  (screen Home
+    (view
+      (hstack :id "outer" :scroll :horizontal
+        (hstack :id "inner" :scroll :horizontal :width 120
+          (text :id "body" :value "Nested"))))))"#;
+    let hrepo_ok = verify_source(horizontal_ok);
+    assert!(
+        hrepo_ok.valid,
+        "finite inner horizontal scroll should verify: {:?}",
+        hrepo_ok.diagnostics
+    );
+
+    let percent_bad = r#"(app NestedScrollPct
+  (screen Home
+    (view
+      (vstack :id "outer" :scroll :vertical
+        (vstack :id "inner" :scroll :vertical :height 50%
+          (text :id "body" :value "Nested"))))))"#;
+    let prepo = verify_source(percent_bad);
+    assert!(
+        !prepo.valid,
+        "percent inner scroll height is unbounded: {:?}",
+        prepo.diagnostics
+    );
+}
+
+#[test]
+fn verify_rejects_nested_interactive_controls_inside_button_or_link() {
+    let button_in_button = r#"(app NestedButton
+  (screen Home
+    (view
+      (vstack :id "root"
+        (button :id "outer" :label "Outer"
+          (button :id "inner" :label "Inner"))))))"#;
+    let rep = verify_source(button_in_button);
+    assert!(
+        !rep.valid,
+        "expected button inside button rejection: {:?}",
+        rep.diagnostics
+    );
+    assert!(
+        rep.diagnostics
+            .iter()
+            .any(|d| d.code == "nested_interactive_control")
+    );
+
+    let button_in_link = r#"(app NestedLink
+  (screen Home
+    (view
+      (vstack :id "root"
+        (link :id "outer" :label "Outer" :url "https://example.com"
+          (button :id "inner" :label "Inner"))))))"#;
+    let lrep = verify_source(button_in_link);
+    assert!(
+        !lrep.valid,
+        "expected button inside link rejection: {:?}",
+        lrep.diagnostics
+    );
+    assert!(
+        lrep.diagnostics
+            .iter()
+            .any(|d| d.code == "nested_interactive_control")
+    );
+}
+
+mod async_intermediate_commit_tests {
+    use super::*;
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
+
+    struct ObservingHost {
+        snapshot_loading: Arc<Mutex<Option<bool>>>,
+        fail: bool,
+    }
+
+    impl CapabilityHost for ObservingHost {
+        fn invoke(
+            &self,
+            capability: &str,
+            _args: &[RuntimeValue],
+        ) -> impl Future<Output = Result<RuntimeValue, RuntimeError>> + Send {
+            let snapshot = Arc::clone(&self.snapshot_loading);
+            let fail = self.fail;
+            let capability = capability.to_string();
+            async move {
+                let observed = *snapshot.lock().unwrap();
+                assert_eq!(
+                    observed,
+                    Some(true),
+                    "await must observe committed loading=true before capability invoke"
+                );
+                if fail {
+                    return Err(RuntimeError::CapabilityFailed {
+                        capability,
+                        message: "boom".to_string(),
+                    });
+                }
+                Ok(RuntimeValue::some(RuntimeValue::Str("loaded".to_string())))
+            }
+        }
+    }
+
+    const ASYNC_SOURCE: &str = r#"
+(app AsyncIntermediate
+  (capabilities
+    (use storage/get))
+  (state loading :bool false)
+  (state result :string "")
+  (state log :string "")
+  (action load []
+    (do
+      (set! loading true)
+      (set! result "")
+      (set! log (str log "start;"))
+      (let [res (storage/get "key")]
+        (do
+          (match res
+            (case (some value) (set! result value))
+            (case none (set! result "none")))
+          (set! loading false)
+          (set! log (str log "done;"))))))
+  (screen Home
+    (action on-loading []
+      (set! log (str log "loading=" (if loading "1" "0") ";")))
+    (on-change loading (call on-loading))
+    (view
+      (vstack :id "root"
+        (text :id "status" :value log)))))
+"#;
+
+    #[tokio::test]
+    async fn intermediate_commit_at_await_and_observer_callback() {
+        let source = ASYNC_SOURCE;
+        let app = parse_app(source).expect("parse async app");
+        let report = verify_source(source);
+        assert!(report.valid, "verify: {:?}", report.diagnostics);
+        let mut rt = Runtime::new(app).expect("runtime");
+        let snapshot = Arc::new(Mutex::new(None));
+        let host = ObservingHost {
+            snapshot_loading: Arc::clone(&snapshot),
+            fail: false,
+        };
+        type SeenDiff = (Option<bool>, Option<RuntimeValue>);
+        type SeenDiffs = Arc<Mutex<Vec<SeenDiff>>>;
+        let seen_diffs: SeenDiffs = Arc::new(Mutex::new(Vec::new()));
+        let snap_for_observer = Arc::clone(&snapshot);
+        let seen_for_observer = Arc::clone(&seen_diffs);
+        let diff = rt
+            .dispatch_action_with_observer("load", &[], &host, move |runtime, diff| {
+                let loading = runtime
+                    .state()
+                    .get("loading")
+                    .and_then(RuntimeValue::as_bool);
+                *snap_for_observer.lock().unwrap() = loading;
+                seen_for_observer
+                    .lock()
+                    .unwrap()
+                    .push((loading, diff.state_changes.get("loading").cloned()));
+            })
+            .await
+            .expect("dispatch load");
+        let seen_diffs = seen_diffs.lock().unwrap();
+        assert_eq!(seen_diffs.len(), 1);
+        assert_eq!(seen_diffs[0].0, Some(true));
+        assert_eq!(seen_diffs[0].1, Some(RuntimeValue::Bool(true)));
+        assert_eq!(rt.state().get("loading"), Some(&RuntimeValue::Bool(false)));
+        assert_eq!(
+            rt.state().get("result"),
+            Some(&RuntimeValue::Str("loaded".to_string()))
+        );
+        assert_eq!(
+            rt.state().get("log"),
+            Some(&RuntimeValue::Str(
+                "start;loading=1;done;loading=0;".to_string()
+            ))
+        );
+        assert_eq!(
+            diff.state_changes.get("loading"),
+            Some(&RuntimeValue::Bool(false))
+        );
+        assert!(
+            diff.full_tree.is_some(),
+            "cumulative diff must carry final tree"
+        );
+        assert!(diff.animations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn capability_failure_preserves_pre_await_committed_state() {
+        let app = parse_app(ASYNC_SOURCE).expect("parse async app");
+        let mut rt = Runtime::new(app).expect("runtime");
+        let snapshot = Arc::new(Mutex::new(None));
+        let host = ObservingHost {
+            snapshot_loading: Arc::clone(&snapshot),
+            fail: true,
+        };
+        let snap_for_observer = Arc::clone(&snapshot);
+        let intermediate_count = Arc::new(Mutex::new(0usize));
+        let count_for_observer = Arc::clone(&intermediate_count);
+        let err = rt
+            .dispatch_action_with_observer("load", &[], &host, move |runtime, _diff| {
+                *count_for_observer.lock().unwrap() += 1;
+                *snap_for_observer.lock().unwrap() = runtime
+                    .state()
+                    .get("loading")
+                    .and_then(RuntimeValue::as_bool);
+            })
+            .await
+            .expect_err("capability failure must propagate");
+        assert!(matches!(err, RuntimeError::CapabilityFailed { .. }));
+        assert_eq!(*intermediate_count.lock().unwrap(), 1);
+        assert_eq!(rt.state().get("loading"), Some(&RuntimeValue::Bool(true)));
+        assert_eq!(
+            rt.state().get("log"),
+            Some(&RuntimeValue::Str("start;loading=1;".to_string()))
+        );
+    }
+}

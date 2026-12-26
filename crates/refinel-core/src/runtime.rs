@@ -5,6 +5,7 @@ use crate::ast::{
     VIEWPORT_WIDTH_VAR, ValueType, ViewKind, ViewNode, collect_view_interaction_targets,
     is_builtin_pure_fn, parse_aspect_ratio_str, screen_uses_viewport,
 };
+use crate::sem_ir::{SemFloatBinOp, SemIntBinOp, float_bin, float_to_int, int_bin};
 use crate::sexpr::{escape_string, format_number};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -12,7 +13,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 const MAX_PURE_CALL_DEPTH: usize = 64;
@@ -1727,7 +1728,7 @@ enum NavigationCommand {
 
 #[derive(Debug, Clone)]
 pub struct Runtime {
-    app: App,
+    app: Arc<App>,
     shared_state: BTreeMap<String, RuntimeValue>,
     screen_stack: Vec<ScreenInstance>,
     last_screen_params: HashMap<String, BTreeMap<String, RuntimeValue>>,
@@ -1744,7 +1745,7 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(app: App) -> Result<Self, RuntimeError> {
-        let app = app.with_resolved_styles();
+        let app = Arc::new(app.with_resolved_styles());
         let screen = app
             .screens
             .first()
@@ -2592,7 +2593,7 @@ impl Runtime {
 
         self.revision += 1;
         let next_tick_count = screen.ticks.len();
-        self.app = new_app;
+        self.app = Arc::new(new_app);
         self.shared_state = new_shared;
         self.screen_stack = new_stack;
         self.last_screen_params = new_last_params;
@@ -2755,6 +2756,7 @@ impl Runtime {
         let mut working_local = top.local_state.clone();
         let mut working_state = combine_state(&working_shared, &top.params, &working_local);
         let mut pending_nav: Option<NavigationCommand> = None;
+        let mut noop = NoopCommitter;
 
         for hook in hooks {
             let (_, action) = self
@@ -2779,19 +2781,18 @@ impl Runtime {
                 locals.insert(param.name.clone(), val);
             }
             let mut hook_nav: Option<NavigationCommand> = None;
-            eval_stmt_async(
-                &action.body,
-                &self.app,
-                &screen,
-                &mut working_shared,
-                &mut working_local,
-                &mut working_state,
-                &locals,
+            let mut exec_ctx = AsyncExecCtx {
+                app: self.app.as_ref(),
+                screen: &screen,
                 host,
-                animations,
-                &mut hook_nav,
-            )
-            .await?;
+                shared_state: &mut working_shared,
+                local_state: &mut working_local,
+                state: &mut working_state,
+                animations: &mut *animations,
+                pending_nav: &mut hook_nav,
+                intermediate: &mut noop,
+            };
+            eval_stmt_async(&mut exec_ctx, &action.body, &locals).await?;
             if kind == ScreenHookKind::Appear && hook_nav.is_some() {
                 pending_nav = hook_nav;
                 break;
@@ -2995,19 +2996,19 @@ impl Runtime {
                     };
                     locals.insert(param.name.clone(), val);
                 }
-                eval_stmt_async(
-                    &action.body,
-                    &self.app,
-                    &screen,
-                    &mut working_shared,
-                    &mut working_local,
-                    &mut working_state,
-                    &locals,
+                let mut noop = NoopCommitter;
+                let mut exec_ctx = AsyncExecCtx {
+                    app: self.app.as_ref(),
+                    screen: &screen,
                     host,
-                    animations,
-                    &mut pending_nav,
-                )
-                .await?;
+                    shared_state: &mut working_shared,
+                    local_state: &mut working_local,
+                    state: &mut working_state,
+                    animations: &mut *animations,
+                    pending_nav: &mut pending_nav,
+                    intermediate: &mut noop,
+                };
+                eval_stmt_async(&mut exec_ctx, &action.body, &locals).await?;
                 if pending_nav.is_some() {
                     break;
                 }
@@ -3301,19 +3302,19 @@ impl Runtime {
                         locals.insert(param.name.clone(), val);
                     }
 
-                    eval_stmt_async(
-                        &action.body,
-                        &self.app,
-                        &screen,
-                        &mut working_shared,
-                        &mut working_local,
-                        &mut working_state,
-                        &locals,
+                    let mut noop = NoopCommitter;
+                    let mut exec_ctx = AsyncExecCtx {
+                        app: self.app.as_ref(),
+                        screen: &screen,
                         host,
-                        &mut animations,
-                        &mut pending_nav,
-                    )
-                    .await?;
+                        shared_state: &mut working_shared,
+                        local_state: &mut working_local,
+                        state: &mut working_state,
+                        animations: &mut animations,
+                        pending_nav: &mut pending_nav,
+                        intermediate: &mut noop,
+                    };
+                    eval_stmt_async(&mut exec_ctx, &action.body, &locals).await?;
                     executed_any = true;
                     if pending_nav.is_some() {
                         break 'ticks;
@@ -3364,19 +3365,19 @@ impl Runtime {
                             locals.insert(param.name.clone(), val);
                         }
 
-                        eval_stmt_async(
-                            &action.body,
-                            &self.app,
-                            &screen,
-                            &mut working_shared,
-                            &mut working_local,
-                            &mut working_state,
-                            &locals,
+                        let mut noop = NoopCommitter;
+                        let mut exec_ctx = AsyncExecCtx {
+                            app: self.app.as_ref(),
+                            screen: &screen,
                             host,
-                            &mut animations,
-                            &mut pending_nav,
-                        )
-                        .await?;
+                            shared_state: &mut working_shared,
+                            local_state: &mut working_local,
+                            state: &mut working_state,
+                            animations: &mut animations,
+                            pending_nav: &mut pending_nav,
+                            intermediate: &mut noop,
+                        };
+                        eval_stmt_async(&mut exec_ctx, &action.body, &locals).await?;
                         executed_any = true;
                         if pending_nav.is_some() {
                             break 'ticks;
@@ -3408,6 +3409,22 @@ impl Runtime {
         args: &[RuntimeValue],
         host: &H,
     ) -> Result<RenderDiff, RuntimeError> {
+        self.dispatch_action_with_observer(action_name, args, host, |_, _| {})
+            .await
+    }
+
+    /// Dispatches an action while observing intermediate commits made at async
+    /// capability suspension boundaries.
+    pub async fn dispatch_action_with_observer<
+        H: CapabilityHost,
+        F: FnMut(&Runtime, &RenderDiff) + Send,
+    >(
+        &mut self,
+        action_name: &str,
+        args: &[RuntimeValue],
+        host: &H,
+        mut on_intermediate: F,
+    ) -> Result<RenderDiff, RuntimeError> {
         let active_name = self.active_screen().to_string();
         let screen = self
             .app
@@ -3417,8 +3434,8 @@ impl Runtime {
             .ok_or_else(|| RuntimeError::ScreenNotFound(active_name.clone()))?
             .clone();
 
-        let (_, action) = self
-            .app
+        let app = Arc::clone(&self.app);
+        let (_, action) = app
             .resolve_action(Some(&screen), action_name)
             .ok_or_else(|| RuntimeError::ActionNotFound(action_name.to_string()))?;
 
@@ -3439,6 +3456,10 @@ impl Runtime {
             locals.insert(param.name.clone(), val);
         }
 
+        let initial_screen = self.active_screen().to_string();
+        let initial_can_go_back = self.can_go_back();
+        let initial_shared = self.shared_state.clone();
+
         let top = self.screen_stack.last().unwrap().clone();
         let mut working_shared = self.shared_state.clone();
         let mut working_local = top.local_state.clone();
@@ -3449,29 +3470,126 @@ impl Runtime {
         );
         let mut animations = Vec::new();
         let mut pending_nav: Option<NavigationCommand> = None;
+        let mut intermediate_diffs: Vec<RenderDiff> = Vec::new();
 
-        eval_stmt_async(
-            &action.body,
-            &self.app,
-            &screen,
-            &mut working_shared,
-            &mut working_local,
-            &mut working_state,
-            &locals,
-            host,
-            &mut animations,
-            &mut pending_nav,
-        )
-        .await?;
+        {
+            let mut committer = RuntimeIntermediate {
+                runtime: self,
+                host,
+                on_intermediate: &mut on_intermediate,
+                diffs: &mut intermediate_diffs,
+            };
+            let mut exec_ctx = AsyncExecCtx {
+                app: app.as_ref(),
+                screen: &screen,
+                host,
+                shared_state: &mut working_shared,
+                local_state: &mut working_local,
+                state: &mut working_state,
+                animations: &mut animations,
+                pending_nav: &mut pending_nav,
+                intermediate: &mut committer,
+            };
+            eval_stmt_async(&mut exec_ctx, &action.body, &locals).await?;
+        }
 
-        self.commit_action_result_async(
-            working_shared,
-            working_local,
-            pending_nav,
-            animations,
-            host,
-        )
-        .await
+        let final_diff = self
+            .commit_action_result_async(
+                working_shared,
+                working_local,
+                pending_nav,
+                animations,
+                host,
+            )
+            .await?;
+
+        if intermediate_diffs.is_empty() {
+            return Ok(final_diff);
+        }
+
+        let mut state_changes = BTreeMap::new();
+        let mut merged_animations = Vec::new();
+        let mut node_patches = Vec::new();
+        let mut full_tree = None;
+        let mut screens = None;
+        let mut replace_state = false;
+        let mut shared_state = None;
+        let mut tokens_changed = false;
+        let mut tokens = None;
+        let mut had_tree_replacement = false;
+
+        for diff in &intermediate_diffs {
+            state_changes.extend(diff.state_changes.clone());
+            merged_animations.extend(diff.animations.clone());
+            if diff.screens.is_some() {
+                screens = diff.screens.clone();
+            }
+            replace_state |= diff.replace_state;
+            if diff.shared_state.is_some() {
+                shared_state = diff.shared_state.clone();
+            }
+            tokens_changed |= diff.tokens_changed;
+            if diff.tokens.is_some() {
+                tokens = diff.tokens.clone();
+            }
+            if diff.full_tree.is_some() {
+                had_tree_replacement = true;
+                full_tree = diff.full_tree.clone();
+                node_patches.clear();
+            } else {
+                node_patches.extend(diff.node_patches.clone());
+            }
+        }
+
+        state_changes.extend(final_diff.state_changes.clone());
+        merged_animations.extend(final_diff.animations.clone());
+        if final_diff.screens.is_some() {
+            screens = final_diff.screens.clone();
+        }
+        replace_state |= final_diff.replace_state;
+        if final_diff.shared_state.is_some() {
+            shared_state = final_diff.shared_state.clone();
+        }
+        tokens_changed |= final_diff.tokens_changed;
+        if final_diff.tokens.is_some() {
+            tokens = final_diff.tokens.clone();
+        }
+        if final_diff.full_tree.is_some() {
+            had_tree_replacement = true;
+            full_tree = final_diff.full_tree.clone();
+            node_patches.clear();
+        } else {
+            node_patches.extend(final_diff.node_patches.clone());
+        }
+        if had_tree_replacement || !node_patches.is_empty() || replace_state {
+            full_tree = Some(self.tree.clone());
+            node_patches.clear();
+        }
+
+        let final_active = self.active_screen().to_string();
+        let screen_field = (final_active != initial_screen).then_some(final_active);
+        let final_can_go_back = self.can_go_back();
+        let can_go_back = (final_can_go_back != initial_can_go_back).then_some(final_can_go_back);
+        if self.shared_state != initial_shared || replace_state {
+            shared_state = Some(self.shared_state.clone());
+        }
+
+        Ok(RenderDiff {
+            revision: final_diff.revision,
+            app_name: final_diff.app_name,
+            screen: screen_field,
+            screens,
+            can_go_back,
+            replace_state,
+            state_changes,
+            shared_state,
+            tokens_changed,
+            tokens,
+            node_patches,
+            full_tree,
+            animations: merged_animations,
+            component_prop_links: final_diff.component_prop_links,
+        })
     }
 
     /// Replays node animations declared with `:animate-on :<event>/<source-id>`.
@@ -4766,67 +4884,147 @@ fn match_pattern(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn eval_stmt_async<'a, H: CapabilityHost>(
-    stmt: &'a Stmt,
-    app: &'a App,
-    screen: &'a Screen,
-    shared_state: &'a mut BTreeMap<String, RuntimeValue>,
-    local_state: &'a mut BTreeMap<String, RuntimeValue>,
-    state: &'a mut BTreeMap<String, RuntimeValue>,
-    locals: &'a BTreeMap<String, RuntimeValue>,
+trait IntermediateCommitter: Send {
+    fn commit_if_needed<'a>(
+        &'a mut self,
+        shared_state: &'a mut BTreeMap<String, RuntimeValue>,
+        local_state: &'a mut BTreeMap<String, RuntimeValue>,
+        state: &'a mut BTreeMap<String, RuntimeValue>,
+        animations: &'a mut Vec<String>,
+        pending_nav: &'a mut Option<NavigationCommand>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send + 'a>>;
+}
+
+struct NoopCommitter;
+
+impl IntermediateCommitter for NoopCommitter {
+    fn commit_if_needed<'a>(
+        &'a mut self,
+        _shared_state: &'a mut BTreeMap<String, RuntimeValue>,
+        _local_state: &'a mut BTreeMap<String, RuntimeValue>,
+        _state: &'a mut BTreeMap<String, RuntimeValue>,
+        _animations: &'a mut Vec<String>,
+        _pending_nav: &'a mut Option<NavigationCommand>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct AsyncExecCtx<'env, H: CapabilityHost> {
+    app: &'env App,
+    screen: &'env Screen,
+    host: &'env H,
+    shared_state: &'env mut BTreeMap<String, RuntimeValue>,
+    local_state: &'env mut BTreeMap<String, RuntimeValue>,
+    state: &'env mut BTreeMap<String, RuntimeValue>,
+    animations: &'env mut Vec<String>,
+    pending_nav: &'env mut Option<NavigationCommand>,
+    intermediate: &'env mut (dyn IntermediateCommitter + 'env),
+}
+
+struct RuntimeIntermediate<'a, H: CapabilityHost, F: FnMut(&Runtime, &RenderDiff) + Send> {
+    runtime: &'a mut Runtime,
     host: &'a H,
-    animations: &'a mut Vec<String>,
-    pending_nav: &'a mut Option<NavigationCommand>,
+    on_intermediate: &'a mut F,
+    diffs: &'a mut Vec<RenderDiff>,
+}
+
+impl<H: CapabilityHost, F: FnMut(&Runtime, &RenderDiff) + Send> IntermediateCommitter
+    for RuntimeIntermediate<'_, H, F>
+{
+    fn commit_if_needed<'b>(
+        &'b mut self,
+        shared_state: &'b mut BTreeMap<String, RuntimeValue>,
+        local_state: &'b mut BTreeMap<String, RuntimeValue>,
+        state: &'b mut BTreeMap<String, RuntimeValue>,
+        animations: &'b mut Vec<String>,
+        pending_nav: &'b mut Option<NavigationCommand>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send + 'b>> {
+        Box::pin(async move {
+            let local_changed = self
+                .runtime
+                .screen_stack
+                .last()
+                .is_none_or(|top| &top.local_state != local_state);
+            let changed = *shared_state != self.runtime.shared_state
+                || local_changed
+                || !animations.is_empty()
+                || pending_nav.is_some();
+            if !changed {
+                return Ok(());
+            }
+            let nav = pending_nav.take();
+            let anims = std::mem::take(animations);
+            let diff = self
+                .runtime
+                .commit_action_result_async(
+                    shared_state.clone(),
+                    local_state.clone(),
+                    nav,
+                    anims,
+                    self.host,
+                )
+                .await?;
+            *shared_state = self.runtime.shared_state.clone();
+            if let Some(top) = self.runtime.screen_stack.last() {
+                *local_state = top.local_state.clone();
+                *state = with_viewport_env(
+                    &combine_state(shared_state, &top.params, local_state),
+                    self.runtime.viewport_width,
+                    self.runtime.viewport_height,
+                );
+            }
+            (self.on_intermediate)(&*self.runtime, &diff);
+            self.diffs.push(diff);
+            Ok(())
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_stmt_async<'a, 'env: 'a, H: CapabilityHost>(
+    ctx: &'a mut AsyncExecCtx<'env, H>,
+    stmt: &'a Stmt,
+    locals: &'a BTreeMap<String, RuntimeValue>,
 ) -> Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send + 'a>> {
     Box::pin(async move {
-        if pending_nav.is_some() {
+        let app = ctx.app;
+        let screen = ctx.screen;
+        if ctx.pending_nav.is_some() {
             return Ok(());
         }
         match stmt {
             Stmt::Do { stmts, .. } => {
                 for s in stmts {
-                    eval_stmt_async(
-                        s,
-                        app,
-                        screen,
-                        &mut *shared_state,
-                        &mut *local_state,
-                        &mut *state,
-                        locals,
-                        host,
-                        &mut *animations,
-                        &mut *pending_nav,
-                    )
-                    .await?;
-                    if pending_nav.is_some() {
+                    eval_stmt_async(&mut *ctx, s, locals).await?;
+                    if ctx.pending_nav.is_some() {
                         break;
                     }
                 }
                 Ok(())
             }
             Stmt::Set { target, value, .. } => {
-                let val = eval_expr_async(value, app, screen, state, locals, host).await?;
+                let val = eval_expr_async(&mut *ctx, value, locals).await?;
                 if let Some(decl) = app.find_state(target) {
                     let coerced = val.coerce_to(&decl.ty, app)?;
-                    shared_state.insert(target.clone(), coerced.clone());
-                    state.insert(target.clone(), coerced);
+                    ctx.shared_state.insert(target.clone(), coerced.clone());
+                    ctx.state.insert(target.clone(), coerced);
                     Ok(())
                 } else if let Some(decl) = screen.find_state(target) {
                     let coerced = val.coerce_to(&decl.ty, app)?;
-                    local_state.insert(target.clone(), coerced.clone());
-                    state.insert(target.clone(), coerced);
+                    ctx.local_state.insert(target.clone(), coerced.clone());
+                    ctx.state.insert(target.clone(), coerced);
                     Ok(())
                 } else {
                     Err(RuntimeError::UnknownState(target.clone()))
                 }
             }
             Stmt::Await { expr, .. } => {
-                let _ = eval_expr_async(expr, app, screen, state, locals, host).await?;
+                let _ = eval_expr_async(&mut *ctx, expr, locals).await?;
                 Ok(())
             }
             Stmt::Animate { node_id, .. } => {
-                animations.push(node_id.clone());
+                ctx.animations.push(node_id.clone());
                 Ok(())
             }
             Stmt::Navigate {
@@ -4836,9 +5034,9 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
             } => {
                 let mut eval_args = Vec::with_capacity(args.len());
                 for arg in args {
-                    eval_args.push(eval_expr_async(arg, app, screen, state, locals, host).await?);
+                    eval_args.push(eval_expr_async(&mut *ctx, arg, locals).await?);
                 }
-                *pending_nav = Some(NavigationCommand::Navigate {
+                *ctx.pending_nav = Some(NavigationCommand::Navigate {
                     screen: target_screen.clone(),
                     args: eval_args,
                 });
@@ -4851,16 +5049,16 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
             } => {
                 let mut eval_args = Vec::with_capacity(args.len());
                 for arg in args {
-                    eval_args.push(eval_expr_async(arg, app, screen, state, locals, host).await?);
+                    eval_args.push(eval_expr_async(&mut *ctx, arg, locals).await?);
                 }
-                *pending_nav = Some(NavigationCommand::Replace {
+                *ctx.pending_nav = Some(NavigationCommand::Replace {
                     screen: target_screen.clone(),
                     args: eval_args,
                 });
                 Ok(())
             }
             Stmt::Back { .. } => {
-                *pending_nav = Some(NavigationCommand::Back);
+                *ctx.pending_nav = Some(NavigationCommand::Back);
                 Ok(())
             }
             Stmt::If {
@@ -4869,40 +5067,16 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
                 else_branch,
                 ..
             } => {
-                let c = eval_expr_async(cond, app, screen, state, locals, host)
+                let c = eval_expr_async(&mut *ctx, cond, locals)
                     .await?
                     .as_bool()
                     .ok_or_else(|| {
                         RuntimeError::TypeError("if condition must evaluate to :bool".to_string())
                     })?;
                 if c {
-                    eval_stmt_async(
-                        then_branch,
-                        app,
-                        screen,
-                        &mut *shared_state,
-                        &mut *local_state,
-                        &mut *state,
-                        locals,
-                        host,
-                        &mut *animations,
-                        &mut *pending_nav,
-                    )
-                    .await
+                    eval_stmt_async(&mut *ctx, then_branch, locals).await
                 } else if let Some(eb) = else_branch {
-                    eval_stmt_async(
-                        eb,
-                        app,
-                        screen,
-                        &mut *shared_state,
-                        &mut *local_state,
-                        &mut *state,
-                        locals,
-                        host,
-                        &mut *animations,
-                        &mut *pending_nav,
-                    )
-                    .await
+                    eval_stmt_async(&mut *ctx, eb, locals).await
                 } else {
                     Ok(())
                 }
@@ -4910,54 +5084,28 @@ fn eval_stmt_async<'a, H: CapabilityHost>(
             Stmt::Let { bindings, body, .. } => {
                 let mut inner_locals = locals.clone();
                 for binding in bindings {
-                    let val =
-                        eval_expr_async(&binding.value, app, screen, state, &inner_locals, host)
-                            .await?;
+                    let val = eval_expr_async(&mut *ctx, &binding.value, &inner_locals).await?;
                     inner_locals.insert(binding.name.clone(), val);
                 }
-                eval_stmt_async(
-                    body,
-                    app,
-                    screen,
-                    &mut *shared_state,
-                    &mut *local_state,
-                    &mut *state,
-                    &inner_locals,
-                    host,
-                    &mut *animations,
-                    &mut *pending_nav,
-                )
-                .await
+                eval_stmt_async(&mut *ctx, body, &inner_locals).await
             }
             Stmt::Match {
                 scrutinee, arms, ..
             } => {
-                let target = eval_expr_async(scrutinee, app, screen, state, locals, host).await?;
+                let target = eval_expr_async(&mut *ctx, scrutinee, locals).await?;
                 for arm in arms {
                     if let Some(binding) = match_pattern(&arm.pattern, &target) {
                         let mut arm_locals = locals.clone();
                         if let Some((name, val)) = binding {
                             arm_locals.insert(name, val);
                         }
-                        return eval_stmt_async(
-                            &arm.body,
-                            app,
-                            screen,
-                            &mut *shared_state,
-                            &mut *local_state,
-                            &mut *state,
-                            &arm_locals,
-                            host,
-                            &mut *animations,
-                            &mut *pending_nav,
-                        )
-                        .await;
+                        return eval_stmt_async(&mut *ctx, &arm.body, &arm_locals).await;
                     }
                 }
                 Err(RuntimeError::MatchFailure)
             }
             Stmt::Expr(expr) => {
-                let _ = eval_expr_async(expr, app, screen, state, locals, host).await?;
+                let _ = eval_expr_async(&mut *ctx, expr, locals).await?;
                 Ok(())
             }
         }
@@ -4975,28 +5123,28 @@ fn merged_env(
     env
 }
 
-fn eval_expr_async<'a, H: CapabilityHost>(
+fn eval_expr_async<'a, 'env: 'a, H: CapabilityHost>(
+    ctx: &'a mut AsyncExecCtx<'env, H>,
     expr: &'a Expr,
-    app: &'a App,
-    screen: &'a Screen,
-    state: &'a BTreeMap<String, RuntimeValue>,
     locals: &'a BTreeMap<String, RuntimeValue>,
-    host: &'a H,
 ) -> Pin<Box<dyn Future<Output = Result<RuntimeValue, RuntimeError>> + Send + 'a>> {
     Box::pin(async move {
+        let app = ctx.app;
+        let screen = ctx.screen;
+        let host = ctx.host;
         match expr {
             Expr::Int(i, _) => Ok(RuntimeValue::Int(*i)),
             Expr::Float(f, _) => Ok(RuntimeValue::Float(*f)),
             Expr::Bool(b, _) => Ok(RuntimeValue::Bool(*b)),
             Expr::Str(s, _) => Ok(RuntimeValue::Str(s.clone())),
             Expr::Var(name, _) => {
-                if let Some(val) = locals.get(name).or_else(|| state.get(name)) {
+                if let Some(val) = locals.get(name).or_else(|| ctx.state.get(name)) {
                     Ok(val.clone())
                 } else if let Some(decl) = screen.find_derived(name) {
-                    eval_expr_pure(&decl.expr, app, Some(screen), state, 1)?
+                    eval_expr_pure(&decl.expr, app, Some(screen), ctx.state, 1)?
                         .coerce_to(&decl.ty, app)
                 } else if let Some(decl) = app.find_derived(name) {
-                    eval_expr_pure(&decl.expr, app, None, state, 1)?.coerce_to(&decl.ty, app)
+                    eval_expr_pure(&decl.expr, app, None, ctx.state, 1)?.coerce_to(&decl.ty, app)
                 } else {
                     Err(RuntimeError::UnknownVariable(name.clone()))
                 }
@@ -5004,7 +5152,7 @@ fn eval_expr_async<'a, H: CapabilityHost>(
             Expr::ListLiteral { items, .. } => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(eval_expr_async(item, app, screen, state, locals, host).await?);
+                    out.push(eval_expr_async(&mut *ctx, item, locals).await?);
                 }
                 Ok(RuntimeValue::List(out))
             }
@@ -5022,7 +5170,7 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                                 record: type_name.clone(),
                                 field: f.name.clone(),
                             })?;
-                    let val = eval_expr_async(&f.value, app, screen, state, locals, host)
+                    let val = eval_expr_async(&mut *ctx, &f.value, locals)
                         .await?
                         .coerce_to(&f_decl.ty, app)?;
                     map.insert(f.name.clone(), val);
@@ -5033,7 +5181,7 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 })
             }
             Expr::FieldAccess { target, field, .. } => {
-                let val = eval_expr_async(target, app, screen, state, locals, host).await?;
+                let val = eval_expr_async(&mut *ctx, target, locals).await?;
                 match val {
                     RuntimeValue::Record { type_name, fields } => {
                         fields
@@ -5051,7 +5199,7 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 }
             }
             Expr::RecordUpdate { base, updates, .. } => {
-                let val = eval_expr_async(base, app, screen, state, locals, host).await?;
+                let val = eval_expr_async(&mut *ctx, base, locals).await?;
                 let RuntimeValue::Record {
                     type_name,
                     mut fields,
@@ -5072,7 +5220,7 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                                 record: type_name.clone(),
                                 field: u.name.clone(),
                             })?;
-                    let v = eval_expr_async(&u.value, app, screen, state, locals, host)
+                    let v = eval_expr_async(&mut *ctx, &u.value, locals)
                         .await?
                         .coerce_to(&f_decl.ty, app)?;
                     fields.insert(u.name.clone(), v);
@@ -5097,7 +5245,7 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 let eval_payload = match (&v_decl.payload, payload) {
                     (None, None) => None,
                     (Some(ty), Some(p)) => Some(Box::new(
-                        eval_expr_async(p, app, screen, state, locals, host)
+                        eval_expr_async(&mut *ctx, p, locals)
                             .await?
                             .coerce_to(ty, app)?,
                     )),
@@ -5114,19 +5262,19 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 })
             }
             Expr::Some(inner, _) => {
-                let v = eval_expr_async(inner, app, screen, state, locals, host).await?;
+                let v = eval_expr_async(&mut *ctx, inner, locals).await?;
                 Ok(RuntimeValue::Option(Some(Box::new(v))))
             }
             Expr::None { .. } => Ok(RuntimeValue::Option(None)),
             Expr::Ok(inner, _) => {
-                let v = eval_expr_async(inner, app, screen, state, locals, host).await?;
+                let v = eval_expr_async(&mut *ctx, inner, locals).await?;
                 Ok(RuntimeValue::Result {
                     ok: true,
                     value: Box::new(v),
                 })
             }
             Expr::Err(inner, _) => {
-                let v = eval_expr_async(inner, app, screen, state, locals, host).await?;
+                let v = eval_expr_async(&mut *ctx, inner, locals).await?;
                 Ok(RuntimeValue::Result {
                     ok: false,
                     value: Box::new(v),
@@ -5135,25 +5283,22 @@ fn eval_expr_async<'a, H: CapabilityHost>(
             Expr::Let { bindings, body, .. } => {
                 let mut inner_locals = locals.clone();
                 for binding in bindings {
-                    let val =
-                        eval_expr_async(&binding.value, app, screen, state, &inner_locals, host)
-                            .await?;
+                    let val = eval_expr_async(&mut *ctx, &binding.value, &inner_locals).await?;
                     inner_locals.insert(binding.name.clone(), val);
                 }
-                eval_expr_async(body, app, screen, state, &inner_locals, host).await
+                eval_expr_async(&mut *ctx, body, &inner_locals).await
             }
             Expr::Match {
                 scrutinee, arms, ..
             } => {
-                let target = eval_expr_async(scrutinee, app, screen, state, locals, host).await?;
+                let target = eval_expr_async(&mut *ctx, scrutinee, locals).await?;
                 for arm in arms {
                     if let Some(binding) = match_pattern(&arm.pattern, &target) {
                         let mut arm_locals = locals.clone();
                         if let Some((name, val)) = binding {
                             arm_locals.insert(name, val);
                         }
-                        return eval_expr_async(&arm.body, app, screen, state, &arm_locals, host)
-                            .await;
+                        return eval_expr_async(&mut *ctx, &arm.body, &arm_locals).await;
                     }
                 }
                 Err(RuntimeError::MatchFailure)
@@ -5162,14 +5307,14 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 "lambda can only be passed to higher-order pure functions".to_string(),
             )),
             Expr::Unary { op, expr, .. } => {
-                let val = eval_expr_async(expr, app, screen, state, locals, host).await?;
+                let val = eval_expr_async(&mut *ctx, expr, locals).await?;
                 eval_unary(*op, val)
             }
             Expr::Binary {
                 op, left, right, ..
             } => match op {
                 BinaryOp::And => {
-                    let l = eval_expr_async(left, app, screen, state, locals, host)
+                    let l = eval_expr_async(&mut *ctx, left, locals)
                         .await?
                         .as_bool()
                         .ok_or_else(|| {
@@ -5178,7 +5323,7 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                     if !l {
                         return Ok(RuntimeValue::Bool(false));
                     }
-                    let r = eval_expr_async(right, app, screen, state, locals, host)
+                    let r = eval_expr_async(&mut *ctx, right, locals)
                         .await?
                         .as_bool()
                         .ok_or_else(|| {
@@ -5187,7 +5332,7 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                     Ok(RuntimeValue::Bool(r))
                 }
                 BinaryOp::Or => {
-                    let l = eval_expr_async(left, app, screen, state, locals, host)
+                    let l = eval_expr_async(&mut *ctx, left, locals)
                         .await?
                         .as_bool()
                         .ok_or_else(|| {
@@ -5196,7 +5341,7 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                     if l {
                         return Ok(RuntimeValue::Bool(true));
                     }
-                    let r = eval_expr_async(right, app, screen, state, locals, host)
+                    let r = eval_expr_async(&mut *ctx, right, locals)
                         .await?
                         .as_bool()
                         .ok_or_else(|| {
@@ -5205,15 +5350,15 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                     Ok(RuntimeValue::Bool(r))
                 }
                 _ => {
-                    let lv = eval_expr_async(left, app, screen, state, locals, host).await?;
-                    let rv = eval_expr_async(right, app, screen, state, locals, host).await?;
+                    let lv = eval_expr_async(&mut *ctx, left, locals).await?;
+                    let rv = eval_expr_async(&mut *ctx, right, locals).await?;
                     eval_binary(*op, lv, rv)
                 }
             },
             Expr::StrConcat { args, .. } => {
                 let mut out = String::new();
                 for arg in args {
-                    let v = eval_expr_async(arg, app, screen, state, locals, host).await?;
+                    let v = eval_expr_async(&mut *ctx, arg, locals).await?;
                     out.push_str(&v.to_display_string());
                 }
                 Ok(RuntimeValue::Str(out))
@@ -5230,16 +5375,16 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 else_expr,
                 ..
             } => {
-                let c = eval_expr_async(cond, app, screen, state, locals, host)
+                let c = eval_expr_async(&mut *ctx, cond, locals)
                     .await?
                     .as_bool()
                     .ok_or_else(|| {
                         RuntimeError::TypeError("if condition must evaluate to :bool".to_string())
                     })?;
                 if c {
-                    eval_expr_async(then_expr, app, screen, state, locals, host).await
+                    eval_expr_async(&mut *ctx, then_expr, locals).await
                 } else {
-                    eval_expr_async(else_expr, app, screen, state, locals, host).await
+                    eval_expr_async(&mut *ctx, else_expr, locals).await
                 }
             }
             Expr::CallCapability {
@@ -5250,7 +5395,23 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 }
                 let mut eval_args = Vec::with_capacity(args.len());
                 for arg in args {
-                    eval_args.push(eval_expr_async(arg, app, screen, state, locals, host).await?);
+                    eval_args.push(eval_expr_async(&mut *ctx, arg, locals).await?);
+                }
+                let is_async_cap =
+                    crate::verify::lookup_capability(capability).is_some_and(|sig| sig.is_async);
+                if is_async_cap {
+                    let AsyncExecCtx {
+                        intermediate,
+                        shared_state,
+                        local_state,
+                        state,
+                        animations,
+                        pending_nav,
+                        ..
+                    } = &mut *ctx;
+                    intermediate
+                        .commit_if_needed(shared_state, local_state, state, animations, pending_nav)
+                        .await?;
                 }
                 host.invoke(capability, &eval_args).await
             }
@@ -5258,12 +5419,11 @@ fn eval_expr_async<'a, H: CapabilityHost>(
                 if is_builtin_pure_fn(name) {
                     // Higher-order built-ins run their callbacks strictly purely, while non-callback
                     // arguments can be evaluated in the action's async context first.
-                    eval_builtin_pure_async(name, args, app, screen, state, locals, host).await
+                    eval_builtin_pure_async(&mut *ctx, name, args, locals).await
                 } else if let Some((_, fn_decl)) = app.resolve_function(Some(screen), name) {
                     let mut eval_args = Vec::with_capacity(args.len());
                     for arg in args {
-                        eval_args
-                            .push(eval_expr_async(arg, app, screen, state, locals, host).await?);
+                        eval_args.push(eval_expr_async(&mut *ctx, arg, locals).await?);
                     }
                     invoke_fn_decl(fn_decl, &eval_args, app, Some(screen), 0)
                 } else {
@@ -5274,15 +5434,14 @@ fn eval_expr_async<'a, H: CapabilityHost>(
     })
 }
 
-async fn eval_builtin_pure_async<H: CapabilityHost>(
+async fn eval_builtin_pure_async<'env, H: CapabilityHost>(
+    ctx: &mut AsyncExecCtx<'env, H>,
     name: &str,
     args: &[Expr],
-    app: &App,
-    screen: &Screen,
-    state: &BTreeMap<String, RuntimeValue>,
     locals: &BTreeMap<String, RuntimeValue>,
-    host: &H,
 ) -> Result<RuntimeValue, RuntimeError> {
+    let app = ctx.app;
+    let screen = ctx.screen;
     match name {
         "map" | "filter" | "sort-by" | "sort-by-desc" | "find" | "any?" | "all?" | "map-ok"
         | "map-err" | "map-some" | "and-then" => {
@@ -5293,8 +5452,8 @@ async fn eval_builtin_pure_async<H: CapabilityHost>(
                     got: args.len(),
                 });
             }
-            let first = eval_expr_async(&args[0], app, screen, state, locals, host).await?;
-            let pure_env = merged_env(state, locals);
+            let first = eval_expr_async(&mut *ctx, &args[0], locals).await?;
+            let pure_env = merged_env(ctx.state, locals);
             eval_unary_hof(name, first, &args[1], app, Some(screen), &pure_env, 0)
         }
         "fold" => {
@@ -5305,15 +5464,15 @@ async fn eval_builtin_pure_async<H: CapabilityHost>(
                     got: args.len(),
                 });
             }
-            let xs = eval_expr_async(&args[0], app, screen, state, locals, host).await?;
-            let init = eval_expr_async(&args[1], app, screen, state, locals, host).await?;
-            let pure_env = merged_env(state, locals);
+            let xs = eval_expr_async(&mut *ctx, &args[0], locals).await?;
+            let init = eval_expr_async(&mut *ctx, &args[1], locals).await?;
+            let pure_env = merged_env(ctx.state, locals);
             eval_fold_hof(xs, init, &args[2], app, Some(screen), &pure_env, 0)
         }
         _ => {
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
-                vals.push(eval_expr_async(a, app, screen, state, locals, host).await?);
+                vals.push(eval_expr_async(&mut *ctx, a, locals).await?);
             }
             eval_first_order_builtin(name, vals)
         }
@@ -5729,7 +5888,7 @@ fn eval_first_order_builtin(
         },
         "to-int" => match args.pop() {
             Some(RuntimeValue::Int(i)) => Ok(RuntimeValue::Int(i)),
-            Some(RuntimeValue::Float(f)) => Ok(RuntimeValue::Int(f.trunc() as i64)),
+            Some(RuntimeValue::Float(f)) => Ok(RuntimeValue::Int(float_to_int(f))),
             Some(other) => Err(RuntimeError::TypeError(format!(
                 "to-int expects numeric value, got {}",
                 other.type_label()
@@ -6617,7 +6776,7 @@ fn eval_expr_pure(
 fn eval_unary(op: UnaryOp, val: RuntimeValue) -> Result<RuntimeValue, RuntimeError> {
     match (op, val) {
         (UnaryOp::Not, RuntimeValue::Bool(b)) => Ok(RuntimeValue::Bool(!b)),
-        (UnaryOp::Neg, RuntimeValue::Int(i)) => Ok(RuntimeValue::Int(-i)),
+        (UnaryOp::Neg, RuntimeValue::Int(i)) => Ok(RuntimeValue::Int(crate::sem_ir::int_neg(i))),
         (UnaryOp::Neg, RuntimeValue::Float(f)) => Ok(RuntimeValue::Float(-f)),
         (UnaryOp::Not, other) => Err(RuntimeError::TypeError(format!(
             "not expects :bool, got {}",
@@ -6718,33 +6877,27 @@ fn eval_binary(
 ) -> Result<RuntimeValue, RuntimeError> {
     match op {
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => match (left, right) {
-            (RuntimeValue::Int(a), RuntimeValue::Int(b)) => match op {
-                BinaryOp::Add => Ok(RuntimeValue::Int(a.wrapping_add(b))),
-                BinaryOp::Sub => Ok(RuntimeValue::Int(a.wrapping_sub(b))),
-                BinaryOp::Mul => Ok(RuntimeValue::Int(a.wrapping_mul(b))),
-                BinaryOp::Div => {
-                    if b == 0 {
-                        Err(RuntimeError::DivisionByZero)
-                    } else {
-                        Ok(RuntimeValue::Int(a / b))
-                    }
-                }
-                _ => unreachable!(),
-            },
-            (l, r) => match (l.as_f64(), r.as_f64()) {
-                (Some(a), Some(b)) => match op {
-                    BinaryOp::Add => Ok(RuntimeValue::Float(a + b)),
-                    BinaryOp::Sub => Ok(RuntimeValue::Float(a - b)),
-                    BinaryOp::Mul => Ok(RuntimeValue::Float(a * b)),
-                    BinaryOp::Div => {
-                        if b == 0.0 {
-                            Err(RuntimeError::DivisionByZero)
-                        } else {
-                            Ok(RuntimeValue::Float(a / b))
-                        }
-                    }
+            (RuntimeValue::Int(a), RuntimeValue::Int(b)) => {
+                let sem_op = match op {
+                    BinaryOp::Add => SemIntBinOp::Add,
+                    BinaryOp::Sub => SemIntBinOp::Sub,
+                    BinaryOp::Mul => SemIntBinOp::Mul,
+                    BinaryOp::Div => SemIntBinOp::Div,
                     _ => unreachable!(),
-                },
+                };
+                Ok(RuntimeValue::Int(int_bin(sem_op, a, b)))
+            }
+            (l, r) => match (l.as_f64(), r.as_f64()) {
+                (Some(a), Some(b)) => {
+                    let sem_op = match op {
+                        BinaryOp::Add => SemFloatBinOp::Add,
+                        BinaryOp::Sub => SemFloatBinOp::Sub,
+                        BinaryOp::Mul => SemFloatBinOp::Mul,
+                        BinaryOp::Div => SemFloatBinOp::Div,
+                        _ => unreachable!(),
+                    };
+                    Ok(RuntimeValue::Float(float_bin(sem_op, a, b)))
+                }
                 _ => Err(RuntimeError::TypeError(
                     "arithmetic operator requires numeric operands".to_string(),
                 )),
@@ -6752,11 +6905,7 @@ fn eval_binary(
         },
         BinaryOp::Mod => match (left, right) {
             (RuntimeValue::Int(a), RuntimeValue::Int(b)) => {
-                if b == 0 {
-                    Err(RuntimeError::DivisionByZero)
-                } else {
-                    Ok(RuntimeValue::Int(a % b))
-                }
+                Ok(RuntimeValue::Int(int_bin(SemIntBinOp::Mod, a, b)))
             }
             _ => Err(RuntimeError::TypeError(
                 "mod requires :int operands".to_string(),

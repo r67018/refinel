@@ -13,19 +13,37 @@ use refinel_core::view_ir::*;
 
 pub struct BoxZStackComponent;
 
-impl NativeComponent for BoxZStackComponent {
-    type Ir<'a> = BoxIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct BoxZStackReceipt {
+    pub align: crate::PropReceipt,
+    pub scroll: crate::PropReceipt,
+    pub on_refresh: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Box, ViewKind::ZStack];
+fn box_z_stack_swiftui_receipt(ir: &BoxIr<'_>) -> BoxZStackReceipt {
+    BoxZStackReceipt {
+        align: crate::emit::swiftui::emit_prop_receipt(&ir.align),
+        scroll: crate::emit::swiftui::emit_prop_receipt(&ir.scroll),
+        on_refresh: crate::emit::swiftui::emit_prop_receipt(&ir.on_refresh),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
-        _norm: &NormalizedNode<'a>,
+fn box_z_stack_compose_receipt(ir: &BoxIr<'_>) -> BoxZStackReceipt {
+    BoxZStackReceipt {
+        align: crate::emit::compose::emit_prop_receipt(&ir.align),
+        scroll: crate::emit::compose::emit_prop_receipt(&ir.scroll),
+        on_refresh: crate::emit::compose::emit_prop_receipt(&ir.on_refresh),
+    }
+}
+
+impl BoxZStackComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &BoxIr<'a>,
+        norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
         use crate::swiftui::expr::*;
         use crate::swiftui::modifiers::*;
-        use crate::swiftui::screen::*;
 
         let BoxIr {
             align,
@@ -48,21 +66,8 @@ impl NativeComponent for BoxZStackComponent {
                 )
             })
             .collect();
-        let alert_pairs: Vec<(&AlertIr<'a>, &NormalizedNode<'a>)> = children
-            .iter()
-            .filter_map(|ch| match &ch.kind {
-                ViewIrKind::Alert(air) => Some((air, ch)),
-                _ => None,
-            })
-            .collect();
-        let child_ctx = EmitCtx {
-            ancestor_scroll_v: ctx.ancestor_scroll_v
-                || matches!(scroll_val, ScrollAxis::Vertical | ScrollAxis::Both),
-            ancestor_scroll_h: ctx.ancestor_scroll_h
-                || matches!(scroll_val, ScrollAxis::Horizontal | ScrollAxis::Both),
-            parent_flex_axis: None,
-            ..*ctx
-        };
+        let alert_pairs: &[ChildItemIr<'a, AlertIr<'a>>] = &norm.hoisted_alerts;
+        let child_ctx = *ctx;
         let body_items = if body_children.is_empty() {
             vec![SwiftBodyItem::View(SwiftView::EmptyView)]
         } else {
@@ -97,10 +102,11 @@ impl NativeComponent for BoxZStackComponent {
         )?;
         let pre_container_mods = c.child_transition_animations(&child_ctx, &body_children)?;
         let mut post_tail_mods = Vec::with_capacity(alert_pairs.len());
-        for (air, anorm) in alert_pairs {
-            post_tail_mods.push(AlertComponent::lower_swift_modifier(
-                air, anorm, ctx, env, actions,
-            )?);
+        for alert in alert_pairs {
+            let (m, _receipt) =
+                AlertComponent::lower_swift_modifier(&alert.ir, alert, ctx, env, actions)?;
+
+            post_tail_mods.push(m);
         }
         Ok(SwiftComponentOut::Container {
             view,
@@ -109,8 +115,8 @@ impl NativeComponent for BoxZStackComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &BoxIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -126,8 +132,6 @@ impl NativeComponent for BoxZStackComponent {
         let ctx = c.ctx;
         let env = c.env;
         let key_suffix = c.key_suffix;
-        let child_scroll_v = c.child_scroll_v;
-        let child_scroll_h = c.child_scroll_h;
         let anchor =
             AlignAnchor::from_keyword_for_kind(ViewKind::Box, align.base_or_none_keyword());
         let scroll_val = scroll.base_scroll_axis();
@@ -164,15 +168,9 @@ impl NativeComponent for BoxZStackComponent {
             ) {
                 continue;
             }
-            body_items.push(ComposeBodyItem::Node(c.lower_norm_child(
-                child,
-                env,
-                key_suffix,
-                false,
-                Some(ViewKind::Box),
-                child_scroll_v,
-                child_scroll_h,
-            )?));
+            body_items.push(ComposeBodyItem::Node(
+                c.lower_norm_child(child, env, key_suffix, false)?,
+            ));
         }
         let box_node = ComposeNode::call_multi(
             "Box",
@@ -188,7 +186,7 @@ impl NativeComponent for BoxZStackComponent {
         } else {
             box_node
         };
-        let alerts = c.lower_norm_hoisted_alerts(children)?;
+        let alerts = c.lower_norm_hoisted_alerts(norm)?;
         let out = if alerts.is_empty() {
             main_node
         } else {
@@ -202,7 +200,7 @@ impl NativeComponent for BoxZStackComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "box_and_zstack_layers",
             rfl: r##"(app BoxZStackContractApp
@@ -227,5 +225,35 @@ impl NativeComponent for BoxZStackComponent {
             swift_must_contain: &["ZStack(", ".id(\"layers\")", ".id(\"surface\")"],
             compose_must_contain: &["Box(", ".testTag(\"layers\")", ".testTag(\"surface\")"],
         }]
+    }
+}
+
+impl NativeComponent for BoxZStackComponent {
+    type Ir<'a> = BoxIr<'a>;
+    type Receipt = BoxZStackReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Box, ViewKind::ZStack];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, box_z_stack_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, box_z_stack_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

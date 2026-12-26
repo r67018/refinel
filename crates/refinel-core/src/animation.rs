@@ -513,7 +513,7 @@ impl AnimationSpec {
         })
     }
 
-    fn from_raw(
+    pub(crate) fn from_raw(
         animate_raw: Option<&str>,
         keyframes_raw: Option<&str>,
         duration_ms: Option<f64>,

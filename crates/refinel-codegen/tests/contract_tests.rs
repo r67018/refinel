@@ -9,8 +9,8 @@ use refinel_codegen::components::all_registered_components;
 use refinel_codegen::{ComponentContract, ContractStep, compile_compose, compile_swiftui};
 use refinel_core::ast::{App, ViewKind, ViewNode};
 use refinel_core::{
-    MockCapabilityHost, ResolvedPropValue, Runtime, RuntimeValue, TargetId, parse_app,
-    verify_app_for_target,
+    ControlInteraction, MockCapabilityHost, ResolvedPropValue, Runtime, RuntimeValue, TargetId,
+    parse_app, verify_app_for_target,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -319,53 +319,6 @@ fn devkit_renderers_cover_all_view_kinds() {
     );
 }
 
-fn is_node_disabled(runtime: &Runtime, node_id: &str) -> bool {
-    runtime
-        .find_rendered_node(node_id)
-        .and_then(|n| n.props.iter().find(|p| p.name == "disabled"))
-        .and_then(|p| match &p.value {
-            ResolvedPropValue::Bool { value } => Some(*value),
-            _ => None,
-        })
-        .unwrap_or(false)
-}
-
-fn node_max_length(runtime: &Runtime, node_id: &str) -> Option<usize> {
-    runtime
-        .find_rendered_node(node_id)
-        .and_then(|n| n.props.iter().find(|p| p.name == "max-length"))
-        .and_then(|p| match &p.value {
-            ResolvedPropValue::Number { value } if value.is_finite() && *value >= 0.0 => {
-                Some(value.floor() as usize)
-            }
-            _ => None,
-        })
-}
-
-fn node_bind_state(runtime: &Runtime, node_id: &str) -> Option<String> {
-    runtime
-        .find_rendered_node(node_id)
-        .and_then(|n| n.props.iter().find(|p| p.name == "bind"))
-        .and_then(|p| match &p.value {
-            ResolvedPropValue::StateBind { state_name, .. } => Some(state_name.clone()),
-            _ => None,
-        })
-}
-
-fn node_action_call(
-    runtime: &Runtime,
-    node_id: &str,
-    prop: &str,
-) -> Option<(String, Vec<RuntimeValue>)> {
-    runtime
-        .find_rendered_node(node_id)
-        .and_then(|n| n.props.iter().find(|p| p.name == prop))
-        .and_then(|p| match &p.value {
-            ResolvedPropValue::Action { name, args } => Some((name.clone(), args.clone())),
-            _ => None,
-        })
-}
-
 fn find_ast_node_by_id<'a>(node: &'a ViewNode, target: &str) -> Option<&'a ViewNode> {
     if node.id.as_deref() == Some(target) {
         return Some(node);
@@ -376,104 +329,6 @@ fn find_ast_node_by_id<'a>(node: &'a ViewNode, target: &str) -> Option<&'a ViewN
         }
     }
     None
-}
-
-fn node_prop_number(runtime: &Runtime, node_id: &str, prop: &str) -> Option<f64> {
-    runtime
-        .find_rendered_node(node_id)
-        .and_then(|n| n.props.iter().find(|p| p.name == prop))
-        .and_then(|p| match &p.value {
-            ResolvedPropValue::Number { value } if value.is_finite() => Some(*value),
-            _ => None,
-        })
-}
-
-fn node_prop_string(runtime: &Runtime, node_id: &str, prop: &str) -> Option<String> {
-    runtime
-        .find_rendered_node(node_id)
-        .and_then(|n| n.props.iter().find(|p| p.name == prop))
-        .and_then(|p| match &p.value {
-            ResolvedPropValue::String { value } | ResolvedPropValue::Keyword { value } => {
-                Some(value.clone())
-            }
-            _ => None,
-        })
-}
-
-fn node_state_bind_bool(node: &refinel_core::RenderNode) -> bool {
-    node.props
-        .iter()
-        .find(|p| p.name == "bind")
-        .is_some_and(|p| match &p.value {
-            ResolvedPropValue::StateBind { value, .. } => value == "true",
-            _ => false,
-        })
-}
-
-fn is_node_visible_in_runtime(root: &refinel_core::RenderNode, target: &str) -> bool {
-    let matches_target = |n: &refinel_core::RenderNode| {
-        n.id == target
-            || n.source_id.as_deref() == Some(target)
-            || n.id.starts_with(&format!("{target}#"))
-    };
-    fn walk(
-        n: &refinel_core::RenderNode,
-        matches_target: &impl Fn(&refinel_core::RenderNode) -> bool,
-    ) -> bool {
-        let is_hidden = n
-            .props
-            .iter()
-            .find(|p| p.name == "visible")
-            .is_some_and(|p| matches!(&p.value, ResolvedPropValue::Bool { value: false }));
-        if is_hidden {
-            return false;
-        }
-        if matches!(n.kind.as_str(), "alert" | "sheet" | "dialog") && !node_state_bind_bool(n) {
-            return false;
-        }
-        if matches_target(n) {
-            return true;
-        }
-        if n.kind == "disclosure" {
-            let expanded = node_state_bind_bool(n);
-            return n.children.iter().any(|ch| {
-                if ch.kind == "disclosure-header" || expanded {
-                    walk(ch, matches_target)
-                } else {
-                    false
-                }
-            });
-        }
-        n.children.iter().any(|ch| walk(ch, matches_target))
-    }
-    walk(root, &matches_target)
-}
-
-fn is_choice_item_disabled(runtime: &Runtime, node_id: &str, value: &str) -> bool {
-    let Some(node) = runtime.find_rendered_node(node_id) else {
-        return false;
-    };
-    for ch in &node.children {
-        if !matches!(ch.kind.as_str(), "option" | "tab") {
-            continue;
-        }
-        let ch_val = ch
-            .props
-            .iter()
-            .find(|p| p.name == "value")
-            .and_then(|p| match &p.value {
-                ResolvedPropValue::String { value } => Some(value.as_str()),
-                _ => None,
-            });
-        if ch_val == Some(value) {
-            return ch
-                .props
-                .iter()
-                .find(|p| p.name == "disabled")
-                .is_some_and(|p| matches!(&p.value, ResolvedPropValue::Bool { value: true }));
-        }
-    }
-    false
 }
 
 fn lookup_state<'a>(runtime: &'a Runtime, name: &str) -> Option<&'a RuntimeValue> {
@@ -493,301 +348,84 @@ fn run_contract_on_runtime(label: &str, app: &App, steps: &[ContractStep]) {
         for (idx, step) in steps.iter().enumerate() {
             match *step {
                 ContractStep::Tap(node_id) => {
-                    if is_node_disabled(&runtime, node_id) {
-                        continue;
-                    }
-                    if let Some((action, args)) = node_action_call(&runtime, node_id, "on-tap") {
-                        runtime
-                            .dispatch_action(&action, &args, &host)
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("{label} step {idx} Tap({node_id}): {e}")
-                            });
-                    }
+                    runtime
+                        .perform_interaction(ControlInteraction::Tap { node_id }, &host)
+                        .await
+                        .unwrap_or_else(|e| panic!("{label} step {idx} Tap({node_id}): {e}"));
                 }
                 ContractStep::ToggleControl(node_id) => {
-                    if is_node_disabled(&runtime, node_id) {
-                        continue;
-                    }
-                    if let Some(state_name) = node_bind_state(&runtime, node_id) {
-                        let cur = lookup_state(&runtime, &state_name)
-                            .and_then(RuntimeValue::as_bool)
-                            .unwrap_or(false);
-                        runtime
-                            .set_state_with_hooks(
-                                &state_name,
-                                RuntimeValue::Bool(!cur),
-                                &host,
-                            )
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("{label} step {idx} ToggleControl({node_id}): {e}")
-                            });
-                    }
-                    if let Some((action, args)) = node_action_call(&runtime, node_id, "on-change") {
-                        runtime
-                            .dispatch_action(&action, &args, &host)
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("{label} step {idx} ToggleControl on-change({node_id}): {e}")
-                            });
-                    }
+                    runtime
+                        .perform_interaction(ControlInteraction::ToggleControl { node_id }, &host)
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{label} step {idx} ToggleControl({node_id}): {e}")
+                        });
                 }
                 ContractStep::AdjustSlider { node_id, value } => {
-                    if is_node_disabled(&runtime, node_id) {
-                        continue;
-                    }
-                    let lo = node_prop_number(&runtime, node_id, "min").unwrap_or(0.0);
-                    let hi = node_prop_number(&runtime, node_id, "max").unwrap_or(100.0);
-                    let clamped = value.clamp(lo, hi.max(lo));
-                    let snapped = match node_prop_number(&runtime, node_id, "step") {
-                        Some(step_val) if step_val > 0.0 => {
-                            (lo + ((clamped - lo) / step_val).round() * step_val).clamp(lo, hi.max(lo))
-                        }
-                        _ => clamped,
-                    };
-                    if let Some(state_name) = node_bind_state(&runtime, node_id) {
-                        let next_val = match lookup_state(&runtime, &state_name) {
-                            Some(RuntimeValue::Int(_)) => RuntimeValue::Int(snapped.round() as i64),
-                            _ => RuntimeValue::Float(snapped),
-                        };
-                        runtime
-                            .set_state_with_hooks(&state_name, next_val, &host)
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("{label} step {idx} AdjustSlider({node_id}): {e}")
-                            });
-                    }
-                    if let Some((action, args)) = node_action_call(&runtime, node_id, "on-change") {
-                        runtime
-                            .dispatch_action(&action, &args, &host)
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("{label} step {idx} AdjustSlider on-change({node_id}): {e}")
-                            });
-                    }
+                    runtime
+                        .perform_interaction(
+                            ControlInteraction::AdjustSlider { node_id, value },
+                            &host,
+                        )
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{label} step {idx} AdjustSlider({node_id}): {e}")
+                        });
                 }
                 ContractStep::StepBy { node_id, delta } => {
-                    if is_node_disabled(&runtime, node_id) {
-                        continue;
-                    }
-                    let lo = node_prop_number(&runtime, node_id, "min").unwrap_or(0.0);
-                    let hi = node_prop_number(&runtime, node_id, "max").unwrap_or(100.0);
-                    let step_val = node_prop_number(&runtime, node_id, "step")
-                        .unwrap_or(1.0)
-                        .max(0.0001);
-                    let dir = if delta >= 0 { 1.0 } else { -1.0 };
-                    for _ in 0..delta.unsigned_abs() {
-                        let mut changed = false;
-                        if let Some(state_name) = node_bind_state(&runtime, node_id) {
-                            match lookup_state(&runtime, &state_name).cloned() {
-                                Some(RuntimeValue::Int(cur)) => {
-                                    let next = ((cur as f64 + dir * step_val.max(1.0)).round() as i64)
-                                        .clamp(lo.round() as i64, hi.round() as i64);
-                                    if next != cur {
-                                        changed = true;
-                                        runtime
-                                            .set_state_with_hooks(
-                                                &state_name,
-                                                RuntimeValue::Int(next),
-                                                &host,
-                                            )
-                                            .await
-                                            .unwrap_or_else(|e| {
-                                                panic!("{label} step {idx} StepBy({node_id}): {e}")
-                                            });
-                                    }
-                                }
-                                Some(RuntimeValue::Float(cur)) => {
-                                    let next = (cur + dir * step_val).clamp(lo, hi.max(lo));
-                                    if (next - cur).abs() > f64::EPSILON {
-                                        changed = true;
-                                        runtime
-                                            .set_state_with_hooks(
-                                                &state_name,
-                                                RuntimeValue::Float(next),
-                                                &host,
-                                            )
-                                            .await
-                                            .unwrap_or_else(|e| {
-                                                panic!("{label} step {idx} StepBy({node_id}): {e}")
-                                            });
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        if changed
-                            && let Some((action, args)) =
-                                node_action_call(&runtime, node_id, "on-change")
-                        {
-                            runtime
-                                .dispatch_action(&action, &args, &host)
-                                .await
-                                .unwrap_or_else(|e| {
-                                    panic!("{label} step {idx} StepBy on-change({node_id}): {e}")
-                                });
-                        }
-                    }
+                    runtime
+                        .perform_interaction(
+                            ControlInteraction::StepBy { node_id, delta },
+                            &host,
+                        )
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{label} step {idx} StepBy({node_id}): {e}")
+                        });
                 }
                 ContractStep::SelectChoice { node_id, value } => {
-                    let kind = runtime
-                        .find_rendered_node(node_id)
-                        .map(|n| n.kind.clone())
-                        .unwrap_or_default();
-                    if kind != "tabs" && is_node_disabled(&runtime, node_id) {
-                        continue;
-                    }
-                    if is_choice_item_disabled(&runtime, node_id, value) {
-                        continue;
-                    }
-                    let mut final_val = value.to_string();
-                    if kind == "date-picker" {
-                        if let Some(lo) = node_prop_string(&runtime, node_id, "min")
-                            && final_val < lo
-                        {
-                            final_val = lo;
-                        }
-                        if let Some(hi) = node_prop_string(&runtime, node_id, "max")
-                            && final_val > hi
-                        {
-                            final_val = hi;
-                        }
-                    }
-                    let mut changed = false;
-                    if let Some(state_name) = node_bind_state(&runtime, node_id) {
-                        let prev = lookup_state(&runtime, &state_name)
-                            .and_then(RuntimeValue::as_str)
-                            .unwrap_or("");
-                        if prev != final_val {
-                            changed = true;
-                            runtime
-                                .set_state_with_hooks(
-                                    &state_name,
-                                    RuntimeValue::Str(final_val),
-                                    &host,
-                                )
-                                .await
-                                .unwrap_or_else(|e| {
-                                    panic!("{label} step {idx} SelectChoice({node_id}): {e}")
-                                });
-                        }
-                    }
-                    if changed
-                        && let Some((action, args)) =
-                            node_action_call(&runtime, node_id, "on-change")
-                    {
-                        runtime
-                            .dispatch_action(&action, &args, &host)
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("{label} step {idx} SelectChoice on-change({node_id}): {e}")
-                            });
-                    }
+                    runtime
+                        .perform_interaction(
+                            ControlInteraction::SelectChoice { node_id, value },
+                            &host,
+                        )
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{label} step {idx} SelectChoice({node_id}): {e}")
+                        });
                 }
                 ContractStep::ConfirmAlert(node_id) => {
-                    let is_open = runtime
-                        .find_rendered_node(node_id)
-                        .is_some_and(node_state_bind_bool);
-                    if !is_open {
-                        continue;
-                    }
-                    let on_confirm = node_action_call(&runtime, node_id, "on-confirm");
-                    if let Some(state_name) = node_bind_state(&runtime, node_id) {
-                        runtime
-                            .set_state_with_hooks(&state_name, RuntimeValue::Bool(false), &host)
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("{label} step {idx} ConfirmAlert({node_id}): {e}")
-                            });
-                    }
-                    if let Some((action, args)) = on_confirm {
-                        runtime
-                            .dispatch_action(&action, &args, &host)
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("{label} step {idx} ConfirmAlert on-confirm({node_id}): {e}")
-                            });
-                    }
+                    runtime
+                        .perform_interaction(ControlInteraction::ConfirmAlert { node_id }, &host)
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{label} step {idx} ConfirmAlert({node_id}): {e}")
+                        });
                 }
                 ContractStep::DismissOverlay(node_id) => {
-                    let Some(node) = runtime.find_rendered_node(node_id) else {
-                        continue;
-                    };
-                    if !node_state_bind_bool(node) {
-                        continue;
-                    }
-                    let can_dismiss = match node.kind.as_str() {
-                        "alert" => node.props.iter().any(|p| p.name == "cancel-label"),
-                        "dialog" => !node.props.iter().any(|p| {
-                            p.name == "dismissible"
-                                && matches!(p.value, ResolvedPropValue::Bool { value: false })
-                        }),
-                        "sheet" => true,
-                        _ => false,
-                    };
-                    if !can_dismiss {
-                        continue;
-                    }
-                    let on_dismiss = node_action_call(&runtime, node_id, "on-dismiss");
-                    if let Some(state_name) = node_bind_state(&runtime, node_id) {
-                        runtime
-                            .set_state_with_hooks(&state_name, RuntimeValue::Bool(false), &host)
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("{label} step {idx} DismissOverlay({node_id}): {e}")
-                            });
-                    }
-                    if let Some((action, args)) = on_dismiss {
-                        runtime
-                            .dispatch_action(&action, &args, &host)
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("{label} step {idx} DismissOverlay on-dismiss({node_id}): {e}")
-                            });
-                    }
+                    runtime
+                        .perform_interaction(ControlInteraction::DismissOverlay { node_id }, &host)
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{label} step {idx} DismissOverlay({node_id}): {e}")
+                        });
                 }
                 ContractStep::InputText { node_id, value } => {
-                    if is_node_disabled(&runtime, node_id) {
-                        continue;
-                    }
-                    let truncated: String = match node_max_length(&runtime, node_id) {
-                        Some(max_len) => value.chars().take(max_len).collect(),
-                        None => value.to_string(),
-                    };
-                    if let Some(state_name) = node_bind_state(&runtime, node_id) {
-                        runtime
-                            .set_state_with_hooks(
-                                &state_name,
-                                RuntimeValue::Str(truncated),
-                                &host,
-                            )
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("{label} step {idx} InputText({node_id}): {e}")
-                            });
-                    }
-                    if let Some((action, args)) = node_action_call(&runtime, node_id, "on-change") {
-                        runtime
-                            .dispatch_action(&action, &args, &host)
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("{label} step {idx} InputText on-change({node_id}): {e}")
-                            });
-                    }
+                    runtime
+                        .perform_interaction(
+                            ControlInteraction::InputText { node_id, value },
+                            &host,
+                        )
+                        .await
+                        .unwrap_or_else(|e| {
+                            panic!("{label} step {idx} InputText({node_id}): {e}")
+                        });
                 }
                 ContractStep::Submit(node_id) => {
-                    if is_node_disabled(&runtime, node_id) {
-                        continue;
-                    }
-                    if let Some((action, args)) = node_action_call(&runtime, node_id, "on-submit") {
-                        runtime
-                            .dispatch_action(&action, &args, &host)
-                            .await
-                            .unwrap_or_else(|e| {
-                                panic!("{label} step {idx} Submit({node_id}): {e}")
-                            });
-                    }
+                    runtime
+                        .perform_interaction(ControlInteraction::Submit { node_id }, &host)
+                        .await
+                        .unwrap_or_else(|e| panic!("{label} step {idx} Submit({node_id}): {e}"));
                 }
                 ContractStep::SetBool { state, value } => {
                     runtime
@@ -858,13 +496,13 @@ fn run_contract_on_runtime(label: &str, app: &App, steps: &[ContractStep]) {
                 }
                 ContractStep::ExpectNodeExists(node_id) => {
                     assert!(
-                        is_node_visible_in_runtime(runtime.tree(), node_id),
+                        runtime.is_node_effectively_visible(node_id),
                         "{label} step {idx}: expected visible rendered node '{node_id}'"
                     );
                 }
                 ContractStep::ExpectNodeAbsent(node_id) => {
                     assert!(
-                        !is_node_visible_in_runtime(runtime.tree(), node_id),
+                        !runtime.is_node_effectively_visible(node_id),
                         "{label} step {idx}: expected rendered node '{node_id}' to be absent"
                     );
                 }
@@ -1216,9 +854,21 @@ fn swiftc_config() -> Option<&'static SwiftcConfig> {
         .as_ref()
 }
 
+fn allow_skip_native_tests() -> bool {
+    std::env::var("REFINEL_ALLOW_SKIP_NATIVE_TESTS").as_deref() == Ok("1")
+}
+
 fn swiftc_typecheck_single_bundle(label: &str, files: &BTreeMap<String, String>) {
     static BUNDLE_SEQ: AtomicUsize = AtomicUsize::new(0);
     let Some(cfg) = swiftc_config() else {
+        if allow_skip_native_tests() {
+            return;
+        }
+        if cfg!(target_os = "macos") {
+            panic!(
+                "swiftc toolchain unavailable for contract typecheck '{label}' (set REFINEL_ALLOW_SKIP_NATIVE_TESTS=1 to skip explicitly)"
+            );
+        }
         return;
     };
     let _permit = acquire_permit(&cfg.semaphore);
@@ -1390,11 +1040,193 @@ fn compose_typechecker_rejects_invalid_kotlin_when_available() {
         "Broken.kt".to_string(),
         "import androidx.compose.runtime.Composable\n@Composable\nfun Broken() {\n    NonExistentWidget()\n}\n".to_string(),
     );
-    if let Some(res) = compose_typecheck::try_compose_typecheck_bundle(&broken) {
-        let err = res.expect_err("expected kotlinc to reject unresolved NonExistentWidget()");
+    let Some(res) = compose_typecheck::try_compose_typecheck_bundle(&broken) else {
+        if compose_typecheck::allow_skip_native_tests() {
+            return;
+        }
+        panic!(
+            "Compose typechecker unavailable; set REFINEL_ALLOW_SKIP_NATIVE_TESTS=1 to skip explicitly"
+        );
+    };
+    let err = res.expect_err("expected kotlinc to reject unresolved NonExistentWidget()");
+    assert!(
+        err.contains("NonExistentWidget"),
+        "unexpected kotlinc error message:\n{err}"
+    );
+}
+
+#[test]
+fn codegen_components_and_modifier_pipelines_do_not_touch_raw_view_nodes() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut paths = vec![
+        root.join("swiftui/pipeline.rs"),
+        root.join("swiftui/modifiers.rs"),
+        root.join("compose/pipeline.rs"),
+        root.join("compose/modifiers.rs"),
+    ];
+    let components_dir = root.join("components");
+    for entry in std::fs::read_dir(&components_dir).expect("read components dir") {
+        let path = entry.expect("component entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            paths.push(path);
+        }
+    }
+    for path in paths {
+        let src = std::fs::read_to_string(&path).expect("read codegen source");
+        let display = path.strip_prefix(&root).unwrap_or(&path);
         assert!(
-            err.contains("NonExistentWidget"),
-            "unexpected kotlinc error message:\n{err}"
+            !src.contains("ViewNode"),
+            "{} must not reference raw ViewNode",
+            display.display()
+        );
+        assert!(
+            !src.contains("raw_node"),
+            "{} must not reference raw_node",
+            display.display()
+        );
+    }
+}
+
+fn extract_handled_props(specs: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    let mut search_start = 0usize;
+    while let Some(rel) = specs[search_start..].find("pub const HANDLED_PROPS") {
+        let hp = search_start + rel;
+        let before = &specs[..hp];
+        let gen_pos = before.rfind("impl<'a> ");
+        let spacer_pos = before.rfind("impl SpacerIr");
+        let (ir, _impl_start) = if spacer_pos.is_some_and(|sp| gen_pos.is_none_or(|g| sp > g)) {
+            let pos = spacer_pos.unwrap();
+            ("SpacerIr".to_string(), pos + "impl SpacerIr".len())
+        } else if let Some(pos) = gen_pos {
+            let name_rest = &before[pos + "impl<'a> ".len()..];
+            let lt = name_rest.find("<'a>").expect("generic ir");
+            (name_rest[..lt].to_string(), pos + "impl<'a> ".len() + lt)
+        } else {
+            panic!("HANDLED_PROPS without impl");
+        };
+        let after = &specs[hp..];
+        let open_br = after.find("&[").expect("array start");
+        let arr_rest = &after[open_br + 2..];
+        let close_br = arr_rest.find("];").expect("array end");
+        let arr = &arr_rest[..close_br];
+        let mut props = BTreeSet::new();
+        for part in arr.split(',') {
+            if let Some(start) = part.find('"')
+                && let Some(end) = part[start + 1..].find('"')
+            {
+                let prop = &part[start + 1..start + 1 + end];
+                props.insert(prop.replace('-', "_"));
+            }
+        }
+        out.insert(ir, props);
+        search_start = hp + "pub const HANDLED_PROPS".len();
+    }
+    out
+}
+
+#[test]
+fn component_receipts_match_handled_props_one_to_one() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let specs = std::fs::read_to_string(root.join("../refinel-core/src/view_ir/specs.rs"))
+        .expect("read specs.rs");
+    let handled = extract_handled_props(&specs);
+    assert_eq!(handled.len(), 34, "expected all 34 IR structs parsed");
+
+    let components_dir = root.join("src/components");
+    let mut receipts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut receipt_to_ir: BTreeMap<String, String> = BTreeMap::new();
+    for entry in std::fs::read_dir(&components_dir).expect("read components dir") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("read component source");
+        let mut search = src.as_str();
+        while let Some(pos) = search.find("pub struct ") {
+            search = &search[pos + "pub struct ".len()..];
+            let name_end = search
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(search.len());
+            let name = &search[..name_end];
+            search = &search[name_end..];
+            if !name.ends_with("Receipt") {
+                continue;
+            }
+            let Some(brace) = search.find('{') else { break };
+            let Some(close) = search[brace..].find("\n}") else {
+                break;
+            };
+            let close = brace + close;
+            let body = &search[brace + 1..close];
+            let mut fields = BTreeSet::new();
+            for line in body.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("pub ")
+                    && let Some(colon) = rest.find(':')
+                {
+                    let field = rest[..colon].trim();
+                    let ty = rest[colon + 1..].trim().trim_end_matches(',');
+                    assert_eq!(
+                        ty, "crate::PropReceipt",
+                        "receipt {name} field {field} must be a PropReceipt"
+                    );
+                    fields.insert(field.to_string());
+                }
+            }
+            receipts.insert(name.to_string(), fields);
+            search = &search[close..];
+        }
+        // Map impl NativeComponent/ChildItemComponent types.
+        for marker in ["impl NativeComponent for ", "impl ChildItemComponent for "] {
+            let mut s = src.as_str();
+            while let Some(pos) = s.find(marker) {
+                s = &s[pos + marker.len()..];
+                let Some(close) = s.find("\n}") else { break };
+                let body = &s[..close];
+                s = &s[close..];
+                let Some(ir_pos) = body.find("type Ir<'a> = ") else {
+                    continue;
+                };
+                let ir_rest = &body[ir_pos + "type Ir<'a> = ".len()..];
+                let ir_end = ir_rest.find(";").unwrap_or(0);
+                let ir = ir_rest[..ir_end]
+                    .trim()
+                    .trim_end_matches("<'a>")
+                    .to_string();
+                let Some(rec_pos) = body.find("type Receipt = ") else {
+                    continue;
+                };
+                let rec_rest = &body[rec_pos + "type Receipt = ".len()..];
+                let rec_end = rec_rest.find(';').unwrap_or(0);
+                let rec = rec_rest[..rec_end].trim().to_string();
+                receipt_to_ir.insert(rec, ir);
+            }
+        }
+    }
+
+    assert_eq!(
+        receipt_to_ir.len(),
+        35,
+        "expected 35 receipt mappings, got {:?}",
+        receipt_to_ir.keys().collect::<Vec<_>>()
+    );
+    for (receipt, fields) in &receipts {
+        let Some(ir) = receipt_to_ir.get(receipt) else {
+            panic!("receipt {receipt} is not referenced by any component impl");
+        };
+        let expected = handled
+            .get(ir)
+            .unwrap_or_else(|| panic!("unknown IR {ir} for receipt {receipt}"));
+        assert_eq!(
+            fields, expected,
+            "receipt {receipt} fields must match {ir}::HANDLED_PROPS one-to-one"
+        );
+    }
+    for receipt in receipt_to_ir.keys() {
+        assert!(
+            receipts.contains_key(receipt),
+            "component impl references missing receipt {receipt}"
         );
     }
 }

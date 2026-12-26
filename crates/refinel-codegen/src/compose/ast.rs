@@ -258,6 +258,14 @@ pub enum KotlinExpr {
         lhs: Box<KotlinExpr>,
         rhs: Box<KotlinExpr>,
     },
+    LogicalAnd {
+        lhs: Box<KotlinExpr>,
+        rhs: Box<KotlinExpr>,
+    },
+    LogicalOr {
+        lhs: Box<KotlinExpr>,
+        rhs: Box<KotlinExpr>,
+    },
     Infix {
         op: &'static str,
         lhs: Box<KotlinExpr>,
@@ -350,7 +358,7 @@ impl KotlinExpr {
         }
     }
 
-    pub fn unary(op: &'static str, expr: KotlinExpr) -> Self {
+    pub fn ui_unary(op: &'static str, expr: KotlinExpr) -> Self {
         Self::Unary {
             op,
             expr: Box::new(expr),
@@ -364,9 +372,23 @@ impl KotlinExpr {
         }
     }
 
-    pub fn binary(op: &'static str, lhs: KotlinExpr, rhs: KotlinExpr) -> Self {
+    pub fn ui_binary(op: &'static str, lhs: KotlinExpr, rhs: KotlinExpr) -> Self {
         Self::Binary {
             op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        }
+    }
+
+    pub fn logical_and(lhs: KotlinExpr, rhs: KotlinExpr) -> Self {
+        Self::LogicalAnd {
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        }
+    }
+
+    pub fn logical_or(lhs: KotlinExpr, rhs: KotlinExpr) -> Self {
+        Self::LogicalOr {
             lhs: Box::new(lhs),
             rhs: Box::new(rhs),
         }
@@ -432,6 +454,8 @@ impl KotlinExpr {
         match self {
             Self::Unary { .. }
             | Self::Binary { .. }
+            | Self::LogicalAnd { .. }
+            | Self::LogicalOr { .. }
             | Self::Infix { .. }
             | Self::Elvis { .. }
             | Self::IfElse { .. }
@@ -516,6 +540,8 @@ impl KotlinExpr {
             }
             Self::Unary { expr, .. } => expr.collect_usage(usage),
             Self::Binary { lhs, rhs, .. }
+            | Self::LogicalAnd { lhs, rhs }
+            | Self::LogicalOr { lhs, rhs }
             | Self::Infix { lhs, rhs, .. }
             | Self::Elvis { lhs, rhs } => {
                 lhs.collect_usage(usage);
@@ -579,7 +605,13 @@ impl KotlinExpr {
         match self {
             Self::LitStr(s) => kotlin_string_literal(s),
             Self::LitInt(i) => i.to_string(),
-            Self::LitLong(i) => format!("{i}L"),
+            Self::LitLong(i) => {
+                if *i == i64::MIN {
+                    "Long.MIN_VALUE".to_string()
+                } else {
+                    format!("{i}L")
+                }
+            }
             Self::LitFloat(f) => format!("{}f", format_number(*f)),
             Self::LitDouble(f) => format_kotlin_double_lit(*f),
             Self::LitDecimalFloat(v, places) => format!("{}f", format_decimal(*v as f32, *places)),
@@ -737,6 +769,26 @@ impl KotlinExpr {
                     }
                 };
                 format!("{} {op} {}", render_side(lhs), render_side(rhs))
+            }
+            Self::LogicalAnd { lhs, rhs } => {
+                let render_side = |e: &Self| {
+                    if matches!(e, Self::Unary { op: "!", .. }) {
+                        e.render_at(indent)
+                    } else {
+                        e.render_sub_at(indent)
+                    }
+                };
+                format!("{} && {}", render_side(lhs), render_side(rhs))
+            }
+            Self::LogicalOr { lhs, rhs } => {
+                let render_side = |e: &Self| {
+                    if matches!(e, Self::Unary { op: "!", .. }) {
+                        e.render_at(indent)
+                    } else {
+                        e.render_sub_at(indent)
+                    }
+                };
+                format!("{} || {}", render_side(lhs), render_side(rhs))
             }
             Self::Infix { op, lhs, rhs } => {
                 format!(
@@ -2408,9 +2460,9 @@ mod tests {
 
     #[test]
     fn kotlin_expr_precedence_and_dp() {
-        let coerce = KotlinExpr::binary(
+        let coerce = KotlinExpr::ui_binary(
             "/",
-            KotlinExpr::binary("+", KotlinExpr::sym("depth"), KotlinExpr::LitInt(10)),
+            KotlinExpr::ui_binary("+", KotlinExpr::sym("depth"), KotlinExpr::LitInt(10)),
             KotlinExpr::LitFloat(100.0),
         )
         .method(

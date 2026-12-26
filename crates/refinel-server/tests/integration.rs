@@ -1879,7 +1879,7 @@ async fn target_aware_verify_and_five_target_compile_via_mcp() {
                 "HomeView.swift",
                 "CounterApp.swift",
             ],
-            &["refineldevkit", "interpreter", "runtime"],
+            &["refineldevkit", "interpreter"],
         ),
         (
             "compose",

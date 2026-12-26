@@ -117,13 +117,17 @@ tasks.register("writeComposeTypecheckConfig") {
             "org.robolectric:android-all-instrumented:14-robolectric-10818077-i7",
             "org.robolectric:android-all-instrumented:15-robolectric-12650502-i7",
         )
-        val androidAllFiles = configurations.detachedConfiguration(
-            *androidAllCoords.map { dependencies.create(it) }.toTypedArray(),
-        ).resolve()
-        for (jarFile in androidAllFiles) {
-            val dest = File(roboDepsDir, jarFile.name)
-            if (!dest.isFile || dest.length() != jarFile.length()) {
-                jarFile.copyTo(dest, overwrite = true)
+        for (coord in androidAllCoords) {
+            // Resolve each coordinate in its own configuration so Gradle's conflict
+            // resolution cannot drop the older SDK jar.
+            val resolved = configurations.detachedConfiguration(
+                dependencies.create(coord),
+            ).resolve()
+            for (jarFile in resolved) {
+                val dest = File(roboDepsDir, jarFile.name)
+                if (!dest.isFile || dest.length() != jarFile.length()) {
+                    jarFile.copyTo(dest, overwrite = true)
+                }
             }
         }
         val outFile = file(outPath)

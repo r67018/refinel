@@ -1,10 +1,18 @@
 use refinel_core::ast::{
-    ActionDecl, App, Expr, LiteralValue, PropValue, TokenCategory, ValueType, ViewKind, ViewNode,
+    ActionDecl, App, Expr, LiteralValue, PropValue, TokenCategory, ValueType, ViewKind,
 };
 use refinel_core::{
     AlignAnchor, CompileError, ScrollAxis, parse_aspect_ratio_str, stmt_contains_async_capability,
 };
 use std::collections::HashMap;
+
+use refinel_core::view_ir::{CommonStyle, NormalizedNode, Placement, StackAxis};
+fn style_prop_keyword<'a>(style: &'a CommonStyle<'a>, prop_name: &str) -> Option<&'a str> {
+    style.prop(prop_name).and_then(|p| match &p.value {
+        PropValue::Literal(LiteralValue::Keyword(kw)) => Some(kw.as_str()),
+        _ => None,
+    })
+}
 
 use super::ast::{
     SwiftArg, SwiftBodyItem, SwiftDim, SwiftExpr, SwiftIdent, SwiftInterpPart, SwiftMod, SwiftStmt,
@@ -26,7 +34,7 @@ pub(crate) fn replay_bump_stmt(target: &str) -> SwiftStmt {
 }
 
 fn swift_anim_modifier_from_spec(
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     spec: &refinel_core::AnimationSpec,
     replay_animations: bool,
     play_on_appear: bool,
@@ -87,10 +95,7 @@ fn swift_anim_modifier_from_spec(
         mod_args.push((
             Some("replayToken"),
             SwiftExpr::sym("__refinelMotionReplay").subscript(vec![
-                (
-                    None,
-                    SwiftExpr::LitStr(node.id.as_deref().unwrap_or("").to_string()),
-                ),
+                (None, SwiftExpr::LitStr(node.id.to_string())),
                 (Some("default"), SwiftExpr::LitInt(0)),
             ]),
         ));
@@ -105,7 +110,7 @@ fn swift_anim_modifier_from_spec(
 }
 
 fn swift_anim_modifier_args_from_spec(
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     spec: Option<&refinel_core::AnimationSpec>,
     replay_animations: bool,
     play_on_appear: bool,
@@ -187,10 +192,10 @@ fn swift_anim_modifier_args_from_spec(
 }
 
 pub(crate) fn swift_animation_modifier(
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     replay_animations: bool,
 ) -> Option<SwiftMod> {
-    let spec = refinel_core::AnimationSpec::from_view_node(node)?;
+    let spec = node.animation_spec()?;
     Some(swift_anim_modifier_from_spec(
         node,
         &spec,
@@ -201,7 +206,7 @@ pub(crate) fn swift_animation_modifier(
 
 pub(crate) fn swift_animation_modifier_stateful(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     replay_animations: bool,
 ) -> Result<Option<SwiftMod>, CompileError> {
@@ -222,7 +227,7 @@ pub(crate) fn swift_animation_modifier_stateful(
     if !has_state_motion {
         return Ok(swift_animation_modifier(node, replay_animations));
     }
-    let base_spec = refinel_core::AnimationSpec::from_view_node(node);
+    let base_spec = node.animation_spec();
     let (mut kf, mut dur, mut delay, mut curve, mut lp, mut play) =
         swift_anim_modifier_args_from_spec(
             node,
@@ -231,7 +236,7 @@ pub(crate) fn swift_animation_modifier_stateful(
             node.animate_on().is_none(),
         );
     let mut any_spec = base_spec.is_some();
-    for st in &node.states {
+    for st in node.states {
         if !st
             .props
             .iter()
@@ -239,16 +244,8 @@ pub(crate) fn swift_animation_modifier_stateful(
         {
             continue;
         }
-        let mut merged = node.clone();
-        merged.states.clear();
-        for op in &st.props {
-            if let Some(ex) = merged.props.iter_mut().find(|p| p.name == op.name) {
-                *ex = op.clone();
-            } else {
-                merged.props.push(op.clone());
-            }
-        }
-        let st_spec = refinel_core::AnimationSpec::from_view_node(&merged);
+        let merged = node.with_state_props(&st.props);
+        let st_spec = merged.animation_spec();
         if st_spec.is_some() {
             any_spec = true;
         }
@@ -280,10 +277,7 @@ pub(crate) fn swift_animation_modifier_stateful(
         mod_args.push((
             Some("replayToken"),
             SwiftExpr::sym("__refinelMotionReplay").subscript(vec![
-                (
-                    None,
-                    SwiftExpr::LitStr(node.id.as_deref().unwrap_or("").to_string()),
-                ),
+                (None, SwiftExpr::LitStr(node.id.to_string())),
                 (Some("default"), SwiftExpr::LitInt(0)),
             ]),
         ));
@@ -295,18 +289,8 @@ pub(crate) fn swift_animation_modifier_stateful(
     )))
 }
 
-pub(crate) fn view_has_percent_size(node: &ViewNode) -> bool {
-    node.prop("width").and_then(|p| p.percent()).is_some()
-        || node.prop("height").and_then(|p| p.percent()).is_some()
-        || node.prop("min-width").and_then(|p| p.percent()).is_some()
-        || node.prop("max-width").and_then(|p| p.percent()).is_some()
-        || node.prop("min-height").and_then(|p| p.percent()).is_some()
-        || node.prop("max-height").and_then(|p| p.percent()).is_some()
-        || node.children.iter().any(view_has_percent_size)
-}
-
-pub(crate) fn container_needs_parent_size(node: &ViewNode) -> bool {
-    node.children.iter().any(view_has_percent_size)
+pub(crate) fn container_needs_parent_size(node: &CommonStyle<'_>) -> bool {
+    node.children_need_parent_size
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -324,15 +308,15 @@ pub(crate) fn build_swift_guarded_selection_binding(
         .iter()
         .filter_map(|(val_lit, dis)| match dis {
             None => None,
-            Some(SwiftExpr::LitBool(true)) => Some(SwiftExpr::binary(
+            Some(SwiftExpr::LitBool(true)) => Some(SwiftExpr::ui_binary(
                 "==",
                 SwiftExpr::sym("__next"),
                 val_lit.clone(),
             )),
             Some(expr) => Some(
-                SwiftExpr::binary(
+                SwiftExpr::ui_binary(
                     "&&",
-                    SwiftExpr::binary("==", SwiftExpr::sym("__next"), val_lit.clone()),
+                    SwiftExpr::ui_binary("==", SwiftExpr::sym("__next"), val_lit.clone()),
                     expr.clone().grouped(),
                 )
                 .grouped(),
@@ -347,7 +331,7 @@ pub(crate) fn build_swift_guarded_selection_binding(
     if !guard_terms.is_empty() {
         let mut iter = guard_terms.into_iter();
         let first = iter.next().expect("non-empty");
-        let cond = iter.fold(first, |acc, term| SwiftExpr::binary("||", acc, term));
+        let cond = iter.fold(first, |acc, term| SwiftExpr::ui_binary("||", acc, term));
         set_body.push(SwiftStmt::IfElse {
             cond,
             then_body: vec![SwiftStmt::Return(None)],
@@ -365,7 +349,7 @@ pub(crate) fn build_swift_guarded_selection_binding(
         inner_body.push(replay_bump_stmt(target));
     }
     set_body.push(SwiftStmt::IfElse {
-        cond: SwiftExpr::binary("!=", state_ref.clone(), SwiftExpr::sym("__next")),
+        cond: SwiftExpr::ui_binary("!=", state_ref.clone(), SwiftExpr::sym("__next")),
         then_body: inner_body,
         else_body: None,
         inline_single: false,
@@ -722,16 +706,6 @@ pub(crate) fn build_swift_submit_modifier(
     Ok(Some(SwiftMod::closure("onSubmit", vec![], None, body)))
 }
 
-pub(crate) fn node_or_control_flow_has_flex(node: &ViewNode) -> bool {
-    if node_has_prop_or_state(node, "flex") {
-        return true;
-    }
-    match node.kind {
-        ViewKind::If | ViewKind::For => node.children.iter().any(node_or_control_flow_has_flex),
-        _ => false,
-    }
-}
-
 pub(crate) fn emit_flex_weight_swift(
     ctx: &EmitCtx<'_>,
     val: &PropValue,
@@ -776,11 +750,18 @@ pub(crate) fn emit_prop_flex_weight_swift(
 
 pub(crate) fn build_flex_layout_value(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<Option<SwiftMod>, CompileError> {
-    if ctx.parent_flex_axis.is_some() && node_has_prop_or_state(node, "flex") {
-        let flex_prop = refinel_core::view_ir::StatefulProp::from_node(node, "flex");
+    if matches!(
+        node.placement,
+        Placement::StackItem {
+            parent_uses_flex: true,
+            ..
+        }
+    ) && node_has_prop_or_state(node, "flex")
+    {
+        let flex_prop = node.stateful_prop("flex");
         let w = emit_stateful_expr_for_prop(ctx, &flex_prop, env, SwiftExpr::LitInt(0), |v| {
             emit_flex_weight_swift(ctx, v, env)
         })?;
@@ -797,22 +778,6 @@ pub(crate) fn build_flex_layout_value(
     } else {
         Ok(None)
     }
-}
-
-pub(crate) fn if_transition_spec(node: &ViewNode) -> Option<(&str, f64)> {
-    if node.kind != ViewKind::If || (node.children.len() != 1 && node.children.len() != 2) {
-        return None;
-    }
-    let tr = prop_keyword(node, "transition")?;
-    if tr == "none" {
-        return None;
-    }
-    let dur_ms = match node.prop("duration").map(|p| &p.value) {
-        Some(PropValue::Literal(LiteralValue::Int(i))) => (*i as f64).max(1.0),
-        Some(PropValue::Literal(LiteralValue::Float(f))) => f.max(1.0),
-        _ => 250.0,
-    };
-    Some((tr, dur_ms))
 }
 
 pub(crate) fn swift_transition_expr(tr_kw: &str) -> SwiftExpr {
@@ -839,7 +804,7 @@ pub(crate) fn swift_transition_expr(tr_kw: &str) -> SwiftExpr {
 
 pub(crate) fn build_ignores_safe_area_modifier(
     ctx: &EmitCtx<'_>,
-    root: &ViewNode,
+    root: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<Option<SwiftMod>, CompileError> {
     if !node_has_prop_or_state(root, "ignores-safe-area") {
@@ -884,7 +849,7 @@ pub(crate) fn build_ignores_safe_area_modifier(
             ],
         )));
     }
-    let prop = refinel_core::view_ir::StatefulProp::from_node(root, "ignores-safe-area");
+    let prop = root.stateful_prop("ignores-safe-area");
     let edges_expr =
         emit_stateful_expr_for_prop(ctx, &prop, env, SwiftExpr::ListLit(vec![]), |v| {
             Ok(match map_edge_case(v) {
@@ -944,7 +909,7 @@ pub(crate) fn apply_swift_text_transform_for_prop(
 
 pub(crate) fn swift_transition_animation_expr(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<Option<SwiftExpr>, CompileError> {
     if !node_has_prop_or_state(node, "transition-duration") {
@@ -979,7 +944,7 @@ pub(crate) fn swift_transition_animation_expr(
                 env,
                 SwiftExpr::LitInt(0),
             )?;
-            SwiftExpr::binary(
+            SwiftExpr::ui_binary(
                 "/",
                 SwiftExpr::call("Double", vec![(None, dur_ms_expr)]),
                 SwiftExpr::LitDouble(1000.0),
@@ -1026,7 +991,7 @@ pub(crate) fn swift_transition_animation_expr(
             ),
         }
     };
-    let easing_prop = refinel_core::view_ir::StatefulProp::from_node(node, "transition-easing");
+    let easing_prop = node.stateful_prop("transition-easing");
     let curve_expr = emit_stateful_expr_for_prop(
         ctx,
         &easing_prop,
@@ -1042,7 +1007,7 @@ pub(crate) fn swift_transition_animation_expr(
         curve_expr
     } else {
         SwiftExpr::ternary(
-            SwiftExpr::binary(">", dur_sec_expr, SwiftExpr::LitInt(0)),
+            SwiftExpr::ui_binary(">", dur_sec_expr, SwiftExpr::LitInt(0)),
             SwiftExpr::call("Optional", vec![(None, curve_expr)]),
             SwiftExpr::Nil,
         )
@@ -1053,7 +1018,7 @@ pub(crate) fn swift_transition_animation_expr(
 
 pub(crate) fn build_swift_state_transition_animations(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<Vec<SwiftMod>, CompileError> {
     if node.states.is_empty() {
@@ -1063,7 +1028,7 @@ pub(crate) fn build_swift_state_transition_animations(
         return Ok(vec![]);
     };
     let mut mods = Vec::with_capacity(node.states.len());
-    for st in &node.states {
+    for st in node.states {
         let cond_code = emit_expr(&st.condition, env, Some(&ValueType::Bool), ctx)?;
         mods.push(SwiftMod::call(
             "animation",
@@ -1073,16 +1038,15 @@ pub(crate) fn build_swift_state_transition_animations(
     Ok(mods)
 }
 
-pub(crate) fn find_state_if_transition_source(node: &ViewNode) -> Option<&ViewNode> {
-    for child in &node.children {
-        if node_has_prop_or_state(child, "transition-duration") {
+pub(crate) fn find_state_if_transition_source<'s, 'a>(
+    node: &'s NormalizedNode<'a>,
+) -> Option<&'s NormalizedNode<'a>> {
+    for child in node.children() {
+        if node_has_prop_or_state(&child.style, "transition-duration") {
             return Some(child);
         }
-        if child.kind == ViewKind::If
-            && child
-                .id
-                .as_deref()
-                .is_some_and(|id| id.contains("__state_if_"))
+        if child.effective_kind == ViewKind::If
+            && child.id.contains("__state_if_")
             && let Some(found) = find_state_if_transition_source(child)
         {
             return Some(found);
@@ -1091,26 +1055,21 @@ pub(crate) fn find_state_if_transition_source(node: &ViewNode) -> Option<&ViewNo
     None
 }
 
-pub(crate) fn build_swift_state_if_transition_animation(
-    ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+pub(crate) fn build_swift_state_if_transition_animation<'a>(
+    ctx: &EmitCtx<'a>,
+    node: &NormalizedNode<'a>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<Option<SwiftMod>, CompileError> {
-    if node.kind != ViewKind::If
-        || !node
-            .id
-            .as_deref()
-            .is_some_and(|id| id.contains("__state_if_"))
-    {
+    if node.effective_kind != ViewKind::If || !node.id.contains("__state_if_") {
         return Ok(None);
     }
-    let Some(cond) = &node.condition else {
+    let Some(cond) = &node.condition() else {
         return Ok(None);
     };
     let Some(source_node) = find_state_if_transition_source(node) else {
         return Ok(None);
     };
-    let Some(anim_expr) = swift_transition_animation_expr(ctx, source_node, env)? else {
+    let Some(anim_expr) = swift_transition_animation_expr(ctx, &source_node.style, env)? else {
         return Ok(None);
     };
     let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), ctx)?;
@@ -1120,15 +1079,15 @@ pub(crate) fn build_swift_state_if_transition_animation(
     )))
 }
 
-pub(crate) fn build_swift_child_transition_animations(
-    ctx: &EmitCtx<'_>,
-    children: &[&ViewNode],
+pub(crate) fn build_swift_child_transition_animations<'a>(
+    ctx: &EmitCtx<'a>,
+    children: &[&NormalizedNode<'a>],
     env: &HashMap<&str, ValueType>,
 ) -> Result<Vec<SwiftMod>, CompileError> {
     let mut mods = Vec::new();
     for child in children {
-        if let Some((_tr, dur_ms)) = if_transition_spec(child)
-            && let Some(cond) = &child.condition
+        if let Some((_tr, dur_ms)) = child.style.if_transition_spec
+            && let Some(cond) = &child.condition()
         {
             let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), ctx)?;
             mods.push(SwiftMod::call(
@@ -1259,7 +1218,7 @@ pub(crate) fn build_swift_on_refresh_modifier_for_prop(
 
 pub(crate) fn build_swift_layout_direction_modifier(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<Option<SwiftMod>, CompileError> {
     if !node_has_prop_or_state(node, "layout-direction") {
@@ -1287,35 +1246,32 @@ pub(crate) fn build_swift_layout_direction_modifier(
     )))
 }
 
-pub(crate) fn swift_no_overlay_open_guard(
-    ctx: &EmitCtx<'_>,
-    nodes: &[&ViewNode],
+pub(crate) fn swift_no_overlay_open_guard<'a>(
+    ctx: &EmitCtx<'a>,
+    binds: &[&refinel_core::view_ir::BindProp<'a>],
     kind_name: &str,
 ) -> Result<Option<SwiftExpr>, CompileError> {
-    if nodes.is_empty() {
+    if binds.is_empty() {
         return Ok(None);
     }
-    let mut refs: Vec<SwiftExpr> = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        let bind_prop = node
-            .prop("bind")
-            .ok_or_else(|| CompileError::Internal(format!("{kind_name} node missing :bind")))?;
-        let (_raw, state_ref, _) = emit_swift_state_bind(ctx, bind_prop, kind_name)?;
+    let mut refs: Vec<SwiftExpr> = Vec::with_capacity(binds.len());
+    for bind in binds {
+        let (_raw, state_ref, _) = emit_swift_state_bind_prop(ctx, bind, kind_name)?;
         if !refs.contains(&state_ref) {
             refs.push(state_ref);
         }
     }
     let mut iter = refs.into_iter();
     let first = iter.next().expect("non-empty");
-    let joined = iter.fold(first, |acc, r| SwiftExpr::binary("||", acc, r));
-    Ok(Some(SwiftExpr::unary("!", joined.grouped())))
+    let joined = iter.fold(first, |acc, r| SwiftExpr::ui_binary("||", acc, r));
+    Ok(Some(SwiftExpr::ui_unary("!", joined.grouped())))
 }
 
-pub(crate) fn swift_no_sheet_open_guard(
-    ctx: &EmitCtx<'_>,
-    sheets: &[&ViewNode],
+pub(crate) fn swift_no_sheet_open_guard<'a>(
+    ctx: &EmitCtx<'a>,
+    binds: &[&refinel_core::view_ir::BindProp<'a>],
 ) -> Result<Option<SwiftExpr>, CompileError> {
-    swift_no_overlay_open_guard(ctx, sheets, "sheet")
+    swift_no_overlay_open_guard(ctx, binds, "sheet")
 }
 
 pub(crate) fn macos_cancel_button_mod(
@@ -1466,7 +1422,7 @@ pub(crate) fn build_swift_on_change_modifier_for_prop(
                     value: trunc_expr(SwiftExpr::sym("__maxLen")),
                 }),
                 SwiftBodyItem::stmt(SwiftStmt::IfElse {
-                    cond: SwiftExpr::binary(
+                    cond: SwiftExpr::ui_binary(
                         "!=",
                         SwiftExpr::sym("__trunc"),
                         SwiftExpr::sym("__val"),
@@ -1478,7 +1434,7 @@ pub(crate) fn build_swift_on_change_modifier_for_prop(
                             value: SwiftExpr::sym("__trunc"),
                         },
                         SwiftStmt::IfElse {
-                            cond: SwiftExpr::binary(
+                            cond: SwiftExpr::ui_binary(
                                 "!=",
                                 SwiftExpr::sym("__trunc"),
                                 SwiftExpr::sym("__old"),
@@ -1493,7 +1449,7 @@ pub(crate) fn build_swift_on_change_modifier_for_prop(
                     inline_single: false,
                 }),
                 SwiftBodyItem::stmt(SwiftStmt::IfElse {
-                    cond: SwiftExpr::binary(
+                    cond: SwiftExpr::ui_binary(
                         ">",
                         SwiftExpr::sym("__old.unicodeScalars.count"),
                         SwiftExpr::sym("__maxLen"),
@@ -1523,7 +1479,7 @@ pub(crate) fn build_swift_on_change_modifier_for_prop(
                         value: trunc_expr(max_len),
                     }),
                     SwiftBodyItem::stmt(SwiftStmt::IfElse {
-                        cond: SwiftExpr::binary(
+                        cond: SwiftExpr::ui_binary(
                             "!=",
                             SwiftExpr::sym("__trunc"),
                             SwiftExpr::sym("__val"),
@@ -1556,15 +1512,15 @@ pub(crate) fn build_swift_on_change_modifier_for_prop(
 
 pub(crate) fn build_swift_gesture_modifiers(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     actions: &HashMap<&str, &ActionDecl>,
     node_id: &str,
     include_tap: bool,
 ) -> Result<Vec<SwiftMod>, CompileError> {
-    let double_tap_prop = refinel_core::view_ir::StatefulProp::from_node(node, "on-double-tap");
-    let long_press_prop = refinel_core::view_ir::StatefulProp::from_node(node, "on-long-press");
-    let tap_prop = refinel_core::view_ir::StatefulProp::from_node(node, "on-tap");
+    let double_tap_prop = node.stateful_prop("on-double-tap");
+    let long_press_prop = node.stateful_prop("on-long-press");
+    let tap_prop = node.stateful_prop("on-tap");
     let double_tap_stmts = emit_prop_action_stmts(ctx, &double_tap_prop, actions, env)?;
     let long_press_stmts = emit_prop_action_stmts(ctx, &long_press_prop, actions, env)?;
     let tap_targets = if include_tap {
@@ -1630,7 +1586,7 @@ pub(crate) fn build_swift_gesture_modifiers(
 
 pub(crate) fn build_swift_padding_modifiers(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     default_padding: Option<&[SwiftArg]>,
 ) -> Result<Vec<SwiftMod>, CompileError> {
@@ -1741,12 +1697,67 @@ pub(crate) fn build_swift_padding_modifiers(
             mods.push(SwiftMod::call("padding", default_pad.to_vec()));
         }
     }
+    if let Some(border_pad) = build_swift_border_layout_padding(ctx, node, env)? {
+        mods.push(border_pad);
+    }
     Ok(mods)
+}
+
+fn build_swift_border_layout_padding(
+    ctx: &EmitCtx<'_>,
+    node: &CommonStyle<'_>,
+    env: &HashMap<&str, ValueType>,
+) -> Result<Option<SwiftMod>, CompileError> {
+    let has_uniform = node_has_prop_or_state(node, "border");
+    let has_per_side = ["border-top", "border-right", "border-bottom", "border-left"]
+        .iter()
+        .any(|name| node_has_prop_or_state(node, name));
+    if !has_uniform && !has_per_side {
+        return Ok(None);
+    }
+    let style = node
+        .stateful_prop("border-style")
+        .static_keyword()
+        .unwrap_or("solid");
+    if style != "solid" {
+        return Ok(None);
+    }
+    let base = if has_uniform {
+        emit_stateful_dimension_prop(ctx, node, "border", env, SwiftExpr::LitInt(0))?
+    } else {
+        SwiftExpr::LitInt(0)
+    };
+    let side = |name: &'static str| -> Result<SwiftExpr, CompileError> {
+        if node_has_prop_or_state(node, name) {
+            emit_stateful_dimension_prop(ctx, node, name, env, base.clone())
+        } else {
+            Ok(base.clone())
+        }
+    };
+    let top = side("border-top")?;
+    let right = side("border-right")?;
+    let bottom = side("border-bottom")?;
+    let left = side("border-left")?;
+    Ok(Some(SwiftMod::call(
+        "padding",
+        vec![(
+            None,
+            SwiftExpr::call(
+                "EdgeInsets",
+                vec![
+                    (Some("top"), top),
+                    (Some("leading"), left),
+                    (Some("bottom"), bottom),
+                    (Some("trailing"), right),
+                ],
+            ),
+        )],
+    )))
 }
 
 pub(crate) fn build_swift_margin_modifiers(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<Vec<SwiftMod>, CompileError> {
     let has_sides = node_has_prop_or_state(node, "margin-top")
@@ -1856,7 +1867,7 @@ pub(crate) fn build_swift_margin_modifiers(
 
 pub(crate) fn build_container_modifiers(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     actions: &HashMap<&str, &ActionDecl>,
     node_id: &str,
@@ -1864,14 +1875,14 @@ pub(crate) fn build_container_modifiers(
 ) -> Result<Vec<SwiftMod>, CompileError> {
     let mut mods = Vec::new();
     if container_needs_parent_size(node) {
-        let frame_alignment = match node.kind {
+        let frame_alignment = match node.effective_kind {
             ViewKind::VStack
             | ViewKind::HStack
             | ViewKind::ZStack
             | ViewKind::Box
             | ViewKind::Grid => Some(AlignAnchor::from_keyword_for_kind(
-                node.kind,
-                prop_keyword(node, "align"),
+                node.effective_kind,
+                style_prop_keyword(node, "align"),
             )),
             _ => None,
         };
@@ -1902,11 +1913,10 @@ pub(crate) fn build_container_modifiers(
     mods.extend(build_swift_gesture_modifiers(
         ctx, node, env, actions, node_id, true,
     )?);
-    mods.extend(build_swift_margin_modifiers(ctx, node, env)?);
     Ok(mods)
 }
 
-pub(crate) fn node_has_prop_or_state(node: &ViewNode, name: &str) -> bool {
+pub(crate) fn node_has_prop_or_state(node: &CommonStyle<'_>, name: &str) -> bool {
     node.prop(name).is_some() || node.states.iter().any(|s| s.prop(name).is_some())
 }
 
@@ -2089,7 +2099,7 @@ pub(crate) fn emit_prop_action_stmts(
 
 pub(crate) fn emit_stateful_expr<F>(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     prop_name: &str,
     env: &HashMap<&str, ValueType>,
     base_expr: SwiftExpr,
@@ -2099,7 +2109,7 @@ where
     F: FnMut(&PropValue) -> Result<SwiftExpr, CompileError>,
 {
     let mut acc = base_expr;
-    for st in &node.states {
+    for st in node.states {
         if let Some(p) = st.prop(prop_name) {
             let cond = emit_expr(&st.condition, env, Some(&ValueType::Bool), ctx)?;
             let val = emit_val(&p.value)?;
@@ -2111,7 +2121,7 @@ where
 
 pub(crate) fn emit_stateful_color_prop(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     prop_name: &str,
     env: &HashMap<&str, ValueType>,
     default_expr: SwiftExpr,
@@ -2127,7 +2137,7 @@ pub(crate) fn emit_stateful_color_prop(
 
 pub(crate) fn emit_stateful_dimension_prop(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     prop_name: &str,
     env: &HashMap<&str, ValueType>,
     default_expr: SwiftExpr,
@@ -2143,7 +2153,7 @@ pub(crate) fn emit_stateful_dimension_prop(
 
 pub(crate) fn emit_stateful_string_prop(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     prop_name: &str,
     env: &HashMap<&str, ValueType>,
     default_expr: SwiftExpr,
@@ -2159,7 +2169,7 @@ pub(crate) fn emit_stateful_string_prop(
 
 pub(crate) fn emit_stateful_bool_prop(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     prop_name: &str,
     env: &HashMap<&str, ValueType>,
     default_val: bool,
@@ -2341,7 +2351,7 @@ pub(crate) fn emit_radial_gradient_swift(
     ))
 }
 
-pub(crate) fn bg_has_radial_gradient(node: &ViewNode) -> bool {
+pub(crate) fn bg_has_radial_gradient(node: &CommonStyle<'_>) -> bool {
     matches!(
         node.prop("bg").map(|p| &p.value),
         Some(PropValue::RadialGradient(_))
@@ -2363,7 +2373,7 @@ pub(crate) fn emit_bg_view_swift(app: &App, val: &PropValue) -> Result<SwiftExpr
 
 pub(crate) fn emit_bg_shape_style_expr(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<SwiftExpr, CompileError> {
     let has_gradient = matches!(
@@ -2394,7 +2404,7 @@ pub(crate) fn emit_bg_shape_style_expr(
 
 pub(crate) fn build_background_view_builder_modifier_with_shape(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     modifier_name: &'static str,
     bg_shape: Option<&SwiftExpr>,
@@ -2471,7 +2481,7 @@ pub(crate) fn emit_bg_fill_swift(
 
 pub(crate) fn build_backdrop_blur_only_modifier_with_shape(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     bg_shape: Option<&SwiftExpr>,
 ) -> Result<Option<SwiftMod>, CompileError> {
@@ -2509,7 +2519,7 @@ pub(crate) fn build_backdrop_blur_only_modifier_with_shape(
         Ok(Some(SwiftMod::call("background", args)))
     } else {
         let style_expr = SwiftExpr::ternary(
-            SwiftExpr::binary(">", blur_val, SwiftExpr::LitInt(0)),
+            SwiftExpr::ui_binary(">", blur_val, SwiftExpr::LitInt(0)),
             SwiftExpr::call(
                 "AnyShapeStyle",
                 vec![(None, SwiftExpr::DotCase("ultraThinMaterial"))],
@@ -2524,7 +2534,7 @@ pub(crate) fn build_backdrop_blur_only_modifier_with_shape(
     }
 }
 
-pub(crate) fn swift_node_will_statically_clip(node: &ViewNode, always_clip: bool) -> bool {
+pub(crate) fn swift_node_will_statically_clip(node: &CommonStyle<'_>, always_clip: bool) -> bool {
     if node_has_prop_or_state(node, "clip") {
         if node.states.iter().any(|s| s.prop("clip").is_some()) {
             return false;
@@ -2539,7 +2549,7 @@ pub(crate) fn swift_node_will_statically_clip(node: &ViewNode, always_clip: bool
 
 pub(crate) fn build_background_modifiers(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<Vec<SwiftMod>, CompileError> {
     let has_any_radius = node_has_prop_or_state(node, "radius") || node_has_uneven_radius(node);
@@ -2553,7 +2563,7 @@ pub(crate) fn build_background_modifiers(
 
 pub(crate) fn build_background_modifiers_with_shape(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     bg_shape: Option<&SwiftExpr>,
 ) -> Result<Vec<SwiftMod>, CompileError> {
@@ -2583,7 +2593,7 @@ pub(crate) fn build_background_modifiers_with_shape(
     Ok(mods)
 }
 
-pub(crate) fn node_has_uneven_radius(node: &ViewNode) -> bool {
+pub(crate) fn node_has_uneven_radius(node: &CommonStyle<'_>) -> bool {
     [
         "radius-top",
         "radius-bottom",
@@ -2598,7 +2608,7 @@ pub(crate) fn node_has_uneven_radius(node: &ViewNode) -> bool {
 
 pub(crate) fn emit_corner_shape_swift(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     default_radius: &str,
 ) -> Result<SwiftExpr, CompileError> {
@@ -2658,7 +2668,7 @@ pub(crate) fn emit_corner_shape_swift(
 
 pub(crate) fn build_clip_shape_modifier(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     always_clip: bool,
     default_radius: &str,
@@ -2709,7 +2719,7 @@ pub(crate) fn emit_stroke_style_swift(style_kw: &str, width_expr: SwiftExpr) -> 
             vec![
                 (
                     None,
-                    SwiftExpr::binary(
+                    SwiftExpr::ui_binary(
                         "*",
                         SwiftExpr::call("CGFloat", vec![(None, width_expr.clone())]),
                         SwiftExpr::LitFloat(mult),
@@ -2748,7 +2758,7 @@ pub(crate) fn emit_stroke_style_swift(style_kw: &str, width_expr: SwiftExpr) -> 
 
 pub(crate) fn build_border_overlay(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     default_radius: &str,
 ) -> Result<Vec<SwiftMod>, CompileError> {
@@ -2759,7 +2769,7 @@ pub(crate) fn build_border_overlay(
     if !has_uniform && !has_per_side {
         return Ok(vec![]);
     }
-    let border_style_prop = refinel_core::view_ir::StatefulProp::from_node(node, "border-style");
+    let border_style_prop = node.stateful_prop("border-style");
     let has_border_style_override = border_style_prop.has_state_override();
     let border_style_kw = border_style_prop.static_keyword().unwrap_or("solid");
     let is_styled = !has_border_style_override && matches!(border_style_kw, "dashed" | "dotted");
@@ -2927,7 +2937,7 @@ pub(crate) fn build_border_overlay(
                         (Some("x"), SwiftExpr::LitInt(0)),
                         (
                             Some("y"),
-                            SwiftExpr::binary(
+                            SwiftExpr::ui_binary(
                                 "/",
                                 SwiftExpr::sym("__s.height"),
                                 SwiftExpr::LitInt(2),
@@ -2941,7 +2951,7 @@ pub(crate) fn build_border_overlay(
                         (Some("x"), SwiftExpr::sym("__s.width")),
                         (
                             Some("y"),
-                            SwiftExpr::binary(
+                            SwiftExpr::ui_binary(
                                 "/",
                                 SwiftExpr::sym("__s.height"),
                                 SwiftExpr::LitInt(2),
@@ -2957,7 +2967,7 @@ pub(crate) fn build_border_overlay(
                     vec![
                         (
                             Some("x"),
-                            SwiftExpr::binary(
+                            SwiftExpr::ui_binary(
                                 "/",
                                 SwiftExpr::sym("__s.width"),
                                 SwiftExpr::LitInt(2),
@@ -2971,7 +2981,7 @@ pub(crate) fn build_border_overlay(
                     vec![
                         (
                             Some("x"),
-                            SwiftExpr::binary(
+                            SwiftExpr::ui_binary(
                                 "/",
                                 SwiftExpr::sym("__s.width"),
                                 SwiftExpr::LitInt(2),
@@ -3023,7 +3033,7 @@ pub(crate) fn build_border_overlay(
 
 pub(crate) fn build_visual_effects_modifiers(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<Vec<SwiftMod>, CompileError> {
     let mut mods = Vec::new();
@@ -3098,7 +3108,7 @@ pub(crate) fn build_visual_effects_modifiers(
 
 pub(crate) fn build_swift_a11y_modifiers(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<Vec<SwiftMod>, CompileError> {
     let mut mods = Vec::new();
@@ -3117,7 +3127,7 @@ pub(crate) fn build_swift_a11y_modifiers(
         mods.push(SwiftMod::call("accessibilityHidden", vec![(None, hidden)]));
     }
     if node_has_prop_or_state(node, "a11y-role") {
-        let role_prop = refinel_core::view_ir::StatefulProp::from_node(node, "a11y-role");
+        let role_prop = node.stateful_prop("a11y-role");
         let trait_for = |kw: &str| match kw {
             "header" => Some("isHeader"),
             "button" => Some("isButton"),
@@ -3159,7 +3169,7 @@ pub(crate) fn build_swift_typography_from_spec(
     if typo.line_height.is_present() {
         let emit_lh = |v: &PropValue| -> Result<SwiftExpr, CompileError> {
             match v {
-                PropValue::Literal(LiteralValue::Percent(p)) => Ok(SwiftExpr::binary(
+                PropValue::Literal(LiteralValue::Percent(p)) => Ok(SwiftExpr::ui_binary(
                     "*",
                     SwiftExpr::call("CGFloat", vec![(None, size_expr.clone())]),
                     SwiftExpr::LitFloat(p / 100.0),
@@ -3168,7 +3178,7 @@ pub(crate) fn build_swift_typography_from_spec(
                 _ => emit_dimension_prop(ctx, v, env),
             }
         };
-        let default_lh = SwiftExpr::binary(
+        let default_lh = SwiftExpr::ui_binary(
             "*",
             SwiftExpr::call("CGFloat", vec![(None, size_expr.clone())]),
             SwiftExpr::LitFloat(1.2),
@@ -3185,10 +3195,10 @@ pub(crate) fn build_swift_typography_from_spec(
                         (None, SwiftExpr::LitInt(0)),
                         (
                             None,
-                            SwiftExpr::binary(
+                            SwiftExpr::ui_binary(
                                 "-",
                                 SwiftExpr::call("CGFloat", vec![(None, lh)]),
-                                SwiftExpr::binary(
+                                SwiftExpr::ui_binary(
                                     "*",
                                     SwiftExpr::call("CGFloat", vec![(None, size_expr.clone())]),
                                     SwiftExpr::LitFloat(1.2),
@@ -3240,7 +3250,7 @@ pub(crate) fn build_swift_typography_from_spec(
 
 pub(crate) fn build_shadow_modifier(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     default_radius: &str,
 ) -> Result<Option<SwiftMod>, CompileError> {
@@ -3281,7 +3291,7 @@ pub(crate) fn build_shadow_modifier(
                                     vec![
                                         (
                                             None,
-                                            SwiftExpr::binary(
+                                            SwiftExpr::ui_binary(
                                                 "/",
                                                 SwiftExpr::call("Double", vec![(None, code)]),
                                                 SwiftExpr::LitDouble(100.0),
@@ -3367,7 +3377,7 @@ pub(crate) fn build_shadow_modifier(
                 "padding",
                 vec![(
                     None,
-                    SwiftExpr::unary("-", SwiftExpr::call("CGFloat", vec![(None, spread_expr)])),
+                    SwiftExpr::ui_unary("-", SwiftExpr::call("CGFloat", vec![(None, spread_expr)])),
                 )],
             ),
             SwiftMod::call(
@@ -3394,7 +3404,7 @@ pub(crate) fn build_shadow_modifier(
         )));
     }
 
-    let shadow_prop = refinel_core::view_ir::StatefulProp::from_node(node, "shadow");
+    let shadow_prop = node.stateful_prop("shadow");
     let shadow_alpha_expr = |v: &PropValue| -> Result<SwiftExpr, CompileError> {
         match v {
             PropValue::Literal(LiteralValue::Int(i)) => {
@@ -3415,7 +3425,7 @@ pub(crate) fn build_shadow_modifier(
                                 vec![
                                     (
                                         None,
-                                        SwiftExpr::binary(
+                                        SwiftExpr::ui_binary(
                                             "/",
                                             SwiftExpr::call("Double", vec![(None, code)]),
                                             SwiftExpr::LitDouble(100.0),
@@ -3486,10 +3496,10 @@ pub(crate) fn build_shadow_modifier(
 
 pub(crate) fn emit_aspect_ratio_expr(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<Option<SwiftExpr>, CompileError> {
-    let ar_prop = refinel_core::view_ir::StatefulProp::from_node(node, "aspect-ratio");
+    let ar_prop = node.stateful_prop("aspect-ratio");
     if !ar_prop.is_present() {
         return Ok(None);
     }
@@ -3541,7 +3551,7 @@ pub(crate) fn emit_aspect_ratio_expr(
 
 pub(crate) fn build_frame_modifiers(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     is_root: bool,
 ) -> Result<Vec<SwiftMod>, CompileError> {
@@ -3550,16 +3560,16 @@ pub(crate) fn build_frame_modifiers(
 
 pub(crate) fn build_frame_modifiers_inner(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     is_root: bool,
     skip_aspect_ratio: bool,
 ) -> Result<Vec<SwiftMod>, CompileError> {
-    let frame_alignment = match node.kind {
+    let frame_alignment = match node.effective_kind {
         ViewKind::VStack | ViewKind::HStack | ViewKind::ZStack | ViewKind::Box | ViewKind::Grid => {
             Some(AlignAnchor::from_keyword_for_kind(
-                node.kind,
-                prop_keyword(node, "align"),
+                node.effective_kind,
+                style_prop_keyword(node, "align"),
             ))
         }
         _ => None,
@@ -3647,19 +3657,28 @@ pub(crate) fn build_frame_modifiers_inner(
                 _ => Ok(SwiftExpr::Nil),
             }
         };
-        let frame_prop =
-            |name: &'static str| refinel_core::view_ir::StatefulProp::from_node(node, name);
+        let frame_prop = |name: &'static str| node.stateful_prop(name);
         let w_prop = frame_prop("width");
         let h_prop = frame_prop("height");
         let min_w_prop = frame_prop("min-width");
         let max_w_prop = frame_prop("max-width");
         let min_h_prop = frame_prop("min-height");
         let max_h_prop = frame_prop("max-height");
-        let flex_fill_w =
-            ctx.parent_flex_axis == Some(FlexAxis::Horizontal) && node.prop("flex").is_some();
-        let flex_fill_h =
-            ctx.parent_flex_axis == Some(FlexAxis::Vertical) && node.prop("flex").is_some();
-        let grid_fill_w = node.kind == ViewKind::Grid && node.prop("width").is_none();
+        let flex_fill_w = matches!(
+            node.placement,
+            Placement::StackItem {
+                axis: StackAxis::Horizontal,
+                parent_uses_flex: true
+            }
+        ) && node.prop("flex").is_some();
+        let flex_fill_h = matches!(
+            node.placement,
+            Placement::StackItem {
+                axis: StackAxis::Vertical,
+                parent_uses_flex: true
+            }
+        ) && node.prop("flex").is_some();
+        let grid_fill_w = node.effective_kind == ViewKind::Grid && node.prop("width").is_none();
         let is_fill_or_inf = |prop: &refinel_core::view_ir::StatefulProp<'_>, extra_fill: bool| {
             let base = if extra_fill {
                 SwiftExpr::DotCase("infinity")
@@ -3801,83 +3820,6 @@ pub(crate) fn build_frame_modifiers_inner(
 
     let width_percent = node.prop("width").and_then(|p| p.percent());
     let height_percent = node.prop("height").and_then(|p| p.percent());
-    let flex_fill_w =
-        ctx.parent_flex_axis == Some(FlexAxis::Horizontal) && node.prop("flex").is_some();
-    let flex_fill_h =
-        ctx.parent_flex_axis == Some(FlexAxis::Vertical) && node.prop("flex").is_some();
-    let width_fill = flex_fill_w
-        || node.prop("width").is_some_and(|p| p.is_fill())
-        || (node.kind == ViewKind::Grid && node.prop("width").is_none());
-    let height_fill = flex_fill_h || node.prop("height").is_some_and(|p| p.is_fill());
-    let width = if width_fill || width_percent.is_some() {
-        None
-    } else {
-        node.prop("width")
-            .map(|p| emit_dimension_prop(ctx, &p.value, env))
-            .transpose()?
-    };
-    let height = if height_fill || height_percent.is_some() {
-        None
-    } else {
-        node.prop("height")
-            .map(|p| emit_dimension_prop(ctx, &p.value, env))
-            .transpose()?
-    };
-
-    let mut frame_args: Vec<SwiftArg> = Vec::new();
-    let mixed_fill_and_fixed = (width_fill || height_fill) && (width.is_some() || height.is_some());
-    if mixed_fill_and_fixed {
-        if width_fill {
-            frame_args.push((Some("maxWidth"), SwiftExpr::DotCase("infinity")));
-        } else if let Some(w) = width {
-            frame_args.push((Some("minWidth"), w.clone()));
-            frame_args.push((Some("maxWidth"), w));
-        }
-        if height_fill {
-            frame_args.push((Some("maxHeight"), SwiftExpr::DotCase("infinity")));
-        } else if let Some(h) = height {
-            frame_args.push((Some("minHeight"), h.clone()));
-            frame_args.push((Some("maxHeight"), h));
-        }
-    } else {
-        if width_fill {
-            frame_args.push((Some("maxWidth"), SwiftExpr::DotCase("infinity")));
-        } else if let Some(w) = width {
-            frame_args.push((Some("width"), w));
-        }
-        if height_fill {
-            frame_args.push((Some("maxHeight"), SwiftExpr::DotCase("infinity")));
-        } else if let Some(h) = height {
-            frame_args.push((Some("height"), h));
-        }
-    }
-    if !frame_args.is_empty() {
-        if let Some(a) = &alignment_arg {
-            frame_args.push((Some("alignment"), a.clone()));
-        }
-        mods.push(SwiftMod::call("frame", frame_args));
-    }
-    if width_percent.is_some() || height_percent.is_some() {
-        let mut args = vec![
-            (
-                Some("widthPercent"),
-                width_percent
-                    .map(SwiftExpr::LitFloat)
-                    .unwrap_or(SwiftExpr::Nil),
-            ),
-            (
-                Some("heightPercent"),
-                height_percent
-                    .map(SwiftExpr::LitFloat)
-                    .unwrap_or(SwiftExpr::Nil),
-            ),
-        ];
-        if let Some(a) = &alignment_arg {
-            args.push((Some("alignment"), a.clone()));
-        }
-        mods.push(SwiftMod::call("refinelPercentSize", args));
-    }
-
     let min_w_pct = node.prop("min-width").and_then(|p| p.percent());
     let max_w_pct = node.prop("max-width").and_then(|p| p.percent());
     let min_h_pct = node.prop("min-height").and_then(|p| p.percent());
@@ -3910,18 +3852,118 @@ pub(crate) fn build_frame_modifiers_inner(
             .map(|p| emit_dimension_prop(ctx, &p.value, env))
             .transpose()?
     };
+    let flex_fill_w = matches!(
+        node.placement,
+        Placement::StackItem {
+            axis: StackAxis::Horizontal,
+            parent_uses_flex: true
+        }
+    ) && node.prop("flex").is_some();
+    let flex_fill_h = matches!(
+        node.placement,
+        Placement::StackItem {
+            axis: StackAxis::Vertical,
+            parent_uses_flex: true
+        }
+    ) && node.prop("flex").is_some();
+    let width_fill = flex_fill_w
+        || node.prop("width").is_some_and(|p| p.is_fill())
+        || (node.effective_kind == ViewKind::Grid && node.prop("width").is_none());
+    let height_fill = flex_fill_h || node.prop("height").is_some_and(|p| p.is_fill());
+    let width_raw = if width_fill || width_percent.is_some() {
+        None
+    } else {
+        node.prop("width")
+            .map(|p| emit_dimension_prop(ctx, &p.value, env))
+            .transpose()?
+    };
+    let height_raw = if height_fill || height_percent.is_some() {
+        None
+    } else {
+        node.prop("height")
+            .map(|p| emit_dimension_prop(ctx, &p.value, env))
+            .transpose()?
+    };
+    let width_has_bounds = min_w.is_some() || max_w.is_some();
+    let height_has_bounds = min_h.is_some() || max_h.is_some();
+    let width_clamped = width_raw.is_some();
+    let height_clamped = height_raw.is_some();
+    let width = width_raw.map(|w| swift_clamp_dim_expr(w, min_w.as_ref(), max_w.as_ref()));
+    let height = height_raw.map(|h| swift_clamp_dim_expr(h, min_h.as_ref(), max_h.as_ref()));
+
+    let mut frame_args: Vec<SwiftArg> = Vec::new();
+    let mixed_fill_and_fixed = (width_fill || height_fill) && (width.is_some() || height.is_some());
+    if mixed_fill_and_fixed {
+        if width_fill {
+            frame_args.push((Some("maxWidth"), SwiftExpr::DotCase("infinity")));
+        } else if let Some(w) = &width {
+            frame_args.push((Some("minWidth"), w.clone()));
+            frame_args.push((Some("maxWidth"), w.clone()));
+        }
+        if height_fill {
+            frame_args.push((Some("maxHeight"), SwiftExpr::DotCase("infinity")));
+        } else if let Some(h) = &height {
+            frame_args.push((Some("minHeight"), h.clone()));
+            frame_args.push((Some("maxHeight"), h.clone()));
+        }
+    } else {
+        if width_fill {
+            frame_args.push((Some("maxWidth"), SwiftExpr::DotCase("infinity")));
+        } else if let Some(w) = &width {
+            frame_args.push((Some("width"), w.clone()));
+        }
+        if height_fill {
+            frame_args.push((Some("maxHeight"), SwiftExpr::DotCase("infinity")));
+        } else if let Some(h) = &height {
+            frame_args.push((Some("height"), h.clone()));
+        }
+    }
+    if !frame_args.is_empty() {
+        if let Some(a) = &alignment_arg {
+            frame_args.push((Some("alignment"), a.clone()));
+        }
+        mods.push(SwiftMod::call("frame", frame_args));
+    }
+    if width_percent.is_some() || height_percent.is_some() {
+        let mut args = vec![
+            (
+                Some("widthPercent"),
+                width_percent
+                    .map(SwiftExpr::LitFloat)
+                    .unwrap_or(SwiftExpr::Nil),
+            ),
+            (
+                Some("heightPercent"),
+                height_percent
+                    .map(SwiftExpr::LitFloat)
+                    .unwrap_or(SwiftExpr::Nil),
+            ),
+        ];
+        if let Some(a) = &alignment_arg {
+            args.push((Some("alignment"), a.clone()));
+        }
+        mods.push(SwiftMod::call("refinelPercentSize", args));
+    }
 
     let mut constraint_args: Vec<SwiftArg> = Vec::new();
-    if let Some(v) = min_w {
+    if let Some(v) = min_w.clone()
+        && !(width_clamped && width_has_bounds)
+    {
         constraint_args.push((Some("minWidth"), v));
     }
-    if let Some(v) = max_w {
+    if let Some(v) = max_w.clone()
+        && !(width_clamped && width_has_bounds)
+    {
         constraint_args.push((Some("maxWidth"), v));
     }
-    if let Some(v) = min_h {
+    if let Some(v) = min_h.clone()
+        && !(height_clamped && height_has_bounds)
+    {
         constraint_args.push((Some("minHeight"), v));
     }
-    if let Some(v) = max_h {
+    if let Some(v) = max_h.clone()
+        && !(height_clamped && height_has_bounds)
+    {
         constraint_args.push((Some("maxHeight"), v));
     }
     if !constraint_args.is_empty() {
@@ -3951,4 +3993,21 @@ pub(crate) fn build_frame_modifiers_inner(
     }
 
     Ok(mods)
+}
+
+fn swift_clamp_dim_expr(
+    value: SwiftExpr,
+    min: Option<&SwiftExpr>,
+    max: Option<&SwiftExpr>,
+) -> SwiftExpr {
+    match (min, max) {
+        (None, None) => value,
+        (Some(lo), None) => SwiftExpr::call("Swift.max", vec![(None, value), (None, lo.clone())]),
+        (None, Some(hi)) => SwiftExpr::call("Swift.min", vec![(None, value), (None, hi.clone())]),
+        (Some(lo), Some(hi)) => {
+            let inner =
+                SwiftExpr::call("Swift.max", vec![(None, value), (None, lo.clone())]).grouped();
+            SwiftExpr::call("Swift.min", vec![(None, inner), (None, hi.clone())])
+        }
+    }
 }

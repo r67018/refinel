@@ -1,14 +1,10 @@
-use crate::component_trait::NativeComponent;
+use crate::component_trait::ChildItemComponent;
 use crate::compose::ast::{
-    ComposeArg, ComposeArgValue, ComposeBodyItem, ComposeComponentOut, ComposeDep, ComposeLambda,
-    ComposeModChain, ComposeNode, KotlinExpr, KotlinStmt, KotlinTemplatePart,
+    ComposeArg, ComposeArgValue, ComposeBodyItem, ComposeDep, ComposeLambda, ComposeModChain,
+    ComposeNode, KotlinExpr, KotlinStmt, KotlinTemplatePart,
 };
-use crate::compose::pipeline::ComposeLowerCtx;
 use crate::contract::{ComponentContract, ContractStep};
-use crate::swiftui::ast::{
-    SwiftBodyItem, SwiftComponentOut, SwiftExpr, SwiftMod, SwiftStmt, SwiftView,
-};
-use crate::swiftui::pipeline::SwiftLowerCtx;
+use crate::swiftui::ast::{SwiftBodyItem, SwiftExpr, SwiftMod, SwiftStmt, SwiftView};
 use refinel_core::CompileError;
 use refinel_core::ast::{ActionDecl, AlignAnchor, ValueType, ViewKind};
 use refinel_core::view_ir::*;
@@ -17,9 +13,9 @@ use std::collections::HashMap;
 pub struct AlertComponent;
 
 impl AlertComponent {
-    pub(crate) fn lower_swift_modifier<'a>(
+    fn lower_swift_modifier_inner<'a>(
         ir: &AlertIr<'a>,
-        _norm: &NormalizedNode<'a>,
+        _item: &ChildItemIr<'a, AlertIr<'a>>,
         ctx: &crate::swiftui::screen::EmitCtx<'a>,
         env: &HashMap<&'a str, ValueType>,
         actions: &HashMap<&'a str, &ActionDecl>,
@@ -121,9 +117,20 @@ impl AlertComponent {
         }
     }
 
-    pub(crate) fn lower_hoisted_compose<'a>(
+    pub(crate) fn lower_swift_modifier<'a>(
         ir: &AlertIr<'a>,
-        norm: &NormalizedNode<'a>,
+        item: &ChildItemIr<'a, AlertIr<'a>>,
+        ctx: &crate::swiftui::screen::EmitCtx<'a>,
+        env: &HashMap<&'a str, ValueType>,
+        actions: &HashMap<&'a str, &ActionDecl>,
+    ) -> Result<(SwiftMod, AlertReceipt), CompileError> {
+        let out = Self::lower_swift_modifier_inner(ir, item, ctx, env, actions)?;
+        Ok((out, alert_swiftui_receipt(ir)))
+    }
+
+    fn lower_hoisted_compose_inner<'a>(
+        ir: &AlertIr<'a>,
+        norm: &ChildItemIr<'a, AlertIr<'a>>,
         ctx: &crate::compose::screen::ScreenCtx<'a>,
         env: &HashMap<&'a str, ValueType>,
         key_suffix: Option<&[KotlinTemplatePart]>,
@@ -269,47 +276,58 @@ impl AlertComponent {
     }
 }
 
-impl NativeComponent for AlertComponent {
+#[derive(Debug, Clone, Copy)]
+pub struct AlertReceipt {
+    pub bind: crate::PropReceipt,
+    pub title: crate::PropReceipt,
+    pub message: crate::PropReceipt,
+    pub confirm_label: crate::PropReceipt,
+    pub cancel_label: crate::PropReceipt,
+    pub on_confirm: crate::PropReceipt,
+    pub on_dismiss: crate::PropReceipt,
+}
+
+fn alert_swiftui_receipt(ir: &AlertIr<'_>) -> AlertReceipt {
+    AlertReceipt {
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        title: crate::emit::swiftui::emit_prop_receipt(&ir.title),
+        message: crate::emit::swiftui::emit_prop_receipt(&ir.message),
+        confirm_label: crate::emit::swiftui::emit_prop_receipt(&ir.confirm_label),
+        cancel_label: crate::emit::swiftui::emit_prop_receipt(&ir.cancel_label),
+        on_confirm: crate::emit::swiftui::emit_prop_receipt(&ir.on_confirm),
+        on_dismiss: crate::emit::swiftui::emit_prop_receipt(&ir.on_dismiss),
+    }
+}
+
+fn alert_compose_receipt(ir: &AlertIr<'_>) -> AlertReceipt {
+    AlertReceipt {
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        title: crate::emit::compose::emit_prop_receipt(&ir.title),
+        message: crate::emit::compose::emit_prop_receipt(&ir.message),
+        confirm_label: crate::emit::compose::emit_prop_receipt(&ir.confirm_label),
+        cancel_label: crate::emit::compose::emit_prop_receipt(&ir.cancel_label),
+        on_confirm: crate::emit::compose::emit_prop_receipt(&ir.on_confirm),
+        on_dismiss: crate::emit::compose::emit_prop_receipt(&ir.on_dismiss),
+    }
+}
+
+impl AlertComponent {
+    pub(crate) fn lower_hoisted_compose<'a>(
+        ir: &AlertIr<'a>,
+        item: &ChildItemIr<'a, AlertIr<'a>>,
+        ctx: &crate::compose::screen::ScreenCtx<'a>,
+        env: &HashMap<&'a str, ValueType>,
+        key_suffix: Option<&[KotlinTemplatePart]>,
+    ) -> Result<(ComposeNode, AlertReceipt), CompileError> {
+        let out = Self::lower_hoisted_compose_inner(ir, item, ctx, env, key_suffix)?;
+        Ok((out, alert_compose_receipt(ir)))
+    }
+}
+
+impl ChildItemComponent for AlertComponent {
     type Ir<'a> = AlertIr<'a>;
-
+    type Receipt = AlertReceipt;
     const KINDS: &'static [ViewKind] = &[ViewKind::Alert];
-
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
-        norm: &NormalizedNode<'a>,
-        _c: &mut SwiftLowerCtx<'_, 'a>,
-    ) -> Result<SwiftComponentOut, CompileError> {
-        let AlertIr {
-            bind,
-            title,
-            message,
-            confirm_label,
-            cancel_label,
-            on_confirm,
-            on_dismiss,
-        } = ir;
-        if norm.id.is_empty()
-            && bind.is_present()
-            && title.is_present()
-            && message.is_present()
-            && confirm_label.is_present()
-            && cancel_label.is_present()
-            && on_confirm.is_present()
-            && on_dismiss.is_present()
-        {
-            // Direct alert children are hoisted into parent `.alert(...)` modifiers.
-        }
-        Ok(SwiftComponentOut::Structural(SwiftView::EmptyView))
-    }
-
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
-        norm: &NormalizedNode<'a>,
-        c: &mut ComposeLowerCtx<'_, 'a>,
-    ) -> Result<ComposeComponentOut, CompileError> {
-        let node = Self::lower_hoisted_compose(ir, norm, c.ctx, c.env, c.key_suffix)?;
-        Ok(ComposeComponentOut::Structural(node))
-    }
 
     fn contract_tests() -> &'static [ComponentContract] {
         &[ComponentContract {
@@ -367,10 +385,10 @@ pub struct SheetComponent;
 
 impl SheetComponent {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn lower_swift_modifier<'a>(
+    fn lower_swift_modifier_inner<'a>(
         ir: &SheetIr<'a>,
-        norm: &NormalizedNode<'a>,
-        hoisted_dialogs: &[(&DialogIr<'a>, &NormalizedNode<'a>)],
+        norm: &ChildItemIr<'a, SheetIr<'a>>,
+        hoisted_dialogs: &[&ChildItemIr<'a, DialogIr<'a>>],
         no_dialog_open_guard: Option<&SwiftExpr>,
         ctx: &crate::swiftui::screen::EmitCtx<'a>,
         env: &HashMap<&'a str, ValueType>,
@@ -401,14 +419,15 @@ impl SheetComponent {
         let (vstack_body, tr_mods) =
             lower_swift_overlay_children(ctx, children, env, actions, loop_counter)?;
         let nested_dialog_mod = if !hoisted_dialogs.is_empty() {
-            Some(DialogComponent::lower_swift_overlay(
+            let (out, _receipts) = DialogComponent::lower_swift_overlay(
                 ctx,
                 hoisted_dialogs,
                 None,
                 env,
                 actions,
                 loop_counter,
-            )?)
+            )?;
+            Some(out)
         } else {
             None
         };
@@ -443,10 +462,10 @@ impl SheetComponent {
                         value: SwiftExpr::sym("__newVal"),
                     },
                     SwiftStmt::IfElse {
-                        cond: SwiftExpr::binary(
+                        cond: SwiftExpr::ui_binary(
                             "&&",
                             SwiftExpr::sym("__wasOpen"),
-                            SwiftExpr::unary("!", SwiftExpr::sym("__newVal")),
+                            SwiftExpr::ui_unary("!", SwiftExpr::sym("__newVal")),
                         ),
                         then_body: dismiss_stmts,
                         else_body: None,
@@ -519,9 +538,33 @@ impl SheetComponent {
         ))
     }
 
-    pub(crate) fn lower_compose_sheet<'a>(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lower_swift_modifier<'a>(
         ir: &SheetIr<'a>,
-        norm: &NormalizedNode<'a>,
+        item: &ChildItemIr<'a, SheetIr<'a>>,
+        hoisted_dialogs: &[&ChildItemIr<'a, DialogIr<'a>>],
+        no_dialog_open_guard: Option<&SwiftExpr>,
+        ctx: &crate::swiftui::screen::EmitCtx<'a>,
+        env: &HashMap<&'a str, ValueType>,
+        actions: &HashMap<&'a str, &ActionDecl>,
+        loop_counter: &mut usize,
+    ) -> Result<(SwiftMod, SheetReceipt), CompileError> {
+        let out = Self::lower_swift_modifier_inner(
+            ir,
+            item,
+            hoisted_dialogs,
+            no_dialog_open_guard,
+            ctx,
+            env,
+            actions,
+            loop_counter,
+        )?;
+        Ok((out, sheet_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose_sheet_inner<'a>(
+        ir: &SheetIr<'a>,
+        norm: &ChildItemIr<'a, SheetIr<'a>>,
         ctx: &crate::compose::screen::ScreenCtx<'a>,
         env: &HashMap<&'a str, ValueType>,
     ) -> Result<ComposeNode, CompileError> {
@@ -653,60 +696,48 @@ impl SheetComponent {
     }
 }
 
-impl NativeComponent for SheetComponent {
+#[derive(Debug, Clone, Copy)]
+pub struct SheetReceipt {
+    pub bind: crate::PropReceipt,
+    pub on_dismiss: crate::PropReceipt,
+    pub gap: crate::PropReceipt,
+    pub align: crate::PropReceipt,
+}
+
+fn sheet_swiftui_receipt(ir: &SheetIr<'_>) -> SheetReceipt {
+    SheetReceipt {
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        on_dismiss: crate::emit::swiftui::emit_prop_receipt(&ir.on_dismiss),
+        gap: crate::emit::swiftui::emit_prop_receipt(&ir.gap),
+        align: crate::emit::swiftui::emit_prop_receipt(&ir.align),
+    }
+}
+
+fn sheet_compose_receipt(ir: &SheetIr<'_>) -> SheetReceipt {
+    SheetReceipt {
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        on_dismiss: crate::emit::compose::emit_prop_receipt(&ir.on_dismiss),
+        gap: crate::emit::compose::emit_prop_receipt(&ir.gap),
+        align: crate::emit::compose::emit_prop_receipt(&ir.align),
+    }
+}
+
+impl SheetComponent {
+    pub(crate) fn lower_compose_sheet<'a>(
+        ir: &SheetIr<'a>,
+        item: &ChildItemIr<'a, SheetIr<'a>>,
+        ctx: &crate::compose::screen::ScreenCtx<'a>,
+        env: &HashMap<&'a str, ValueType>,
+    ) -> Result<(ComposeNode, SheetReceipt), CompileError> {
+        let out = Self::lower_compose_sheet_inner(ir, item, ctx, env)?;
+        Ok((out, sheet_compose_receipt(ir)))
+    }
+}
+
+impl ChildItemComponent for SheetComponent {
     type Ir<'a> = SheetIr<'a>;
-
+    type Receipt = SheetReceipt;
     const KINDS: &'static [ViewKind] = &[ViewKind::Sheet];
-
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
-        norm: &NormalizedNode<'a>,
-        _c: &mut SwiftLowerCtx<'_, 'a>,
-    ) -> Result<SwiftComponentOut, CompileError> {
-        let SheetIr {
-            bind,
-            on_dismiss,
-            gap,
-            align,
-            children,
-        } = ir;
-        if norm.id.is_empty()
-            && bind.is_present()
-            && on_dismiss.is_present()
-            && gap.is_present()
-            && align.is_present()
-            && !children.is_empty()
-        {
-            // Direct sheet children are hoisted into `.sheet(...)` modifiers.
-        }
-        Ok(SwiftComponentOut::Structural(SwiftView::EmptyView))
-    }
-
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
-        norm: &NormalizedNode<'a>,
-        c: &mut ComposeLowerCtx<'_, 'a>,
-    ) -> Result<ComposeComponentOut, CompileError> {
-        let SheetIr {
-            bind,
-            on_dismiss,
-            gap,
-            align,
-            children,
-        } = ir;
-        if norm.id.is_empty()
-            && bind.is_present()
-            && on_dismiss.is_present()
-            && gap.is_present()
-            && align.is_present()
-            && !children.is_empty()
-        {
-            // Direct sheet children are hoisted into screen-level ModalBottomSheet.
-        }
-        c.record_dep(ComposeDep::Sheet);
-        c.record_dep(ComposeDep::Column);
-        Ok(ComposeComponentOut::Structural(ComposeNode::Empty))
-    }
 
     fn contract_tests() -> &'static [ComponentContract] {
         &[ComponentContract {
@@ -751,9 +782,9 @@ impl NativeComponent for SheetComponent {
 pub struct DialogComponent;
 
 impl DialogComponent {
-    pub(crate) fn lower_swift_overlay<'a>(
+    fn lower_swift_overlay_inner<'a>(
         ctx: &crate::swiftui::screen::EmitCtx<'a>,
-        dialogs: &[(&DialogIr<'a>, &NormalizedNode<'a>)],
+        dialogs: &[&ChildItemIr<'a, DialogIr<'a>>],
         outer_guard: Option<&SwiftExpr>,
         env: &HashMap<&'a str, ValueType>,
         actions: &HashMap<&'a str, &ActionDecl>,
@@ -766,7 +797,9 @@ impl DialogComponent {
         };
 
         let mut dialog_items = Vec::with_capacity(dialogs.len());
-        for (dir, dnorm) in dialogs {
+        for dialog_item in dialogs {
+            let dir = &dialog_item.ir;
+            let dnorm = *dialog_item;
             let DialogIr {
                 bind,
                 on_dismiss,
@@ -884,9 +917,26 @@ impl DialogComponent {
         Ok(SwiftMod::closure("overlay", vec![], None, body))
     }
 
-    pub(crate) fn lower_compose_dialog<'a>(
+    pub(crate) fn lower_swift_overlay<'a>(
+        ctx: &crate::swiftui::screen::EmitCtx<'a>,
+        dialogs: &[&ChildItemIr<'a, DialogIr<'a>>],
+        outer_guard: Option<&SwiftExpr>,
+        env: &HashMap<&'a str, ValueType>,
+        actions: &HashMap<&'a str, &ActionDecl>,
+        loop_counter: &mut usize,
+    ) -> Result<(SwiftMod, Vec<DialogReceipt>), CompileError> {
+        let receipts = dialogs
+            .iter()
+            .map(|item| dialog_swiftui_receipt(&item.ir))
+            .collect();
+        let out =
+            Self::lower_swift_overlay_inner(ctx, dialogs, outer_guard, env, actions, loop_counter)?;
+        Ok((out, receipts))
+    }
+
+    fn lower_compose_dialog_inner<'a>(
         ir: &DialogIr<'a>,
-        norm: &NormalizedNode<'a>,
+        norm: &ChildItemIr<'a, DialogIr<'a>>,
         ctx: &crate::compose::screen::ScreenCtx<'a>,
         env: &HashMap<&'a str, ValueType>,
     ) -> Result<ComposeNode, CompileError> {
@@ -1038,64 +1088,51 @@ impl DialogComponent {
     }
 }
 
-impl NativeComponent for DialogComponent {
+#[derive(Debug, Clone, Copy)]
+pub struct DialogReceipt {
+    pub bind: crate::PropReceipt,
+    pub on_dismiss: crate::PropReceipt,
+    pub dismissible: crate::PropReceipt,
+    pub gap: crate::PropReceipt,
+    pub align: crate::PropReceipt,
+}
+
+fn dialog_swiftui_receipt(ir: &DialogIr<'_>) -> DialogReceipt {
+    DialogReceipt {
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        on_dismiss: crate::emit::swiftui::emit_prop_receipt(&ir.on_dismiss),
+        dismissible: crate::emit::swiftui::emit_prop_receipt(&ir.dismissible),
+        gap: crate::emit::swiftui::emit_prop_receipt(&ir.gap),
+        align: crate::emit::swiftui::emit_prop_receipt(&ir.align),
+    }
+}
+
+fn dialog_compose_receipt(ir: &DialogIr<'_>) -> DialogReceipt {
+    DialogReceipt {
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        on_dismiss: crate::emit::compose::emit_prop_receipt(&ir.on_dismiss),
+        dismissible: crate::emit::compose::emit_prop_receipt(&ir.dismissible),
+        gap: crate::emit::compose::emit_prop_receipt(&ir.gap),
+        align: crate::emit::compose::emit_prop_receipt(&ir.align),
+    }
+}
+
+impl DialogComponent {
+    pub(crate) fn lower_compose_dialog<'a>(
+        ir: &DialogIr<'a>,
+        item: &ChildItemIr<'a, DialogIr<'a>>,
+        ctx: &crate::compose::screen::ScreenCtx<'a>,
+        env: &HashMap<&'a str, ValueType>,
+    ) -> Result<(ComposeNode, DialogReceipt), CompileError> {
+        let out = Self::lower_compose_dialog_inner(ir, item, ctx, env)?;
+        Ok((out, dialog_compose_receipt(ir)))
+    }
+}
+
+impl ChildItemComponent for DialogComponent {
     type Ir<'a> = DialogIr<'a>;
-
+    type Receipt = DialogReceipt;
     const KINDS: &'static [ViewKind] = &[ViewKind::Dialog];
-
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
-        norm: &NormalizedNode<'a>,
-        _c: &mut SwiftLowerCtx<'_, 'a>,
-    ) -> Result<SwiftComponentOut, CompileError> {
-        let DialogIr {
-            bind,
-            on_dismiss,
-            dismissible,
-            gap,
-            align,
-            children,
-        } = ir;
-        if norm.id.is_empty()
-            && bind.is_present()
-            && on_dismiss.is_present()
-            && dismissible.is_present()
-            && gap.is_present()
-            && align.is_present()
-            && !children.is_empty()
-        {
-            // Direct dialog children are hoisted into `.overlay(...)` modifiers.
-        }
-        Ok(SwiftComponentOut::Structural(SwiftView::None))
-    }
-
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
-        norm: &NormalizedNode<'a>,
-        c: &mut ComposeLowerCtx<'_, 'a>,
-    ) -> Result<ComposeComponentOut, CompileError> {
-        let DialogIr {
-            bind,
-            on_dismiss,
-            dismissible,
-            gap,
-            align,
-            children,
-        } = ir;
-        if norm.id.is_empty()
-            && bind.is_present()
-            && on_dismiss.is_present()
-            && dismissible.is_present()
-            && gap.is_present()
-            && align.is_present()
-            && !children.is_empty()
-        {
-            // Direct dialog children are hoisted into screen-level Dialog.
-        }
-        c.record_dep(ComposeDep::Dialog);
-        c.record_dep(ComposeDep::Column);
-        Ok(ComposeComponentOut::Structural(ComposeNode::Empty))
-    }
 
     fn contract_tests() -> &'static [ComponentContract] {
         &[ComponentContract {

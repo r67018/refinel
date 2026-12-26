@@ -1,6 +1,4 @@
-use refinel_core::ast::{
-    App, LiteralValue, PropValue, TokenCategory, ValueType, ViewKind, ViewNode,
-};
+use refinel_core::ast::{App, LiteralValue, PropValue, TokenCategory, ValueType, ViewKind};
 use refinel_core::{AxisAlign, CompileError, MainAxisJustify, ScrollAxis, parse_aspect_ratio_str};
 use std::collections::HashMap;
 
@@ -11,9 +9,26 @@ use super::ast::{
 use super::expr::*;
 use super::screen::*;
 use super::usage::*;
+use refinel_core::view_ir::CommonStyle;
+
+fn parent_kind_of(placement: refinel_core::view_ir::Placement) -> Option<ViewKind> {
+    use refinel_core::view_ir::{Placement, StackAxis};
+    match placement {
+        Placement::StackItem {
+            axis: StackAxis::Vertical,
+            ..
+        } => Some(ViewKind::VStack),
+        Placement::StackItem {
+            axis: StackAxis::Horizontal,
+            ..
+        } => Some(ViewKind::HStack),
+        Placement::GridCell => Some(ViewKind::Grid),
+        _ => None,
+    }
+}
 
 fn compose_animation_modifier_from_spec(
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     spec: &refinel_core::AnimationSpec,
     ctx: &EmitCtx<'_>,
     play_on_appear: bool,
@@ -68,7 +83,7 @@ fn compose_animation_modifier_from_spec(
         ),
     ];
     if replay {
-        let key = KotlinExpr::LitStr(node.id.as_deref().unwrap_or("").to_string());
+        let key = KotlinExpr::LitStr(node.id.to_string());
         anim_args.push((
             Some("replayKey"),
             KotlinExpr::elvis(
@@ -86,8 +101,11 @@ fn compose_animation_modifier_from_spec(
     )
 }
 
-pub(crate) fn compose_animation_modifier(node: &ViewNode, ctx: &EmitCtx<'_>) -> Option<ComposeMod> {
-    let spec = refinel_core::AnimationSpec::from_view_node(node)?;
+pub(crate) fn compose_animation_modifier(
+    node: &CommonStyle<'_>,
+    ctx: &EmitCtx<'_>,
+) -> Option<ComposeMod> {
+    let spec = node.animation_spec()?;
     Some(compose_animation_modifier_from_spec(
         node,
         &spec,
@@ -97,7 +115,7 @@ pub(crate) fn compose_animation_modifier(node: &ViewNode, ctx: &EmitCtx<'_>) -> 
 }
 
 pub(crate) fn compose_animation_modifier_stateful(
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     ctx: &EmitCtx<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<Option<ComposeMod>, CompileError> {
@@ -118,8 +136,8 @@ pub(crate) fn compose_animation_modifier_stateful(
     if !has_state_motion {
         return Ok(compose_animation_modifier(node, ctx));
     }
-    let anim_expr_for = |n: &ViewNode| -> KotlinExpr {
-        if let Some(spec) = refinel_core::AnimationSpec::from_view_node(n) {
+    let anim_expr_for = |n: &CommonStyle<'_>| -> KotlinExpr {
+        if let Some(spec) = n.animation_spec() {
             let mut chain = ComposeModChain::new();
             chain.push(compose_animation_modifier_from_spec(
                 n,
@@ -133,8 +151,8 @@ pub(crate) fn compose_animation_modifier_stateful(
         }
     };
     let mut acc = anim_expr_for(node);
-    let mut any_spec = refinel_core::AnimationSpec::from_view_node(node).is_some();
-    for st in &node.states {
+    let mut any_spec = node.animation_spec().is_some();
+    for st in node.states {
         if !st
             .props
             .iter()
@@ -142,16 +160,8 @@ pub(crate) fn compose_animation_modifier_stateful(
         {
             continue;
         }
-        let mut merged = node.clone();
-        merged.states.clear();
-        for op in &st.props {
-            if let Some(ex) = merged.props.iter_mut().find(|p| p.name == op.name) {
-                *ex = op.clone();
-            } else {
-                merged.props.push(op.clone());
-            }
-        }
-        if refinel_core::AnimationSpec::from_view_node(&merged).is_some() {
+        let merged = node.with_state_props(&st.props);
+        if merged.animation_spec().is_some() {
             any_spec = true;
         }
         let cond = emit_expr(&st.condition, env, Some(&ValueType::Bool), ctx)?;
@@ -167,7 +177,7 @@ pub(crate) fn compose_animation_trigger_tick_stmt(target: &str) -> KotlinStmt {
     let key = KotlinExpr::LitStr(target.to_string());
     KotlinStmt::assign(
         KotlinExpr::sym("__refinelAnimTicks").index(key.clone()),
-        KotlinExpr::binary(
+        KotlinExpr::ui_binary(
             "+",
             KotlinExpr::elvis(
                 KotlinExpr::sym("__refinelAnimTicks").index(key),
@@ -177,17 +187,6 @@ pub(crate) fn compose_animation_trigger_tick_stmt(target: &str) -> KotlinStmt {
             KotlinExpr::LitInt(1),
         ),
     )
-}
-
-pub(crate) fn compose_container_wrap(node: &ViewNode) -> bool {
-    match node.prop("wrap").map(|p| &p.value) {
-        Some(PropValue::Literal(LiteralValue::Bool(b))) => *b,
-        Some(PropValue::Literal(LiteralValue::Keyword(kw))) => kw
-            .trim()
-            .trim_start_matches(':')
-            .eq_ignore_ascii_case("wrap"),
-        _ => false,
-    }
 }
 
 pub(crate) fn compose_vertical_justify_expr(
@@ -284,7 +283,7 @@ pub(crate) fn compose_horizontal_justify_expr(
 
 pub(crate) fn build_compose_tap_stmts(
     ctx: &ScreenCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     node_id: &str,
 ) -> Result<Vec<KotlinStmt>, CompileError> {
@@ -303,7 +302,7 @@ pub(crate) fn build_compose_tap_stmts(
 pub(crate) fn append_compose_padding(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     default_padding: Option<KotlinExpr>,
 ) -> Result<(), CompileError> {
@@ -385,13 +384,62 @@ pub(crate) fn append_compose_padding(
     } else if let Some(default_pad) = default_padding {
         chain.push_expr_call("padding", vec![(None, default_pad)]);
     }
+    append_compose_border_layout_padding(chain, ctx, node, env)?;
+    Ok(())
+}
+
+fn append_compose_border_layout_padding(
+    chain: &mut ComposeModChain,
+    ctx: &EmitCtx<'_>,
+    node: &CommonStyle<'_>,
+    env: &HashMap<&str, ValueType>,
+) -> Result<(), CompileError> {
+    let has_uniform = node_has_prop_or_state(node, "border");
+    let has_per_side = ["border-top", "border-right", "border-bottom", "border-left"]
+        .iter()
+        .any(|name| node_has_prop_or_state(node, name));
+    if !has_uniform && !has_per_side {
+        return Ok(());
+    }
+    let style = node
+        .stateful_prop("border-style")
+        .static_keyword()
+        .unwrap_or("solid");
+    if style != "solid" {
+        return Ok(());
+    }
+    let base = if has_uniform {
+        emit_stateful_dp_prop(ctx, node, "border", env, KotlinExpr::DpInt(0))?
+    } else {
+        KotlinExpr::DpInt(0)
+    };
+    let side = |name: &'static str| -> Result<KotlinExpr, CompileError> {
+        if node_has_prop_or_state(node, name) {
+            emit_stateful_dp_prop(ctx, node, name, env, base.clone())
+        } else {
+            Ok(base.clone())
+        }
+    };
+    let top = side("border-top")?;
+    let right = side("border-right")?;
+    let bottom = side("border-bottom")?;
+    let left = side("border-left")?;
+    chain.push_expr_call(
+        "padding",
+        vec![
+            (Some("start"), left),
+            (Some("top"), top),
+            (Some("end"), right),
+            (Some("bottom"), bottom),
+        ],
+    );
     Ok(())
 }
 
 pub(crate) fn append_compose_padding_args(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     default_padding: Option<Vec<KotlinArg>>,
 ) -> Result<(), CompileError> {
@@ -408,10 +456,11 @@ pub(crate) fn append_compose_padding_args(
     .any(|k| node_has_prop_or_state(node, k));
     if has_explicit {
         append_compose_padding(chain, ctx, node, env, None)
-    } else if let Some(args) = default_padding {
-        chain.push_expr_call("padding", args);
-        Ok(())
     } else {
+        if let Some(args) = default_padding {
+            chain.push_expr_call("padding", args);
+        }
+        append_compose_border_layout_padding(chain, ctx, node, env)?;
         Ok(())
     }
 }
@@ -419,7 +468,7 @@ pub(crate) fn append_compose_padding_args(
 pub(crate) fn append_compose_margin(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<(), CompileError> {
     let has_sides = node_has_prop_or_state(node, "margin-top")
@@ -504,7 +553,7 @@ pub(crate) fn append_compose_margin(
 pub(crate) fn append_z_index_modifier(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<(), CompileError> {
     if node_has_prop_or_state(node, "z-index") {
@@ -524,7 +573,7 @@ pub(crate) fn append_z_index_modifier(
 pub(crate) fn append_a11y_modifiers(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<(), CompileError> {
     let mut sem_stmts = Vec::new();
@@ -544,7 +593,7 @@ pub(crate) fn append_a11y_modifiers(
         chain.push_dep(ComposeDep::A11yLabel);
     }
     if node_has_prop_or_state(node, "a11y-role") {
-        let role_prop = refinel_core::view_ir::StatefulProp::from_node(node, "a11y-role");
+        let role_prop = node.stateful_prop("a11y-role");
         let role_expr = emit_prop_keyword_expr(
             ctx,
             &role_prop,
@@ -590,7 +639,7 @@ pub(crate) fn append_a11y_modifiers(
                 KotlinExpr::LitStr(String::new()),
             )?;
             sem_stmts.push(KotlinStmt::IfElse {
-                cond: KotlinExpr::binary(
+                cond: KotlinExpr::ui_binary(
                     "==",
                     role_kw_expr,
                     KotlinExpr::LitStr("header".to_string()),
@@ -599,7 +648,7 @@ pub(crate) fn append_a11y_modifiers(
                 else_body: Some(vec![
                     KotlinStmt::val("__r", role_expr),
                     KotlinStmt::IfElse {
-                        cond: KotlinExpr::binary("!=", KotlinExpr::sym("__r"), KotlinExpr::Null),
+                        cond: KotlinExpr::ui_binary("!=", KotlinExpr::sym("__r"), KotlinExpr::Null),
                         then_body: vec![KotlinStmt::assign(
                             KotlinExpr::sym("this.role"),
                             KotlinExpr::sym("__r"),
@@ -668,7 +717,7 @@ pub(crate) fn append_a11y_modifiers(
 pub(crate) fn append_compose_gesture_modifier(
     chain: &mut ComposeModChain,
     ctx: &ScreenCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     node_id: &str,
 ) -> Result<(), CompileError> {
@@ -703,14 +752,14 @@ pub(crate) fn append_compose_gesture_modifier(
 
 pub(crate) fn emit_flex_weight_modifier(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
-    parent_stack: Option<ViewKind>,
 ) -> Result<Option<ComposeMod>, CompileError> {
-    if !matches!(parent_stack, Some(ViewKind::HStack | ViewKind::VStack)) {
+    let parent_kind = parent_kind_of(node.placement);
+    if !matches!(parent_kind, Some(ViewKind::HStack | ViewKind::VStack)) {
         return Ok(None);
     }
-    let flex_prop = refinel_core::view_ir::StatefulProp::from_node(node, "flex");
+    let flex_prop = node.stateful_prop("flex");
     if !flex_prop.is_present() {
         return Ok(None);
     }
@@ -767,7 +816,11 @@ pub(crate) fn emit_flex_weight_modifier(
                 vec![
                     KotlinStmt::val("__w", w_expr),
                     KotlinStmt::Expr(KotlinExpr::if_else(
-                        KotlinExpr::binary(">", KotlinExpr::sym("__w"), KotlinExpr::LitFloat(0.0)),
+                        KotlinExpr::ui_binary(
+                            ">",
+                            KotlinExpr::sym("__w"),
+                            KotlinExpr::LitFloat(0.0),
+                        ),
                         KotlinExpr::ModChain(Box::new(wt_chain)),
                         KotlinExpr::sym("__m"),
                     )),
@@ -789,7 +842,7 @@ fn safe_area_mod_expr(mode: SafeAreaMode) -> KotlinExpr {
             "windowInsetsPadding",
             vec![(
                 None,
-                only(KotlinExpr::binary(
+                only(KotlinExpr::ui_binary(
                     "+",
                     KotlinExpr::sym("WindowInsetsSides.Bottom"),
                     KotlinExpr::sym("WindowInsetsSides.Horizontal"),
@@ -800,7 +853,7 @@ fn safe_area_mod_expr(mode: SafeAreaMode) -> KotlinExpr {
             "windowInsetsPadding",
             vec![(
                 None,
-                only(KotlinExpr::binary(
+                only(KotlinExpr::ui_binary(
                     "+",
                     KotlinExpr::sym("WindowInsetsSides.Top"),
                     KotlinExpr::sym("WindowInsetsSides.Horizontal"),
@@ -822,7 +875,7 @@ fn safe_area_mod_expr(mode: SafeAreaMode) -> KotlinExpr {
 pub(crate) fn append_ignores_safe_area_modifier(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     is_root: bool,
 ) -> Result<(), CompileError> {
@@ -837,14 +890,14 @@ pub(crate) fn append_ignores_safe_area_modifier(
         let only = |sides: KotlinExpr| {
             KotlinExpr::sym("WindowInsets.safeDrawing").method("only", vec![(None, sides)])
         };
-        match SafeAreaMode::from_node(node) {
+        match SafeAreaMode::from_prop_value(node.prop("ignores-safe-area").map(|p| &p.value)) {
             SafeAreaMode::AllInsets => chain.push_expr_call("safeDrawingPadding", vec![]),
             SafeAreaMode::IgnoreAll => {}
             SafeAreaMode::IgnoreTop => chain.push_expr_call(
                 "windowInsetsPadding",
                 vec![(
                     None,
-                    only(KotlinExpr::binary(
+                    only(KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::sym("WindowInsetsSides.Bottom"),
                         KotlinExpr::sym("WindowInsetsSides.Horizontal"),
@@ -855,7 +908,7 @@ pub(crate) fn append_ignores_safe_area_modifier(
                 "windowInsetsPadding",
                 vec![(
                     None,
-                    only(KotlinExpr::binary(
+                    only(KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::sym("WindowInsetsSides.Top"),
                         KotlinExpr::sym("WindowInsetsSides.Horizontal"),
@@ -873,7 +926,7 @@ pub(crate) fn append_ignores_safe_area_modifier(
         }
         return Ok(());
     }
-    let prop = refinel_core::view_ir::StatefulProp::from_node(node, "ignores-safe-area");
+    let prop = node.stateful_prop("ignores-safe-area");
     let expr = emit_stateful_expr_kt_for_prop(
         ctx,
         &prop,
@@ -888,7 +941,7 @@ pub(crate) fn append_ignores_safe_area_modifier(
 pub(crate) fn append_offset_modifier(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<(), CompileError> {
     let has_x = node_has_prop_or_state(node, "offset-x");
@@ -913,7 +966,7 @@ pub(crate) fn append_offset_modifier(
     Ok(())
 }
 
-pub(crate) fn node_will_statically_clip(node: &ViewNode, always_clip: bool) -> bool {
+pub(crate) fn node_will_statically_clip(node: &CommonStyle<'_>, always_clip: bool) -> bool {
     if node_has_prop_or_state(node, "clip") {
         if node.states.iter().any(|s| s.prop("clip").is_some()) {
             return false;
@@ -929,7 +982,7 @@ pub(crate) fn node_will_statically_clip(node: &ViewNode, always_clip: bool) -> b
 pub(crate) fn append_clip_modifier(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     shape_expr: &KotlinExpr,
     always_clip: bool,
@@ -974,20 +1027,19 @@ pub(crate) fn append_clip_modifier(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_container_modifier(
     ctx: &ScreenCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     is_root: bool,
     test_tag: &KotlinExpr,
     node_id: &str,
-    parent_stack: Option<ViewKind>,
     skip_scroll: bool,
 ) -> Result<ComposeModChain, CompileError> {
     let mut chain = ComposeModChain::new();
-    if let Some(w) = emit_flex_weight_modifier(&ctx.emit, node, env, parent_stack)? {
+    if let Some(w) = emit_flex_weight_modifier(&ctx.emit, node, env)? {
         chain.push(w);
     }
     append_compose_margin(&mut chain, &ctx.emit, node, env)?;
-    append_size_modifiers(&mut chain, &ctx.emit, node, env, is_root, parent_stack)?;
+    append_size_modifiers(&mut chain, &ctx.emit, node, env, is_root)?;
     append_offset_modifier(&mut chain, &ctx.emit, node, env)?;
     append_shadow_modifier(&mut chain, &ctx.emit, node, env)?;
     let shape_expr = emit_corner_shape_compose(&ctx.emit, node, env, KotlinExpr::DpInt(0))?;
@@ -1008,9 +1060,9 @@ pub(crate) fn build_container_modifier(
     append_border_modifier(&mut chain, &ctx.emit, node, env, &shape_expr)?;
     append_compose_gesture_modifier(&mut chain, ctx, node, env, node_id)?;
     if !skip_scroll {
-        let scroll_prop = refinel_core::view_ir::StatefulProp::from_node(node, "scroll");
+        let scroll_prop = node.stateful_prop("scroll");
         if scroll_prop.has_state_override() {
-            let default_axis = ScrollAxis::from_node(node);
+            let default_axis = node.scroll.base_scroll_axis();
             let is_v = emit_prop_keyword_expr(
                 &ctx.emit,
                 &scroll_prop,
@@ -1046,7 +1098,7 @@ pub(crate) fn build_container_modifier(
                 vec![(
                     None,
                     KotlinExpr::if_else(
-                        KotlinExpr::binary("&&", is_v.clone(), is_h.clone()),
+                        KotlinExpr::ui_binary("&&", is_v.clone(), is_h.clone()),
                         KotlinExpr::sym("Modifier")
                             .method(
                                 "verticalScroll",
@@ -1078,7 +1130,7 @@ pub(crate) fn build_container_modifier(
             chain.push_dep(ComposeDep::VScroll);
             chain.push_dep(ComposeDep::HScroll);
         } else {
-            match ScrollAxis::from_node(node) {
+            match node.scroll.base_scroll_axis() {
                 ScrollAxis::Vertical => {
                     chain.push_expr_call(
                         "verticalScroll",
@@ -1110,6 +1162,8 @@ pub(crate) fn build_container_modifier(
         }
     }
     append_ignores_safe_area_modifier(&mut chain, &ctx.emit, node, env, is_root)?;
+    append_a11y_modifiers(&mut chain, &ctx.emit, node, env)?;
+    chain.push_expr_call("testTag", vec![(None, test_tag.clone())]);
     append_compose_padding(&mut chain, &ctx.emit, node, env, Some(KotlinExpr::DpInt(0)))?;
     append_z_index_modifier(&mut chain, &ctx.emit, node, env)?;
     append_visual_effects_modifiers(&mut chain, &ctx.emit, node, env)?;
@@ -1117,15 +1171,13 @@ pub(crate) fn build_container_modifier(
     if let Some(anim) = compose_animation_modifier_stateful(node, &ctx.emit, env)? {
         chain.push(anim);
     }
-    append_a11y_modifiers(&mut chain, &ctx.emit, node, env)?;
-    chain.push_expr_call("testTag", vec![(None, test_tag.clone())]);
     Ok(chain)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_leaf_modifier(
     ctx: &ScreenCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     is_root: bool,
     test_tag: &KotlinExpr,
@@ -1133,15 +1185,14 @@ pub(crate) fn build_leaf_modifier(
     default_padding: Option<Vec<KotlinArg>>,
     always_clip: bool,
     default_radius_dp: KotlinExpr,
-    parent_stack: Option<ViewKind>,
     click_override: Option<ComposeMod>,
 ) -> Result<ComposeModChain, CompileError> {
     let mut chain = ComposeModChain::new();
-    if let Some(w) = emit_flex_weight_modifier(&ctx.emit, node, env, parent_stack)? {
+    if let Some(w) = emit_flex_weight_modifier(&ctx.emit, node, env)? {
         chain.push(w);
     }
     append_compose_margin(&mut chain, &ctx.emit, node, env)?;
-    append_size_modifiers(&mut chain, &ctx.emit, node, env, is_root, parent_stack)?;
+    append_size_modifiers(&mut chain, &ctx.emit, node, env, is_root)?;
     append_offset_modifier(&mut chain, &ctx.emit, node, env)?;
     append_shadow_modifier_with_default_radius(
         &mut chain,
@@ -1179,6 +1230,8 @@ pub(crate) fn build_leaf_modifier(
         append_compose_gesture_modifier(&mut chain, ctx, node, env, node_id)?;
     }
     append_ignores_safe_area_modifier(&mut chain, &ctx.emit, node, env, is_root)?;
+    append_a11y_modifiers(&mut chain, &ctx.emit, node, env)?;
+    chain.push_expr_call("testTag", vec![(None, test_tag.clone())]);
     append_compose_padding_args(&mut chain, &ctx.emit, node, env, default_padding)?;
     append_z_index_modifier(&mut chain, &ctx.emit, node, env)?;
     append_visual_effects_modifiers(&mut chain, &ctx.emit, node, env)?;
@@ -1186,15 +1239,13 @@ pub(crate) fn build_leaf_modifier(
     if let Some(anim) = compose_animation_modifier_stateful(node, &ctx.emit, env)? {
         chain.push(anim);
     }
-    append_a11y_modifiers(&mut chain, &ctx.emit, node, env)?;
-    chain.push_expr_call("testTag", vec![(None, test_tag.clone())]);
     Ok(chain)
 }
 
 pub(crate) fn append_border_modifier(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     shape_expr: &KotlinExpr,
 ) -> Result<(), CompileError> {
@@ -1228,7 +1279,7 @@ fn dash_effect_expr(is_dashed: bool, w_sym: &'static str) -> (&'static str, Kotl
                                         vec![
                                             (
                                                 None,
-                                                KotlinExpr::binary(
+                                                KotlinExpr::ui_binary(
                                                     "*",
                                                     w.clone(),
                                                     KotlinExpr::LitFloat(4.0),
@@ -1245,7 +1296,7 @@ fn dash_effect_expr(is_dashed: bool, w_sym: &'static str) -> (&'static str, Kotl
                                         vec![
                                             (
                                                 None,
-                                                KotlinExpr::binary(
+                                                KotlinExpr::ui_binary(
                                                     "*",
                                                     w,
                                                     KotlinExpr::LitFloat(3.0),
@@ -1281,7 +1332,7 @@ fn dash_effect_expr(is_dashed: bool, w_sym: &'static str) -> (&'static str, Kotl
                                         vec![
                                             (
                                                 None,
-                                                KotlinExpr::binary(
+                                                KotlinExpr::ui_binary(
                                                     "*",
                                                     w,
                                                     KotlinExpr::LitFloat(2.5),
@@ -1304,7 +1355,7 @@ fn dash_effect_expr(is_dashed: bool, w_sym: &'static str) -> (&'static str, Kotl
 pub(crate) fn append_border_modifier_with_default_radius(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     shape_expr: &KotlinExpr,
     default_radius_dp: KotlinExpr,
@@ -1331,7 +1382,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
         env,
         "border-color",
     );
-    let border_style_prop = refinel_core::view_ir::StatefulProp::from_node(node, "border-style");
+    let border_style_prop = node.stateful_prop("border-style");
     let has_bs_override = border_style_prop.has_state_override();
     let border_style = border_style_prop.static_keyword().unwrap_or("solid");
     let is_dashed = border_style == "dashed";
@@ -1377,7 +1428,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
             (KotlinExpr::sym(cap_sym), pe_expr)
         };
         let corner_sub = |var: &'static str| {
-            KotlinExpr::binary(
+            KotlinExpr::ui_binary(
                 "-",
                 KotlinExpr::sym(var).method("toPx", vec![]),
                 KotlinExpr::sym("__half"),
@@ -1390,21 +1441,29 @@ pub(crate) fn append_border_modifier_with_default_radius(
             KotlinStmt::val("__w", width.grouped().method("toPx", vec![])),
             KotlinStmt::val(
                 "__half",
-                KotlinExpr::binary("/", KotlinExpr::sym("__w"), KotlinExpr::LitFloat(2.0)),
+                KotlinExpr::ui_binary("/", KotlinExpr::sym("__w"), KotlinExpr::LitFloat(2.0)),
             ),
             KotlinStmt::IfElse {
-                cond: KotlinExpr::binary(
+                cond: KotlinExpr::ui_binary(
                     "&&",
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "&&",
-                        KotlinExpr::binary(">", KotlinExpr::sym("__w"), KotlinExpr::LitFloat(0.0)),
-                        KotlinExpr::binary(
+                        KotlinExpr::ui_binary(
+                            ">",
+                            KotlinExpr::sym("__w"),
+                            KotlinExpr::LitFloat(0.0),
+                        ),
+                        KotlinExpr::ui_binary(
                             ">",
                             KotlinExpr::sym("size.width"),
                             KotlinExpr::sym("__w"),
                         ),
                     ),
-                    KotlinExpr::binary(">", KotlinExpr::sym("size.height"), KotlinExpr::sym("__w")),
+                    KotlinExpr::ui_binary(
+                        ">",
+                        KotlinExpr::sym("size.height"),
+                        KotlinExpr::sym("__w"),
+                    ),
                 ),
                 then_body: vec![
                     KotlinStmt::val(
@@ -1431,7 +1490,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
                                         vec![
                                             (
                                                 None,
-                                                KotlinExpr::binary(
+                                                KotlinExpr::ui_binary(
                                                     "-",
                                                     KotlinExpr::sym("size.width"),
                                                     KotlinExpr::sym("__w"),
@@ -1439,7 +1498,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
                                             ),
                                             (
                                                 None,
-                                                KotlinExpr::binary(
+                                                KotlinExpr::ui_binary(
                                                     "-",
                                                     KotlinExpr::sym("size.height"),
                                                     KotlinExpr::sym("__w"),
@@ -1556,7 +1615,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
             ));
         }
         KotlinStmt::IfElse {
-            cond: KotlinExpr::binary(">", KotlinExpr::sym(var), KotlinExpr::LitFloat(0.0)),
+            cond: KotlinExpr::ui_binary(">", KotlinExpr::sym(var), KotlinExpr::LitFloat(0.0)),
             then_body: vec![KotlinStmt::Expr(KotlinExpr::call("drawLine", args))],
             else_body: None,
             inline_single: true,
@@ -1565,7 +1624,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
     };
     let rect_lines = |styled: Option<(&'static str, &'static str)>| {
         let half = |v: &'static str| {
-            KotlinExpr::binary("/", KotlinExpr::sym(v), KotlinExpr::LitFloat(2.0))
+            KotlinExpr::ui_binary("/", KotlinExpr::sym(v), KotlinExpr::LitFloat(2.0))
         };
         vec![
             draw_line_stmt(
@@ -1588,7 +1647,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
                         (None, KotlinExpr::LitFloat(0.0)),
                         (
                             None,
-                            KotlinExpr::binary("-", KotlinExpr::sym("size.height"), half("__b")),
+                            KotlinExpr::ui_binary("-", KotlinExpr::sym("size.height"), half("__b")),
                         ),
                     ],
                 ),
@@ -1598,7 +1657,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
                         (None, KotlinExpr::sym("size.width")),
                         (
                             None,
-                            KotlinExpr::binary("-", KotlinExpr::sym("size.height"), half("__b")),
+                            KotlinExpr::ui_binary("-", KotlinExpr::sym("size.height"), half("__b")),
                         ),
                     ],
                 ),
@@ -1623,7 +1682,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
                     vec![
                         (
                             None,
-                            KotlinExpr::binary("-", KotlinExpr::sym("size.width"), half("__r")),
+                            KotlinExpr::ui_binary("-", KotlinExpr::sym("size.width"), half("__r")),
                         ),
                         (None, KotlinExpr::LitFloat(0.0)),
                     ],
@@ -1633,7 +1692,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
                     vec![
                         (
                             None,
-                            KotlinExpr::binary("-", KotlinExpr::sym("size.width"), half("__r")),
+                            KotlinExpr::ui_binary("-", KotlinExpr::sym("size.width"), half("__r")),
                         ),
                         (None, KotlinExpr::sym("size.height")),
                     ],
@@ -1649,7 +1708,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
             chain.push_dep(ComposeDep::CircularEdgeBorder);
             let (tl, tr, br, bl) = emit_corner_radii_dp(ctx, node, env, default_radius_dp)?;
             let arc_stmt = |var: &'static str, start_angle: f64| KotlinStmt::IfElse {
-                cond: KotlinExpr::binary(">", KotlinExpr::sym(var), KotlinExpr::LitFloat(0.0)),
+                cond: KotlinExpr::ui_binary(">", KotlinExpr::sym(var), KotlinExpr::LitFloat(0.0)),
                 then_body: vec![KotlinStmt::Expr(KotlinExpr::call(
                     "drawArc",
                     vec![
@@ -1674,7 +1733,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
                 KotlinStmt::val("__l", left.grouped().method("toPx", vec![])),
                 KotlinStmt::val(
                     "__rMax",
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "/",
                         KotlinExpr::call(
                             "minOf",
@@ -1689,16 +1748,16 @@ pub(crate) fn append_border_modifier_with_default_radius(
                 KotlinStmt::val(
                     "__isCircle",
                     ["__tl", "__tr", "__br", "__bl"].into_iter().fold(
-                        KotlinExpr::binary(
+                        KotlinExpr::ui_binary(
                             ">",
                             KotlinExpr::sym("__rMax"),
                             KotlinExpr::LitFloat(0.0),
                         ),
                         |acc, rv| {
-                            KotlinExpr::binary(
+                            KotlinExpr::ui_binary(
                                 "&&",
                                 acc,
-                                KotlinExpr::binary(
+                                KotlinExpr::ui_binary(
                                     ">=",
                                     KotlinExpr::sym(rv).method("toPx", vec![]),
                                     KotlinExpr::sym("__rMax"),
@@ -1723,22 +1782,22 @@ pub(crate) fn append_border_modifier_with_default_radius(
                             ),
                         ),
                         KotlinStmt::IfElse {
-                            cond: KotlinExpr::binary(
+                            cond: KotlinExpr::ui_binary(
                                 "&&",
-                                KotlinExpr::binary(
+                                KotlinExpr::ui_binary(
                                     "&&",
-                                    KotlinExpr::binary(
+                                    KotlinExpr::ui_binary(
                                         ">",
                                         KotlinExpr::sym("__sw"),
                                         KotlinExpr::LitFloat(0.0),
                                     ),
-                                    KotlinExpr::binary(
+                                    KotlinExpr::ui_binary(
                                         ">",
                                         KotlinExpr::sym("size.width"),
                                         KotlinExpr::sym("__sw"),
                                     ),
                                 ),
-                                KotlinExpr::binary(
+                                KotlinExpr::ui_binary(
                                     ">",
                                     KotlinExpr::sym("size.height"),
                                     KotlinExpr::sym("__sw"),
@@ -1752,7 +1811,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
                                         vec![
                                             (
                                                 None,
-                                                KotlinExpr::binary(
+                                                KotlinExpr::ui_binary(
                                                     "/",
                                                     KotlinExpr::sym("__sw"),
                                                     KotlinExpr::LitFloat(2.0),
@@ -1760,7 +1819,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
                                             ),
                                             (
                                                 None,
-                                                KotlinExpr::binary(
+                                                KotlinExpr::ui_binary(
                                                     "/",
                                                     KotlinExpr::sym("__sw"),
                                                     KotlinExpr::LitFloat(2.0),
@@ -1776,7 +1835,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
                                         vec![
                                             (
                                                 None,
-                                                KotlinExpr::binary(
+                                                KotlinExpr::ui_binary(
                                                     "-",
                                                     KotlinExpr::sym("size.width"),
                                                     KotlinExpr::sym("__sw"),
@@ -1784,7 +1843,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
                                             ),
                                             (
                                                 None,
-                                                KotlinExpr::binary(
+                                                KotlinExpr::ui_binary(
                                                     "-",
                                                     KotlinExpr::sym("size.height"),
                                                     KotlinExpr::sym("__sw"),
@@ -1920,7 +1979,7 @@ pub(crate) fn append_border_modifier_with_default_radius(
 pub(crate) fn append_shadow_modifier(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<(), CompileError> {
     append_shadow_modifier_with_default_radius(chain, ctx, node, env, KotlinExpr::DpInt(0))
@@ -1929,7 +1988,7 @@ pub(crate) fn append_shadow_modifier(
 pub(crate) fn append_shadow_modifier_with_default_radius(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     default_radius_dp: KotlinExpr,
 ) -> Result<(), CompileError> {
@@ -1956,7 +2015,7 @@ pub(crate) fn append_shadow_modifier_with_default_radius(
                 PropValue::Expr { expr, .. } => {
                     let code = emit_expr(expr, env, None, ctx)?;
                     black_alpha(
-                        KotlinExpr::binary("/", code.grouped(), KotlinExpr::LitFloat(100.0))
+                        KotlinExpr::ui_binary("/", code.grouped(), KotlinExpr::LitFloat(100.0))
                             .grouped()
                             .method(
                                 "coerceIn",
@@ -2016,7 +2075,7 @@ pub(crate) fn append_shadow_modifier_with_default_radius(
         return Ok(());
     }
 
-    let shadow_prop = refinel_core::view_ir::StatefulProp::from_node(node, "shadow");
+    let shadow_prop = node.stateful_prop("shadow");
     if !shadow_prop.is_present() {
         return Ok(());
     }
@@ -2031,7 +2090,7 @@ pub(crate) fn append_shadow_modifier_with_default_radius(
             PropValue::Expr { expr, .. } => {
                 let code = emit_expr(expr, env, None, ctx)?;
                 Ok(
-                    KotlinExpr::binary("/", code.grouped(), KotlinExpr::LitFloat(100.0))
+                    KotlinExpr::ui_binary("/", code.grouped(), KotlinExpr::LitFloat(100.0))
                         .grouped()
                         .method(
                             "coerceIn",
@@ -2074,7 +2133,7 @@ pub(crate) fn append_shadow_modifier_with_default_radius(
             }
             PropValue::Expr { expr, .. } => {
                 let code = emit_expr(expr, env, None, ctx)?;
-                let alpha = KotlinExpr::binary("/", code.grouped(), KotlinExpr::LitFloat(100.0))
+                let alpha = KotlinExpr::ui_binary("/", code.grouped(), KotlinExpr::LitFloat(100.0))
                     .grouped()
                     .method(
                         "coerceIn",
@@ -2083,10 +2142,10 @@ pub(crate) fn append_shadow_modifier_with_default_radius(
                             (None, KotlinExpr::LitFloat(1.0)),
                         ],
                     );
-                let elev = KotlinExpr::DpExpr(Box::new(KotlinExpr::binary(
+                let elev = KotlinExpr::DpExpr(Box::new(KotlinExpr::ui_binary(
                     "+",
                     KotlinExpr::LitFloat(4.0),
-                    KotlinExpr::binary("*", alpha.clone(), KotlinExpr::LitFloat(12.0)),
+                    KotlinExpr::ui_binary("*", alpha.clone(), KotlinExpr::LitFloat(12.0)),
                 )));
                 (alpha, elev)
             }
@@ -2105,11 +2164,11 @@ pub(crate) fn append_shadow_modifier_with_default_radius(
             shadow_alpha_kt,
         )?;
         let elev = KotlinExpr::DpExpr(Box::new(KotlinExpr::if_else(
-            KotlinExpr::binary(">", alpha.clone(), KotlinExpr::LitFloat(0.0)),
-            KotlinExpr::binary(
+            KotlinExpr::ui_binary(">", alpha.clone(), KotlinExpr::LitFloat(0.0)),
+            KotlinExpr::ui_binary(
                 "+",
                 KotlinExpr::LitFloat(4.0),
-                KotlinExpr::binary("*", alpha.clone(), KotlinExpr::LitFloat(12.0)),
+                KotlinExpr::ui_binary("*", alpha.clone(), KotlinExpr::LitFloat(12.0)),
             ),
             KotlinExpr::LitFloat(0.0),
         )));
@@ -2135,11 +2194,11 @@ pub(crate) fn append_shadow_modifier_with_default_radius(
 pub(crate) fn append_size_modifiers(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     is_root: bool,
-    parent_stack: Option<ViewKind>,
 ) -> Result<(), CompileError> {
+    let parent_kind = parent_kind_of(node.placement);
     if is_root {
         chain.push_expr_call("fillMaxSize", vec![]);
         return Ok(());
@@ -2168,7 +2227,7 @@ pub(crate) fn append_size_modifiers(
                 && (p.is_fill()
                     || p.percent().is_some()
                     || (p.name == "width"
-                        && node.kind == ViewKind::Grid
+                        && node.effective_kind == ViewKind::Grid
                         && node.prop("width").is_none())
                     || node
                         .prop(&p.name)
@@ -2176,16 +2235,15 @@ pub(crate) fn append_size_modifiers(
         })
     });
     if has_state_size && has_non_interp_state_size {
-        let mut base_node = node.clone();
-        base_node.states.clear();
+        let base_node = node.with_state_props(&[]);
         let mut base_chain = ComposeModChain::new();
-        append_size_modifiers(&mut base_chain, ctx, &base_node, env, false, parent_stack)?;
+        append_size_modifiers(&mut base_chain, ctx, &base_node, env, false)?;
         let mut acc = if base_chain.is_empty() {
             KotlinExpr::sym("Modifier")
         } else {
             KotlinExpr::ModChain(Box::new(base_chain))
         };
-        for st in &node.states {
+        for st in node.states {
             if !st
                 .props
                 .iter()
@@ -2193,16 +2251,9 @@ pub(crate) fn append_size_modifiers(
             {
                 continue;
             }
-            let mut merged = base_node.clone();
-            for op in &st.props {
-                if let Some(ex) = merged.props.iter_mut().find(|p| p.name == op.name) {
-                    *ex = op.clone();
-                } else {
-                    merged.props.push(op.clone());
-                }
-            }
+            let merged = node.with_state_props(&st.props);
             let mut br_chain = ComposeModChain::new();
-            append_size_modifiers(&mut br_chain, ctx, &merged, env, false, parent_stack)?;
+            append_size_modifiers(&mut br_chain, ctx, &merged, env, false)?;
             let cond = emit_expr(&st.condition, env, Some(&ValueType::Bool), ctx)?;
             let br_expr = if br_chain.is_empty() {
                 KotlinExpr::sym("Modifier")
@@ -2296,11 +2347,11 @@ pub(crate) fn append_size_modifiers(
     }
 
     let width_fill = node.prop("width").is_some_and(|p| p.is_fill())
-        || (node.kind == ViewKind::Grid && node.prop("width").is_none());
+        || (node.effective_kind == ViewKind::Grid && node.prop("width").is_none());
     let height_fill = node.prop("height").is_some_and(|p| p.is_fill());
 
     if width_fill {
-        if matches!(parent_stack, Some(ViewKind::HStack)) {
+        if matches!(parent_kind, Some(ViewKind::HStack)) {
             chain.push_expr_call("weight", vec![(None, KotlinExpr::LitFloat(1.0))]);
         } else {
             chain.push_expr_call("fillMaxWidth", vec![]);
@@ -2317,7 +2368,7 @@ pub(crate) fn append_size_modifiers(
     }
 
     if height_fill {
-        if matches!(parent_stack, Some(ViewKind::VStack)) {
+        if matches!(parent_kind, Some(ViewKind::VStack)) {
             chain.push_expr_call("weight", vec![(None, KotlinExpr::LitFloat(1.0))]);
         } else {
             chain.push_expr_call("fillMaxHeight", vec![]);
@@ -2360,11 +2411,11 @@ pub(crate) fn append_size_modifiers(
     Ok(())
 }
 
-pub(crate) fn node_has_prop_or_state(node: &ViewNode, name: &str) -> bool {
+pub(crate) fn node_has_prop_or_state(node: &CommonStyle<'_>, name: &str) -> bool {
     node.prop(name).is_some() || node.states.iter().any(|s| s.prop(name).is_some())
 }
 
-pub(crate) fn node_has_uneven_radius(node: &ViewNode) -> bool {
+pub(crate) fn node_has_uneven_radius(node: &CommonStyle<'_>) -> bool {
     [
         "radius-top",
         "radius-bottom",
@@ -2377,7 +2428,7 @@ pub(crate) fn node_has_uneven_radius(node: &ViewNode) -> bool {
     .any(|name| node_has_prop_or_state(node, name))
 }
 
-pub(crate) fn node_has_any_radius(node: &ViewNode) -> bool {
+pub(crate) fn node_has_any_radius(node: &CommonStyle<'_>) -> bool {
     node_has_prop_or_state(node, "radius") || node_has_uneven_radius(node)
 }
 
@@ -2419,22 +2470,21 @@ pub(crate) fn emit_prop_step_bound_kt(
     env: &HashMap<&str, ValueType>,
 ) -> Result<KotlinExpr, CompileError> {
     let def = if is_int {
-        KotlinExpr::LitInt(default_int)
+        KotlinExpr::LitLong(default_int)
     } else {
         KotlinExpr::LitDouble(default_float)
     };
     emit_stateful_expr_kt_for_prop(ctx, prop, env, def.clone(), |v| {
         if is_int {
             match v {
-                PropValue::Literal(LiteralValue::Int(i)) => Ok(KotlinExpr::LitInt(*i)),
+                PropValue::Literal(LiteralValue::Int(i)) => Ok(KotlinExpr::LitLong(*i)),
                 PropValue::Literal(LiteralValue::Float(f)) => {
-                    Ok(KotlinExpr::LitInt(f.round() as i64))
+                    Ok(KotlinExpr::LitLong(f.round() as i64))
                 }
                 PropValue::Expr { expr, .. } => {
-                    let code = emit_expr_coerced(expr, env, Some(&ValueType::Int), ctx)?;
-                    Ok(code.grouped().method("toInt", vec![]))
+                    emit_expr_coerced(expr, env, Some(&ValueType::Int), ctx)
                 }
-                _ => Ok(KotlinExpr::LitInt(default_int)),
+                _ => Ok(KotlinExpr::LitLong(default_int)),
             }
         } else {
             match v {
@@ -2463,10 +2513,11 @@ pub(crate) fn emit_prop_max_length_kt(
             PropValue::Literal(LiteralValue::Int(i)) => Ok(KotlinExpr::LitInt((*i).max(0))),
             PropValue::Expr { expr, .. } => {
                 let code = emit_expr_coerced(expr, env, Some(&ValueType::Int), ctx)?;
-                Ok(code
-                    .grouped()
-                    .method("toInt", vec![])
-                    .method("coerceAtLeast", vec![(None, KotlinExpr::LitInt(0))]))
+                Ok(KotlinExpr::call(
+                    "RefinelRuntime.clampLongToInt32",
+                    vec![(None, code.grouped())],
+                )
+                .method("coerceAtLeast", vec![(None, KotlinExpr::LitInt(0))]))
             }
             _ => Ok(KotlinExpr::sym("Int.MAX_VALUE")),
         }
@@ -2717,7 +2768,13 @@ pub(crate) fn emit_prop_int(
 ) -> Result<KotlinExpr, CompileError> {
     emit_stateful_expr_kt_for_prop(ctx, prop, env, default_expr.clone(), |v| match v {
         PropValue::Literal(LiteralValue::Int(i)) => Ok(KotlinExpr::LitInt(*i)),
-        PropValue::Expr { expr, .. } => emit_expr(expr, env, Some(&ValueType::Int), ctx),
+        PropValue::Expr { expr, .. } => {
+            let code = emit_expr(expr, env, Some(&ValueType::Int), ctx)?;
+            Ok(KotlinExpr::call(
+                "RefinelRuntime.clampLongToInt32",
+                vec![(None, code.grouped())],
+            ))
+        }
         _ => Ok(default_expr.clone()),
     })
 }
@@ -2767,7 +2824,7 @@ where
 
 pub(crate) fn emit_stateful_expr_kt<F>(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     prop_name: &str,
     env: &HashMap<&str, ValueType>,
     base_expr: KotlinExpr,
@@ -2777,7 +2834,7 @@ where
     F: FnMut(&PropValue) -> Result<KotlinExpr, CompileError>,
 {
     let mut acc = base_expr;
-    for st in &node.states {
+    for st in node.states {
         if let Some(p) = st.prop(prop_name) {
             let cond = emit_expr(&st.condition, env, Some(&ValueType::Bool), ctx)?;
             let val = emit_val(&p.value)?;
@@ -2789,7 +2846,7 @@ where
 
 pub(crate) fn emit_stateful_color_prop(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     prop_name: &str,
     env: &HashMap<&str, ValueType>,
     default_expr: KotlinExpr,
@@ -2805,7 +2862,7 @@ pub(crate) fn emit_stateful_color_prop(
 
 pub(crate) fn emit_stateful_dp_prop(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     prop_name: &str,
     env: &HashMap<&str, ValueType>,
     default_expr: KotlinExpr,
@@ -2821,7 +2878,7 @@ pub(crate) fn emit_stateful_dp_prop(
 
 pub(crate) fn emit_stateful_string_prop(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     prop_name: &str,
     env: &HashMap<&str, ValueType>,
     default_expr: KotlinExpr,
@@ -2837,7 +2894,7 @@ pub(crate) fn emit_stateful_string_prop(
 
 pub(crate) fn emit_stateful_bool_prop(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     prop_name: &str,
     env: &HashMap<&str, ValueType>,
     default_val: bool,
@@ -2923,7 +2980,7 @@ pub(crate) fn emit_float_kt(
 
 pub(crate) fn emit_corner_radii_dp(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     default_dp: KotlinExpr,
 ) -> Result<(KotlinExpr, KotlinExpr, KotlinExpr, KotlinExpr), CompileError> {
@@ -2987,7 +3044,7 @@ pub(crate) fn emit_corner_radii_dp(
 
 pub(crate) fn emit_corner_shape_compose(
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     default_dp: KotlinExpr,
 ) -> Result<KotlinExpr, CompileError> {
@@ -3069,11 +3126,15 @@ pub(crate) fn emit_linear_gradient_draw_kt(
             vec![
                 (
                     None,
-                    KotlinExpr::binary("*", KotlinExpr::sym("size.width"), KotlinExpr::LitFloat(x)),
+                    KotlinExpr::ui_binary(
+                        "*",
+                        KotlinExpr::sym("size.width"),
+                        KotlinExpr::LitFloat(x),
+                    ),
                 ),
                 (
                     None,
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "*",
                         KotlinExpr::sym("size.height"),
                         KotlinExpr::LitFloat(y),
@@ -3095,7 +3156,7 @@ pub(crate) fn emit_linear_gradient_draw_kt(
 pub(crate) fn append_background_modifiers(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<(), CompileError> {
     append_background_modifiers_with_default_and_shape(
@@ -3111,7 +3172,7 @@ pub(crate) fn append_background_modifiers(
 pub(crate) fn append_background_modifiers_with_default(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     default_bg: KotlinExpr,
 ) -> Result<(), CompileError> {
@@ -3121,7 +3182,7 @@ pub(crate) fn append_background_modifiers_with_default(
 pub(crate) fn append_background_modifiers_with_default_and_shape(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     default_bg: KotlinExpr,
     bg_shape: Option<&KotlinExpr>,
@@ -3131,7 +3192,7 @@ pub(crate) fn append_background_modifiers_with_default_and_shape(
         chain.push_dep(ComposeDep::ColorConst);
         let blur_dp = emit_stateful_dp_prop(ctx, node, "backdrop-blur", env, KotlinExpr::DpInt(0))?;
         let bg_color = KotlinExpr::if_else(
-            KotlinExpr::binary(
+            KotlinExpr::ui_binary(
                 ">",
                 blur_dp.grouped().member("value"),
                 KotlinExpr::LitFloat(0.0),
@@ -3224,7 +3285,7 @@ pub(crate) fn append_background_modifiers_with_default_and_shape(
         Some(bg) => Some(emit_draw_stmt(&bg.value, &mut deps)?),
         None => None,
     };
-    for st in &node.states {
+    for st in node.states {
         if let Some(bg) = st.prop("bg") {
             let cond = emit_expr(&st.condition, env, Some(&ValueType::Bool), ctx)?;
             let stmt = emit_draw_stmt(&bg.value, &mut deps)?;
@@ -3271,7 +3332,7 @@ pub(crate) fn append_background_modifiers_with_default_and_shape(
 pub(crate) fn append_visual_effects_modifiers(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Result<(), CompileError> {
     if node_has_prop_or_state(node, "blur") {
@@ -3327,13 +3388,13 @@ pub(crate) fn append_visual_effects_modifiers(
 pub(crate) fn append_interaction_track_modifiers(
     chain: &mut ComposeModChain,
     ctx: &EmitCtx<'_>,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     test_tag: &KotlinExpr,
 ) {
     let Some(screen) = ctx.screen else {
         return;
     };
-    let node_id = node.id.as_deref().unwrap_or("");
+    let node_id = node.id;
     let targets = refinel_core::collect_view_interaction_targets(&screen.view);
     let tracks_hover = targets.hovered.contains(node_id);
     let tracks_press = targets.pressed.contains(node_id);
@@ -3348,7 +3409,7 @@ pub(crate) fn append_interaction_track_modifiers(
                     KotlinExpr::sym("it.isFocused"),
                     test_tag.clone(),
                     KotlinExpr::if_else(
-                        KotlinExpr::binary(
+                        KotlinExpr::ui_binary(
                             "==",
                             KotlinExpr::sym("__refinelFocused"),
                             test_tag.clone(),
@@ -3567,7 +3628,7 @@ pub(crate) fn emit_compose_extra_text_style_for_typo(
         let emit_lh = |v: &PropValue| -> Result<KotlinExpr, CompileError> {
             match v {
                 PropValue::Literal(LiteralValue::Percent(p)) => {
-                    Ok(KotlinExpr::SpExpr(Box::new(KotlinExpr::binary(
+                    Ok(KotlinExpr::SpExpr(Box::new(KotlinExpr::ui_binary(
                         "*",
                         size_sp.clone().grouped().member("value"),
                         KotlinExpr::LitFloat(p / 100.0),
@@ -3576,7 +3637,7 @@ pub(crate) fn emit_compose_extra_text_style_for_typo(
                 _ => emit_sp_prop(ctx, v, env),
             }
         };
-        let default_lh = KotlinExpr::SpExpr(Box::new(KotlinExpr::binary(
+        let default_lh = KotlinExpr::SpExpr(Box::new(KotlinExpr::ui_binary(
             "*",
             size_sp.clone().grouped().member("value"),
             KotlinExpr::LitFloat(1.24),
@@ -3637,7 +3698,7 @@ pub(crate) fn emit_compose_extra_text_style_for_typo(
             subject: None,
             branches: vec![
                 (
-                    KotlinWhenCond::Expr(KotlinExpr::binary(
+                    KotlinWhenCond::Expr(KotlinExpr::ui_binary(
                         "&&",
                         ul.clone().grouped(),
                         st.clone().grouped(),
@@ -3775,12 +3836,13 @@ pub(crate) fn emit_compose_text_wrap_or_max_lines_for_prop(
             })
         },
     )?;
-    let is_wrap = KotlinExpr::binary(
+    let is_wrap = KotlinExpr::ui_binary(
         "==",
         wrap_kw.clone(),
         KotlinExpr::LitStr("wrap".to_string()),
     );
-    let is_ellipsis = KotlinExpr::binary("==", wrap_kw, KotlinExpr::LitStr("ellipsis".to_string()));
+    let is_ellipsis =
+        KotlinExpr::ui_binary("==", wrap_kw, KotlinExpr::LitStr("ellipsis".to_string()));
     Ok(vec![
         (Some("softWrap"), ComposeArgValue::Expr(is_wrap.clone())),
         (

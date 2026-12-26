@@ -16,13 +16,56 @@ use refinel_core::view_ir::*;
 
 pub struct RadioGroupComponent;
 
-impl NativeComponent for RadioGroupComponent {
-    type Ir<'a> = RadioGroupIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct RadioGroupReceipt {
+    pub bind: crate::PropReceipt,
+    pub options: crate::PropReceipt,
+    pub direction: crate::PropReceipt,
+    pub gap: crate::PropReceipt,
+    pub on_change: crate::PropReceipt,
+    pub disabled: crate::PropReceipt,
+    pub accent: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::RadioGroup];
+fn radio_group_swiftui_receipt(ir: &RadioGroupIr<'_>) -> RadioGroupReceipt {
+    RadioGroupReceipt {
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        options: crate::emit::swiftui::emit_prop_receipt(&ir.options),
+        direction: crate::emit::swiftui::emit_prop_receipt(&ir.direction),
+        gap: crate::emit::swiftui::emit_prop_receipt(&ir.gap),
+        on_change: crate::emit::swiftui::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::swiftui::emit_prop_receipt(&ir.disabled),
+        accent: crate::emit::swiftui::emit_prop_receipt(&ir.accent),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn radio_group_compose_receipt(ir: &RadioGroupIr<'_>) -> RadioGroupReceipt {
+    RadioGroupReceipt {
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        options: crate::emit::compose::emit_prop_receipt(&ir.options),
+        direction: crate::emit::compose::emit_prop_receipt(&ir.direction),
+        gap: crate::emit::compose::emit_prop_receipt(&ir.gap),
+        on_change: crate::emit::compose::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::compose::emit_prop_receipt(&ir.disabled),
+        accent: crate::emit::compose::emit_prop_receipt(&ir.accent),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+    }
+}
+
+impl RadioGroupComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &RadioGroupIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -38,7 +81,7 @@ impl NativeComponent for RadioGroupComponent {
             disabled,
             accent,
             typography,
-            option_children,
+            option_items,
         } = ir;
         let direction_horizontal = direction
             .base_or_none_keyword()
@@ -49,13 +92,8 @@ impl NativeComponent for RadioGroupComponent {
         let actions = c.actions;
         let node_id = c.node_id;
         let (_raw, state_ref, binding_expr) = emit_swift_state_bind_prop(ctx, bind, "radio-group")?;
-        let opt_pairs: Vec<(&OptionIr<'a>, &NormalizedNode<'a>)> = option_children
-            .iter()
-            .filter_map(|opt| match &opt.kind {
-                ViewIrKind::Option(oir) => Some((oir, opt)),
-                _ => None,
-            })
-            .collect();
+        let opt_pairs: Vec<(&OptionIr<'a>, &ChildItemIr<'a, OptionIr<'a>>)> =
+            option_items.iter().map(|opt| (&opt.ir, opt)).collect();
         let has_rich_options = opt_pairs.iter().any(|(oir, _)| {
             !oir.children.is_empty()
                 || oir.accent.is_present()
@@ -170,7 +208,7 @@ impl NativeComponent for RadioGroupComponent {
             for (idx, (oir, onorm)) in opt_pairs.iter().enumerate() {
                 let (val_lit, dis_expr) = &opt_vals[idx];
                 let sel_expr =
-                    SwiftExpr::binary("==", state_ref.clone(), val_lit.clone()).grouped();
+                    SwiftExpr::ui_binary("==", state_ref.clone(), val_lit.clone()).grouped();
                 let mut then_stmts = vec![SwiftStmt::Assign {
                     target: state_ref.clone(),
                     op: "=",
@@ -222,7 +260,7 @@ impl NativeComponent for RadioGroupComponent {
                                 params: None,
                                 ret_ty: None,
                                 body: vec![SwiftStmt::IfElse {
-                                    cond: SwiftExpr::binary(
+                                    cond: SwiftExpr::ui_binary(
                                         "!=",
                                         state_ref.clone(),
                                         val_lit.clone(),
@@ -265,8 +303,11 @@ impl NativeComponent for RadioGroupComponent {
         };
 
         let mut view = if has_rich_options {
-            let opt_vals =
-                OptionComponent::collect_values_and_disabled_swift(&opt_pairs, ctx, env)?;
+            let opt_vals = {
+                let (vals, _receipts) =
+                    OptionComponent::collect_values_and_disabled_swift(&opt_pairs, ctx, env)?;
+                vals
+            };
             let btns = build_option_buttons(c, &opt_vals)?;
             if let Some(cond) = is_horiz_expr {
                 SwiftView::IfElse {
@@ -278,8 +319,11 @@ impl NativeComponent for RadioGroupComponent {
                 make_stack(direction_horizontal, btns)
             }
         } else if !opt_pairs.is_empty() {
-            let opt_vals =
-                OptionComponent::collect_values_and_disabled_swift(&opt_pairs, ctx, env)?;
+            let opt_vals = {
+                let (vals, _receipts) =
+                    OptionComponent::collect_values_and_disabled_swift(&opt_pairs, ctx, env)?;
+                vals
+            };
             let rg_binding = build_swift_guarded_selection_binding(
                 &state_ref,
                 &binding_expr,
@@ -453,7 +497,7 @@ impl NativeComponent for RadioGroupComponent {
                     SwiftBodyItem::stmt(SwiftStmt::Let {
                         name: "__selected".to_string(),
                         ty: None,
-                        value: SwiftExpr::binary(
+                        value: SwiftExpr::ui_binary(
                             "==",
                             state_ref.clone(),
                             SwiftExpr::sym("__option"),
@@ -469,7 +513,7 @@ impl NativeComponent for RadioGroupComponent {
                                     params: None,
                                     ret_ty: None,
                                     body: vec![SwiftStmt::IfElse {
-                                        cond: SwiftExpr::binary(
+                                        cond: SwiftExpr::ui_binary(
                                             "!=",
                                             state_ref,
                                             SwiftExpr::sym("__option"),
@@ -574,8 +618,8 @@ impl NativeComponent for RadioGroupComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &RadioGroupIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -592,7 +636,7 @@ impl NativeComponent for RadioGroupComponent {
             disabled,
             accent,
             typography,
-            option_children,
+            option_items,
         } = ir;
         let direction_horizontal = direction
             .base_or_none_keyword()
@@ -602,13 +646,8 @@ impl NativeComponent for RadioGroupComponent {
         let node_id = c.node_id;
         let (_raw_name, state_ident) = emit_compose_state_bind_prop(bind, "radio-group")?;
         let state_sym = KotlinExpr::sym(&state_ident);
-        let opt_pairs: Vec<(&OptionIr<'a>, &NormalizedNode<'a>)> = option_children
-            .iter()
-            .filter_map(|opt| match &opt.kind {
-                ViewIrKind::Option(oir) => Some((oir, opt)),
-                _ => None,
-            })
-            .collect();
+        let opt_pairs: Vec<(&OptionIr<'a>, &ChildItemIr<'a, OptionIr<'a>>)> =
+            option_items.iter().map(|opt| (&opt.ir, opt)).collect();
         let options_expr = emit_prop_string_list_kt(&ctx.emit, options, env)?;
         let gap_expr = emit_prop_dp(&ctx.emit, gap, env, KotlinExpr::DpInt(8))?;
         let disabled_expr = emit_prop_bool(&ctx.emit, disabled, env, false)?;
@@ -669,7 +708,7 @@ impl NativeComponent for RadioGroupComponent {
         let body_items = if !opt_pairs.is_empty() {
             let mut items = Vec::with_capacity(opt_pairs.len());
             for (oir, onorm) in &opt_pairs {
-                let op = OptionComponent::resolve_compose_props(
+                let (op, _opt_receipt) = OptionComponent::resolve_compose_props(
                     oir,
                     onorm,
                     &ctx.emit,
@@ -691,7 +730,7 @@ impl NativeComponent for RadioGroupComponent {
                 let mut click_stmts =
                     vec![KotlinStmt::assign(state_sym.clone(), op.opt_val.clone())];
                 click_stmts.extend(on_change_stmts.iter().cloned());
-                let opt_sel = KotlinExpr::binary("==", state_sym.clone(), op.opt_val);
+                let opt_sel = KotlinExpr::ui_binary("==", state_sym.clone(), op.opt_val);
 
                 let mut rb_args = vec![
                     (Some("selected"), ComposeArgValue::Expr(opt_sel.clone())),
@@ -895,7 +934,7 @@ impl NativeComponent for RadioGroupComponent {
                 item_var: "__rgOpt".to_string(),
                 pre_stmts: vec![KotlinStmt::val(
                     "__rgSelected",
-                    KotlinExpr::binary("==", state_sym, KotlinExpr::sym("__rgOpt")),
+                    KotlinExpr::ui_binary("==", state_sym, KotlinExpr::sym("__rgOpt")),
                 )],
                 body: vec![ComposeBodyItem::Node(inner_row)],
                 deps: Vec::new(),
@@ -970,7 +1009,7 @@ impl NativeComponent for RadioGroupComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "radio_group_selection_and_disabled",
             rfl: r##"(app RadioGroupContractApp
@@ -1016,5 +1055,35 @@ impl NativeComponent for RadioGroupComponent {
             swift_must_contain: &[".id(\"sizes\")", ".disabled(locked)"],
             compose_must_contain: &[".testTag(\"sizes\")", "enabled = !(locked)"],
         }]
+    }
+}
+
+impl NativeComponent for RadioGroupComponent {
+    type Ir<'a> = RadioGroupIr<'a>;
+    type Receipt = RadioGroupReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::RadioGroup];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, radio_group_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, radio_group_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

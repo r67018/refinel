@@ -10,13 +10,20 @@ use refinel_core::view_ir::*;
 
 pub struct SpacerComponent;
 
-impl NativeComponent for SpacerComponent {
-    type Ir<'a> = SpacerIr;
+#[derive(Debug, Clone, Copy)]
+pub struct SpacerReceipt {}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Spacer];
+fn spacer_swiftui_receipt(_ir: &SpacerIr) -> SpacerReceipt {
+    SpacerReceipt {}
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn spacer_compose_receipt(_ir: &SpacerIr) -> SpacerReceipt {
+    SpacerReceipt {}
+}
+
+impl SpacerComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &SpacerIr,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -27,13 +34,14 @@ impl NativeComponent for SpacerComponent {
         Ok(SwiftComponentOut::Structural(view))
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &SpacerIr,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
         let SpacerIr = ir;
-        let modifier = c.spacer_modifier(&norm.style)?;
+        let mut modifier = c.spacer_modifier(&norm.style)?;
+        modifier.push_expr_call("testTag", vec![(None, c.test_tag.clone())]);
         let node = ComposeNode::call_single(
             "Spacer",
             vec![(Some("modifier"), ComposeArgValue::Mod(modifier))],
@@ -42,7 +50,7 @@ impl NativeComponent for SpacerComponent {
         Ok(ComposeComponentOut::Structural(node))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "spacer_between_siblings",
             rfl: r##"(app SpacerContractApp
@@ -64,9 +72,37 @@ impl NativeComponent for SpacerComponent {
             ],
             swift_must_contain: &["Spacer(minLength: 0)", ".id(\"gap\")"],
             compose_must_contain: &[
-                "Spacer(modifier = Modifier.weight(1f))",
+                "Spacer(modifier = Modifier.weight(1f).testTag(\"gap\"))",
                 ".testTag(\"bar\")",
             ],
         }]
+    }
+}
+
+impl NativeComponent for SpacerComponent {
+    type Ir<'a> = SpacerIr;
+    type Receipt = SpacerReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Spacer];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &NormalizedNode<'a>,
+        c: &mut SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(SwiftComponentOut, Self::Receipt), CompileError> {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, spacer_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &NormalizedNode<'a>,
+        c: &mut ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(ComposeComponentOut, Self::Receipt), CompileError> {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, spacer_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

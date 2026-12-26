@@ -15,13 +15,74 @@ use refinel_core::view_ir::*;
 
 pub struct TextAreaComponent;
 
-impl NativeComponent for TextAreaComponent {
-    type Ir<'a> = TextAreaIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct TextAreaReceipt {
+    pub placeholder: crate::PropReceipt,
+    pub bind: crate::PropReceipt,
+    pub rows: crate::PropReceipt,
+    pub keyboard_type: crate::PropReceipt,
+    pub max_length: crate::PropReceipt,
+    pub on_change: crate::PropReceipt,
+    pub disabled: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub italic: crate::PropReceipt,
+    pub tabular_nums: crate::PropReceipt,
+    pub line_height: crate::PropReceipt,
+    pub letter_spacing: crate::PropReceipt,
+    pub text_transform: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+    pub align: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::TextArea];
+fn text_area_swiftui_receipt(ir: &TextAreaIr<'_>) -> TextAreaReceipt {
+    TextAreaReceipt {
+        placeholder: crate::emit::swiftui::emit_prop_receipt(&ir.placeholder),
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        rows: crate::emit::swiftui::emit_prop_receipt(&ir.rows),
+        keyboard_type: crate::emit::swiftui::emit_prop_receipt(&ir.keyboard_type),
+        max_length: crate::emit::swiftui::emit_prop_receipt(&ir.max_length),
+        on_change: crate::emit::swiftui::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::swiftui::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        italic: crate::emit::swiftui::emit_prop_receipt(&ir.typography.italic),
+        tabular_nums: crate::emit::swiftui::emit_prop_receipt(&ir.typography.tabular_nums),
+        line_height: crate::emit::swiftui::emit_prop_receipt(&ir.typography.line_height),
+        letter_spacing: crate::emit::swiftui::emit_prop_receipt(&ir.typography.letter_spacing),
+        text_transform: crate::emit::swiftui::emit_prop_receipt(&ir.typography.text_transform),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+        align: crate::emit::swiftui::emit_prop_receipt(&ir.align),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn text_area_compose_receipt(ir: &TextAreaIr<'_>) -> TextAreaReceipt {
+    TextAreaReceipt {
+        placeholder: crate::emit::compose::emit_prop_receipt(&ir.placeholder),
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        rows: crate::emit::compose::emit_prop_receipt(&ir.rows),
+        keyboard_type: crate::emit::compose::emit_prop_receipt(&ir.keyboard_type),
+        max_length: crate::emit::compose::emit_prop_receipt(&ir.max_length),
+        on_change: crate::emit::compose::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::compose::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        italic: crate::emit::compose::emit_prop_receipt(&ir.typography.italic),
+        tabular_nums: crate::emit::compose::emit_prop_receipt(&ir.typography.tabular_nums),
+        line_height: crate::emit::compose::emit_prop_receipt(&ir.typography.line_height),
+        letter_spacing: crate::emit::compose::emit_prop_receipt(&ir.typography.letter_spacing),
+        text_transform: crate::emit::compose::emit_prop_receipt(&ir.typography.text_transform),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+        align: crate::emit::compose::emit_prop_receipt(&ir.align),
+    }
+}
+
+impl TextAreaComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &TextAreaIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -55,9 +116,9 @@ impl NativeComponent for TextAreaComponent {
         let rows_expr = emit_prop_int(ctx, rows, env, SwiftExpr::LitInt(4))?;
         let min_h = match rows_expr {
             SwiftExpr::LitInt(i) => SwiftExpr::LitInt(i.max(1) * 22 + 16),
-            other => SwiftExpr::binary(
+            other => SwiftExpr::ui_binary(
                 "+",
-                SwiftExpr::binary(
+                SwiftExpr::ui_binary(
                     "*",
                     SwiftExpr::call(
                         "Swift.max",
@@ -189,8 +250,8 @@ impl NativeComponent for TextAreaComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &TextAreaIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -303,7 +364,7 @@ impl NativeComponent for TextAreaComponent {
                         ),
                     ),
                     KotlinStmt::IfElse {
-                        cond: KotlinExpr::binary(
+                        cond: KotlinExpr::ui_binary(
                             "!=",
                             KotlinExpr::sym("__trunc"),
                             state_sym.clone(),
@@ -420,7 +481,7 @@ impl NativeComponent for TextAreaComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "multiline_max_length_and_disabled",
             rfl: r##"(app TextAreaContractApp
@@ -465,5 +526,35 @@ impl NativeComponent for TextAreaComponent {
                 "enabled = !(locked)",
             ],
         }]
+    }
+}
+
+impl NativeComponent for TextAreaComponent {
+    type Ir<'a> = TextAreaIr<'a>;
+    type Receipt = TextAreaReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::TextArea];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, text_area_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, text_area_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

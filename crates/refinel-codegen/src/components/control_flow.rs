@@ -15,13 +15,29 @@ use refinel_core::{CompileError, infer_expr_type};
 
 pub struct IfComponent;
 
-impl NativeComponent for IfComponent {
-    type Ir<'a> = IfIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct IfReceipt {
+    pub transition: crate::PropReceipt,
+    pub duration: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::If];
+fn if_swiftui_receipt(ir: &IfIr<'_>) -> IfReceipt {
+    IfReceipt {
+        transition: crate::emit::swiftui::emit_prop_receipt(&ir.transition),
+        duration: crate::emit::swiftui::emit_prop_receipt(&ir.duration),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn if_compose_receipt(ir: &IfIr<'_>) -> IfReceipt {
+    IfReceipt {
+        transition: crate::emit::compose::emit_prop_receipt(&ir.transition),
+        duration: crate::emit::compose::emit_prop_receipt(&ir.duration),
+    }
+}
+
+impl IfComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &IfIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -65,7 +81,7 @@ impl NativeComponent for IfComponent {
             };
             let dur_sec_expr = if duration.is_present() {
                 let d_ms = emit_prop_double(ctx, duration, env, SwiftExpr::LitDouble(dur_ms))?;
-                Some(SwiftExpr::binary(
+                Some(SwiftExpr::ui_binary(
                     "/",
                     as_swift_double(d_ms),
                     SwiftExpr::LitDouble(1000.0),
@@ -159,19 +175,19 @@ impl NativeComponent for IfComponent {
                 })],
             );
             let mut post_id_mods = Vec::new();
-            if let Some(m) = c.state_if_transition_animation(&norm.style)? {
+            if let Some(m) = c.state_if_transition_animation(norm)? {
                 post_id_mods.push(m);
             }
-            Ok(SwiftComponentOut::WithIdAndTail {
-                view,
-                pre_id_mods: Vec::new(),
-                post_id_mods,
-            })
+            // Conditional control flow is layout-transparent (like Compose `key {}` and
+            // Studio's branch passthrough); its `:id` is not a rendered surface.
+            Ok(SwiftComponentOut::Structural(
+                view.with_modifiers(post_id_mods),
+            ))
         }
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &IfIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -189,9 +205,6 @@ impl NativeComponent for IfComponent {
         let env = c.env;
         let key_suffix = c.key_suffix;
         let is_root = c.is_root;
-        let parent_stack = c.parent_stack;
-        let child_scroll_v = c.child_scroll_v;
-        let child_scroll_h = c.child_scroll_h;
         let test_tag = c.test_tag;
         let cond = (*condition)
             .ok_or_else(|| CompileError::Internal("if view node missing condition".to_string()))?;
@@ -252,14 +265,14 @@ impl NativeComponent for IfComponent {
                 multiline: false,
             };
             let it_sym = KotlinExpr::sym("it");
-            let neg_it = KotlinExpr::unary("-", KotlinExpr::sym("it"));
+            let neg_it = KotlinExpr::ui_unary("-", KotlinExpr::sym("it"));
             let (enter_expr, exit_expr) = match tr {
                 "fade" => (
                     KotlinExpr::call("fadeIn", vec![(None, tween_expr())]),
                     KotlinExpr::call("fadeOut", vec![(None, tween_expr())]),
                 ),
                 "scale" => (
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::call(
                             "scaleIn",
@@ -270,7 +283,7 @@ impl NativeComponent for IfComponent {
                         ),
                         KotlinExpr::call("fadeIn", vec![(None, tween_expr())]),
                     ),
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::call(
                             "scaleOut",
@@ -283,7 +296,7 @@ impl NativeComponent for IfComponent {
                     ),
                 ),
                 "slide-up" => (
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::call(
                             "slideInVertically",
@@ -301,7 +314,7 @@ impl NativeComponent for IfComponent {
                         ),
                         KotlinExpr::call("fadeIn", vec![(None, tween_expr())]),
                     ),
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::call(
                             "slideOutVertically",
@@ -321,7 +334,7 @@ impl NativeComponent for IfComponent {
                     ),
                 ),
                 "slide-down" => (
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::call(
                             "slideInVertically",
@@ -339,7 +352,7 @@ impl NativeComponent for IfComponent {
                         ),
                         KotlinExpr::call("fadeIn", vec![(None, tween_expr())]),
                     ),
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::call(
                             "slideOutVertically",
@@ -359,7 +372,7 @@ impl NativeComponent for IfComponent {
                     ),
                 ),
                 "slide-left" => (
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::call(
                             "slideInHorizontally",
@@ -373,7 +386,7 @@ impl NativeComponent for IfComponent {
                         ),
                         KotlinExpr::call("fadeIn", vec![(None, tween_expr())]),
                     ),
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::call(
                             "slideOutHorizontally",
@@ -386,7 +399,7 @@ impl NativeComponent for IfComponent {
                     ),
                 ),
                 "slide-right" => (
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::call(
                             "slideInHorizontally",
@@ -400,7 +413,7 @@ impl NativeComponent for IfComponent {
                         ),
                         KotlinExpr::call("fadeIn", vec![(None, tween_expr())]),
                     ),
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::call(
                             "slideOutHorizontally",
@@ -421,7 +434,7 @@ impl NativeComponent for IfComponent {
             if matches!(tr, "slide-left" | "slide-right") {
                 key_body.push(ComposeBodyItem::stmt(KotlinStmt::val(
                     "__isRtl",
-                    KotlinExpr::binary(
+                    KotlinExpr::ui_binary(
                         "==",
                         KotlinExpr::sym("LocalLayoutDirection.current"),
                         KotlinExpr::sym("LayoutDirection.Rtl"),
@@ -433,24 +446,8 @@ impl NativeComponent for IfComponent {
             })?;
             if let Some(else_child) = else_branch.as_deref() {
                 deps.push(ComposeDep::AnimatedContent);
-                let then_ui = c.lower_norm_child(
-                    then_child,
-                    env,
-                    key_suffix,
-                    is_root,
-                    None,
-                    child_scroll_v,
-                    child_scroll_h,
-                )?;
-                let else_ui = c.lower_norm_child(
-                    else_child,
-                    env,
-                    key_suffix,
-                    is_root,
-                    None,
-                    child_scroll_v,
-                    child_scroll_h,
-                )?;
+                let then_ui = c.lower_norm_child(then_child, env, key_suffix, is_root)?;
+                let else_ui = c.lower_norm_child(else_child, env, key_suffix, is_root)?;
                 key_body.push(ComposeBodyItem::Node(ComposeNode::Call {
                     callee: "AnimatedContent".to_string(),
                     args: vec![
@@ -479,20 +476,12 @@ impl NativeComponent for IfComponent {
                 }));
             } else {
                 deps.push(ComposeDep::AnimatedVisibility);
-                let av_fn = if matches!(parent_stack, Some(ViewKind::VStack | ViewKind::HStack)) {
+                let av_fn = if matches!(norm.placement, Placement::StackItem { .. }) {
                     "AnimatedVisibility"
                 } else {
                     "androidx.compose.animation.AnimatedVisibility"
                 };
-                let then_ui = c.lower_norm_child(
-                    then_child,
-                    env,
-                    key_suffix,
-                    false,
-                    None,
-                    child_scroll_v,
-                    child_scroll_h,
-                )?;
+                let then_ui = c.lower_norm_child(then_child, env, key_suffix, false)?;
                 key_body.push(ComposeBodyItem::Node(ComposeNode::call_multi(
                     av_fn,
                     vec![
@@ -516,25 +505,11 @@ impl NativeComponent for IfComponent {
             let then_child = then_branch.as_deref().ok_or_else(|| {
                 CompileError::Internal("if view node missing then branch".to_string())
             })?;
-            let then_ui = c.lower_norm_child(
-                then_child,
-                env,
-                key_suffix,
-                is_root,
-                parent_stack,
-                child_scroll_v,
-                child_scroll_h,
-            )?;
+            let then_ui = c.lower_norm_child(then_child, env, key_suffix, is_root)?;
             let else_body = if let Some(else_child) = else_branch.as_deref() {
-                Some(vec![ComposeBodyItem::Node(c.lower_norm_child(
-                    else_child,
-                    env,
-                    key_suffix,
-                    is_root,
-                    parent_stack,
-                    child_scroll_v,
-                    child_scroll_h,
-                )?)])
+                Some(vec![ComposeBodyItem::Node(
+                    c.lower_norm_child(else_child, env, key_suffix, is_root)?,
+                )])
             } else {
                 None
             };
@@ -554,7 +529,7 @@ impl NativeComponent for IfComponent {
         }
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "if_branch_switching_and_transition",
             rfl: r##"(app IfContractApp
@@ -581,15 +556,52 @@ impl NativeComponent for IfComponent {
     }
 }
 
-pub struct ForComponent;
-
-impl NativeComponent for ForComponent {
-    type Ir<'a> = ForIr<'a>;
-
-    const KINDS: &'static [ViewKind] = &[ViewKind::For];
+impl NativeComponent for IfComponent {
+    type Ir<'a> = IfIr<'a>;
+    type Receipt = IfReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::If];
 
     fn lower_swiftui<'a>(
         ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, if_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, if_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
+    }
+}
+
+pub struct ForComponent;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ForReceipt {}
+
+fn for_swiftui_receipt(_ir: &ForIr<'_>) -> ForReceipt {
+    ForReceipt {}
+}
+
+fn for_compose_receipt(_ir: &ForIr<'_>) -> ForReceipt {
+    ForReceipt {}
+}
+
+impl ForComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &ForIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -689,8 +701,8 @@ impl NativeComponent for ForComponent {
         }))
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &ForIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -701,9 +713,6 @@ impl NativeComponent for ForComponent {
         let ctx = c.ctx;
         let env = c.env;
         let key_suffix = c.key_suffix;
-        let parent_stack = c.parent_stack;
-        let child_scroll_v = c.child_scroll_v;
-        let child_scroll_h = c.child_scroll_h;
         let node_id = c.node_id;
         let for_loop = (*for_loop)
             .ok_or_else(|| CompileError::Internal("for view node missing loop info".to_string()))?;
@@ -734,15 +743,7 @@ impl NativeComponent for ForComponent {
 
         let res = if let Some(key_expr) = &for_loop.key {
             let key_code = emit_expr(key_expr, &loop_env, None, &ctx.emit)?;
-            let body_ui = c.lower_norm_child(
-                body_norm,
-                &loop_env,
-                Some(&next_suffix),
-                false,
-                parent_stack,
-                child_scroll_v,
-                child_scroll_h,
-            )?;
+            let body_ui = c.lower_norm_child(body_norm, &loop_env, Some(&next_suffix), false)?;
             Ok(ComposeNode::ForIn {
                 pattern: item_ident,
                 iter: items_code,
@@ -760,15 +761,7 @@ impl NativeComponent for ForComponent {
                 deps: vec![ComposeDep::For],
             })
         } else {
-            let body_ui = c.lower_norm_child(
-                body_norm,
-                &loop_env,
-                Some(&next_suffix),
-                false,
-                parent_stack,
-                child_scroll_v,
-                child_scroll_h,
-            )?;
+            let body_ui = c.lower_norm_child(body_norm, &loop_env, Some(&next_suffix), false)?;
             Ok(ComposeNode::ForEachIndexed {
                 iter: items_code,
                 paren_iter: true,
@@ -790,7 +783,7 @@ impl NativeComponent for ForComponent {
         Ok(ComposeComponentOut::Structural(res?))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "for_loop_keyed_rendering",
             rfl: r##"(app ForContractApp
@@ -810,5 +803,35 @@ impl NativeComponent for ForComponent {
             swift_must_contain: &["ForEach("],
             compose_must_contain: &["for (", "key("],
         }]
+    }
+}
+
+impl NativeComponent for ForComponent {
+    type Ir<'a> = ForIr<'a>;
+    type Receipt = ForReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::For];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, for_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, for_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

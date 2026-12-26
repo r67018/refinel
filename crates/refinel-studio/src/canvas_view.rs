@@ -4757,8 +4757,15 @@ pub(crate) fn render_node(
     let tracks_press = node.tracks_press;
     let tracks_focus = node.tracks_focus;
 
+    let tracker_borders =
+        if eff_rotate_deg.abs() > 0.01 || (scale_val(props.get("scale")) - 1.0).abs() > 0.005 {
+            (0.0, 0.0, 0.0, 0.0)
+        } else {
+            gpui_border_layout_widths(&props, corner_radii)
+        };
     let bounds_tracker = canvas(
         move |bounds, _, _| {
+            let bounds = expand_bounds_by_border(bounds, tracker_borders);
             if !node_id.is_empty() {
                 let mut reg = reg_track.borrow_mut();
                 reg.insert_node(
@@ -5905,11 +5912,18 @@ pub(crate) fn render_node(
             }
             if let Some(weight) = flex_val(&props) {
                 d = apply_flex_prop(d, weight, parent_is_hstack);
-            } else if !has_explicit_w && !has_explicit_h {
-                if parent_is_hstack {
-                    d = d.flex_1().min_w_0();
+            } else {
+                let needs_main_axis_flex = if parent_is_hstack {
+                    !has_explicit_w
                 } else {
-                    d = d.flex_1().min_h_0();
+                    !has_explicit_h
+                };
+                if needs_main_axis_flex {
+                    if parent_is_hstack {
+                        d = d.flex_1().min_w_0();
+                    } else {
+                        d = d.flex_1().min_h_0();
+                    }
                 }
             }
             d = apply_size_constraints(d, &props, is_root);
@@ -5934,7 +5948,15 @@ pub(crate) fn render_node(
                 .unwrap_or(16.0)
                 .clamp(6.0, 240.0);
             let size_pt = (base_size_pt * scale).clamp(4.0, 360.0);
-            let line_height_pt = resolved_line_height(&props, base_size_pt);
+            let explicit_line_height = match props.get("line-height") {
+                Some(ResolvedPropValue::Number { value }) if *value > 0.0 => Some(*value as f32),
+                Some(ResolvedPropValue::Percent { value }) if *value > 0.0 => {
+                    Some(base_size_pt * (*value as f32 / 100.0))
+                }
+                _ => None,
+            };
+            let line_height_pt =
+                explicit_line_height.unwrap_or_else(|| resolved_line_height(&props, base_size_pt));
             let letter_spacing = number_val(props.get("letter-spacing")).unwrap_or(0.0);
             let blur_r = number_val(props.get("blur")).unwrap_or(0.0).max(0.0);
             let max_lines = number_val(props.get("max-lines")).map(|v| (v.round() as usize).max(1));
@@ -5970,8 +5992,10 @@ pub(crate) fn render_node(
                 .font_family(family.clone())
                 .font_weight(weight.to_gpui())
                 .text_size(px(size_pt))
-                .line_height(px(line_height_pt))
                 .text_color(fg);
+            if let Some(lh) = explicit_line_height {
+                d = d.line_height(px(lh));
+            }
             d = apply_padding_edges(d, pad);
             d = apply_div_typography_flags(d, italic, tabular_nums);
             d = apply_corner_radii(d, corner_radii);
@@ -6138,16 +6162,17 @@ pub(crate) fn render_node(
                         max_lines: effective_max_lines,
                         hidden: inline_edit.is_some(),
                     });
-                } else if wrap_mode == TextWrap::Wrap {
+                } else if matches!(wrap_mode, TextWrap::Wrap | TextWrap::NoWrap) {
                     let align = rtl_text_align;
                     d = d.child(CanvasWrappedText {
                         text: SharedString::from(text),
                         font_size: px(size_pt),
-                        line_height: px((size_pt * 1.24).max(16.0)),
+                        line_height: explicit_line_height.filter(|_| scale == 1.0).map(px),
                         color: fg,
                         align,
                         hidden: inline_edit.is_some(),
                         flex_grow: icon_name.is_some(),
+                        allow_wrap: wrap_mode == TextWrap::Wrap,
                     });
                 } else {
                     let text_el = div()
@@ -8442,6 +8467,40 @@ fn paint_styled_line(
     }
 }
 
+fn gpui_border_layout_widths(
+    props: &HashMap<String, ResolvedPropValue>,
+    radii: (f32, f32, f32, f32),
+) -> (f32, f32, f32, f32) {
+    if border_style_val(props) != "solid" || has_partial_circular_solid_border(props, radii) {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let (top, right, bottom, left) = resolved_border_widths(props);
+    if top <= 0.0 && right <= 0.0 && bottom <= 0.0 && left <= 0.0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    (top, right, bottom, left)
+}
+
+fn expand_bounds_by_border(
+    bounds: Bounds<Pixels>,
+    borders: (f32, f32, f32, f32),
+) -> Bounds<Pixels> {
+    let (top, right, bottom, left) = borders;
+    if top <= 0.0 && right <= 0.0 && bottom <= 0.0 && left <= 0.0 {
+        return bounds;
+    }
+    Bounds::new(
+        point(
+            px(f32::from(bounds.origin.x) - left),
+            px(f32::from(bounds.origin.y) - top),
+        ),
+        size(
+            px(f32::from(bounds.size.width) + left + right),
+            px(f32::from(bounds.size.height) + top + bottom),
+        ),
+    )
+}
+
 fn apply_solid_border_if_needed(
     mut d: gpui::Stateful<gpui::Div>,
     props: &HashMap<String, ResolvedPropValue>,
@@ -8577,16 +8636,37 @@ pub(crate) fn apply_border_with_rotation(
 struct CanvasWrappedText {
     text: SharedString,
     font_size: Pixels,
-    line_height: Pixels,
+    /// Explicit `:line-height` when present. `None` means natural font metrics
+    /// (matching SwiftUI/Compose default line box height).
+    line_height: Option<Pixels>,
     color: Hsla,
     align: TextAlign,
     hidden: bool,
     flex_grow: bool,
+    allow_wrap: bool,
 }
 
 #[derive(Default)]
 struct CanvasWrappedTextState {
     lines: Vec<WrappedLine>,
+    line_height: Pixels,
+}
+
+impl CanvasWrappedText {
+    fn effective_line_height(
+        explicit: Option<Pixels>,
+        font: &Font,
+        font_size: Pixels,
+        window: &Window,
+    ) -> Pixels {
+        if let Some(lh) = explicit {
+            return lh;
+        }
+        let ts = window.text_system();
+        let font_id = ts.resolve_font(font);
+        let h = f32::from(ts.ascent(font_id, font_size) - ts.descent(font_id, font_size));
+        px(h.max(f32::from(font_size)))
+    }
 }
 
 impl IntoElement for CanvasWrappedText {
@@ -8627,7 +8707,8 @@ impl Element for CanvasWrappedText {
         let text = self.text.clone();
         let font = window.text_style().font();
         let font_size = self.font_size;
-        let line_height = self.line_height;
+        let allow_wrap = self.allow_wrap;
+        let line_height = Self::effective_line_height(self.line_height, &font, font_size, window);
         let color = self.color;
 
         let layout_id = window.request_measured_layout(
@@ -8636,12 +8717,16 @@ impl Element for CanvasWrappedText {
                 if text.is_empty() {
                     return size(px(0.0), line_height);
                 }
-                let wrap_width = known_dimensions.width.or(match available_space.width {
-                    AvailableSpace::Definite(w) if f32::from(w) > 1.0 => Some(w),
-                    AvailableSpace::Definite(_) => None,
-                    AvailableSpace::MinContent => Some(px(1.0)),
-                    AvailableSpace::MaxContent => None,
-                });
+                let wrap_width = if allow_wrap {
+                    known_dimensions.width.or(match available_space.width {
+                        AvailableSpace::Definite(w) if f32::from(w) > 1.0 => Some(w),
+                        AvailableSpace::Definite(_) => None,
+                        AvailableSpace::MinContent => Some(px(1.0)),
+                        AvailableSpace::MaxContent => None,
+                    })
+                } else {
+                    None
+                };
                 let runs = vec![TextRun {
                     len: text.len(),
                     font: font.clone(),
@@ -8671,7 +8756,13 @@ impl Element for CanvasWrappedText {
                 total
             },
         );
-        (layout_id, CanvasWrappedTextState::default())
+        (
+            layout_id,
+            CanvasWrappedTextState {
+                lines: Vec::new(),
+                line_height,
+            },
+        )
     }
 
     fn prepaint(
@@ -8683,12 +8774,18 @@ impl Element for CanvasWrappedText {
         window: &mut Window,
         _cx: &mut App,
     ) {
+        let font = window.text_style().font();
+        state.line_height =
+            Self::effective_line_height(self.line_height, &font, self.font_size, window);
         if self.text.is_empty() {
             state.lines.clear();
             return;
         }
-        let wrap_width = Some((bounds.size.width + px(0.5)).max(px(1.0)));
-        let font = window.text_style().font();
+        let wrap_width = if self.allow_wrap {
+            Some((bounds.size.width + px(0.5)).max(px(1.0)))
+        } else {
+            None
+        };
         let runs = vec![TextRun {
             len: self.text.len(),
             font,
@@ -8719,10 +8816,10 @@ impl Element for CanvasWrappedText {
         }
         let mut y = bounds.origin.y;
         for line in &state.lines {
-            let line_size = line.size(self.line_height);
+            let line_size = line.size(state.line_height);
             let _ = line.paint(
                 point(bounds.origin.x, y),
-                self.line_height,
+                state.line_height,
                 self.align,
                 Some(bounds),
                 window,

@@ -15,13 +15,50 @@ use refinel_core::view_ir::*;
 
 pub struct ToggleComponent;
 
-impl NativeComponent for ToggleComponent {
-    type Ir<'a> = ToggleIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct ToggleReceipt {
+    pub label: crate::PropReceipt,
+    pub bind: crate::PropReceipt,
+    pub on_change: crate::PropReceipt,
+    pub disabled: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+    pub accent: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Toggle];
+fn toggle_swiftui_receipt(ir: &ToggleIr<'_>) -> ToggleReceipt {
+    ToggleReceipt {
+        label: crate::emit::swiftui::emit_prop_receipt(&ir.label),
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        on_change: crate::emit::swiftui::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::swiftui::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+        accent: crate::emit::swiftui::emit_prop_receipt(&ir.accent),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn toggle_compose_receipt(ir: &ToggleIr<'_>) -> ToggleReceipt {
+    ToggleReceipt {
+        label: crate::emit::compose::emit_prop_receipt(&ir.label),
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        on_change: crate::emit::compose::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::compose::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+        accent: crate::emit::compose::emit_prop_receipt(&ir.accent),
+    }
+}
+
+impl ToggleComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &ToggleIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -111,8 +148,8 @@ impl NativeComponent for ToggleComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &ToggleIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -132,8 +169,6 @@ impl NativeComponent for ToggleComponent {
         let ctx = c.ctx;
         let env = c.env;
         let key_suffix = c.key_suffix;
-        let child_scroll_v = c.child_scroll_v;
-        let child_scroll_h = c.child_scroll_h;
         let node_id = c.node_id;
         let label_expr = if label.is_present() {
             Some(emit_prop_string(
@@ -187,15 +222,9 @@ impl NativeComponent for ToggleComponent {
         let mut body_items = Vec::new();
         if !children.is_empty() {
             for child in children {
-                body_items.push(ComposeBodyItem::Node(c.lower_norm_child(
-                    child,
-                    env,
-                    key_suffix,
-                    false,
-                    Some(ViewKind::HStack),
-                    child_scroll_v,
-                    child_scroll_h,
-                )?));
+                body_items.push(ComposeBodyItem::Node(
+                    c.lower_norm_child(child, env, key_suffix, false)?,
+                ));
             }
         } else if let Some(label) = label_expr {
             body_items.push(ComposeBodyItem::Node(ComposeNode::call_single(
@@ -275,7 +304,7 @@ impl NativeComponent for ToggleComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "toggle_binding_and_disabled",
             rfl: r##"(app ToggleContractApp
@@ -315,5 +344,35 @@ impl NativeComponent for ToggleComponent {
             swift_must_contain: &["Toggle(", ".disabled(locked)"],
             compose_must_contain: &["Switch(", "enabled = !(locked)"],
         }]
+    }
+}
+
+impl NativeComponent for ToggleComponent {
+    type Ir<'a> = ToggleIr<'a>;
+    type Receipt = ToggleReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Toggle];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, toggle_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, toggle_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

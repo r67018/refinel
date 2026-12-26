@@ -1934,7 +1934,7 @@ fn compute_vertical_scroll_y(
 
 /// Truncates `text` to at most `max_len` Unicode scalar values (`char`s).
 pub fn truncate_unicode_scalars(text: &str, max_len: usize) -> String {
-    text.chars().take(max_len).collect()
+    refinel_core::interaction::truncate_text_scalars(text, Some(max_len))
 }
 
 /// Replaces `content[start..end]` with `inserted`, enforcing an optional Unicode-scalar

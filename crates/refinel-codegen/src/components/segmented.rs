@@ -16,13 +16,41 @@ use refinel_core::view_ir::*;
 
 pub struct SegmentedComponent;
 
-impl NativeComponent for SegmentedComponent {
-    type Ir<'a> = SegmentedIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct SegmentedReceipt {
+    pub bind: crate::PropReceipt,
+    pub options: crate::PropReceipt,
+    pub on_change: crate::PropReceipt,
+    pub disabled: crate::PropReceipt,
+    pub accent: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Segmented];
+fn segmented_swiftui_receipt(ir: &SegmentedIr<'_>) -> SegmentedReceipt {
+    SegmentedReceipt {
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        options: crate::emit::swiftui::emit_prop_receipt(&ir.options),
+        on_change: crate::emit::swiftui::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::swiftui::emit_prop_receipt(&ir.disabled),
+        accent: crate::emit::swiftui::emit_prop_receipt(&ir.accent),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.color),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn segmented_compose_receipt(ir: &SegmentedIr<'_>) -> SegmentedReceipt {
+    SegmentedReceipt {
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        options: crate::emit::compose::emit_prop_receipt(&ir.options),
+        on_change: crate::emit::compose::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::compose::emit_prop_receipt(&ir.disabled),
+        accent: crate::emit::compose::emit_prop_receipt(&ir.accent),
+        color: crate::emit::compose::emit_prop_receipt(&ir.color),
+    }
+}
+
+impl SegmentedComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &SegmentedIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -36,20 +64,15 @@ impl NativeComponent for SegmentedComponent {
             disabled,
             accent,
             color,
-            option_children,
+            option_items,
         } = ir;
         let ctx = c.ctx;
         let env = c.env;
         let actions = c.actions;
         let node_id = c.node_id;
         let (_raw, state_ref, binding_expr) = emit_swift_state_bind_prop(ctx, bind, "segmented")?;
-        let opt_pairs: Vec<(&OptionIr<'a>, &NormalizedNode<'a>)> = option_children
-            .iter()
-            .filter_map(|opt| match &opt.kind {
-                ViewIrKind::Option(oir) => Some((oir, opt)),
-                _ => None,
-            })
-            .collect();
+        let opt_pairs: Vec<(&OptionIr<'a>, &ChildItemIr<'a, OptionIr<'a>>)> =
+            option_items.iter().map(|opt| (&opt.ir, opt)).collect();
         // Hybrid HStack whenever any option has primitive children OR both :label and :icon
         // (UIKit strips icons and AppKit displays only one of text/image in Picker(.segmented)).
         let needs_hybrid = opt_pairs.iter().any(|(oir, _)| {
@@ -95,13 +118,16 @@ impl NativeComponent for SegmentedComponent {
         let mut emitted_hybrid = false;
         let view = if needs_hybrid {
             emitted_hybrid = true;
-            let opt_vals =
-                OptionComponent::collect_values_and_disabled_swift(&opt_pairs, ctx, env)?;
+            let opt_vals = {
+                let (vals, _receipts) =
+                    OptionComponent::collect_values_and_disabled_swift(&opt_pairs, ctx, env)?;
+                vals
+            };
             let mut hstack_items = Vec::with_capacity(opt_pairs.len());
             for (idx, (oir, onorm)) in opt_pairs.iter().enumerate() {
                 let (val_lit, dis_expr) = &opt_vals[idx];
                 let sel_expr =
-                    SwiftExpr::binary("==", state_ref.clone(), val_lit.clone()).grouped();
+                    SwiftExpr::ui_binary("==", state_ref.clone(), val_lit.clone()).grouped();
                 let mut then_stmts = vec![SwiftStmt::Assign {
                     target: state_ref.clone(),
                     op: "=",
@@ -225,7 +251,7 @@ impl NativeComponent for SegmentedComponent {
                                 params: None,
                                 ret_ty: None,
                                 body: vec![SwiftStmt::IfElse {
-                                    cond: SwiftExpr::binary(
+                                    cond: SwiftExpr::ui_binary(
                                         "!=",
                                         state_ref.clone(),
                                         val_lit.clone(),
@@ -279,8 +305,11 @@ impl NativeComponent for SegmentedComponent {
                 hstack_items,
             )
         } else if !opt_pairs.is_empty() {
-            let opt_vals =
-                OptionComponent::collect_values_and_disabled_swift(&opt_pairs, ctx, env)?;
+            let opt_vals = {
+                let (vals, _receipts) =
+                    OptionComponent::collect_values_and_disabled_swift(&opt_pairs, ctx, env)?;
+                vals
+            };
             let sel_binding = build_swift_guarded_selection_binding(
                 &state_ref,
                 &binding_expr,
@@ -410,8 +439,8 @@ impl NativeComponent for SegmentedComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &SegmentedIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -426,20 +455,15 @@ impl NativeComponent for SegmentedComponent {
             disabled,
             accent,
             color,
-            option_children,
+            option_items,
         } = ir;
         let ctx = c.ctx;
         let env = c.env;
         let node_id = c.node_id;
         let (_raw_name, state_ident) = emit_compose_state_bind_prop(bind, "segmented")?;
         let state_sym = KotlinExpr::sym(&state_ident);
-        let opt_pairs: Vec<(&OptionIr<'a>, &NormalizedNode<'a>)> = option_children
-            .iter()
-            .filter_map(|opt| match &opt.kind {
-                ViewIrKind::Option(oir) => Some((oir, opt)),
-                _ => None,
-            })
-            .collect();
+        let opt_pairs: Vec<(&OptionIr<'a>, &ChildItemIr<'a, OptionIr<'a>>)> =
+            option_items.iter().map(|opt| (&opt.ir, opt)).collect();
         let options_expr = emit_prop_string_list_kt(&ctx.emit, options, env)?;
         let disabled_expr = emit_prop_bool(&ctx.emit, disabled, env, false)?;
         let size =
@@ -500,7 +524,7 @@ impl NativeComponent for SegmentedComponent {
             let count = opt_pairs.len();
             let mut items = Vec::with_capacity(count);
             for (i, (oir, onorm)) in opt_pairs.iter().enumerate() {
-                let op = OptionComponent::resolve_compose_props(
+                let (op, _opt_receipt) = OptionComponent::resolve_compose_props(
                     oir,
                     onorm,
                     &ctx.emit,
@@ -535,7 +559,7 @@ impl NativeComponent for SegmentedComponent {
                 let mut args = vec![
                     (
                         Some("selected"),
-                        ComposeArgValue::Expr(KotlinExpr::binary(
+                        ComposeArgValue::Expr(KotlinExpr::ui_binary(
                             "==",
                             state_sym.clone(),
                             op.opt_val.clone(),
@@ -681,7 +705,7 @@ impl NativeComponent for SegmentedComponent {
             let mut btn_args = vec![
                 (
                     Some("selected"),
-                    ComposeArgValue::Expr(KotlinExpr::binary(
+                    ComposeArgValue::Expr(KotlinExpr::ui_binary(
                         "==",
                         state_sym,
                         KotlinExpr::sym("__segOpt"),
@@ -776,7 +800,7 @@ impl NativeComponent for SegmentedComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "segmented_selection_and_disabled",
             rfl: r##"(app SegmentedContractApp
@@ -822,5 +846,35 @@ impl NativeComponent for SegmentedComponent {
             swift_must_contain: &[".pickerStyle(.segmented)", ".disabled(locked)"],
             compose_must_contain: &[".testTag(\"period\")", "enabled = !(locked)"],
         }]
+    }
+}
+
+impl NativeComponent for SegmentedComponent {
+    type Ir<'a> = SegmentedIr<'a>;
+    type Receipt = SegmentedReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Segmented];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, segmented_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, segmented_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

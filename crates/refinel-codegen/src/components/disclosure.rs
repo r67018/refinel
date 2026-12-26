@@ -1,4 +1,4 @@
-use crate::component_trait::NativeComponent;
+use crate::component_trait::{ChildItemComponent, NativeComponent};
 use crate::compose::ast::{
     ComposeArgValue, ComposeBodyItem, ComposeComponentOut, ComposeDep, ComposeLambda,
     ComposeModChain, ComposeNode, KotlinExpr, KotlinStmt,
@@ -15,13 +15,56 @@ use refinel_core::view_ir::*;
 
 pub struct DisclosureComponent;
 
-impl NativeComponent for DisclosureComponent {
-    type Ir<'a> = DisclosureIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct DisclosureReceipt {
+    pub bind: crate::PropReceipt,
+    pub label: crate::PropReceipt,
+    pub on_change: crate::PropReceipt,
+    pub disabled: crate::PropReceipt,
+    pub icon: crate::PropReceipt,
+    pub gap: crate::PropReceipt,
+    pub accent: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Disclosure];
+fn disclosure_swiftui_receipt(ir: &DisclosureIr<'_>) -> DisclosureReceipt {
+    DisclosureReceipt {
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        label: crate::emit::swiftui::emit_prop_receipt(&ir.label),
+        on_change: crate::emit::swiftui::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::swiftui::emit_prop_receipt(&ir.disabled),
+        icon: crate::emit::swiftui::emit_prop_receipt(&ir.icon),
+        gap: crate::emit::swiftui::emit_prop_receipt(&ir.gap),
+        accent: crate::emit::swiftui::emit_prop_receipt(&ir.accent),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn disclosure_compose_receipt(ir: &DisclosureIr<'_>) -> DisclosureReceipt {
+    DisclosureReceipt {
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        label: crate::emit::compose::emit_prop_receipt(&ir.label),
+        on_change: crate::emit::compose::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::compose::emit_prop_receipt(&ir.disabled),
+        icon: crate::emit::compose::emit_prop_receipt(&ir.icon),
+        gap: crate::emit::compose::emit_prop_receipt(&ir.gap),
+        accent: crate::emit::compose::emit_prop_receipt(&ir.accent),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+    }
+}
+
+impl DisclosureComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &DisclosureIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -96,7 +139,11 @@ impl NativeComponent for DisclosureComponent {
                             params: Some("__new".to_string()),
                             ret_ty: None,
                             body: vec![SwiftStmt::IfElse {
-                                cond: SwiftExpr::binary("!=", state_ref, SwiftExpr::sym("__new")),
+                                cond: SwiftExpr::ui_binary(
+                                    "!=",
+                                    state_ref,
+                                    SwiftExpr::sym("__new"),
+                                ),
                                 then_body: inner,
                                 else_body: None,
                                 inline_single: false,
@@ -140,11 +187,14 @@ impl NativeComponent for DisclosureComponent {
         .with_modifiers(body_mods);
 
         let mut header_accent_override: Option<SwiftExpr> = None;
-        let label_view = if let Some(hdr_norm) = header.as_deref()
-            && let ViewIrKind::DisclosureHeader(hir) = &hdr_norm.kind
-        {
-            let (hdr_view, hdr_acc) =
-                DisclosureHeaderComponent::lower_swift_header(hir, hdr_norm, c, &child_ctx, &size)?;
+        let label_view = if let Some(hdr_item) = header.as_deref() {
+            let (hdr_view, hdr_acc, _hdr_receipt) = DisclosureHeaderComponent::lower_swift_header(
+                &hdr_item.ir,
+                hdr_item,
+                c,
+                &child_ctx,
+                &size,
+            )?;
             header_accent_override = hdr_acc;
             hdr_view
         } else {
@@ -208,8 +258,8 @@ impl NativeComponent for DisclosureComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &DisclosureIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -232,8 +282,6 @@ impl NativeComponent for DisclosureComponent {
         let ctx = c.ctx;
         let env = c.env;
         let key_suffix = c.key_suffix;
-        let child_scroll_v = c.child_scroll_v;
-        let child_scroll_h = c.child_scroll_h;
         let node_id = c.node_id;
         let (_raw_name, state_ident) = emit_compose_state_bind_prop(bind, "disclosure")?;
         let state_sym = KotlinExpr::sym(&state_ident);
@@ -273,7 +321,7 @@ impl NativeComponent for DisclosureComponent {
         }
         let mut toggle_stmts = vec![KotlinStmt::assign(
             state_sym.clone(),
-            KotlinExpr::unary("!", state_sym.clone()),
+            KotlinExpr::ui_unary("!", state_sym.clone()),
         )];
         toggle_stmts.extend(on_change_stmts);
         let (modifier, stamp) = c.container_modifier(&norm.style, true)?;
@@ -289,11 +337,14 @@ impl NativeComponent for DisclosureComponent {
 
         let mut row_body = Vec::new();
         let mut hdr_chevron_tint = chevron_tint.clone();
-        if let Some(hdr_norm) = header.as_deref()
-            && let ViewIrKind::DisclosureHeader(hir) = &hdr_norm.kind
-        {
-            let (hdr_item, hdr_acc, needs_ld) =
-                DisclosureHeaderComponent::lower_compose_header(hir, hdr_norm, c, &chevron_tint)?;
+        if let Some(hdr_child) = header.as_deref() {
+            let (hdr_item, hdr_acc, needs_ld, _hdr_receipt) =
+                DisclosureHeaderComponent::lower_compose_header(
+                    &hdr_child.ir,
+                    hdr_child,
+                    c,
+                    &chevron_tint,
+                )?;
             if needs_ld {
                 deps.push(ComposeDep::LayoutDirection);
             }
@@ -390,15 +441,9 @@ impl NativeComponent for DisclosureComponent {
             ) {
                 continue;
             }
-            content_children.push(ComposeBodyItem::Node(c.lower_norm_child(
-                child,
-                env,
-                key_suffix,
-                false,
-                Some(ViewKind::VStack),
-                child_scroll_v,
-                child_scroll_h,
-            )?));
+            content_children.push(ComposeBodyItem::Node(
+                c.lower_norm_child(child, env, key_suffix, false)?,
+            ));
         }
         let mut body_col_mod = ComposeModChain::new();
         body_col_mod.push_expr_call("fillMaxWidth", vec![]);
@@ -445,7 +490,7 @@ impl NativeComponent for DisclosureComponent {
                 (Some("visible"), ComposeArgValue::Expr(state_sym)),
                 (
                     Some("enter"),
-                    ComposeArgValue::Expr(KotlinExpr::binary(
+                    ComposeArgValue::Expr(KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::call("expandVertically", vec![(None, tween_expr())]),
                         KotlinExpr::call("fadeIn", vec![(None, tween_expr())]),
@@ -453,7 +498,7 @@ impl NativeComponent for DisclosureComponent {
                 ),
                 (
                     Some("exit"),
-                    ComposeArgValue::Expr(KotlinExpr::binary(
+                    ComposeArgValue::Expr(KotlinExpr::ui_binary(
                         "+",
                         KotlinExpr::call("shrinkVertically", vec![(None, tween_expr())]),
                         KotlinExpr::call("fadeOut", vec![(None, tween_expr())]),
@@ -478,7 +523,7 @@ impl NativeComponent for DisclosureComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "disclosure_toggle_and_disabled",
             rfl: r##"(app DisclosureContractApp
@@ -521,12 +566,42 @@ impl NativeComponent for DisclosureComponent {
     }
 }
 
+impl NativeComponent for DisclosureComponent {
+    type Ir<'a> = DisclosureIr<'a>;
+    type Receipt = DisclosureReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Disclosure];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, disclosure_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, disclosure_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
+    }
+}
+
 pub struct DisclosureHeaderComponent;
 
 impl DisclosureHeaderComponent {
-    pub(crate) fn lower_swift_header<'a>(
+    fn lower_swift_header_inner<'a>(
         hir: &DisclosureHeaderIr<'a>,
-        hdr_norm: &NormalizedNode<'a>,
+        hdr_norm: &ChildItemIr<'a, DisclosureHeaderIr<'a>>,
         c: &mut SwiftLowerCtx<'_, 'a>,
         child_ctx: &crate::swiftui::screen::EmitCtx<'a>,
         parent_size: &SwiftExpr,
@@ -557,7 +632,6 @@ impl DisclosureHeaderComponent {
                 .then_some(typography.text_transform),
         };
         let hdr_child_ctx = crate::swiftui::screen::EmitCtx {
-            parent_flex_axis: None,
             inherited_typography: Some(inherited),
             ..*child_ctx
         };
@@ -653,9 +727,21 @@ impl DisclosureHeaderComponent {
         Ok((hstack, hdr_accent))
     }
 
-    pub(crate) fn lower_compose_header<'a>(
+    pub(crate) fn lower_swift_header<'a>(
         hir: &DisclosureHeaderIr<'a>,
-        hdr_norm: &NormalizedNode<'a>,
+        hdr_norm: &ChildItemIr<'a, DisclosureHeaderIr<'a>>,
+        c: &mut SwiftLowerCtx<'_, 'a>,
+        child_ctx: &crate::swiftui::screen::EmitCtx<'a>,
+        parent_size: &SwiftExpr,
+    ) -> Result<(SwiftView, Option<SwiftExpr>, DisclosureHeaderReceipt), CompileError> {
+        let (view, accent) =
+            Self::lower_swift_header_inner(hir, hdr_norm, c, child_ctx, parent_size)?;
+        Ok((view, accent, disclosure_header_swiftui_receipt(hir)))
+    }
+
+    fn lower_compose_header_inner<'a>(
+        hir: &DisclosureHeaderIr<'a>,
+        hdr_norm: &ChildItemIr<'a, DisclosureHeaderIr<'a>>,
         c: &mut ComposeLowerCtx<'_, 'a>,
         parent_chevron_tint: &KotlinExpr,
     ) -> Result<(ComposeBodyItem, Option<KotlinExpr>, bool), CompileError> {
@@ -673,8 +759,6 @@ impl DisclosureHeaderComponent {
         let ctx = c.ctx;
         let env = c.env;
         let key_suffix = c.key_suffix;
-        let scroll_v = c.child_scroll_v;
-        let scroll_h = c.child_scroll_h;
         let hdr_tag = c.emit_test_tag(hdr_norm.id);
         let hdr_gap = emit_prop_dp(&ctx.emit, gap, env, KotlinExpr::DpInt(8))?;
         let hdr_valign = if align.has_state_override() {
@@ -713,15 +797,7 @@ impl DisclosureHeaderComponent {
         let mut hdr_children = Vec::with_capacity(children.len());
         let mut lower_err = None;
         for child in children {
-            match c.lower_norm_child(
-                child,
-                env,
-                key_suffix,
-                false,
-                Some(ViewKind::HStack),
-                scroll_v,
-                scroll_h,
-            ) {
+            match c.lower_norm_child(child, env, key_suffix, false) {
                 Ok(n) => hdr_children.push(ComposeBodyItem::Node(n)),
                 Err(e) => {
                     lower_err = Some(e);
@@ -785,56 +861,74 @@ impl DisclosureHeaderComponent {
     }
 }
 
-impl NativeComponent for DisclosureHeaderComponent {
+#[derive(Debug, Clone, Copy)]
+pub struct DisclosureHeaderReceipt {
+    pub gap: crate::PropReceipt,
+    pub align: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+    pub accent: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+    pub text_transform: crate::PropReceipt,
+}
+
+fn disclosure_header_swiftui_receipt(ir: &DisclosureHeaderIr<'_>) -> DisclosureHeaderReceipt {
+    DisclosureHeaderReceipt {
+        gap: crate::emit::swiftui::emit_prop_receipt(&ir.gap),
+        align: crate::emit::swiftui::emit_prop_receipt(&ir.align),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+        accent: crate::emit::swiftui::emit_prop_receipt(&ir.accent),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+        text_transform: crate::emit::swiftui::emit_prop_receipt(&ir.typography.text_transform),
+    }
+}
+
+fn disclosure_header_compose_receipt(ir: &DisclosureHeaderIr<'_>) -> DisclosureHeaderReceipt {
+    DisclosureHeaderReceipt {
+        gap: crate::emit::compose::emit_prop_receipt(&ir.gap),
+        align: crate::emit::compose::emit_prop_receipt(&ir.align),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+        accent: crate::emit::compose::emit_prop_receipt(&ir.accent),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+        text_transform: crate::emit::compose::emit_prop_receipt(&ir.typography.text_transform),
+    }
+}
+
+impl DisclosureHeaderComponent {
+    pub(crate) fn lower_compose_header<'a>(
+        hir: &DisclosureHeaderIr<'a>,
+        hdr_norm: &ChildItemIr<'a, DisclosureHeaderIr<'a>>,
+        c: &mut ComposeLowerCtx<'_, 'a>,
+        parent_chevron_tint: &KotlinExpr,
+    ) -> Result<
+        (
+            ComposeBodyItem,
+            Option<KotlinExpr>,
+            bool,
+            DisclosureHeaderReceipt,
+        ),
+        CompileError,
+    > {
+        let (item, accent, needs_ld) =
+            Self::lower_compose_header_inner(hir, hdr_norm, c, parent_chevron_tint)?;
+        Ok((
+            item,
+            accent,
+            needs_ld,
+            disclosure_header_compose_receipt(hir),
+        ))
+    }
+}
+
+impl ChildItemComponent for DisclosureHeaderComponent {
     type Ir<'a> = DisclosureHeaderIr<'a>;
-
+    type Receipt = DisclosureHeaderReceipt;
     const KINDS: &'static [ViewKind] = &[ViewKind::DisclosureHeader];
-
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
-        _norm: &NormalizedNode<'a>,
-        _c: &mut SwiftLowerCtx<'_, 'a>,
-    ) -> Result<SwiftComponentOut, CompileError> {
-        let DisclosureHeaderIr {
-            gap,
-            align,
-            accent,
-            typography,
-            children,
-        } = ir;
-        if gap.is_present()
-            || align.is_present()
-            || accent.is_present()
-            || typography.size.is_present()
-            || !children.is_empty()
-        {
-            // Consumed inside DisclosureComponent::lower_swiftui.
-        }
-        Ok(SwiftComponentOut::Structural(SwiftView::None))
-    }
-
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
-        _norm: &NormalizedNode<'a>,
-        _c: &mut ComposeLowerCtx<'_, 'a>,
-    ) -> Result<ComposeComponentOut, CompileError> {
-        let DisclosureHeaderIr {
-            gap,
-            align,
-            accent,
-            typography,
-            children,
-        } = ir;
-        if gap.is_present()
-            || align.is_present()
-            || accent.is_present()
-            || typography.size.is_present()
-            || !children.is_empty()
-        {
-            // Consumed inside DisclosureComponent::lower_compose.
-        }
-        Ok(ComposeComponentOut::Structural(ComposeNode::Empty))
-    }
 
     fn contract_tests() -> &'static [ComponentContract] {
         &[ComponentContract {

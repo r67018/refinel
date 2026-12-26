@@ -1,7 +1,7 @@
 use crate::component_trait::NativeComponent;
 use crate::compose::ast::{
-    ComposeArgValue, ComposeComponentOut, ComposeDep, ComposeLambda, ComposeNode, KotlinExpr,
-    KotlinStmt,
+    ComposeArgValue, ComposeBodyItem, ComposeComponentOut, ComposeDep, ComposeLambda, ComposeNode,
+    KotlinExpr, KotlinStmt,
 };
 use crate::compose::pipeline::ComposeLowerCtx;
 use crate::contract::{ComponentContract, ContractStep};
@@ -13,13 +13,32 @@ use refinel_core::view_ir::*;
 
 pub struct ProgressComponent;
 
-impl NativeComponent for ProgressComponent {
-    type Ir<'a> = ProgressIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct ProgressReceipt {
+    pub value: crate::PropReceipt,
+    pub max: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Progress];
+fn progress_swiftui_receipt(ir: &ProgressIr<'_>) -> ProgressReceipt {
+    ProgressReceipt {
+        value: crate::emit::swiftui::emit_prop_receipt(&ir.value),
+        max: crate::emit::swiftui::emit_prop_receipt(&ir.max),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.color),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn progress_compose_receipt(ir: &ProgressIr<'_>) -> ProgressReceipt {
+    ProgressReceipt {
+        value: crate::emit::compose::emit_prop_receipt(&ir.value),
+        max: crate::emit::compose::emit_prop_receipt(&ir.max),
+        color: crate::emit::compose::emit_prop_receipt(&ir.color),
+    }
+}
+
+impl ProgressComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &ProgressIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -80,8 +99,8 @@ impl NativeComponent for ProgressComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &ProgressIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -104,7 +123,7 @@ impl NativeComponent for ProgressComponent {
             KotlinExpr::sym("RefinelTokens.defaultForeground"),
         )?;
         let (modifier, stamp) = c.leaf_modifier(&norm.style, None)?;
-        let ratio = KotlinExpr::binary(
+        let ratio = KotlinExpr::ui_binary(
             "/",
             val_expr.grouped(),
             max_expr
@@ -119,7 +138,10 @@ impl NativeComponent for ProgressComponent {
                 (None, KotlinExpr::LitFloat(1.0)),
             ],
         );
-        let out = ComposeNode::call_multi(
+        // Material3's LinearProgressIndicator expands its semantics bounds to a
+        // 24dp touch target around the 4dp track. Wrap it in a Box carrying the
+        // node modifiers so the `:id` probe measures the actual surface box.
+        let bar = ComposeNode::call_multi(
             "LinearProgressIndicator",
             vec![
                 (
@@ -129,15 +151,20 @@ impl NativeComponent for ProgressComponent {
                     )])),
                 ),
                 (Some("color"), ComposeArgValue::Expr(color_expr)),
-                (Some("modifier"), ComposeArgValue::Mod(modifier)),
             ],
             None,
             vec![ComposeDep::Progress],
         );
+        let out = ComposeNode::call_multi(
+            "Box",
+            vec![(Some("modifier"), ComposeArgValue::Mod(modifier))],
+            Some(vec![ComposeBodyItem::Node(bar)]),
+            vec![ComposeDep::Box],
+        );
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "progress_dynamic_value_and_max",
             rfl: r##"(app ProgressContractApp
@@ -167,5 +194,35 @@ impl NativeComponent for ProgressComponent {
             swift_must_contain: &["ProgressView(", ".id(\"bar\")"],
             compose_must_contain: &["LinearProgressIndicator(", ".testTag(\"bar\")"],
         }]
+    }
+}
+
+impl NativeComponent for ProgressComponent {
+    type Ir<'a> = ProgressIr<'a>;
+    type Receipt = ProgressReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Progress];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, progress_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, progress_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

@@ -109,6 +109,46 @@ public class ComposeTypecheckWorker {
                 String diag = Base64.getEncoder().encodeToString(testOut.toByteArray());
                 realOut.println(exitCode + "\t" + diag);
                 realOut.flush();
+            } else if ("RUN_MAIN".equals(cmd)) {
+                String outDir = parts[1];
+                String mainClass = parts[2];
+                List<String> cliArgs = new ArrayList<>();
+                cliArgs.add("-Xplugin=" + pluginJar);
+                cliArgs.add("-classpath");
+                cliArgs.add(fullCp);
+                cliArgs.add("-no-stdlib");
+                cliArgs.add("-jvm-target");
+                cliArgs.add("17");
+                cliArgs.add("-Werror");
+                cliArgs.add("-d");
+                cliArgs.add(outDir);
+                for (int i = 3; i < parts.length; i++) {
+                    cliArgs.add(parts[i]);
+                }
+                ByteArrayOutputStream compileOut = new ByteArrayOutputStream();
+                PrintStream compilePs = new PrintStream(compileOut, true, "UTF-8");
+                ExitCode code = compiler.exec(compilePs, cliArgs.toArray(new String[0]));
+                compilePs.flush();
+                if (code != ExitCode.OK) {
+                    String diag = Base64.getEncoder().encodeToString(compileOut.toByteArray());
+                    realOut.println(code.getCode() + "\t" + diag);
+                    realOut.flush();
+                    continue;
+                }
+                String javaBin = System.getProperty("java.home") + "/bin/java";
+                ProcessBuilder pb = new ProcessBuilder(javaBin, "-cp", outDir + java.io.File.pathSeparator + fullCp, mainClass);
+                pb.redirectErrorStream(true);
+                Process proc = pb.start();
+                ByteArrayOutputStream runOut = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = proc.getInputStream().read(buf)) > 0) {
+                    runOut.write(buf, 0, n);
+                }
+                int exit = proc.waitFor();
+                String diag = Base64.getEncoder().encodeToString(runOut.toByteArray());
+                realOut.println(exit + "\t" + diag);
+                realOut.flush();
             } else {
                 String msg = "unknown command: " + cmd;
                 realOut.println("3\t" + Base64.getEncoder().encodeToString(msg.getBytes(StandardCharsets.UTF_8)));
@@ -168,8 +208,8 @@ impl Drop for InitLockGuard {
 static WORKER_POOL: OnceLock<Option<WorkerPool>> = OnceLock::new();
 static BUNDLE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-fn require_compose_typecheck() -> bool {
-    std::env::var("REFINEL_REQUIRE_COMPOSE_TYPECHECK").as_deref() == Ok("1")
+pub fn allow_skip_native_tests() -> bool {
+    std::env::var("REFINEL_ALLOW_SKIP_NATIVE_TESTS").as_deref() == Ok("1")
 }
 
 fn repo_root() -> PathBuf {
@@ -392,13 +432,13 @@ fn discover_toolchain() -> Option<Toolchain> {
     }
 
     if !missing.is_empty() {
-        if require_compose_typecheck() {
-            panic!(
-                "REFINEL_REQUIRE_COMPOSE_TYPECHECK=1 but missing required tool(s): {}",
-                missing.join(", ")
-            );
+        if allow_skip_native_tests() {
+            return None;
         }
-        return None;
+        panic!(
+            "missing required native test tool(s): {} (set REFINEL_ALLOW_SKIP_NATIVE_TESTS=1 to skip explicitly)",
+            missing.join(", ")
+        );
     }
 
     let (java_home, java_bin, javac_bin) = jdk.unwrap();
@@ -448,6 +488,40 @@ fn all_cp_entries_exist(cp: &str) -> bool {
     !cp.is_empty() && std::env::split_paths(cp).all(|p| !p.as_os_str().is_empty() && p.exists())
 }
 
+fn robo_dep_dir_has_required_jars(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut has_sdk34 = false;
+    let mut has_sdk35 = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.ends_with(".jar") || !entry.path().is_file() {
+            continue;
+        }
+        if name.starts_with("android-all-instrumented-14-") {
+            has_sdk34 = true;
+        } else if name.starts_with("android-all-instrumented-15-") {
+            has_sdk35 = true;
+        }
+    }
+    has_sdk34 && has_sdk35
+}
+
+fn test_classpath_has_native_runtime(cp: &str) -> bool {
+    std::env::split_paths(cp).any(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with("nativeruntime-dist-compat-") && name.ends_with(".jar")
+            })
+    })
+}
+
 fn parse_config_file(
     path: &Path,
 ) -> Option<(String, String, String, String, String, String, String)> {
@@ -489,7 +563,8 @@ fn parse_config_file(
         && all_cp_entries_exist(&plugin)
         && all_cp_entries_exist(&test_classpath)
         && all_cp_entries_exist(&test_compile_classpath)
-        && Path::new(&robo_dep_dir).is_dir()
+        && test_classpath_has_native_runtime(&test_classpath)
+        && robo_dep_dir_has_required_jars(Path::new(&robo_dep_dir))
     {
         Some((
             boot,
@@ -540,13 +615,13 @@ fn resolve_config(tc: &Toolchain) -> ResolvedConfig {
     let sdk_bytes = tc.android_sdk.to_string_lossy().as_bytes().to_vec();
     let fingerprint = fnv1a_hex(&[&root_gradle, &mod_gradle, &props, &sdk_bytes]);
 
-    let config_path = cache_dir.join(format!("config-v3-{fingerprint}.txt"));
+    let config_path = cache_dir.join(format!("config-v4-{fingerprint}.txt"));
     let (boot, classpath, compiler_cp, plugin_cp, test_cp, test_compile_cp, robo_dep_dir) =
         match parse_config_file(&config_path) {
             Some(parsed) => parsed,
             None => {
                 let tmp_path = cache_dir.join(format!(
-                    "config-v3-{fingerprint}.{}.tmp",
+                    "config-v4-{fingerprint}.{}.tmp",
                     std::process::id()
                 ));
                 let _ = std::fs::remove_file(&tmp_path);
@@ -854,6 +929,52 @@ pub fn try_compose_typecheck_bundle(
     Some(result)
 }
 
+#[allow(dead_code)]
+pub fn try_run_kotlin_main_batch(
+    files: &BTreeMap<String, String>,
+    main_class: &str,
+) -> Option<Result<String, String>> {
+    let pool = worker_pool()?;
+    let id = BUNDLE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("refinel_kotlin_main_{}_{}", std::process::id(), id));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let src_dir = tmp_dir.join("src");
+    let cls_dir = tmp_dir.join("classes");
+    std::fs::create_dir_all(&src_dir).expect("create kotlin main src dir");
+    std::fs::create_dir_all(&cls_dir).expect("create kotlin main classes dir");
+    let mut kt_paths = Vec::new();
+    for (name, content) in files {
+        if name.ends_with(".kt") {
+            let p = src_dir.join(name);
+            std::fs::write(&p, content).expect("write kotlin main source");
+            kt_paths.push(p);
+        }
+    }
+    let mut req = format!("RUN_MAIN\t{}\t{}", cls_dir.to_string_lossy(), main_class);
+    for p in &kt_paths {
+        req.push('\t');
+        req.push_str(&p.to_string_lossy());
+    }
+    req.push('\n');
+    let result = match send_worker_request(pool, &req) {
+        Ok((code_str, diag)) => {
+            if code_str == "0" {
+                Ok(diag)
+            } else {
+                Err(format!(
+                    "kotlin batch exited with code {code_str}:\n{}",
+                    diag.trim()
+                ))
+            }
+        }
+        Err(err) => Err(err),
+    };
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Some(result)
+}
+
+#[allow(dead_code)]
 pub fn compose_typecheck_bundle(files: &BTreeMap<String, String>, label: &str) {
     if let Some(Err(err)) = try_compose_typecheck_bundle(files) {
         panic!("compose typecheck failed for {label}:\n{err}");
@@ -963,6 +1084,15 @@ fn kotlin_ident(raw: &str) -> String {
         format!("`{out}`")
     } else {
         out
+    }
+}
+
+#[allow(dead_code)]
+fn kotlin_long_lit(value: i64) -> String {
+    if value == i64::MIN {
+        "Long.MIN_VALUE".to_string()
+    } else {
+        format!("{value}L")
     }
 }
 
@@ -1100,8 +1230,9 @@ fn generate_compose_contract_test(
                 );
                 let _ = writeln!(
                     body,
-                    "        rule.runOnIdle {{ store.{}State.value = {value} }}; rule.waitForIdle()",
-                    kotlin_ident(state)
+                    "        rule.runOnIdle {{ store.{}State.value = {} }}; rule.waitForIdle()",
+                    kotlin_ident(state),
+                    kotlin_long_lit(value)
                 );
             }
             ContractStep::SetFloat { state, value } => {
@@ -1145,7 +1276,8 @@ fn generate_compose_contract_test(
                 );
                 let _ = writeln!(
                     body,
-                    "        rule.waitForIdle(); assertEquals(\"step {idx} state '{state}'\", {expected}, store.{}State.value)",
+                    "        rule.waitForIdle(); assertEquals(\"step {idx} state '{state}'\", {}, store.{}State.value)",
+                    kotlin_long_lit(expected),
                     kotlin_ident(state)
                 );
             }
@@ -1358,10 +1490,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "en-rUS-w800dp-h800dp-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ContractHarnessTest {{
     private val composeRule = createComposeRule()
 
@@ -1467,10 +1601,11 @@ class ContractHarnessTest {{
                 rule.onAllNodes(hdrMatcher, useUnmergedTree = true)[0].performClick()
             }}
         }} else {{
-            val nodes = rule.onAllNodes(matcher, useUnmergedTree = true).fetchSemanticsNodes()
+            val checkboxMatcher = (matcher or hasAnyAncestor(matcher)) and isToggleable()
+            val nodes = rule.onAllNodes(checkboxMatcher, useUnmergedTree = true).fetchSemanticsNodes()
             assertTrue("step $step ToggleControl('$id'): checkbox node not found", nodes.isNotEmpty())
             if (!isNodeOrAncestorDisabled(nodes[0])) {{
-                rule.onAllNodes(matcher, useUnmergedTree = true)[0].performClick()
+                rule.onAllNodes(checkboxMatcher, useUnmergedTree = true)[0].performClick()
             }}
         }}
         advanceAndIdle(450L)
@@ -1721,6 +1856,25 @@ class ContractHarnessTest {{
     }}
 
     @Test
+    fun nativeGraphicsMeasuresRealTextWidth() {{
+        rule.setContent {{
+            androidx.compose.material3.Text(
+                "Hello",
+                fontSize = androidx.compose.ui.unit.TextUnit(
+                    16f,
+                    androidx.compose.ui.unit.TextUnitType.Sp,
+                ),
+            )
+        }}
+        rule.waitForIdle()
+        val width = rule.onNodeWithText("Hello").fetchSemanticsNode().boundsInRoot.width
+        assertTrue(
+            "expected Robolectric NATIVE graphics to measure real font width > 20px, got $width",
+            width > 20f,
+        )
+    }}
+
+    @Test
     fun runContract() {{
 {store_decl}        {screen_call}
         rule.waitForIdle()
@@ -1741,12 +1895,12 @@ pub fn run_compose_contract(
         return;
     }
     let Some(pool) = worker_pool() else {
-        if require_compose_typecheck() {
-            panic!(
-                "REFINEL_REQUIRE_COMPOSE_TYPECHECK=1 but Compose Robolectric pool unavailable for '{label}'"
-            );
+        if allow_skip_native_tests() {
+            return;
         }
-        return;
+        panic!(
+            "Compose Robolectric pool unavailable for '{label}' (set REFINEL_ALLOW_SKIP_NATIVE_TESTS=1 to skip explicitly)"
+        );
     };
     let id = BUNDLE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pkg_leaf = format!("run_{}_{}", std::process::id(), id);
@@ -1808,5 +1962,85 @@ pub fn run_compose_contract(
         Err(err) => {
             panic!("Compose Robolectric contract '{label}' worker error: {err}");
         }
+    }
+}
+
+/// Compiles a batch of already-packaged Kotlin sources with a single
+/// `K2JVMCompiler` invocation and runs the given JUnit/Robolectric test class,
+/// returning the test stdout on success.
+#[allow(dead_code)]
+pub fn try_run_compose_parity_batch(
+    sources: &[(String, String)],
+    test_fqcn: &str,
+    test_src: &str,
+    label: &str,
+) -> Option<Result<String, String>> {
+    let pool = worker_pool()?;
+    let id = BUNDLE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "refinel_compose_parity_{}_{}",
+        std::process::id(),
+        id
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let src_dir = tmp_dir.join("src");
+    std::fs::create_dir_all(&src_dir).expect("create compose parity src dir");
+
+    // Reused worker JVMs keep previously loaded classes in their classloaders,
+    // so every parity batch gets a unique package namespace (including its
+    // generated case classes and sealed route hierarchy).
+    let ns = format!("refinel.parity.b{id}.");
+    let rewrite_ns = |text: &str| text.replace("refinel.parity.", &ns);
+    let mut kt_paths = Vec::new();
+    for (rel, content) in sources {
+        let p = src_dir.join(rel);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).expect("create compose parity source parent");
+        }
+        std::fs::write(&p, rewrite_ns(content)).expect("write compose parity source");
+        kt_paths.push(p);
+    }
+    let (pkg, simple) = test_fqcn
+        .rsplit_once('.')
+        .unwrap_or(("refinel.parity.batch", test_fqcn));
+    let unique_simple = format!("{simple}_{}_{}", std::process::id(), id);
+    let unique_fqcn = format!("{}.{unique_simple}", rewrite_ns(pkg));
+    let owned_test_src = rewrite_ns(test_src).replace(simple, &unique_simple);
+    let test_path = src_dir.join("ParityHarnessTest.kt");
+    std::fs::write(&test_path, &owned_test_src).expect("write ParityHarnessTest.kt");
+    kt_paths.push(test_path);
+
+    let (slot_idx, mut slot) = acquire_slot(pool);
+    if slot.is_none() {
+        *slot = Some(spawn_worker(&pool.config, slot_idx));
+    }
+    let slot_classes_dir = slot
+        .as_ref()
+        .expect("worker initialized")
+        .slot_classes_dir
+        .clone();
+    let mut req = format!(
+        "RUN_CONTRACT\t{}\t{}",
+        slot_classes_dir.to_string_lossy(),
+        unique_fqcn
+    );
+    for p in &kt_paths {
+        req.push('\t');
+        req.push_str(&p.to_string_lossy());
+    }
+    req.push('\n');
+
+    let result = send_on_slot(&mut slot, &req);
+    let _ = std::fs::remove_dir_all(slot_classes_dir.join("refinel/parity"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    match result {
+        Ok((code, diag)) if code == "0" => Some(Ok(diag)),
+        Ok((code, diag)) => Some(Err(format!(
+            "Compose parity batch '{label}' failed (code {code}):\n{}\n--- TEST HARNESS ---\n{owned_test_src}",
+            diag.trim()
+        ))),
+        Err(err) => Some(Err(format!(
+            "Compose parity batch '{label}' worker error: {err}"
+        ))),
     }
 }

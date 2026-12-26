@@ -1,4 +1,4 @@
-use crate::component_trait::NativeComponent;
+use crate::component_trait::{ChildItemComponent, NativeComponent};
 use crate::compose::ast::{
     ComposeArgValue, ComposeBodyItem, ComposeComponentOut, ComposeDep, ComposeLambda, ComposeMod,
     ComposeModChain, ComposeNode, KotlinArg, KotlinExpr, KotlinStmt, KotlinWhenCond,
@@ -16,13 +16,56 @@ use std::collections::HashMap;
 
 pub struct SelectComponent;
 
-impl NativeComponent for SelectComponent {
-    type Ir<'a> = SelectIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct SelectReceipt {
+    pub bind: crate::PropReceipt,
+    pub options: crate::PropReceipt,
+    pub placeholder: crate::PropReceipt,
+    pub on_change: crate::PropReceipt,
+    pub disabled: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+    pub accent: crate::PropReceipt,
+    pub align: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Select];
+fn select_swiftui_receipt(ir: &SelectIr<'_>) -> SelectReceipt {
+    SelectReceipt {
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        options: crate::emit::swiftui::emit_prop_receipt(&ir.options),
+        placeholder: crate::emit::swiftui::emit_prop_receipt(&ir.placeholder),
+        on_change: crate::emit::swiftui::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::swiftui::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+        accent: crate::emit::swiftui::emit_prop_receipt(&ir.accent),
+        align: crate::emit::swiftui::emit_prop_receipt(&ir.align),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn select_compose_receipt(ir: &SelectIr<'_>) -> SelectReceipt {
+    SelectReceipt {
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        options: crate::emit::compose::emit_prop_receipt(&ir.options),
+        placeholder: crate::emit::compose::emit_prop_receipt(&ir.placeholder),
+        on_change: crate::emit::compose::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::compose::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+        accent: crate::emit::compose::emit_prop_receipt(&ir.accent),
+        align: crate::emit::compose::emit_prop_receipt(&ir.align),
+    }
+}
+
+impl SelectComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &SelectIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -38,20 +81,15 @@ impl NativeComponent for SelectComponent {
             accent,
             align,
             typography,
-            option_children,
+            option_items,
         } = ir;
         let ctx = c.ctx;
         let env = c.env;
         let actions = c.actions;
         let node_id = c.node_id;
         let (_raw, state_ref, binding_expr) = emit_swift_state_bind_prop(ctx, bind, "select")?;
-        let opt_pairs: Vec<(&OptionIr<'a>, &NormalizedNode<'a>)> = option_children
-            .iter()
-            .filter_map(|opt| match &opt.kind {
-                ViewIrKind::Option(oir) => Some((oir, opt)),
-                _ => None,
-            })
-            .collect();
+        let opt_pairs: Vec<(&OptionIr<'a>, &ChildItemIr<'a, OptionIr<'a>>)> =
+            option_items.iter().map(|opt| (&opt.ir, opt)).collect();
         let needs_menu = opt_pairs.iter().any(|(oir, _)| {
             !oir.children.is_empty()
                 || oir.icon.is_present()
@@ -91,8 +129,11 @@ impl NativeComponent for SelectComponent {
         let mut emitted_via_menu = false;
         let view = if needs_menu {
             emitted_via_menu = true;
-            let opt_vals =
-                OptionComponent::collect_values_and_disabled_swift(&opt_pairs, ctx, env)?;
+            let opt_vals = {
+                let (vals, _receipts) =
+                    OptionComponent::collect_values_and_disabled_swift(&opt_pairs, ctx, env)?;
+                vals
+            };
             let mut menu_items = Vec::with_capacity(opt_pairs.len());
             for (idx, (oir, onorm)) in opt_pairs.iter().enumerate() {
                 let (val_lit, dis_expr) = &opt_vals[idx];
@@ -109,7 +150,7 @@ impl NativeComponent for SelectComponent {
                     oir, onorm, c, &child_ctx, typography, &size, &font_expr, &fg,
                 )?;
                 hstack_items.push(SwiftBodyItem::View(SwiftView::IfElse {
-                    cond: SwiftExpr::binary("==", state_ref.clone(), val_lit.clone()),
+                    cond: SwiftExpr::ui_binary("==", state_ref.clone(), val_lit.clone()),
                     then_body: vec![SwiftBodyItem::View(SwiftView::call(
                         "Image",
                         vec![(
@@ -127,7 +168,11 @@ impl NativeComponent for SelectComponent {
                             params: None,
                             ret_ty: None,
                             body: vec![SwiftStmt::IfElse {
-                                cond: SwiftExpr::binary("!=", state_ref.clone(), val_lit.clone()),
+                                cond: SwiftExpr::ui_binary(
+                                    "!=",
+                                    state_ref.clone(),
+                                    val_lit.clone(),
+                                ),
                                 then_body: then_stmts,
                                 else_body: None,
                                 inline_single: false,
@@ -158,7 +203,7 @@ impl NativeComponent for SelectComponent {
                     env,
                 )?;
                 summary_stmts.push(SwiftStmt::IfElse {
-                    cond: SwiftExpr::binary("==", state_ref.clone(), val_lit.clone()),
+                    cond: SwiftExpr::ui_binary("==", state_ref.clone(), val_lit.clone()),
                     then_body: vec![SwiftStmt::Return(Some(display))],
                     else_body: None,
                     inline_single: true,
@@ -275,8 +320,11 @@ impl NativeComponent for SelectComponent {
                 hang_modifiers: false,
             }
         } else if !opt_pairs.is_empty() {
-            let opt_vals =
-                OptionComponent::collect_values_and_disabled_swift(&opt_pairs, ctx, env)?;
+            let opt_vals = {
+                let (vals, _receipts) =
+                    OptionComponent::collect_values_and_disabled_swift(&opt_pairs, ctx, env)?;
+                vals
+            };
             let sel_binding = build_swift_guarded_selection_binding(
                 &state_ref,
                 &binding_expr,
@@ -446,8 +494,8 @@ impl NativeComponent for SelectComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &SelectIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -464,20 +512,15 @@ impl NativeComponent for SelectComponent {
             accent,
             align,
             typography,
-            option_children,
+            option_items,
         } = ir;
         let ctx = c.ctx;
         let env = c.env;
         let node_id = c.node_id;
         let (_raw_name, state_ident) = emit_compose_state_bind_prop(bind, "select")?;
         let state_sym = KotlinExpr::sym(&state_ident);
-        let opt_pairs: Vec<(&OptionIr<'a>, &NormalizedNode<'a>)> = option_children
-            .iter()
-            .filter_map(|opt| match &opt.kind {
-                ViewIrKind::Option(oir) => Some((oir, opt)),
-                _ => None,
-            })
-            .collect();
+        let opt_pairs: Vec<(&OptionIr<'a>, &ChildItemIr<'a, OptionIr<'a>>)> =
+            option_items.iter().map(|opt| (&opt.ir, opt)).collect();
         let options_expr = emit_prop_string_list_kt(&ctx.emit, options, env)?;
         let placeholder_expr = emit_prop_string(
             &ctx.emit,
@@ -634,7 +677,7 @@ impl NativeComponent for SelectComponent {
         let mut menu_items = Vec::new();
         if !opt_pairs.is_empty() {
             for (oir, onorm) in &opt_pairs {
-                let op = OptionComponent::resolve_compose_props(
+                let (op, _opt_receipt) = OptionComponent::resolve_compose_props(
                     oir,
                     onorm,
                     &ctx.emit,
@@ -667,7 +710,7 @@ impl NativeComponent for SelectComponent {
                     &oir.icon,
                     KotlinExpr::DpInt(18),
                     KotlinExpr::if_else(
-                        KotlinExpr::binary("==", state_sym.clone(), op.opt_val.clone()),
+                        KotlinExpr::ui_binary("==", state_sym.clone(), op.opt_val.clone()),
                         op.opt_accent.clone(),
                         op.opt_fg.clone(),
                     ),
@@ -688,7 +731,7 @@ impl NativeComponent for SelectComponent {
                         (
                             Some("fontWeight"),
                             KotlinExpr::if_else(
-                                KotlinExpr::binary("==", state_sym.clone(), op.opt_val.clone()),
+                                KotlinExpr::ui_binary("==", state_sym.clone(), op.opt_val.clone()),
                                 KotlinExpr::sym("FontWeight.SemiBold"),
                                 op.opt_weight,
                             ),
@@ -697,7 +740,7 @@ impl NativeComponent for SelectComponent {
                         (
                             Some("color"),
                             KotlinExpr::if_else(
-                                KotlinExpr::binary("==", state_sym.clone(), op.opt_val),
+                                KotlinExpr::ui_binary("==", state_sym.clone(), op.opt_val),
                                 op.opt_accent,
                                 op.opt_fg,
                             ),
@@ -766,7 +809,7 @@ impl NativeComponent for SelectComponent {
                                                 (
                                                     Some("fontWeight"),
                                                     KotlinExpr::if_else(
-                                                        KotlinExpr::binary(
+                                                        KotlinExpr::ui_binary(
                                                             "==",
                                                             KotlinExpr::sym("__opt"),
                                                             state_sym.clone(),
@@ -779,7 +822,7 @@ impl NativeComponent for SelectComponent {
                                                 (
                                                     Some("color"),
                                                     KotlinExpr::if_else(
-                                                        KotlinExpr::binary(
+                                                        KotlinExpr::ui_binary(
                                                             "==",
                                                             KotlinExpr::sym("__opt"),
                                                             state_sym,
@@ -816,7 +859,7 @@ impl NativeComponent for SelectComponent {
             args: vec![
                 (
                     Some("expanded"),
-                    ComposeArgValue::Expr(KotlinExpr::binary(
+                    ComposeArgValue::Expr(KotlinExpr::ui_binary(
                         "&&",
                         KotlinExpr::sym(&expanded_var),
                         KotlinExpr::not_grouped(disabled_expr),
@@ -874,7 +917,7 @@ impl NativeComponent for SelectComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "select_options_binding_and_disabled",
             rfl: r##"(app SelectContractApp
@@ -923,6 +966,36 @@ impl NativeComponent for SelectComponent {
     }
 }
 
+impl NativeComponent for SelectComponent {
+    type Ir<'a> = SelectIr<'a>;
+    type Receipt = SelectReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Select];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, select_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, select_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
+    }
+}
+
 pub(crate) struct ComposeOptionProps {
     pub(crate) opt_val: KotlinExpr,
     pub(crate) opt_tag: KotlinExpr,
@@ -941,8 +1014,8 @@ pub(crate) struct ComposeOptionProps {
 pub struct OptionComponent;
 
 impl OptionComponent {
-    pub(crate) fn collect_values_and_disabled_swift<'a>(
-        opts: &[(&OptionIr<'a>, &'a NormalizedNode<'a>)],
+    fn collect_values_and_disabled_swift_inner<'a>(
+        opts: &[(&OptionIr<'a>, &'a ChildItemIr<'a, OptionIr<'a>>)],
         ctx: &crate::swiftui::screen::EmitCtx<'a>,
         env: &HashMap<&'a str, ValueType>,
     ) -> Result<Vec<(SwiftExpr, Option<SwiftExpr>)>, CompileError> {
@@ -964,6 +1037,20 @@ impl OptionComponent {
             out.push((val_expr, dis_expr));
         }
         Ok(out)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn collect_values_and_disabled_swift<'a>(
+        opts: &[(&OptionIr<'a>, &'a ChildItemIr<'a, OptionIr<'a>>)],
+        ctx: &crate::swiftui::screen::EmitCtx<'a>,
+        env: &HashMap<&'a str, ValueType>,
+    ) -> Result<(Vec<(SwiftExpr, Option<SwiftExpr>)>, Vec<OptionReceipt>), CompileError> {
+        let vals = Self::collect_values_and_disabled_swift_inner(opts, ctx, env)?;
+        let receipts = opts
+            .iter()
+            .map(|(oir, _)| option_swiftui_receipt(oir))
+            .collect();
+        Ok((vals, receipts))
     }
 
     pub(crate) fn emit_summary_label_swift<'a>(
@@ -1056,7 +1143,7 @@ impl OptionComponent {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_swift_option_content<'a>(
         oir: &OptionIr<'a>,
-        _onorm: &NormalizedNode<'a>,
+        _onorm: &ChildItemIr<'a, OptionIr<'a>>,
         c: &mut SwiftLowerCtx<'_, 'a>,
         child_ctx: &crate::swiftui::screen::EmitCtx<'a>,
         parent_typo: &ResolvedTypographySpec<'a>,
@@ -1161,9 +1248,9 @@ impl OptionComponent {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resolve_compose_props<'a>(
+    fn resolve_compose_props_inner<'a>(
         oir: &OptionIr<'a>,
-        onorm: &NormalizedNode<'a>,
+        onorm: &ChildItemIr<'a, OptionIr<'a>>,
         emit: &crate::compose::usage::EmitCtx<'a>,
         env: &HashMap<&'a str, ValueType>,
         c: &ComposeLowerCtx<'_, 'a>,
@@ -1181,7 +1268,7 @@ impl OptionComponent {
         let opt_tag = c.emit_test_tag(onorm.id);
         let opt_dis = if oir.disabled.is_present() {
             let d = emit_prop_bool(emit, &oir.disabled, env, false)?;
-            KotlinExpr::binary("||", parent_disabled.clone().grouped(), d.grouped())
+            KotlinExpr::ui_binary("||", parent_disabled.clone().grouped(), d.grouped())
         } else {
             parent_disabled.clone()
         };
@@ -1246,6 +1333,38 @@ impl OptionComponent {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_compose_props<'a>(
+        oir: &OptionIr<'a>,
+        onorm: &ChildItemIr<'a, OptionIr<'a>>,
+        emit: &crate::compose::usage::EmitCtx<'a>,
+        env: &HashMap<&'a str, ValueType>,
+        c: &ComposeLowerCtx<'_, 'a>,
+        parent_disabled: &KotlinExpr,
+        parent_size: &KotlinExpr,
+        parent_weight: &KotlinExpr,
+        parent_family: &KotlinExpr,
+        parent_fg: &KotlinExpr,
+        parent_accent: &KotlinExpr,
+        parent_text_transform: &StatefulProp<'a>,
+    ) -> Result<(ComposeOptionProps, OptionReceipt), CompileError> {
+        let out = Self::resolve_compose_props_inner(
+            oir,
+            onorm,
+            emit,
+            env,
+            c,
+            parent_disabled,
+            parent_size,
+            parent_weight,
+            parent_family,
+            parent_fg,
+            parent_accent,
+            parent_text_transform,
+        )?;
+        Ok((out, option_compose_receipt(oir)))
+    }
+
     pub(crate) fn emit_compose_children<'a>(
         oir: &OptionIr<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
@@ -1253,20 +1372,12 @@ impl OptionComponent {
     ) -> Result<Vec<ComposeBodyItem>, CompileError> {
         let env = c.env;
         let key_suffix = c.key_suffix;
-        let scroll_v = c.child_scroll_v;
-        let scroll_h = c.child_scroll_h;
         if oir.children.len() > 1 {
             let mut row_items = Vec::with_capacity(oir.children.len());
             for child in &oir.children {
-                row_items.push(ComposeBodyItem::Node(c.lower_norm_child(
-                    child,
-                    env,
-                    key_suffix,
-                    false,
-                    Some(ViewKind::HStack),
-                    scroll_v,
-                    scroll_h,
-                )?));
+                row_items.push(ComposeBodyItem::Node(
+                    c.lower_norm_child(child, env, key_suffix, false)?,
+                ));
             }
             Ok(vec![ComposeBodyItem::Node(ComposeNode::Call {
                 callee: "Row".to_string(),
@@ -1294,66 +1405,59 @@ impl OptionComponent {
                 env,
                 key_suffix,
                 false,
-                None,
-                scroll_v,
-                scroll_h,
             )?)])
         }
     }
 }
 
-impl NativeComponent for OptionComponent {
+#[derive(Debug, Clone, Copy)]
+pub struct OptionReceipt {
+    pub value: crate::PropReceipt,
+    pub label: crate::PropReceipt,
+    pub icon: crate::PropReceipt,
+    pub disabled: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub text_transform: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+    pub accent: crate::PropReceipt,
+}
+
+pub(crate) fn option_swiftui_receipt(ir: &OptionIr<'_>) -> OptionReceipt {
+    OptionReceipt {
+        value: crate::emit::swiftui::emit_prop_receipt(&ir.value),
+        label: crate::emit::swiftui::emit_prop_receipt(&ir.label),
+        icon: crate::emit::swiftui::emit_prop_receipt(&ir.icon),
+        disabled: crate::emit::swiftui::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        text_transform: crate::emit::swiftui::emit_prop_receipt(&ir.typography.text_transform),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+        accent: crate::emit::swiftui::emit_prop_receipt(&ir.accent),
+    }
+}
+
+pub(crate) fn option_compose_receipt(ir: &OptionIr<'_>) -> OptionReceipt {
+    OptionReceipt {
+        value: crate::emit::compose::emit_prop_receipt(&ir.value),
+        label: crate::emit::compose::emit_prop_receipt(&ir.label),
+        icon: crate::emit::compose::emit_prop_receipt(&ir.icon),
+        disabled: crate::emit::compose::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        text_transform: crate::emit::compose::emit_prop_receipt(&ir.typography.text_transform),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+        accent: crate::emit::compose::emit_prop_receipt(&ir.accent),
+    }
+}
+
+impl ChildItemComponent for OptionComponent {
     type Ir<'a> = OptionIr<'a>;
-
+    type Receipt = OptionReceipt;
     const KINDS: &'static [ViewKind] = &[ViewKind::Option];
-
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
-        _norm: &NormalizedNode<'a>,
-        _c: &mut SwiftLowerCtx<'_, 'a>,
-    ) -> Result<SwiftComponentOut, CompileError> {
-        let OptionIr {
-            value,
-            label,
-            icon,
-            disabled,
-            accent,
-            typography,
-            children,
-        } = ir;
-        let _has_content = value.is_present()
-            || label.is_present()
-            || icon.is_present()
-            || disabled.is_present()
-            || accent.is_present()
-            || typography.size.is_present()
-            || !children.is_empty();
-        Ok(SwiftComponentOut::Structural(SwiftView::None))
-    }
-
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
-        _norm: &NormalizedNode<'a>,
-        _c: &mut ComposeLowerCtx<'_, 'a>,
-    ) -> Result<ComposeComponentOut, CompileError> {
-        let OptionIr {
-            value,
-            label,
-            icon,
-            disabled,
-            accent,
-            typography,
-            children,
-        } = ir;
-        let _has_content = value.is_present()
-            || label.is_present()
-            || icon.is_present()
-            || disabled.is_present()
-            || accent.is_present()
-            || typography.size.is_present()
-            || !children.is_empty();
-        Ok(ComposeComponentOut::Structural(ComposeNode::Empty))
-    }
 
     fn contract_tests() -> &'static [ComponentContract] {
         &[ComponentContract {

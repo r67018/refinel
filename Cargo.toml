@@ -8,6 +8,7 @@ members = [
     "crates/refinel-studio",
     "crates/refinel-cli",
     "crates/refinel-codegen",
+    "crates/refinel-parity",
 ]
 
 [workspace.package]

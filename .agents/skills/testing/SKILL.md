@@ -56,7 +56,27 @@ nix develop --command cargo test --workspace
 nix develop --command cargo test -p refinel-codegen --test contract_tests -- --exact contract::<component>
 ```
 
-Compose コンパイル検証を必須化したい場合は `REFINEL_REQUIRE_COMPOSE_TYPECHECK=1` を付ける。
+Compose / SwiftUI のネイティブ検証は既定で必須。ツールチェーン欠落時に明示的にスキップする場合のみ `REFINEL_ALLOW_SKIP_NATIVE_TESTS=1` を付ける。
+
+### 3環境・5描画実装のヘッドレスパリティ検証
+
+Studio GPUI・SwiftUI codegen（macOS / Mac Catalyst）・Compose codegen・Swift `RefinelDevKit`・Android `RefinelDevKit` の一括検証は次で実行する。
+
+```sh
+nix develop --command cargo test -p refinel-parity
+```
+
+`catalyst_and_devkit_parity` が Tier A/B の座標・ID・状態一致、Catalyst の `RefinelAppStore` アクション／画面遷移、`examples/visual_parity.rfl` の4画面を自動 Tier B で検証する。
+
+### 視覚検証用の代表画面 `examples/visual_parity.rfl`
+
+ライト／ダーク両テーマで非スクロール表示を確認する代表4画面（`SurfaceAndType` / `InteractiveControls` / `LayoutAndGrid` / `RtlAndModal`）を持つ。Studio の UI テストでは `select_screen` で各画面へ切り替えて撮影する。SwiftUI ホストでは一時コピーを `refinel dev` に渡して `CounterDevApp --ws-url` を起動する。
+
+```sh
+cp examples/visual_parity.rfl /tmp/refinel-visual-parity.rfl
+target/debug/refinel verify examples/visual_parity.rfl --target swiftui
+target/debug/refinel verify examples/visual_parity.rfl --target compose
+```
 
 ### `.rfl` サンプルと CLI 検証
 

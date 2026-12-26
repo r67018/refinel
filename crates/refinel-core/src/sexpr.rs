@@ -413,16 +413,21 @@ pub fn escape_string(s: &str) -> String {
 }
 
 pub fn format_number(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < (i64::MAX as f64) {
-        format!("{}", value as i64)
-    } else {
-        let mut s = format!("{value:.4}");
-        while s.contains('.') && s.ends_with('0') {
-            s.pop();
-        }
-        if s.ends_with('.') {
-            s.pop();
-        }
-        s
+    if !value.is_finite() || value == 0.0 {
+        return "0".to_string();
     }
+    if value.fract() == 0.0 && value.abs() < 9_223_372_036_854_775_000.0 {
+        return format!("{}", value as i64);
+    }
+    let mut s = format!("{value:.4}");
+    while s.contains('.') && s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    if s == "-0" {
+        s = "0".to_string();
+    }
+    s
 }

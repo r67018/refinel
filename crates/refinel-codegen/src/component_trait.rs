@@ -15,6 +15,7 @@ use refinel_core::view_ir::NormalizedNode;
 /// and Compose imports / `@OptIn` flags are collected directly from the returned AST.
 pub trait NativeComponent {
     type Ir<'a>;
+    type Receipt;
 
     const KINDS: &'static [ViewKind];
 
@@ -22,13 +23,24 @@ pub trait NativeComponent {
         ir: &Self::Ir<'a>,
         node: &NormalizedNode<'a>,
         ctx: &mut SwiftLowerCtx<'_, 'a>,
-    ) -> Result<SwiftComponentOut, CompileError>;
+    ) -> Result<(SwiftComponentOut, Self::Receipt), CompileError>;
 
     fn lower_compose<'a>(
         ir: &Self::Ir<'a>,
         node: &NormalizedNode<'a>,
         ctx: &mut ComposeLowerCtx<'_, 'a>,
-    ) -> Result<ComposeComponentOut, CompileError>;
+    ) -> Result<(ComposeComponentOut, Self::Receipt), CompileError>;
+
+    fn contract_tests() -> &'static [ComponentContract];
+}
+
+/// Registration trait for child-item / overlay components whose lowering is
+/// co-located with their owning parent control.
+pub trait ChildItemComponent {
+    type Ir<'a>;
+    type Receipt;
+
+    const KINDS: &'static [ViewKind];
 
     fn contract_tests() -> &'static [ComponentContract];
 }

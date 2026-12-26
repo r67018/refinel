@@ -232,6 +232,14 @@ pub enum SwiftExpr {
         lhs: Box<SwiftExpr>,
         rhs: Box<SwiftExpr>,
     },
+    LogicalAnd {
+        lhs: Box<SwiftExpr>,
+        rhs: Box<SwiftExpr>,
+    },
+    LogicalOr {
+        lhs: Box<SwiftExpr>,
+        rhs: Box<SwiftExpr>,
+    },
     Ternary {
         cond: Box<SwiftExpr>,
         then_expr: Box<SwiftExpr>,
@@ -312,16 +320,30 @@ impl SwiftExpr {
         }
     }
 
-    pub fn unary(op: &'static str, expr: SwiftExpr) -> Self {
+    pub fn ui_unary(op: &'static str, expr: SwiftExpr) -> Self {
         Self::Unary {
             op,
             expr: Box::new(expr),
         }
     }
 
-    pub fn binary(op: &'static str, lhs: SwiftExpr, rhs: SwiftExpr) -> Self {
+    pub fn ui_binary(op: &'static str, lhs: SwiftExpr, rhs: SwiftExpr) -> Self {
         Self::Binary {
             op,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        }
+    }
+
+    pub fn logical_and(lhs: SwiftExpr, rhs: SwiftExpr) -> Self {
+        Self::LogicalAnd {
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        }
+    }
+
+    pub fn logical_or(lhs: SwiftExpr, rhs: SwiftExpr) -> Self {
+        Self::LogicalOr {
             lhs: Box::new(lhs),
             rhs: Box::new(rhs),
         }
@@ -369,7 +391,13 @@ impl SwiftExpr {
     pub fn render_at(&self, indent: usize) -> String {
         match self {
             Self::LitStr(s) => swift_string_literal(s),
-            Self::LitInt(i) => i.to_string(),
+            Self::LitInt(i) => {
+                if *i == i64::MIN {
+                    "Int.min".to_string()
+                } else {
+                    i.to_string()
+                }
+            }
             Self::LitFloat(f) => format_number(*f),
             Self::LitDouble(f) => format_swift_double_lit(*f),
             Self::LitDecimal(v, places) => format_decimal(*v as f32, *places),
@@ -513,6 +541,8 @@ impl SwiftExpr {
                     format!("{} {op} {}", render_lhs(lhs), render_rhs(rhs))
                 }
             }
+            Self::LogicalAnd { lhs, rhs } => render_swift_logical("&&", lhs, rhs, indent),
+            Self::LogicalOr { lhs, rhs } => render_swift_logical("||", lhs, rhs, indent),
             Self::Ternary {
                 cond,
                 then_expr,
@@ -547,6 +577,30 @@ impl SwiftExpr {
             }
         }
     }
+}
+
+fn render_swift_logical(
+    op: &'static str,
+    lhs: &SwiftExpr,
+    rhs: &SwiftExpr,
+    indent: usize,
+) -> String {
+    let is_same = |e: &SwiftExpr| match e {
+        SwiftExpr::LogicalAnd { .. } => op == "&&",
+        SwiftExpr::LogicalOr { .. } => op == "||",
+        _ => false,
+    };
+    let lhs_s = if is_same(lhs) || matches!(lhs, SwiftExpr::Unary { op: "!", .. }) {
+        lhs.render_at(indent)
+    } else {
+        lhs.render_sub_at(indent)
+    };
+    let rhs_s = if matches!(rhs, SwiftExpr::Unary { op: "!", .. }) {
+        rhs.render_at(indent)
+    } else {
+        rhs.render_sub_at(indent)
+    };
+    format!("{lhs_s} {op} {rhs_s}")
 }
 
 fn render_swift_args(args: &[SwiftArg], indent: usize) -> String {
@@ -1688,13 +1742,13 @@ mod tests {
 
     #[test]
     fn swift_expr_precedence_renders_sub_expressions_safely() {
-        let expr = SwiftExpr::binary(
+        let expr = SwiftExpr::ui_binary(
             "*",
-            SwiftExpr::binary("+", SwiftExpr::sym("a"), SwiftExpr::LitInt(1)),
+            SwiftExpr::ui_binary("+", SwiftExpr::sym("a"), SwiftExpr::LitInt(1)),
             SwiftExpr::LitInt(2),
         );
         assert_eq!(expr.render(), "(a + 1) * 2");
-        let neg = SwiftExpr::unary("!", SwiftExpr::sym("locked"));
+        let neg = SwiftExpr::ui_unary("!", SwiftExpr::sym("locked"));
         assert_eq!(neg.render(), "!locked");
     }
 }

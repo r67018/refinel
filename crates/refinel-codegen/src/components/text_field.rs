@@ -13,13 +13,77 @@ use refinel_core::view_ir::*;
 
 pub struct TextFieldComponent;
 
-impl NativeComponent for TextFieldComponent {
-    type Ir<'a> = TextFieldIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct TextFieldReceipt {
+    pub placeholder: crate::PropReceipt,
+    pub bind: crate::PropReceipt,
+    pub on_submit: crate::PropReceipt,
+    pub on_change: crate::PropReceipt,
+    pub ime_action: crate::PropReceipt,
+    pub keyboard_type: crate::PropReceipt,
+    pub max_length: crate::PropReceipt,
+    pub disabled: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub italic: crate::PropReceipt,
+    pub tabular_nums: crate::PropReceipt,
+    pub line_height: crate::PropReceipt,
+    pub letter_spacing: crate::PropReceipt,
+    pub text_transform: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+    pub align: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::TextField];
+fn text_field_swiftui_receipt(ir: &TextFieldIr<'_>) -> TextFieldReceipt {
+    TextFieldReceipt {
+        placeholder: crate::emit::swiftui::emit_prop_receipt(&ir.placeholder),
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        on_submit: crate::emit::swiftui::emit_prop_receipt(&ir.on_submit),
+        on_change: crate::emit::swiftui::emit_prop_receipt(&ir.on_change),
+        ime_action: crate::emit::swiftui::emit_prop_receipt(&ir.ime_action),
+        keyboard_type: crate::emit::swiftui::emit_prop_receipt(&ir.keyboard_type),
+        max_length: crate::emit::swiftui::emit_prop_receipt(&ir.max_length),
+        disabled: crate::emit::swiftui::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        italic: crate::emit::swiftui::emit_prop_receipt(&ir.typography.italic),
+        tabular_nums: crate::emit::swiftui::emit_prop_receipt(&ir.typography.tabular_nums),
+        line_height: crate::emit::swiftui::emit_prop_receipt(&ir.typography.line_height),
+        letter_spacing: crate::emit::swiftui::emit_prop_receipt(&ir.typography.letter_spacing),
+        text_transform: crate::emit::swiftui::emit_prop_receipt(&ir.typography.text_transform),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+        align: crate::emit::swiftui::emit_prop_receipt(&ir.align),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn text_field_compose_receipt(ir: &TextFieldIr<'_>) -> TextFieldReceipt {
+    TextFieldReceipt {
+        placeholder: crate::emit::compose::emit_prop_receipt(&ir.placeholder),
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        on_submit: crate::emit::compose::emit_prop_receipt(&ir.on_submit),
+        on_change: crate::emit::compose::emit_prop_receipt(&ir.on_change),
+        ime_action: crate::emit::compose::emit_prop_receipt(&ir.ime_action),
+        keyboard_type: crate::emit::compose::emit_prop_receipt(&ir.keyboard_type),
+        max_length: crate::emit::compose::emit_prop_receipt(&ir.max_length),
+        disabled: crate::emit::compose::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        italic: crate::emit::compose::emit_prop_receipt(&ir.typography.italic),
+        tabular_nums: crate::emit::compose::emit_prop_receipt(&ir.typography.tabular_nums),
+        line_height: crate::emit::compose::emit_prop_receipt(&ir.typography.line_height),
+        letter_spacing: crate::emit::compose::emit_prop_receipt(&ir.typography.letter_spacing),
+        text_transform: crate::emit::compose::emit_prop_receipt(&ir.typography.text_transform),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+        align: crate::emit::compose::emit_prop_receipt(&ir.align),
+    }
+}
+
+impl TextFieldComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &TextFieldIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -114,8 +178,8 @@ impl NativeComponent for TextFieldComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &TextFieldIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -255,7 +319,7 @@ impl NativeComponent for TextFieldComponent {
                         ),
                     ),
                     KotlinStmt::IfElse {
-                        cond: KotlinExpr::binary(
+                        cond: KotlinExpr::ui_binary(
                             "!=",
                             KotlinExpr::sym("__trunc"),
                             state_sym.clone(),
@@ -415,7 +479,7 @@ impl NativeComponent for TextFieldComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "input_max_length_submit_and_disabled",
             rfl: r##"(app TextFieldContractApp
@@ -467,5 +531,35 @@ impl NativeComponent for TextFieldComponent {
                 "enabled = !(locked)",
             ],
         }]
+    }
+}
+
+impl NativeComponent for TextFieldComponent {
+    type Ir<'a> = TextFieldIr<'a>;
+    type Receipt = TextFieldReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::TextField];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, text_field_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, text_field_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

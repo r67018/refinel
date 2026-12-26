@@ -924,13 +924,13 @@ public struct RefinelNodeRenderer: View {
                     heightPercent: heightPercentVal,
                     shadow: shadowVal,
                     isRoot: isRoot,
+                    nodeId: node.id,
                     props: props
                 ),
                 props: props,
                 sourceID: node.sourceId ?? node.id
             )
             gesturedText
-                .id(node.id)
 
         case "span":
             EmptyView()
@@ -1011,6 +1011,7 @@ public struct RefinelNodeRenderer: View {
             .disabled(disabled)
             .opacity(disabled ? 0.5 : 1.0)
             .id(node.id)
+            .padding(RefinelRendererHelpers.resolvedMarginEdges(props).edgeInsets)
 
         case "if":
             if let activeChild = node.children.first {
@@ -1251,11 +1252,12 @@ public struct RefinelNodeRenderer: View {
                 }
             }
             applyHostGestures(
-                labeledImage.padding(marginInsets.edgeInsets),
+                labeledImage,
                 props: props,
                 sourceID: node.sourceId ?? node.id
             )
             .id(node.id)
+            .padding(marginInsets.edgeInsets)
 
         case "icon":
             let iconData = iconDataValue(props["icon"]) ?? RefinelIconData(name: "circle")
@@ -1272,6 +1274,7 @@ public struct RefinelNodeRenderer: View {
                 heightPercent: isRoot ? nil : percentValue(props["height"]),
                 shadow: numberValue(props["shadow"]),
                 isRoot: isRoot,
+                nodeId: node.id,
                 props: props
             )
             applyHostGestures(
@@ -1279,7 +1282,6 @@ public struct RefinelNodeRenderer: View {
                 props: props,
                 sourceID: node.sourceId ?? node.id
             )
-            .id(node.id)
 
         case "toggle":
             let label = stringValue(props["label"]) ?? ""
@@ -1330,9 +1332,9 @@ public struct RefinelNodeRenderer: View {
                 heightPercent: isRoot ? nil : percentValue(props["height"]),
                 shadow: numberValue(props["shadow"]),
                 isRoot: isRoot,
+                nodeId: node.id,
                 props: props
             )
-            .id(node.id)
 
         case "checkbox":
             let label = stringValue(props["label"]) ?? ""
@@ -1409,9 +1411,9 @@ public struct RefinelNodeRenderer: View {
                 heightPercent: isRoot ? nil : percentValue(props["height"]),
                 shadow: numberValue(props["shadow"]),
                 isRoot: isRoot,
+                nodeId: node.id,
                 props: props
             )
-            .id(node.id)
 
         case "slider":
             let bound = stateBindValue(props["bind"])
@@ -1457,9 +1459,9 @@ public struct RefinelNodeRenderer: View {
                 heightPercent: isRoot ? nil : percentValue(props["height"]),
                 shadow: numberValue(props["shadow"]),
                 isRoot: isRoot,
+                nodeId: node.id,
                 props: props
             )
-            .id(node.id)
 
         case "select":
             let bound = stateBindValue(props["bind"])
@@ -1636,9 +1638,9 @@ public struct RefinelNodeRenderer: View {
                 heightPercent: isRoot ? nil : percentValue(props["height"]),
                 shadow: numberValue(props["shadow"]),
                 isRoot: isRoot,
+                nodeId: node.id,
                 props: props
             )
-            .id(node.id)
 
         case "date-picker":
             let bound = stateBindValue(props["bind"])
@@ -1686,9 +1688,9 @@ public struct RefinelNodeRenderer: View {
                 heightPercent: isRoot ? nil : percentValue(props["height"]),
                 shadow: numberValue(props["shadow"]),
                 isRoot: isRoot,
+                nodeId: node.id,
                 props: props
             )
-            .id(node.id)
 
         case "text-area":
             let bound = stateBindValue(props["bind"])
@@ -1829,9 +1831,9 @@ public struct RefinelNodeRenderer: View {
                 heightPercent: isRoot ? nil : percentValue(props["height"]),
                 shadow: numberValue(props["shadow"]),
                 isRoot: isRoot,
+                nodeId: node.id,
                 props: props
             )
-            .id(node.id)
 
         case "progress":
             // `progress` intentionally does NOT support `:bg`.
@@ -1861,9 +1863,9 @@ public struct RefinelNodeRenderer: View {
                 heightPercent: isRoot ? nil : percentValue(progressProps["height"]),
                 shadow: numberValue(progressProps["shadow"]),
                 isRoot: isRoot,
+                nodeId: node.id,
                 props: progressProps
             )
-            .id(node.id)
 
         case "segmented":
             let bound = stateBindValue(props["bind"])
@@ -2023,9 +2025,9 @@ public struct RefinelNodeRenderer: View {
                 heightPercent: isRoot ? nil : percentValue(props["height"]),
                 shadow: numberValue(props["shadow"]),
                 isRoot: isRoot,
+                nodeId: node.id,
                 props: props
             )
-            .id(node.id)
 
         case "stepper":
             let bound = stateBindValue(props["bind"])
@@ -2087,9 +2089,9 @@ public struct RefinelNodeRenderer: View {
                 heightPercent: isRoot ? nil : percentValue(props["height"]),
                 shadow: numberValue(props["shadow"]),
                 isRoot: isRoot,
+                nodeId: node.id,
                 props: props
             )
-            .id(node.id)
 
         case "link":
             let urlStr = (stringValue(props["url"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2148,9 +2150,9 @@ public struct RefinelNodeRenderer: View {
                 heightPercent: isRoot ? nil : percentValue(props["height"]),
                 shadow: numberValue(props["shadow"]),
                 isRoot: isRoot,
+                nodeId: node.id,
                 props: props
             )
-            .id(node.id)
 
         case "tabs":
             let bound = stateBindValue(props["bind"])
@@ -2298,6 +2300,59 @@ public struct RefinelNodeRenderer: View {
             .labelsHidden()
             .tint(accent)
 
+            let customTabHeader = HStack(spacing: 0) {
+                ForEach(Array(tabNodes.enumerated()), id: \.element.id) { _, tabNode in
+                    let tProps = resolvedProps(for: tabNode)
+                    let tabValue = stringValue(tProps["value"]) ?? ""
+                    let rawTabLabel = stringValue(tProps["label"]) ?? ""
+                    let tabLabel = RefinelRendererHelpers.applyTextTransform(
+                        rawTabLabel.isEmpty ? tabValue : rawTabLabel,
+                        props: tProps,
+                        fallbackProps: props
+                    )
+                    let tabIconData = iconDataValue(tProps["icon"])
+                    let tabDisabled = boolValue(tProps["disabled"]) ?? false
+                    let isSelected = tabValue == safeSelectedVal
+                    let tabAccent = colorValue(tProps["accent"]) ?? accent
+                    let baseFg = colorValue(tProps["color"])
+                        ?? colorValue(props["color"])
+                        ?? Color.primary
+                    let labelFg = isSelected ? tabAccent : baseFg
+                    let tabSize = numberValue(tProps["size"]) ?? numberValue(props["size"]) ?? 14
+                    let tabWeight = keywordValue(tProps["weight"]) ?? keywordValue(props["weight"])
+                    let tabFont = RefinelTypography.resolveFont(
+                        fontProp: tProps["font"] ?? props["font"],
+                        size: tabSize,
+                        weightKeyword: tabWeight,
+                        defaultWeight: "semibold"
+                    )
+                    Button {
+                        guard !tabDisabled else { return }
+                        safeTabBinding.wrappedValue = tabValue
+                    } label: {
+                        HStack(spacing: 6) {
+                            if let tabIconData {
+                                RefinelVectorIcon(icon: tabIconData, size: 16, color: labelFg)
+                            }
+                            Text(tabLabel)
+                                .font(tabFont)
+                                .foregroundStyle(labelFg)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(isSelected ? tabAccent.opacity(0.14) : Color.clear)
+                        .overlay(alignment: .bottom) {
+                            Rectangle()
+                                .fill(isSelected ? tabAccent : Color.clear)
+                                .frame(height: 2)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(tabDisabled)
+                    .id(tabNode.id)
+                }
+            }
+
             let tabsContent = Group {
                 #if os(macOS)
                 if isBottom {
@@ -2305,11 +2360,14 @@ public struct RefinelNodeRenderer: View {
                         activeBody
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         Divider()
-                        segmentedTabPicker
-                            .padding(8)
+                        customTabHeader
                     }
                 } else {
-                    nativeTabView
+                    VStack(alignment: .leading, spacing: 0) {
+                        customTabHeader
+                        activeBody
+                            .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
                 }
                 #else
                 if isBottom {
@@ -2581,9 +2639,9 @@ public struct RefinelNodeRenderer: View {
                 heightPercent: isRoot ? nil : percentValue(props["height"]),
                 shadow: numberValue(props["shadow"]),
                 isRoot: isRoot,
+                nodeId: node.id,
                 props: props
             )
-            .id(node.id)
 
         case "disclosure":
             let bound = stateBindValue(props["bind"])
@@ -2717,9 +2775,9 @@ public struct RefinelNodeRenderer: View {
                 heightPercent: isRoot ? nil : percentValue(props["height"]),
                 shadow: numberValue(props["shadow"]),
                 isRoot: isRoot,
+                nodeId: node.id,
                 props: props
             )
-            .id(node.id)
 
         default:
             Text(node.kind)
@@ -2912,14 +2970,22 @@ public struct RefinelNodeRenderer: View {
         childScrollH: Bool,
         parentFlexAxis: Axis?
     ) -> some View {
-        let outerSpacers = parentFlexAxis == nil && (justify == "space-around" || justify == "around" || justify == "space-evenly" || justify == "evenly")
-        let innerSpacers = parentFlexAxis == nil && (outerSpacers || justify == "space-between" || justify == "between")
-        if outerSpacers {
+        let normalized = justify?.lowercased()
+        let freeAxis = parentFlexAxis == nil
+        let outerBefore = freeAxis && (normalized == "center" || normalized == "end" || normalized == "space-around" || normalized == "around" || normalized == "space-evenly" || normalized == "evenly")
+        let outerAfter = freeAxis && (normalized == "center" || normalized == "space-around" || normalized == "around" || normalized == "space-evenly" || normalized == "evenly")
+        let innerSpacers = !freeAxis ? 0 : (
+            normalized == "space-around" || normalized == "around" ? 2 :
+            (normalized == "space-between" || normalized == "between" || normalized == "space-evenly" || normalized == "evenly" ? 1 : 0)
+        )
+        if outerBefore {
             Spacer(minLength: 0)
         }
         ForEach(Array(children.enumerated()), id: \.element.id) { index, child in
-            if innerSpacers && index > 0 && !(child.kind == "if" && child.children.isEmpty) {
-                Spacer(minLength: 0)
+            if innerSpacers > 0 && index > 0 {
+                ForEach(0..<innerSpacers, id: \.self) { _ in
+                    Spacer(minLength: 0)
+                }
             }
             renderStackItem(
                 child,
@@ -2928,7 +2994,7 @@ public struct RefinelNodeRenderer: View {
                 parentFlexAxis: parentFlexAxis
             )
         }
-        if outerSpacers {
+        if outerAfter {
             Spacer(minLength: 0)
         }
     }
@@ -3121,11 +3187,11 @@ public struct RefinelNodeRenderer: View {
             )
         )
         let tappable = applyHostGestures(bordered, props: props, sourceID: sourceID)
-        let spaced = tappable
-            .padding(marginInsets.edgeInsets)
+        let identified = tappable
             .modifier(RefinelLayoutDirectionModifier(direction: layoutDir))
+            .id(node.id)
 
-        return AnyView(spaced.id(node.id))
+        return AnyView(identified.padding(marginInsets.edgeInsets))
     }
 
     @ViewBuilder
@@ -3155,6 +3221,7 @@ public struct RefinelNodeRenderer: View {
         heightPercent: Double?,
         shadow: CGFloat?,
         isRoot: Bool,
+        nodeId: String,
         props: [String: ResolvedPropValue] = [:]
     ) -> AnyView {
         let backdropBlur = numberValue(props["backdrop-blur"]) ?? 0
@@ -3240,12 +3307,13 @@ public struct RefinelNodeRenderer: View {
                 corners: corners
             )
         )
+        let identified = bordered.id(nodeId)
         if marginInsets.anyPositive {
-            return AnyView(bordered.padding(marginInsets.edgeInsets))
+            return AnyView(identified.padding(marginInsets.edgeInsets))
         } else if let margin, margin > 0 {
-            return AnyView(bordered.padding(margin))
+            return AnyView(identified.padding(margin))
         } else {
-            return AnyView(bordered)
+            return AnyView(identified)
         }
     }
 
@@ -3299,7 +3367,6 @@ public struct RefinelNodeRenderer: View {
         let defaultPadH: CGFloat = (isIconOnly && hasExplicitSize) ? 0 : (isIconOnly ? 10 : 16)
         let defaultPadV: CGFloat = (isIconOnly && hasExplicitSize) ? 0 : 10
         let padInsets = RefinelRendererHelpers.resolvedPaddingEdges(props, defaultH: defaultPadH, defaultV: defaultPadV)
-        let marginInsets = RefinelRendererHelpers.resolvedMarginEdges(props)
         let padded = base.padding(padInsets.edgeInsets)
 
         let fill = RefinelRendererHelpers.resolvedAxisFill(
@@ -3362,7 +3429,6 @@ public struct RefinelNodeRenderer: View {
             )
         )
         bordered
-            .padding(marginInsets.edgeInsets)
     }
 
     private func boolValue(_ value: ResolvedPropValue?) -> Bool? {

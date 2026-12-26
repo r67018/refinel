@@ -831,13 +831,22 @@ private fun RefinelNodeRendererImpl(
         }
 
         "spacer" -> {
-            val hasExplicitSize = props.containsKey("width") || props.containsKey("height")
-            val spacerMod = when {
-                hasExplicitSize -> Modifier.applyFlexWeight(props, parentFlexScope).applySizeModifiers(props, false)
-                props.containsKey("flex") -> Modifier.applyFlexWeight(props, parentFlexScope)
-                parentFlexScope is RefinelFlexScope.Row -> with(parentFlexScope.scope) { Modifier.weight(1f) }
-                parentFlexScope is RefinelFlexScope.Column -> with(parentFlexScope.scope) { Modifier.weight(1f) }
-                else -> Modifier
+            val hasWidth = props.containsKey("width")
+            val hasHeight = props.containsKey("height")
+            val hasExplicitSize = hasWidth || hasHeight
+            var spacerMod: Modifier = Modifier
+            if (props.containsKey("flex")) {
+                spacerMod = spacerMod.applyFlexWeight(props, parentFlexScope)
+            } else {
+                when {
+                    parentFlexScope is RefinelFlexScope.Row && !hasWidth ->
+                        with(parentFlexScope.scope) { spacerMod = spacerMod.weight(1f) }
+                    parentFlexScope is RefinelFlexScope.Column && !hasHeight ->
+                        with(parentFlexScope.scope) { spacerMod = spacerMod.weight(1f) }
+                }
+            }
+            if (hasExplicitSize) {
+                spacerMod = spacerMod.applySizeModifiers(props, false, parentFlexScope = parentFlexScope)
             }
             Spacer(modifier = spacerMod.testTag(node.id))
         }
@@ -1054,11 +1063,21 @@ private fun RefinelNodeRendererImpl(
             val sourceId = node.editableNodeId
             val hasTapTrigger = uiState.hasAnimationTrigger("tap", sourceId)
 
-            var modifier = Modifier
+            val marginEdges = resolvedMarginEdges(props)
+            var modifier: Modifier = Modifier
+            if (marginEdges.anyPositive) {
+                modifier = modifier.padding(
+                    start = marginEdges.left.dp,
+                    top = marginEdges.top.dp,
+                    end = marginEdges.right.dp,
+                    bottom = marginEdges.bottom.dp,
+                )
+            }
+            modifier = modifier
                 .applyFlexWeight(props, parentFlexScope)
                 .refinelZIndex(props)
                 .refinelMotion(props, uiState.animationReplayToken(node))
-                .applySizeModifiers(props, isRoot)
+                .applySizeModifiers(props, isRoot, parentFlexScope = parentFlexScope)
                 .refinelOffset(props, transitionSpec)
                 .refinelShadow(props, isDark, radii, transitionSpec)
             if (shouldClip) {
@@ -1088,25 +1107,16 @@ private fun RefinelNodeRendererImpl(
                 else -> 10.0
             }
             val padEdges = resolvedPaddingEdges(props, defaultH = defaultPadH, defaultV = defaultPadV)
+            modifier = modifier
+                .refinelVisualEffects(props, transitionSpec)
+                .refinelAccessibility(props)
+                .testTag(node.id)
             modifier = modifier.padding(
                 start = padEdges.left.dp,
                 top = padEdges.top.dp,
                 end = padEdges.right.dp,
                 bottom = padEdges.bottom.dp,
             )
-            val marginEdges = resolvedMarginEdges(props)
-            if (marginEdges.anyPositive) {
-                modifier = modifier.padding(
-                    start = marginEdges.left.dp,
-                    top = marginEdges.top.dp,
-                    end = marginEdges.right.dp,
-                    bottom = marginEdges.bottom.dp,
-                )
-            }
-            modifier = modifier
-                .refinelVisualEffects(props, transitionSpec)
-                .refinelAccessibility(props)
-                .testTag(node.id)
 
             val textStyle = TextStyle(
                 fontSize = sizeNum.sp,
@@ -1634,9 +1644,11 @@ private fun RefinelNodeRendererImpl(
                 defaultVerticalPadding = 10.dp,
                 alwaysClip = true,
                 parentFlexScope = parentFlexScope,
+                clickableEnabled = !disabled,
+                onClick = { expanded = true },
             )
             Box(
-                modifier = modifier.clickable(enabled = !disabled) { expanded = true },
+                modifier = modifier,
                 contentAlignment = Alignment.CenterStart,
             ) {
                 Row(
@@ -1818,18 +1830,16 @@ private fun RefinelNodeRendererImpl(
                 alwaysClip = false,
                 parentFlexScope = parentFlexScope,
             )
-            if (valueNum != null) {
-                val fraction = (valueNum / maxNum).coerceIn(0.0, 1.0).toFloat()
-                LinearProgressIndicator(
-                    progress = { fraction },
-                    color = tint,
-                    modifier = modifier,
-                )
-            } else {
-                LinearProgressIndicator(
-                    color = tint,
-                    modifier = modifier,
-                )
+            Box(modifier = modifier) {
+                if (valueNum != null) {
+                    val fraction = (valueNum / maxNum).coerceIn(0.0, 1.0).toFloat()
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        color = tint,
+                    )
+                } else {
+                    LinearProgressIndicator(color = tint)
+                }
             }
         }
 
@@ -4419,6 +4429,7 @@ private fun Modifier.applySizeModifiers(
     props: Map<String, ResolvedPropValue>,
     isRoot: Boolean,
     defaultFillWidth: Boolean = false,
+    parentFlexScope: RefinelFlexScope? = null,
 ): Modifier {
     if (isRoot) return this.fillMaxSize()
     var modifier = this
@@ -4451,14 +4462,22 @@ private fun Modifier.applySizeModifiers(
     val widthFill = keywordValue(props["width"])?.equals("fill", ignoreCase = true) == true
     val heightFill = keywordValue(props["height"])?.equals("fill", ignoreCase = true) == true
     if (widthFill || (defaultFillWidth && width == null && widthPercent == null)) {
-        modifier = modifier.fillMaxWidth()
+        modifier = if (parentFlexScope is RefinelFlexScope.Row) {
+            with(parentFlexScope.scope) { modifier.weight(1f) }
+        } else {
+            modifier.fillMaxWidth()
+        }
     } else if (widthPercent != null) {
         modifier = modifier.fillMaxWidth((widthPercent / 100.0).coerceIn(0.0, 1.0).toFloat())
     } else if (width != null) {
         modifier = modifier.width(width.dp)
     }
     if (heightFill) {
-        modifier = modifier.fillMaxHeight()
+        modifier = if (parentFlexScope is RefinelFlexScope.Column) {
+            with(parentFlexScope.scope) { modifier.weight(1f) }
+        } else {
+            modifier.fillMaxHeight()
+        }
     } else if (heightPercent != null) {
         modifier = modifier.fillMaxHeight((heightPercent / 100.0).coerceIn(0.0, 1.0).toFloat())
     } else if (height != null) {
@@ -4483,7 +4502,7 @@ private fun buildPullToRefreshOuterModifier(
         .applyFlexWeight(props, parentFlexScope)
         .refinelZIndex(props)
         .refinelMotion(props, replayKey)
-        .applySizeModifiers(props, isRoot, defaultFillWidth)
+        .applySizeModifiers(props, isRoot, defaultFillWidth, parentFlexScope)
     val marginEdges = resolvedMarginEdges(props)
     if (marginEdges.anyPositive) {
         modifier = modifier.padding(
@@ -4518,14 +4537,24 @@ private fun buildContainerModifier(
     val shape = radii.toShape()
     val hasCorners = hasAnyCornerRadius(props)
     val shouldClip = boolValue(props["clip"]) ?: false
-    var modifier = if (applyOuterLayout) {
-        Modifier
+    val marginEdges = resolvedMarginEdges(props)
+    var modifier: Modifier = Modifier
+    if (applyOuterLayout && marginEdges.anyPositive) {
+        modifier = modifier.padding(
+            start = marginEdges.left.dp,
+            top = marginEdges.top.dp,
+            end = marginEdges.right.dp,
+            bottom = marginEdges.bottom.dp,
+        )
+    }
+    modifier = if (applyOuterLayout) {
+        modifier
             .applyFlexWeight(props, parentFlexScope)
             .refinelZIndex(props)
             .refinelMotion(props, replayKey)
-            .applySizeModifiers(props, isRoot, defaultFillWidth)
+            .applySizeModifiers(props, isRoot, defaultFillWidth, parentFlexScope)
     } else {
-        if (fillParentInPullRefresh) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
+        modifier.then(if (fillParentInPullRefresh) Modifier.fillMaxSize() else Modifier.fillMaxWidth())
     }
     modifier = modifier
         .refinelOffset(props, transitionSpec)
@@ -4551,6 +4580,10 @@ private fun buildContainerModifier(
     }
     modifier = modifier.refinelSafeAreaPadding(props, isRoot)
     val padEdges = resolvedPaddingEdges(props)
+    modifier = modifier
+        .refinelVisualEffects(props, transitionSpec)
+        .refinelAccessibility(props)
+        .testTag(nodeId)
     if (padEdges.anyPositive) {
         modifier = modifier.padding(
             start = padEdges.left.dp,
@@ -4559,21 +4592,7 @@ private fun buildContainerModifier(
             bottom = padEdges.bottom.dp,
         )
     }
-    if (applyOuterLayout) {
-        val marginEdges = resolvedMarginEdges(props)
-        if (marginEdges.anyPositive) {
-            modifier = modifier.padding(
-                start = marginEdges.left.dp,
-                top = marginEdges.top.dp,
-                end = marginEdges.right.dp,
-                bottom = marginEdges.bottom.dp,
-            )
-        }
-    }
     return modifier
-        .refinelVisualEffects(props, transitionSpec)
-        .refinelAccessibility(props)
-        .testTag(nodeId)
 }
 
 @Composable
@@ -4587,17 +4606,29 @@ private fun buildLeafModifier(
     defaultVerticalPadding: Dp?,
     alwaysClip: Boolean,
     parentFlexScope: RefinelFlexScope? = null,
+    clickableEnabled: Boolean = true,
+    onClick: (() -> Unit)? = null,
 ): Modifier {
     val transitionSpec = resolveTransitionSpec(props)
     val radii = animatedCornerRadii(props, transitionSpec = transitionSpec)
     val shape = radii.toShape()
     val hasCorners = hasAnyCornerRadius(props)
     val shouldClip = boolValue(props["clip"]) ?: alwaysClip
-    var modifier = Modifier
+    val marginEdges = resolvedMarginEdges(props)
+    var modifier: Modifier = Modifier
+    if (marginEdges.anyPositive) {
+        modifier = modifier.padding(
+            start = marginEdges.left.dp,
+            top = marginEdges.top.dp,
+            end = marginEdges.right.dp,
+            bottom = marginEdges.bottom.dp,
+        )
+    }
+    modifier = modifier
         .applyFlexWeight(props, parentFlexScope)
         .refinelZIndex(props)
         .refinelMotion(props, replayKey)
-        .applySizeModifiers(props, isRoot)
+        .applySizeModifiers(props, isRoot, parentFlexScope = parentFlexScope)
         .refinelOffset(props, transitionSpec)
         .refinelShadow(props, isDark, radii, transitionSpec)
     if (shouldClip) {
@@ -4611,6 +4642,13 @@ private fun buildLeafModifier(
         defaultH = defaultHorizontalPadding?.value?.toDouble() ?: 0.0,
         defaultV = defaultVerticalPadding?.value?.toDouble() ?: 0.0,
     )
+    if (onClick != null) {
+        modifier = modifier.clickable(enabled = clickableEnabled) { onClick() }
+    }
+    modifier = modifier
+        .refinelVisualEffects(props, transitionSpec)
+        .refinelAccessibility(props)
+        .testTag(nodeId)
     if (padEdges.anyPositive) {
         modifier = modifier.padding(
             start = padEdges.left.dp,
@@ -4619,19 +4657,7 @@ private fun buildLeafModifier(
             bottom = padEdges.bottom.dp,
         )
     }
-    val marginEdges = resolvedMarginEdges(props)
-    if (marginEdges.anyPositive) {
-        modifier = modifier.padding(
-            start = marginEdges.left.dp,
-            top = marginEdges.top.dp,
-            end = marginEdges.right.dp,
-            bottom = marginEdges.bottom.dp,
-        )
-    }
     return modifier
-        .refinelVisualEffects(props, transitionSpec)
-        .refinelAccessibility(props)
-        .testTag(nodeId)
 }
 
 private fun Modifier.refinelZIndex(props: Map<String, ResolvedPropValue>): Modifier {

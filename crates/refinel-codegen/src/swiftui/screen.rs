@@ -1,6 +1,5 @@
 use refinel_core::ast::{
     ActionDecl, App, Expr, Screen, ScreenChangeHookDecl, ScreenHookDecl, Stmt, ValueType, ViewKind,
-    ViewNode,
 };
 use refinel_core::{
     CompileError, VIEWPORT_HEIGHT_VAR, VIEWPORT_WIDTH_VAR, infer_expr_type,
@@ -13,14 +12,8 @@ use std::fmt::Write as _;
 use super::ast::{SwiftBodyItem, SwiftExpr, SwiftMod, SwiftStmt, SwiftView};
 use super::expr::*;
 use super::modifiers::*;
-use super::pipeline::lower_view_node;
+use super::pipeline::lower_norm_view_node;
 use super::runtime_files::*;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FlexAxis {
-    Horizontal,
-    Vertical,
-}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct InheritedTypography<'a> {
@@ -39,33 +32,9 @@ pub(crate) struct EmitCtx<'a> {
     pub(crate) shared_store_prefix: Option<&'static str>,
     pub(crate) current_view_id_expr: Option<&'a SwiftExpr>,
     pub(crate) loop_entries: &'a [String],
-    pub(crate) ancestor_scroll_v: bool,
-    pub(crate) ancestor_scroll_h: bool,
-    pub(crate) parent_flex_axis: Option<FlexAxis>,
     pub(crate) in_pure_fn: bool,
     pub(crate) local_names: &'a [&'a str],
     pub(crate) inherited_typography: Option<InheritedTypography<'a>>,
-}
-
-pub(crate) fn collect_screen_overlays<'a>(
-    node: &'a ViewNode,
-    sheets: &mut Vec<&'a ViewNode>,
-    dialogs: &mut Vec<&'a ViewNode>,
-) {
-    match node.kind {
-        ViewKind::Sheet => {
-            sheets.push(node);
-            return;
-        }
-        ViewKind::Dialog => {
-            dialogs.push(node);
-            return;
-        }
-        _ => {}
-    }
-    for child in &node.children {
-        collect_screen_overlays(child, sheets, dialogs);
-    }
 }
 
 pub(crate) fn emit_screen_file(
@@ -108,9 +77,6 @@ pub(crate) fn emit_screen_file(
         shared_store_prefix: None,
         current_view_id_expr: None,
         loop_entries: &[],
-        ancestor_scroll_v: false,
-        ancestor_scroll_h: false,
-        parent_flex_axis: None,
         in_pure_fn: false,
         local_names: &[],
         inherited_typography: None,
@@ -125,10 +91,12 @@ pub(crate) fn emit_screen_file(
     let actions_use_viewport = screen_actions_or_ticks_use_viewport(screen);
     let interaction_targets = refinel_core::collect_view_interaction_targets(&screen.view);
     let has_lifecycle_hooks = screen_has_lifecycle_hooks(screen);
+    let has_ticks = !screen.ticks.is_empty();
+    let needs_active = has_lifecycle_hooks || has_ticks;
 
     if use_app_store {
         out.push_str("    @ObservedObject private var refinelStore: RefinelAppStore\n");
-        if has_lifecycle_hooks {
+        if needs_active {
             out.push_str("    private let isActive: Bool\n");
         }
     }
@@ -157,6 +125,29 @@ pub(crate) fn emit_screen_file(
 
     if uses_animation_triggers {
         out.push_str("    @State private var __refinelMotionReplay: [String: Int] = [:]\n");
+    }
+    if has_ticks {
+        out.push_str("    @State private var __refinelLastTickMs: Double = 0\n");
+        for (idx, tick) in screen.ticks.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "    @State private var __refinelTick{idx}Accum: Double = 0"
+            );
+            let _ = writeln!(
+                out,
+                "    @State private var __refinelTick{idx}Fired: Bool = false"
+            );
+            if tick.key.is_some() {
+                let _ = writeln!(
+                    out,
+                    "    @State private var __refinelTick{idx}HasKey: Bool = false"
+                );
+                let _ = writeln!(
+                    out,
+                    "    @State private var __refinelTick{idx}LastKey: AnyHashable = 0"
+                );
+            }
+        }
     }
     if actions_use_viewport {
         out.push_str("    @State private var refinelViewportWidthState: Double = 1280\n");
@@ -235,12 +226,12 @@ pub(crate) fn emit_screen_file(
                 swift_type(&param.ty)
             ));
         }
-        if has_lifecycle_hooks {
+        if needs_active {
             init_params.push("isActive: Bool = true".to_string());
         }
         let _ = writeln!(out, "    public init({}) {{", init_params.join(", "));
         out.push_str("        self._refinelStore = ObservedObject(wrappedValue: store)\n");
-        if has_lifecycle_hooks {
+        if needs_active {
             out.push_str("        self.isActive = isActive\n");
         }
         for param in &screen.params {
@@ -264,9 +255,6 @@ pub(crate) fn emit_screen_file(
             shared_store_prefix: Some("store."),
             current_view_id_expr: None,
             loop_entries: &[],
-            ancestor_scroll_v: false,
-            ancestor_scroll_h: false,
-            parent_flex_axis: None,
             in_pure_fn: false,
             local_names: &[],
             inherited_typography: None,
@@ -285,17 +273,15 @@ pub(crate) fn emit_screen_file(
         out.push_str("    public init() {}\n\n");
     }
 
-    let mut hoisted_sheets = Vec::new();
-    let mut hoisted_dialogs = Vec::new();
-    collect_screen_overlays(&screen.view, &mut hoisted_sheets, &mut hoisted_dialogs);
+    let normalized = refinel_core::view_ir::NormalizedScreen::from_screen(screen);
 
     out.push_str("    public var body: some View {\n");
     let mut loop_counter = 0usize;
     let has_change_hooks = !screen.on_change.is_empty();
-    let has_overlays = !hoisted_sheets.is_empty() || !hoisted_dialogs.is_empty();
-    let mut root_view = lower_view_node(
+    let has_overlays = !normalized.sheets.is_empty() || !normalized.dialogs.is_empty();
+    let mut root_view = lower_norm_view_node(
         &pure_ctx,
-        &screen.view,
+        &normalized.root,
         &state_types,
         &actions_map,
         true,
@@ -313,6 +299,15 @@ pub(crate) fn emit_screen_file(
             &pure_ctx,
         )?);
     }
+    if has_ticks {
+        outer_mods.push(build_swift_tick_modifier(
+            screen,
+            use_app_store,
+            &actions_map,
+            &state_types,
+            &pure_ctx,
+        )?);
+    }
     if has_change_hooks {
         outer_mods.extend(build_swift_change_modifiers(
             &screen.on_change,
@@ -321,10 +316,49 @@ pub(crate) fn emit_screen_file(
             &pure_ctx,
         )?);
     }
-    if let Some(safe_mod) = build_ignores_safe_area_modifier(&pure_ctx, &screen.view, &state_types)?
+    if let Some(safe_mod) =
+        build_ignores_safe_area_modifier(&pure_ctx, &normalized.root.style, &state_types)?
     {
         outer_mods.push(safe_mod);
     }
+
+    let dialog_items: Vec<
+        &refinel_core::view_ir::ChildItemIr<'_, refinel_core::view_ir::DialogIr<'_>>,
+    > = normalized.dialogs.iter().collect();
+    let dialog_binds: Vec<&refinel_core::view_ir::BindProp<'_>> =
+        normalized.dialogs.iter().map(|d| &d.ir.bind).collect();
+    let no_dialog_open_guard = swift_no_overlay_open_guard(&pure_ctx, &dialog_binds, "dialog")?;
+    let sheet_binds: Vec<&refinel_core::view_ir::BindProp<'_>> =
+        normalized.sheets.iter().map(|s| &s.ir.bind).collect();
+    let no_sheet_open_guard = swift_no_sheet_open_guard(&pure_ctx, &sheet_binds)?;
+    let overlay_mods: Vec<SwiftMod> = {
+        let mut mods = Vec::new();
+        for sheet_item in &normalized.sheets {
+            let (m, _receipt) = crate::components::overlays::SheetComponent::lower_swift_modifier(
+                &sheet_item.ir,
+                sheet_item,
+                &dialog_items,
+                no_dialog_open_guard.as_ref(),
+                &pure_ctx,
+                &state_types,
+                &actions_map,
+                &mut loop_counter,
+            )?;
+            mods.push(m);
+        }
+        if !dialog_items.is_empty() {
+            let (m, _receipts) = crate::components::overlays::DialogComponent::lower_swift_overlay(
+                &pure_ctx,
+                &dialog_items,
+                no_sheet_open_guard.as_ref(),
+                &state_types,
+                &actions_map,
+                &mut loop_counter,
+            )?;
+            mods.push(m);
+        }
+        mods
+    };
 
     let body_view = if uses_viewport {
         let mut inner_mods = Vec::new();
@@ -376,53 +410,7 @@ pub(crate) fn emit_screen_file(
                 ],
             ));
         }
-        let dialog_norms: Vec<refinel_core::view_ir::NormalizedNode<'_>> = hoisted_dialogs
-            .iter()
-            .map(|d| refinel_core::view_ir::NormalizedNode::from_view_node(d, false))
-            .collect();
-        let dialog_pairs: Vec<(
-            &refinel_core::view_ir::DialogIr<'_>,
-            &refinel_core::view_ir::NormalizedNode<'_>,
-        )> = dialog_norms
-            .iter()
-            .filter_map(|dn| match &dn.kind {
-                refinel_core::view_ir::ViewIrKind::Dialog(dir) => Some((dir, dn)),
-                _ => None,
-            })
-            .collect();
-        let no_dialog_open_guard =
-            swift_no_overlay_open_guard(&pure_ctx, &hoisted_dialogs, "dialog")?;
-        for sheet_node in &hoisted_sheets {
-            let sheet_norm =
-                refinel_core::view_ir::NormalizedNode::from_view_node(sheet_node, false);
-            if let refinel_core::view_ir::ViewIrKind::Sheet(sir) = &sheet_norm.kind {
-                inner_mods.push(
-                    crate::components::overlays::SheetComponent::lower_swift_modifier(
-                        sir,
-                        &sheet_norm,
-                        &dialog_pairs,
-                        no_dialog_open_guard.as_ref(),
-                        &pure_ctx,
-                        &state_types,
-                        &actions_map,
-                        &mut loop_counter,
-                    )?,
-                );
-            }
-        }
-        if !dialog_pairs.is_empty() {
-            let root_guard = swift_no_sheet_open_guard(&pure_ctx, &hoisted_sheets)?;
-            inner_mods.push(
-                crate::components::overlays::DialogComponent::lower_swift_overlay(
-                    &pure_ctx,
-                    &dialog_pairs,
-                    root_guard.as_ref(),
-                    &state_types,
-                    &actions_map,
-                    &mut loop_counter,
-                )?,
-            );
-        }
+        inner_mods.extend(overlay_mods);
         root_view = root_view.with_modifiers(inner_mods);
         SwiftView::Block {
             callee: "GeometryReader".to_string(),
@@ -461,54 +449,6 @@ pub(crate) fn emit_screen_file(
             hang_modifiers: false,
         }
     } else {
-        let mut overlay_mods = Vec::new();
-        let dialog_norms: Vec<refinel_core::view_ir::NormalizedNode<'_>> = hoisted_dialogs
-            .iter()
-            .map(|d| refinel_core::view_ir::NormalizedNode::from_view_node(d, false))
-            .collect();
-        let dialog_pairs: Vec<(
-            &refinel_core::view_ir::DialogIr<'_>,
-            &refinel_core::view_ir::NormalizedNode<'_>,
-        )> = dialog_norms
-            .iter()
-            .filter_map(|dn| match &dn.kind {
-                refinel_core::view_ir::ViewIrKind::Dialog(dir) => Some((dir, dn)),
-                _ => None,
-            })
-            .collect();
-        let no_dialog_open_guard =
-            swift_no_overlay_open_guard(&pure_ctx, &hoisted_dialogs, "dialog")?;
-        for sheet_node in &hoisted_sheets {
-            let sheet_norm =
-                refinel_core::view_ir::NormalizedNode::from_view_node(sheet_node, false);
-            if let refinel_core::view_ir::ViewIrKind::Sheet(sir) = &sheet_norm.kind {
-                overlay_mods.push(
-                    crate::components::overlays::SheetComponent::lower_swift_modifier(
-                        sir,
-                        &sheet_norm,
-                        &dialog_pairs,
-                        no_dialog_open_guard.as_ref(),
-                        &pure_ctx,
-                        &state_types,
-                        &actions_map,
-                        &mut loop_counter,
-                    )?,
-                );
-            }
-        }
-        if !dialog_pairs.is_empty() {
-            let root_guard = swift_no_sheet_open_guard(&pure_ctx, &hoisted_sheets)?;
-            overlay_mods.push(
-                crate::components::overlays::DialogComponent::lower_swift_overlay(
-                    &pure_ctx,
-                    &dialog_pairs,
-                    root_guard.as_ref(),
-                    &state_types,
-                    &actions_map,
-                    &mut loop_counter,
-                )?,
-            );
-        }
         let needs_group = (has_lifecycle_hooks || has_change_hooks || has_overlays)
             && matches!(screen.view.kind, ViewKind::If | ViewKind::For);
         let mut all_mods = outer_mods;
@@ -538,9 +478,6 @@ pub(crate) fn emit_screen_file(
         shared_store_prefix: None,
         current_view_id_expr: None,
         loop_entries: &[],
-        ancestor_scroll_v: false,
-        ancestor_scroll_h: false,
-        parent_flex_axis: None,
         in_pure_fn: false,
         local_names: &[],
         inherited_typography: None,
@@ -622,8 +559,23 @@ pub(crate) fn build_swift_lifecycle_modifiers(
         return Ok(mods);
     }
 
+    let defer_appear = |calls: Vec<SwiftStmt>| -> Vec<SwiftStmt> {
+        if calls.len() == 1 && matches!(calls[0], SwiftStmt::TaskBlock { .. }) {
+            calls
+        } else {
+            vec![SwiftStmt::TaskBlock {
+                qualified: swift_shadows_concurrency_task(ctx.app),
+                body: calls,
+            }]
+        }
+    };
     if has_appear {
-        let calls = build_swift_hook_calls(&screen.on_appear, actions, state_types, ctx)?;
+        let calls = defer_appear(build_swift_hook_calls(
+            &screen.on_appear,
+            actions,
+            state_types,
+            ctx,
+        )?);
         mods.push(SwiftMod::closure(
             "onAppear",
             vec![],
@@ -637,7 +589,12 @@ pub(crate) fn build_swift_lifecycle_modifiers(
         ));
     }
     let active_stmt = if has_appear && has_disappear {
-        let appear_calls = build_swift_hook_calls(&screen.on_appear, actions, state_types, ctx)?;
+        let appear_calls = defer_appear(build_swift_hook_calls(
+            &screen.on_appear,
+            actions,
+            state_types,
+            ctx,
+        )?);
         let disappear_calls =
             build_swift_hook_calls(&screen.on_disappear, actions, state_types, ctx)?;
         SwiftStmt::IfElse {
@@ -647,7 +604,12 @@ pub(crate) fn build_swift_lifecycle_modifiers(
             inline_single: false,
         }
     } else if has_appear {
-        let appear_calls = build_swift_hook_calls(&screen.on_appear, actions, state_types, ctx)?;
+        let appear_calls = defer_appear(build_swift_hook_calls(
+            &screen.on_appear,
+            actions,
+            state_types,
+            ctx,
+        )?);
         SwiftStmt::IfElse {
             cond: SwiftExpr::sym("active"),
             then_body: appear_calls,
@@ -658,7 +620,7 @@ pub(crate) fn build_swift_lifecycle_modifiers(
         let disappear_calls =
             build_swift_hook_calls(&screen.on_disappear, actions, state_types, ctx)?;
         SwiftStmt::IfElse {
-            cond: SwiftExpr::unary("!", SwiftExpr::sym("active")),
+            cond: SwiftExpr::ui_unary("!", SwiftExpr::sym("active")),
             then_body: disappear_calls,
             else_body: None,
             inline_single: false,
@@ -685,6 +647,303 @@ pub(crate) fn build_swift_lifecycle_modifiers(
         ));
     }
     Ok(mods)
+}
+
+fn swift_tick_reset_stmts(idx: usize, has_key: bool) -> Vec<SwiftStmt> {
+    let mut out = vec![
+        SwiftStmt::Assign {
+            target: SwiftExpr::sym(format!("__refinelTick{idx}Accum")),
+            op: "=",
+            value: SwiftExpr::LitDouble(0.0),
+        },
+        SwiftStmt::Assign {
+            target: SwiftExpr::sym(format!("__refinelTick{idx}Fired")),
+            op: "=",
+            value: SwiftExpr::LitBool(false),
+        },
+    ];
+    if has_key {
+        out.push(SwiftStmt::Assign {
+            target: SwiftExpr::sym(format!("__refinelTick{idx}HasKey")),
+            op: "=",
+            value: SwiftExpr::LitBool(false),
+        });
+    }
+    out
+}
+
+pub(crate) fn build_swift_tick_modifier(
+    screen: &Screen,
+    use_app_store: bool,
+    actions: &HashMap<&str, &ActionDecl>,
+    state_types: &HashMap<&str, ValueType>,
+    ctx: &EmitCtx<'_>,
+) -> Result<SwiftMod, CompileError> {
+    let mut body: Vec<SwiftStmt> = Vec::new();
+    body.push(SwiftStmt::Let {
+        name: "__refinelNowMs".to_string(),
+        ty: Some("Double".to_string()),
+        value: SwiftExpr::ui_binary(
+            "*",
+            SwiftExpr::call_expr(
+                SwiftExpr::sym("Double"),
+                vec![(None, SwiftExpr::sym("now").member("timeIntervalSince1970"))],
+            ),
+            SwiftExpr::LitDouble(1000.0),
+        ),
+    });
+    body.push(SwiftStmt::Let {
+        name: "__refinelElapsedMs".to_string(),
+        ty: Some("Double".to_string()),
+        value: SwiftExpr::ternary(
+            SwiftExpr::ui_binary(
+                ">",
+                SwiftExpr::sym("__refinelLastTickMs"),
+                SwiftExpr::LitDouble(0.0),
+            ),
+            SwiftExpr::ui_binary(
+                "-",
+                SwiftExpr::sym("__refinelNowMs"),
+                SwiftExpr::sym("__refinelLastTickMs"),
+            ),
+            SwiftExpr::LitDouble(0.0),
+        ),
+    });
+    body.push(SwiftStmt::Assign {
+        target: SwiftExpr::sym("__refinelLastTickMs"),
+        op: "=",
+        value: SwiftExpr::sym("__refinelNowMs"),
+    });
+    let active_expr = if use_app_store {
+        SwiftExpr::sym("isActive")
+    } else {
+        SwiftExpr::LitBool(true)
+    };
+    let mut active_body: Vec<SwiftStmt> = Vec::new();
+    for (idx, tick) in screen.ticks.iter().enumerate() {
+        let has_key = tick.key.is_some();
+        let reset = swift_tick_reset_stmts(idx, has_key);
+        let accum = SwiftExpr::sym(format!("__refinelTick{idx}Accum"));
+        let fired = SwiftExpr::sym(format!("__refinelTick{idx}Fired"));
+        let interval = tick.interval_ms.max(1.0);
+        let when_expr = match &tick.when {
+            Some(expr) => emit_expr_coerced(expr, state_types, Some(&ValueType::Bool), ctx)?,
+            None => SwiftExpr::LitBool(true),
+        };
+        let calls =
+            build_swift_single_action_call(&tick.action, &tick.args, actions, state_types, ctx)?;
+        let mut tick_body: Vec<SwiftStmt> = Vec::new();
+        if let Some(key_expr) = &tick.key {
+            let key_var = format!("__refinelTickKey{idx}");
+            let emitted = emit_expr(key_expr, state_types, None, ctx)?;
+            let key_value = SwiftExpr::call("AnyHashable", vec![(None, emitted)]);
+            let has_key_sym = SwiftExpr::sym(format!("__refinelTick{idx}HasKey"));
+            let last_key = SwiftExpr::sym(format!("__refinelTick{idx}LastKey"));
+            tick_body.push(SwiftStmt::DoBlock(vec![
+                SwiftStmt::Let {
+                    name: key_var.clone(),
+                    ty: Some("AnyHashable".to_string()),
+                    value: key_value,
+                },
+                SwiftStmt::IfElse {
+                    cond: SwiftExpr::ui_binary(
+                        "||",
+                        SwiftExpr::ui_unary("!", has_key_sym.clone()),
+                        SwiftExpr::ui_binary(
+                            "!=",
+                            last_key.clone(),
+                            SwiftExpr::sym(key_var.clone()),
+                        ),
+                    ),
+                    then_body: vec![
+                        SwiftStmt::Assign {
+                            target: has_key_sym,
+                            op: "=",
+                            value: SwiftExpr::LitBool(true),
+                        },
+                        SwiftStmt::Assign {
+                            target: last_key,
+                            op: "=",
+                            value: SwiftExpr::sym(key_var),
+                        },
+                        SwiftStmt::Assign {
+                            target: accum.clone(),
+                            op: "=",
+                            value: SwiftExpr::LitDouble(0.0),
+                        },
+                        SwiftStmt::Assign {
+                            target: fired.clone(),
+                            op: "=",
+                            value: SwiftExpr::LitBool(false),
+                        },
+                    ],
+                    else_body: None,
+                    inline_single: false,
+                },
+            ]));
+        }
+        match tick.mode {
+            refinel_core::ast::TickMode::Once => {
+                tick_body.push(SwiftStmt::IfElse {
+                    cond: SwiftExpr::ui_unary("!", fired.clone()),
+                    then_body: vec![
+                        SwiftStmt::Assign {
+                            target: accum.clone(),
+                            op: "+=",
+                            value: SwiftExpr::sym("__refinelElapsedMs"),
+                        },
+                        SwiftStmt::IfElse {
+                            cond: SwiftExpr::ui_binary(
+                                ">=",
+                                accum.clone(),
+                                SwiftExpr::LitDouble(interval),
+                            ),
+                            then_body: {
+                                let mut b = vec![
+                                    SwiftStmt::Assign {
+                                        target: fired.clone(),
+                                        op: "=",
+                                        value: SwiftExpr::LitBool(true),
+                                    },
+                                    SwiftStmt::Assign {
+                                        target: accum.clone(),
+                                        op: "=",
+                                        value: SwiftExpr::LitDouble(0.0),
+                                    },
+                                ];
+                                b.extend(calls.clone());
+                                b
+                            },
+                            else_body: None,
+                            inline_single: false,
+                        },
+                    ],
+                    else_body: None,
+                    inline_single: false,
+                });
+            }
+            refinel_core::ast::TickMode::Every => {
+                let steps = SwiftExpr::sym("__refinelSteps");
+                let running = SwiftExpr::sym("__refinelRunning");
+                let max_accum = SwiftExpr::ui_binary(
+                    "*",
+                    SwiftExpr::LitDouble(interval),
+                    SwiftExpr::LitDouble(4.0),
+                );
+                let mut follow_checks = vec![
+                    SwiftStmt::Assign {
+                        target: accum.clone(),
+                        op: "-=",
+                        value: SwiftExpr::LitDouble(interval),
+                    },
+                    SwiftStmt::Assign {
+                        target: steps.clone(),
+                        op: "+=",
+                        value: SwiftExpr::LitInt(1),
+                    },
+                ];
+                follow_checks.extend(calls.clone());
+                tick_body.push(SwiftStmt::Assign {
+                    target: accum.clone(),
+                    op: "=",
+                    value: SwiftExpr::call(
+                        "Swift.min",
+                        vec![
+                            (
+                                None,
+                                SwiftExpr::ui_binary(
+                                    "+",
+                                    accum.clone(),
+                                    SwiftExpr::sym("__refinelElapsedMs"),
+                                ),
+                            ),
+                            (None, max_accum),
+                        ],
+                    ),
+                });
+                tick_body.push(SwiftStmt::Var {
+                    name: "__refinelSteps".to_string(),
+                    ty: Some("Int".to_string()),
+                    value: Some(SwiftExpr::LitInt(0)),
+                });
+                tick_body.push(SwiftStmt::Var {
+                    name: "__refinelRunning".to_string(),
+                    ty: Some("Bool".to_string()),
+                    value: Some(SwiftExpr::LitBool(true)),
+                });
+                let inner = SwiftStmt::IfElse {
+                    cond: SwiftExpr::ui_binary(
+                        "&&",
+                        running.clone(),
+                        SwiftExpr::ui_binary(">=", accum.clone(), SwiftExpr::LitDouble(interval)),
+                    ),
+                    then_body: vec![
+                        SwiftStmt::IfElse {
+                            cond: SwiftExpr::ui_binary(
+                                "&&",
+                                SwiftExpr::ui_binary(">", steps.clone(), SwiftExpr::LitInt(0)),
+                                SwiftExpr::ui_unary("!", when_expr.clone()),
+                            ),
+                            then_body: vec![
+                                SwiftStmt::Assign {
+                                    target: accum.clone(),
+                                    op: "=",
+                                    value: SwiftExpr::LitDouble(0.0),
+                                },
+                                SwiftStmt::Assign {
+                                    target: fired.clone(),
+                                    op: "=",
+                                    value: SwiftExpr::LitBool(false),
+                                },
+                                SwiftStmt::Assign {
+                                    target: running.clone(),
+                                    op: "=",
+                                    value: SwiftExpr::LitBool(false),
+                                },
+                            ],
+                            else_body: None,
+                            inline_single: false,
+                        },
+                        SwiftStmt::IfElse {
+                            cond: running.clone(),
+                            then_body: follow_checks,
+                            else_body: None,
+                            inline_single: false,
+                        },
+                    ],
+                    else_body: None,
+                    inline_single: false,
+                };
+                tick_body.push(SwiftStmt::ForIn {
+                    pattern: "_".to_string(),
+                    iter: SwiftExpr::ui_binary("..<", SwiftExpr::LitInt(0), SwiftExpr::LitInt(4)),
+                    body: vec![inner],
+                });
+            }
+        }
+        active_body.push(SwiftStmt::IfElse {
+            cond: SwiftExpr::ui_unary("!", when_expr),
+            then_body: reset,
+            else_body: Some(tick_body),
+            inline_single: false,
+        });
+    }
+    let mut reset_all: Vec<SwiftStmt> = Vec::new();
+    for (idx, tick) in screen.ticks.iter().enumerate() {
+        reset_all.extend(swift_tick_reset_stmts(idx, tick.key.is_some()));
+    }
+    body.push(SwiftStmt::IfElse {
+        cond: active_expr,
+        then_body: active_body,
+        else_body: Some(reset_all),
+        inline_single: false,
+    });
+    Ok(SwiftMod::closure(
+        "onReceive",
+        vec![(None, SwiftExpr::sym("RefinelTickClock.shared.publisher"))],
+        Some("now".to_string()),
+        body.into_iter().map(SwiftBodyItem::stmt).collect(),
+    ))
 }
 
 pub(crate) fn build_swift_single_action_call(

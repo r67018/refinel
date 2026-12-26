@@ -14,13 +14,32 @@ use refinel_core::view_ir::*;
 
 pub struct ImageComponent;
 
-impl NativeComponent for ImageComponent {
-    type Ir<'a> = ImageIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct ImageReceipt {
+    pub src: crate::PropReceipt,
+    pub alt: crate::PropReceipt,
+    pub fit: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Image];
+fn image_swiftui_receipt(ir: &ImageIr<'_>) -> ImageReceipt {
+    ImageReceipt {
+        src: crate::emit::swiftui::emit_prop_receipt(&ir.src),
+        alt: crate::emit::swiftui::emit_prop_receipt(&ir.alt),
+        fit: crate::emit::swiftui::emit_prop_receipt(&ir.fit),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn image_compose_receipt(ir: &ImageIr<'_>) -> ImageReceipt {
+    ImageReceipt {
+        src: crate::emit::compose::emit_prop_receipt(&ir.src),
+        alt: crate::emit::compose::emit_prop_receipt(&ir.alt),
+        fit: crate::emit::compose::emit_prop_receipt(&ir.fit),
+    }
+}
+
+impl ImageComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &ImageIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -153,8 +172,8 @@ impl NativeComponent for ImageComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &ImageIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -191,7 +210,7 @@ impl NativeComponent for ImageComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "image_fit_alt_and_common_styles",
             rfl: r##"(app ImageContractApp
@@ -211,5 +230,35 @@ impl NativeComponent for ImageComponent {
             swift_must_contain: &["AsyncImage(", ".accessibilityLabel("],
             compose_must_contain: &["RefinelImage(", "ContentScale.Crop"],
         }]
+    }
+}
+
+impl NativeComponent for ImageComponent {
+    type Ir<'a> = ImageIr<'a>;
+    type Receipt = ImageReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Image];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, image_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, image_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

@@ -1,10 +1,9 @@
 use refinel_core::ast::{
-    ActionDecl, App, LiteralValue, PropValue, Screen, ScreenHookDecl, Stmt, ValueType, ViewKind,
-    ViewNode,
+    ActionDecl, App, PropValue, Screen, ScreenHookDecl, Stmt, ValueType, ViewKind,
 };
 use refinel_core::{
-    CompileError, ScrollAxis, VIEWPORT_HEIGHT_VAR, VIEWPORT_WIDTH_VAR, infer_expr_type,
-    screen_uses_viewport, topo_sort_deriveds,
+    CompileError, VIEWPORT_HEIGHT_VAR, VIEWPORT_WIDTH_VAR, infer_expr_type, screen_uses_viewport,
+    topo_sort_deriveds,
 };
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -15,7 +14,7 @@ use super::ast::{
 };
 use super::expr::*;
 use super::modifiers::*;
-use super::pipeline::{lower_view_node, lower_view_node_inner};
+use super::pipeline::lower_norm_view_node;
 use super::runtime_files::*;
 use super::usage::*;
 
@@ -24,6 +23,38 @@ pub(crate) struct ScreenCtx<'a> {
     pub(crate) emit: EmitCtx<'a>,
     pub(crate) state_types: HashMap<&'a str, ValueType>,
     pub(crate) actions: HashMap<&'a str, &'a ActionDecl>,
+}
+
+fn compose_screen_visibility_modifier() -> KotlinExpr {
+    let layout_mod = KotlinExpr::MethodTrailingLambda {
+        base: Box::new(KotlinExpr::sym("Modifier")),
+        safe: false,
+        method: "layout".to_string(),
+        args: vec![],
+        params: Some("_, _".to_string()),
+        body: vec![KotlinStmt::Expr(KotlinExpr::TrailingLambdaCall {
+            callee: Box::new(KotlinExpr::sym("layout")),
+            args: vec![(None, KotlinExpr::LitInt(0)), (None, KotlinExpr::LitInt(0))],
+            params: None,
+            body: vec![],
+            multiline: false,
+        })],
+        multiline: false,
+    };
+    let inactive = KotlinExpr::MethodTrailingLambda {
+        base: Box::new(layout_mod),
+        safe: false,
+        method: "clearAndSetSemantics".to_string(),
+        args: vec![],
+        params: None,
+        body: vec![],
+        multiline: false,
+    };
+    KotlinExpr::if_else(
+        KotlinExpr::sym("isActive"),
+        KotlinExpr::sym("Modifier").method("fillMaxSize", vec![]),
+        inactive,
+    )
 }
 
 pub(crate) fn emit_screen_file(
@@ -65,6 +96,7 @@ pub(crate) fn emit_screen_file(
     let has_on_disappear = !screen.on_disappear.is_empty();
     let has_on_change = !screen.on_change.is_empty();
     let has_lifecycle_hooks = has_on_appear || has_on_disappear;
+    let has_ticks = !screen.ticks.is_empty();
     let has_async_disappear = screen.on_disappear.iter().any(|hook| {
         actions
             .get(hook.action.as_str())
@@ -102,48 +134,29 @@ pub(crate) fn emit_screen_file(
         actions,
     };
 
-    let mut hoisted_sheets = Vec::new();
-    let mut hoisted_dialogs = Vec::new();
-    collect_screen_overlays(&screen.view, &mut hoisted_sheets, &mut hoisted_dialogs);
+    let normalized = refinel_core::view_ir::NormalizedScreen::from_screen(screen);
 
     // Lower UI AST first so imports and `@OptIn` flags derive directly from emitted ComposeNodes.
-    let root_node = lower_view_node(
-        &ctx,
-        &screen.view,
-        &ctx.state_types,
-        None,
-        true,
-        None,
-        false,
-        false,
-    )?;
-    let mut sheet_nodes = Vec::with_capacity(hoisted_sheets.len());
-    for sheet_node in &hoisted_sheets {
-        let sheet_norm = refinel_core::view_ir::NormalizedNode::from_view_node(sheet_node, false);
-        if let refinel_core::view_ir::ViewIrKind::Sheet(sir) = &sheet_norm.kind {
-            sheet_nodes.push(
-                crate::components::overlays::SheetComponent::lower_compose_sheet(
-                    sir,
-                    &sheet_norm,
-                    &ctx,
-                    &ctx.state_types,
-                )?,
-            );
-        }
+    let root_node = lower_norm_view_node(&ctx, &normalized.root, &ctx.state_types, None, true)?;
+    let mut sheet_nodes = Vec::with_capacity(normalized.sheets.len());
+    for sheet_item in &normalized.sheets {
+        let (node, _receipt) = crate::components::overlays::SheetComponent::lower_compose_sheet(
+            &sheet_item.ir,
+            sheet_item,
+            &ctx,
+            &ctx.state_types,
+        )?;
+        sheet_nodes.push(node);
     }
-    let mut dialog_nodes = Vec::with_capacity(hoisted_dialogs.len());
-    for dialog_node in &hoisted_dialogs {
-        let dialog_norm = refinel_core::view_ir::NormalizedNode::from_view_node(dialog_node, false);
-        if let refinel_core::view_ir::ViewIrKind::Dialog(dir) = &dialog_norm.kind {
-            dialog_nodes.push(
-                crate::components::overlays::DialogComponent::lower_compose_dialog(
-                    dir,
-                    &dialog_norm,
-                    &ctx,
-                    &ctx.state_types,
-                )?,
-            );
-        }
+    let mut dialog_nodes = Vec::with_capacity(normalized.dialogs.len());
+    for dialog_item in &normalized.dialogs {
+        let (node, _receipt) = crate::components::overlays::DialogComponent::lower_compose_dialog(
+            &dialog_item.ir,
+            dialog_item,
+            &ctx,
+            &ctx.state_types,
+        )?;
+        dialog_nodes.push(node);
     }
     root_node.collect_usage(&mut usage);
     for sn in &sheet_nodes {
@@ -153,6 +166,9 @@ pub(crate) fn emit_screen_file(
         dn.collect_usage(&mut usage);
     }
 
+    if use_app_store {
+        usage.has_box = true;
+    }
     let mut out = String::new();
     emit_screen_imports(&mut out, app, screen, &usage, use_app_store);
 
@@ -174,6 +190,21 @@ pub(crate) fn emit_screen_file(
     if usage.has_flow_row || usage.has_flow_column {
         opt_ins.push("ExperimentalLayoutApi::class");
     }
+    let needs_active_single = has_lifecycle_hooks || has_ticks;
+    if use_app_store && !needs_active_single {
+        let mut plain_params = vec!["__refinelStore: RefinelAppStore".to_string()];
+        let mut call_args = vec!["__refinelStore".to_string()];
+        for param in &screen.params {
+            let pident = kotlin_ident(&param.name);
+            plain_params.push(format!("{pident}: {}", kotlin_type(&param.ty)));
+            call_args.push(pident);
+        }
+        call_args.push("isActive = true".to_string());
+        out.push_str("@Composable\n");
+        let _ = writeln!(out, "fun {screen_fn_name}({}) {{", plain_params.join(", "));
+        let _ = writeln!(out, "    {screen_fn_name}({})", call_args.join(", "));
+        out.push_str("}\n\n");
+    }
     if !opt_ins.is_empty() {
         let _ = writeln!(out, "@OptIn({})", opt_ins.join(", "));
     }
@@ -187,8 +218,10 @@ pub(crate) fn emit_screen_file(
                 kotlin_type(&param.ty)
             ));
         }
-        if has_lifecycle_hooks {
+        if needs_active_single {
             fn_params.push("isActive: Boolean = true".to_string());
+        } else {
+            fn_params.push("isActive: Boolean".to_string());
         }
         let _ = writeln!(out, "fun {screen_fn_name}({}) {{", fn_params.join(", "));
     } else {
@@ -287,11 +320,14 @@ pub(crate) fn emit_screen_file(
         .iter()
         .map(|a| lower_action_fn(a, &ctx.state_types, &ctx.emit))
         .collect::<Result<Vec<_>, _>>()?;
-    let hook_items = if has_lifecycle_hooks || has_on_change {
+    let mut hook_items = if has_lifecycle_hooks || has_on_change {
         lower_compose_lifecycle_effects(screen, use_app_store, usage.has_async_disappear, &ctx)?
     } else {
         vec![]
     };
+    if has_ticks {
+        hook_items.extend(lower_compose_tick_effects(screen, use_app_store, &ctx)?);
+    }
 
     if uses_viewport {
         let mut fill_max = ComposeModChain::new();
@@ -317,15 +353,30 @@ pub(crate) fn emit_screen_file(
         for dn in dialog_nodes {
             body.push(ComposeBodyItem::Node(dn));
         }
-        ComposeNode::Call {
+        let box_constraints = ComposeNode::Call {
             callee: "BoxWithConstraints".to_string(),
             args: vec![(Some("modifier"), ComposeArgValue::Mod(fill_max))],
             single_line: true,
             trailing_param: None,
             body: Some(body),
             deps: vec![],
+        };
+        if use_app_store {
+            ComposeNode::Call {
+                callee: "Box".to_string(),
+                args: vec![(
+                    Some("modifier"),
+                    ComposeArgValue::Expr(compose_screen_visibility_modifier()),
+                )],
+                single_line: true,
+                trailing_param: None,
+                body: Some(vec![ComposeBodyItem::Node(box_constraints)]),
+                deps: vec![],
+            }
+            .render(&mut out, 1);
+        } else {
+            box_constraints.render(&mut out, 1);
         }
-        .render(&mut out, 1);
     } else {
         for decl in action_decls {
             decl.render(&mut out, 1);
@@ -337,12 +388,34 @@ pub(crate) fn emit_screen_file(
             }
             out.push('\n');
         }
-        root_node.render(&mut out, 1);
-        for sn in &sheet_nodes {
-            sn.render(&mut out, 1);
-        }
-        for dn in &dialog_nodes {
-            dn.render(&mut out, 1);
+        if use_app_store {
+            let mut children: Vec<ComposeBodyItem> = vec![ComposeBodyItem::Node(root_node)];
+            for sn in sheet_nodes {
+                children.push(ComposeBodyItem::Node(sn));
+            }
+            for dn in dialog_nodes {
+                children.push(ComposeBodyItem::Node(dn));
+            }
+            ComposeNode::Call {
+                callee: "Box".to_string(),
+                args: vec![(
+                    Some("modifier"),
+                    ComposeArgValue::Expr(compose_screen_visibility_modifier()),
+                )],
+                single_line: true,
+                trailing_param: None,
+                body: Some(children),
+                deps: vec![],
+            }
+            .render(&mut out, 1);
+        } else {
+            root_node.render(&mut out, 1);
+            for sn in &sheet_nodes {
+                sn.render(&mut out, 1);
+            }
+            for dn in &dialog_nodes {
+                dn.render(&mut out, 1);
+            }
         }
     }
     out.push_str("}\n");
@@ -633,8 +706,15 @@ pub(crate) fn emit_screen_imports(
     if usage.has_on_disappear {
         out.push_str("import androidx.compose.runtime.DisposableEffect\n");
     }
-    if usage.has_on_appear || usage.has_on_change {
+    if use_app_store {
+        out.push_str("import androidx.compose.ui.layout.layout\n");
+        out.push_str("import androidx.compose.ui.semantics.clearAndSetSemantics\n");
+    }
+    if usage.has_on_appear || usage.has_on_change || !screen.ticks.is_empty() {
         out.push_str("import androidx.compose.runtime.LaunchedEffect\n");
+    }
+    if !screen.ticks.is_empty() {
+        out.push_str("import androidx.compose.runtime.withFrameNanos\n");
     }
     let uses_state_delegates = !screen.states.is_empty()
         || (use_app_store && !app.states.is_empty())
@@ -642,7 +722,8 @@ pub(crate) fn emit_screen_imports(
         || usage.has_on_change
         || usage.has_select
         || usage.has_date_picker
-        || usage.has_pull_refresh;
+        || usage.has_pull_refresh
+        || !screen.ticks.is_empty();
     if uses_state_delegates {
         out.push_str("import androidx.compose.runtime.getValue\n");
     }
@@ -654,7 +735,8 @@ pub(crate) fn emit_screen_imports(
         || usage.has_on_change
         || usage.has_select
         || usage.has_date_picker
-        || usage.has_pull_refresh;
+        || usage.has_pull_refresh
+        || !screen.ticks.is_empty();
     let needs_mutable_map =
         usage.has_animation_trigger || usage.has_hover_query || usage.has_press_query;
     if needs_mutable_state {
@@ -837,6 +919,398 @@ pub(crate) fn lower_compose_hook_calls(
     Ok(out)
 }
 
+fn compose_tick_reset_stmts(idx: usize, has_key: bool) -> Vec<KotlinStmt> {
+    let mut out = vec![
+        KotlinStmt::assign(
+            KotlinExpr::sym(format!("__refinelTick{idx}Accum")),
+            KotlinExpr::LitDouble(0.0),
+        ),
+        KotlinStmt::assign(
+            KotlinExpr::sym(format!("__refinelTick{idx}Fired")),
+            KotlinExpr::LitBool(false),
+        ),
+    ];
+    if has_key {
+        out.push(KotlinStmt::assign(
+            KotlinExpr::sym(format!("__refinelTick{idx}HasKey")),
+            KotlinExpr::LitBool(false),
+        ));
+        out.push(KotlinStmt::assign(
+            KotlinExpr::sym(format!("__refinelTick{idx}LastKey")),
+            KotlinExpr::Null,
+        ));
+    }
+    out
+}
+
+pub(crate) fn lower_compose_tick_effects(
+    screen: &Screen,
+    use_app_store: bool,
+    ctx: &ScreenCtx<'_>,
+) -> Result<Vec<ComposeBodyItem>, CompileError> {
+    let mut items = Vec::new();
+    for (idx, tick) in screen.ticks.iter().enumerate() {
+        items.push(ComposeBodyItem::stmt(KotlinStmt::var_by(
+            format!("__refinelTick{idx}Accum"),
+            KotlinExpr::TrailingLambdaCall {
+                callee: Box::new(KotlinExpr::sym("remember")),
+                args: vec![],
+                params: None,
+                body: vec![KotlinStmt::Expr(KotlinExpr::call(
+                    "mutableStateOf",
+                    vec![(None, KotlinExpr::LitDouble(0.0))],
+                ))],
+                multiline: false,
+            },
+        )));
+        items.push(ComposeBodyItem::stmt(KotlinStmt::var_by(
+            format!("__refinelTick{idx}Fired"),
+            KotlinExpr::TrailingLambdaCall {
+                callee: Box::new(KotlinExpr::sym("remember")),
+                args: vec![],
+                params: None,
+                body: vec![KotlinStmt::Expr(KotlinExpr::call(
+                    "mutableStateOf",
+                    vec![(None, KotlinExpr::LitBool(false))],
+                ))],
+                multiline: false,
+            },
+        )));
+        if tick.key.is_some() {
+            items.push(ComposeBodyItem::stmt(KotlinStmt::var_by(
+                format!("__refinelTick{idx}HasKey"),
+                KotlinExpr::TrailingLambdaCall {
+                    callee: Box::new(KotlinExpr::sym("remember")),
+                    args: vec![],
+                    params: None,
+                    body: vec![KotlinStmt::Expr(KotlinExpr::call(
+                        "mutableStateOf",
+                        vec![(None, KotlinExpr::LitBool(false))],
+                    ))],
+                    multiline: false,
+                },
+            )));
+            items.push(ComposeBodyItem::stmt(KotlinStmt::var_by(
+                format!("__refinelTick{idx}LastKey"),
+                KotlinExpr::TrailingLambdaCall {
+                    callee: Box::new(KotlinExpr::sym("remember")),
+                    args: vec![],
+                    params: None,
+                    body: vec![KotlinStmt::Expr(KotlinExpr::call_typed(
+                        "mutableStateOf",
+                        vec!["Any?".to_string()],
+                        vec![(None, KotlinExpr::Null)],
+                    ))],
+                    multiline: false,
+                },
+            )));
+        }
+    }
+    let key_expr = if use_app_store {
+        KotlinExpr::sym("isActive")
+    } else {
+        KotlinExpr::sym("Unit")
+    };
+    let mut reset_all: Vec<KotlinStmt> = Vec::new();
+    for (idx, tick) in screen.ticks.iter().enumerate() {
+        reset_all.extend(compose_tick_reset_stmts(idx, tick.key.is_some()));
+    }
+    let mut loop_prelude: Vec<KotlinStmt> = Vec::new();
+    let now_b = KotlinExpr::sym("__refinelNextNanos");
+    loop_prelude.push(KotlinStmt::Val {
+        name: "__refinelNextNanos".to_string(),
+        ty: None,
+        value: KotlinExpr::TrailingLambdaCall {
+            callee: Box::new(KotlinExpr::sym("withFrameNanos")),
+            args: vec![],
+            params: None,
+            body: vec![KotlinStmt::Expr(KotlinExpr::sym("it"))],
+            multiline: false,
+        },
+        by_delegate: false,
+    });
+    loop_prelude.push(KotlinStmt::Val {
+        name: "__refinelElapsedMs".to_string(),
+        ty: None,
+        value: KotlinExpr::ui_binary(
+            "/",
+            KotlinExpr::ui_binary(
+                "-",
+                now_b.clone(),
+                KotlinExpr::sym("__refinelLastFrameNanos"),
+            )
+            .method("toDouble", vec![]),
+            KotlinExpr::LitDouble(1_000_000.0),
+        ),
+        by_delegate: false,
+    });
+    loop_prelude.push(KotlinStmt::assign(
+        KotlinExpr::sym("__refinelLastFrameNanos"),
+        now_b,
+    ));
+    let mut loop_body: Vec<KotlinStmt> = Vec::new();
+    for (idx, tick) in screen.ticks.iter().enumerate() {
+        let reset = compose_tick_reset_stmts(idx, tick.key.is_some());
+        let accum = KotlinExpr::sym(format!("__refinelTick{idx}Accum"));
+        let fired = KotlinExpr::sym(format!("__refinelTick{idx}Fired"));
+        let interval = tick.interval_ms.max(1.0);
+        let when_expr = match &tick.when {
+            Some(expr) => {
+                emit_expr_coerced(expr, &ctx.state_types, Some(&ValueType::Bool), &ctx.emit)?
+            }
+            None => KotlinExpr::LitBool(true),
+        };
+        let action_decl = ctx.actions.get(tick.action.as_str()).copied();
+        let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, &tick.action);
+        let mut call_args = Vec::with_capacity(tick.args.len());
+        for (arg_idx, arg) in tick.args.iter().enumerate() {
+            let expected = action_decl
+                .and_then(|a| a.params.get(arg_idx))
+                .and_then(|p| p.ty.as_ref());
+            call_args.push((
+                None,
+                emit_expr_coerced(arg, &ctx.state_types, expected, &ctx.emit)?,
+            ));
+        }
+        let call_stmt = KotlinStmt::Expr(KotlinExpr::call(fn_name, call_args));
+        let mut tick_body: Vec<KotlinStmt> = Vec::new();
+        if let Some(key_expr) = &tick.key {
+            let key_code = emit_expr(key_expr, &ctx.state_types, None, &ctx.emit)?;
+            let has_key = KotlinExpr::sym(format!("__refinelTick{idx}HasKey"));
+            let last_key = KotlinExpr::sym(format!("__refinelTick{idx}LastKey"));
+            tick_body.push(KotlinStmt::Val {
+                name: format!("__refinelTickKey{idx}"),
+                ty: None,
+                value: key_code,
+                by_delegate: false,
+            });
+            tick_body.push(KotlinStmt::IfElse {
+                cond: KotlinExpr::logical_or(
+                    KotlinExpr::ui_unary("!", has_key.clone()),
+                    KotlinExpr::ui_binary(
+                        "!=",
+                        last_key.clone(),
+                        KotlinExpr::sym(format!("__refinelTickKey{idx}")),
+                    ),
+                ),
+                then_body: vec![
+                    KotlinStmt::assign(has_key, KotlinExpr::LitBool(true)),
+                    KotlinStmt::assign(last_key, KotlinExpr::sym(format!("__refinelTickKey{idx}"))),
+                    KotlinStmt::assign(accum.clone(), KotlinExpr::LitDouble(0.0)),
+                    KotlinStmt::assign(fired.clone(), KotlinExpr::LitBool(false)),
+                ],
+                else_body: None,
+                inline_single: false,
+                brace_single: true,
+            });
+        }
+        match tick.mode {
+            refinel_core::ast::TickMode::Once => {
+                tick_body.push(KotlinStmt::IfElse {
+                    cond: KotlinExpr::ui_unary("!", fired.clone()),
+                    then_body: vec![
+                        KotlinStmt::assign(
+                            accum.clone(),
+                            KotlinExpr::ui_binary(
+                                "+",
+                                accum.clone(),
+                                KotlinExpr::sym("__refinelElapsedMs"),
+                            ),
+                        ),
+                        KotlinStmt::IfElse {
+                            cond: KotlinExpr::ui_binary(
+                                ">=",
+                                accum.clone(),
+                                KotlinExpr::LitDouble(interval),
+                            ),
+                            then_body: vec![
+                                KotlinStmt::assign(fired.clone(), KotlinExpr::LitBool(true)),
+                                KotlinStmt::assign(accum.clone(), KotlinExpr::LitDouble(0.0)),
+                                call_stmt.clone(),
+                            ],
+                            else_body: None,
+                            inline_single: false,
+                            brace_single: true,
+                        },
+                    ],
+                    else_body: None,
+                    inline_single: false,
+                    brace_single: true,
+                });
+            }
+            refinel_core::ast::TickMode::Every => {
+                let steps = KotlinExpr::sym("__refinelSteps");
+                let running = KotlinExpr::sym("__refinelRunning");
+                tick_body.push(KotlinStmt::assign(
+                    accum.clone(),
+                    KotlinExpr::call(
+                        "kotlin.math.min",
+                        vec![
+                            (
+                                None,
+                                KotlinExpr::ui_binary(
+                                    "+",
+                                    accum.clone(),
+                                    KotlinExpr::sym("__refinelElapsedMs"),
+                                ),
+                            ),
+                            (
+                                None,
+                                KotlinExpr::ui_binary(
+                                    "*",
+                                    KotlinExpr::LitDouble(interval),
+                                    KotlinExpr::LitDouble(4.0),
+                                ),
+                            ),
+                        ],
+                    ),
+                ));
+                tick_body.push(KotlinStmt::Var {
+                    name: "__refinelSteps".to_string(),
+                    ty: None,
+                    value: KotlinExpr::LitLong(0),
+                    by_delegate: false,
+                });
+                tick_body.push(KotlinStmt::Var {
+                    name: "__refinelRunning".to_string(),
+                    ty: None,
+                    value: KotlinExpr::LitBool(true),
+                    by_delegate: false,
+                });
+                tick_body.push(KotlinStmt::ForIn {
+                    pattern: "__refinelStep".to_string(),
+                    iter: KotlinExpr::Infix {
+                        op: "until",
+                        lhs: Box::new(KotlinExpr::LitLong(0)),
+                        rhs: Box::new(KotlinExpr::LitLong(4)),
+                    },
+                    body: vec![KotlinStmt::IfElse {
+                        cond: KotlinExpr::logical_and(
+                            running.clone(),
+                            KotlinExpr::ui_binary(
+                                ">=",
+                                accum.clone(),
+                                KotlinExpr::LitDouble(interval),
+                            ),
+                        ),
+                        then_body: vec![
+                            KotlinStmt::IfElse {
+                                cond: KotlinExpr::logical_and(
+                                    KotlinExpr::ui_binary(
+                                        ">",
+                                        steps.clone(),
+                                        KotlinExpr::LitLong(0),
+                                    ),
+                                    KotlinExpr::ui_unary("!", when_expr.clone()),
+                                ),
+                                then_body: vec![
+                                    KotlinStmt::assign(accum.clone(), KotlinExpr::LitDouble(0.0)),
+                                    KotlinStmt::assign(fired.clone(), KotlinExpr::LitBool(false)),
+                                    KotlinStmt::assign(running.clone(), KotlinExpr::LitBool(false)),
+                                ],
+                                else_body: None,
+                                inline_single: false,
+                                brace_single: true,
+                            },
+                            KotlinStmt::IfElse {
+                                cond: running.clone(),
+                                then_body: vec![
+                                    KotlinStmt::assign(
+                                        accum.clone(),
+                                        KotlinExpr::ui_binary(
+                                            "-",
+                                            accum.clone(),
+                                            KotlinExpr::LitDouble(interval),
+                                        ),
+                                    ),
+                                    KotlinStmt::assign(
+                                        steps.clone(),
+                                        KotlinExpr::ui_binary(
+                                            "+",
+                                            steps.clone(),
+                                            KotlinExpr::LitLong(1),
+                                        ),
+                                    ),
+                                    call_stmt.clone(),
+                                ],
+                                else_body: None,
+                                inline_single: false,
+                                brace_single: true,
+                            },
+                        ],
+                        else_body: None,
+                        inline_single: false,
+                        brace_single: true,
+                    }],
+                });
+            }
+        }
+        loop_body.push(KotlinStmt::IfElse {
+            cond: KotlinExpr::ui_unary("!", when_expr),
+            then_body: reset,
+            else_body: Some(tick_body),
+            inline_single: false,
+            brace_single: true,
+        });
+    }
+    let mut effect_body: Vec<KotlinStmt> = Vec::new();
+    effect_body.extend(reset_all.clone());
+    let active_guard = if use_app_store {
+        Some(KotlinExpr::sym("isActive"))
+    } else {
+        None
+    };
+    let mut while_body = loop_prelude;
+    while_body.push(KotlinStmt::IfElse {
+        cond: KotlinExpr::ui_binary(
+            ">",
+            KotlinExpr::sym("__refinelElapsedMs"),
+            KotlinExpr::LitDouble(0.0),
+        ),
+        then_body: loop_body,
+        else_body: None,
+        inline_single: false,
+        brace_single: true,
+    });
+    let mut inner: Vec<KotlinStmt> = vec![
+        KotlinStmt::Var {
+            name: "__refinelLastFrameNanos".to_string(),
+            ty: None,
+            value: KotlinExpr::TrailingLambdaCall {
+                callee: Box::new(KotlinExpr::sym("withFrameNanos")),
+                args: vec![],
+                params: None,
+                body: vec![KotlinStmt::Expr(KotlinExpr::sym("it"))],
+                multiline: false,
+            },
+            by_delegate: false,
+        },
+        KotlinStmt::While {
+            cond: KotlinExpr::LitBool(true),
+            body: while_body,
+        },
+    ];
+    if let Some(guard) = active_guard {
+        inner = vec![KotlinStmt::IfElse {
+            cond: guard,
+            then_body: inner,
+            else_body: None,
+            inline_single: false,
+            brace_single: true,
+        }];
+    }
+    effect_body.extend(inner);
+    items.push(ComposeBodyItem::Node(ComposeNode::Call {
+        callee: "LaunchedEffect".to_string(),
+        args: vec![(None, ComposeArgValue::Expr(key_expr))],
+        single_line: true,
+        trailing_param: None,
+        body: Some(effect_body.into_iter().map(ComposeBodyItem::stmt).collect()),
+        deps: vec![],
+    }));
+    Ok(items)
+}
+
 pub(crate) fn lower_compose_lifecycle_effects(
     screen: &Screen,
     use_app_store: bool,
@@ -1012,24 +1486,22 @@ pub(crate) fn build_compose_action_stmts_for_prop(
 
 pub(crate) fn build_compose_action_stmts(
     ctx: &ScreenCtx<'_>,
-    node: &ViewNode,
+    node: &refinel_core::view_ir::CommonStyle<'_>,
     prop_name: &str,
     env: &HashMap<&str, ValueType>,
 ) -> Result<Vec<KotlinStmt>, CompileError> {
-    let sp = refinel_core::view_ir::StatefulProp::from_node(
-        node,
-        match prop_name {
-            "on-tap" => "on-tap",
-            "on-change" => "on-change",
-            "on-submit" => "on-submit",
-            "on-confirm" => "on-confirm",
-            "on-dismiss" => "on-dismiss",
-            "on-refresh" => "on-refresh",
-            "on-long-press" => "on-long-press",
-            "on-double-tap" => "on-double-tap",
-            _ => return Ok(vec![]),
-        },
-    );
+    let name: &'static str = match prop_name {
+        "on-tap" => "on-tap",
+        "on-change" => "on-change",
+        "on-submit" => "on-submit",
+        "on-confirm" => "on-confirm",
+        "on-dismiss" => "on-dismiss",
+        "on-refresh" => "on-refresh",
+        "on-long-press" => "on-long-press",
+        "on-double-tap" => "on-double-tap",
+        _ => return Ok(vec![]),
+    };
+    let sp = node.stateful_prop(name);
     build_compose_action_stmts_for_prop(ctx, &sp, env)
 }
 
@@ -1043,31 +1515,6 @@ pub(crate) fn compose_ime_action(kw: Option<&str>) -> (&'static str, &'static st
         Some("send") => ("ImeAction.Send", "onSend"),
         _ => ("ImeAction.Done", "onDone"),
     }
-}
-
-pub(crate) fn build_compose_raw_action_call(
-    ctx: &ScreenCtx<'_>,
-    node: &ViewNode,
-    prop_name: &str,
-    env: &HashMap<&str, ValueType>,
-) -> Result<Option<(KotlinExpr, bool)>, CompileError> {
-    let Some(prop) = node.prop(prop_name) else {
-        return Ok(None);
-    };
-    let PropValue::ActionCall { name, args } = &prop.value else {
-        return Ok(None);
-    };
-    let action_decl = ctx.actions.get(name.as_str()).copied();
-    let is_async = action_decl.is_some_and(action_is_async);
-    let fn_name = kotlin_action_call_target(ctx.app, ctx.emit.screen, name);
-    let mut call_args = Vec::with_capacity(args.len());
-    for (idx, arg) in args.iter().enumerate() {
-        let expected = action_decl
-            .and_then(|a| a.params.get(idx))
-            .and_then(|p| p.ty.as_ref());
-        call_args.push((None, emit_expr_coerced(arg, env, expected, &ctx.emit)?));
-    }
-    Ok(Some((KotlinExpr::call(fn_name, call_args), is_async)))
 }
 
 pub(crate) fn compose_keyboard_type(kw: Option<&str>) -> Option<&'static str> {
@@ -1293,316 +1740,6 @@ pub(crate) fn emit_test_tag_expr(
     }
 }
 
-pub(crate) fn lower_hoisted_alerts<'a>(
-    ctx: &ScreenCtx<'a>,
-    children: &'a [ViewNode],
-    env: &HashMap<&'a str, ValueType>,
-    key_suffix: Option<&[KotlinTemplatePart]>,
-) -> Result<Vec<ComposeNode>, CompileError> {
-    let mut alerts = Vec::new();
-    for child in children {
-        if child.kind == ViewKind::Alert {
-            let norm = refinel_core::view_ir::NormalizedNode::from_view_node(child, false);
-            if let refinel_core::view_ir::ViewIrKind::Alert(air) = &norm.kind {
-                alerts.push(
-                    crate::components::overlays::AlertComponent::lower_hoisted_compose(
-                        air, &norm, ctx, env, key_suffix,
-                    )?,
-                );
-            }
-        }
-    }
-    Ok(alerts)
-}
-
-pub(crate) fn lower_lazy_child<'a>(
-    ctx: &ScreenCtx<'a>,
-    child: &'a ViewNode,
-    env: &HashMap<&'a str, ValueType>,
-    key_suffix: Option<&[KotlinTemplatePart]>,
-    child_scroll_v: bool,
-    child_scroll_h: bool,
-) -> Result<ComposeNode, CompileError> {
-    match child.kind {
-        ViewKind::Alert | ViewKind::Sheet | ViewKind::Dialog => Ok(ComposeNode::Empty),
-        ViewKind::For => {
-            ctx.emit.record_dep(ComposeDep::For);
-            let for_loop = child.for_loop.as_ref().ok_or_else(|| {
-                CompileError::Internal("for view node missing loop info".to_string())
-            })?;
-            let body = child.children.first().ok_or_else(|| {
-                CompileError::Internal("for view node missing body child".to_string())
-            })?;
-            let for_id = child.id.as_deref().unwrap_or("");
-            let items_ty = infer_expr_type(ctx.app, ctx.emit.screen, &for_loop.items, env, None);
-            let elem_ty = match &items_ty {
-                Some(ValueType::List(inner)) => (**inner).clone(),
-                _ => {
-                    return Err(CompileError::Internal(format!(
-                        "for view node '{for_id}' items expression did not infer to a list type"
-                    )));
-                }
-            };
-            let items_code = emit_expr(&for_loop.items, env, items_ty.as_ref(), &ctx.emit)?;
-            let item_ident = kotlin_ident(&for_loop.item_name);
-
-            let shadow_len = ctx.emit.shadow_len();
-            let mut loop_env = env.clone();
-            loop_env.insert(for_loop.item_name.as_str(), elem_ty);
-            ctx.emit.push_shadow(&for_loop.item_name);
-
-            let res = if let Some(key_expr) = &for_loop.key {
-                ctx.emit.record_dep(ComposeDep::LazyItems);
-                let key_var = ctx.emit.next_for_key_var();
-                let key_code = emit_expr(key_expr, &loop_env, None, &ctx.emit)?;
-                let mut next_suffix = key_suffix.map(|s| s.to_vec()).unwrap_or_default();
-                next_suffix.push(KotlinTemplatePart::Lit("#".to_string()));
-                next_suffix.push(KotlinTemplatePart::Expr(KotlinExpr::sym(key_var.clone())));
-                let body_node = lower_view_node(
-                    ctx,
-                    body,
-                    &loop_env,
-                    Some(&next_suffix),
-                    false,
-                    None,
-                    child_scroll_v,
-                    child_scroll_h,
-                )?;
-                Ok(ComposeNode::Call {
-                    callee: "items".to_string(),
-                    args: vec![
-                        (Some("items"), ComposeArgValue::Expr(items_code)),
-                        (
-                            Some("key"),
-                            ComposeArgValue::Lambda(ComposeLambda::inline_with_params(
-                                item_ident.clone(),
-                                vec![KotlinStmt::Expr(KotlinExpr::StrTemplate(vec![
-                                    KotlinTemplatePart::Lit(format!("f:{for_id}:")),
-                                    KotlinTemplatePart::Expr(key_code.clone()),
-                                ]))],
-                            )),
-                        ),
-                    ],
-                    single_line: false,
-                    trailing_param: Some(item_ident),
-                    body: Some(vec![
-                        ComposeBodyItem::stmt(KotlinStmt::val(key_var, key_code)),
-                        ComposeBodyItem::Node(body_node),
-                    ]),
-                    deps: vec![ComposeDep::LazyItems],
-                })
-            } else {
-                ctx.emit.record_dep(ComposeDep::LazyItemsIndexed);
-                let mut next_suffix = key_suffix.map(|s| s.to_vec()).unwrap_or_default();
-                next_suffix.push(KotlinTemplatePart::Lit("#".to_string()));
-                next_suffix.push(KotlinTemplatePart::Expr(KotlinExpr::sym("__idx")));
-                let body_node = lower_view_node(
-                    ctx,
-                    body,
-                    &loop_env,
-                    Some(&next_suffix),
-                    false,
-                    None,
-                    child_scroll_v,
-                    child_scroll_h,
-                )?;
-                Ok(ComposeNode::Call {
-                    callee: "itemsIndexed".to_string(),
-                    args: vec![
-                        (Some("items"), ComposeArgValue::Expr(items_code)),
-                        (
-                            Some("key"),
-                            ComposeArgValue::Lambda(ComposeLambda::inline_with_params(
-                                "__idx, _",
-                                vec![KotlinStmt::Expr(KotlinExpr::StrTemplate(vec![
-                                    KotlinTemplatePart::Lit(format!("f:{for_id}:")),
-                                    KotlinTemplatePart::Var("__idx"),
-                                ]))],
-                            )),
-                        ),
-                    ],
-                    single_line: false,
-                    trailing_param: Some(format!("__idx, {item_ident}")),
-                    body: Some(vec![ComposeBodyItem::Node(body_node)]),
-                    deps: vec![ComposeDep::LazyItemsIndexed],
-                })
-            };
-            ctx.emit.pop_shadow_to(shadow_len);
-            res
-        }
-        ViewKind::If => {
-            ctx.emit.record_dep(ComposeDep::If);
-            let cond = child.condition.as_ref().ok_or_else(|| {
-                CompileError::Internal("if view node missing condition".to_string())
-            })?;
-            let cond_code = emit_expr(cond, env, Some(&ValueType::Bool), &ctx.emit)?;
-            let then_node = lower_lazy_child(
-                ctx,
-                &child.children[0],
-                env,
-                key_suffix,
-                child_scroll_v,
-                child_scroll_h,
-            )?;
-            let else_body = if let Some(else_node) = child.children.get(1) {
-                Some(vec![ComposeBodyItem::Node(lower_lazy_child(
-                    ctx,
-                    else_node,
-                    env,
-                    key_suffix,
-                    child_scroll_v,
-                    child_scroll_h,
-                )?)])
-            } else {
-                None
-            };
-            Ok(ComposeNode::IfElse {
-                cond: cond_code,
-                then_body: vec![ComposeBodyItem::Node(then_node)],
-                else_body,
-                deps: vec![ComposeDep::If],
-            })
-        }
-        _ => {
-            let static_id = child.id.as_deref().unwrap_or("");
-            if let Some(vis_prop) = child.prop("visible") {
-                match &vis_prop.value {
-                    PropValue::Literal(LiteralValue::Bool(false)) => return Ok(ComposeNode::Empty),
-                    PropValue::Expr { expr, .. } => {
-                        let cond_code = emit_expr(expr, env, Some(&ValueType::Bool), &ctx.emit)?;
-                        let inner = lower_view_node_inner(
-                            ctx,
-                            child,
-                            env,
-                            key_suffix,
-                            false,
-                            None,
-                            child_scroll_v,
-                            child_scroll_h,
-                        )?;
-                        let item_node = ComposeNode::Call {
-                            callee: "item".to_string(),
-                            args: vec![(
-                                Some("key"),
-                                ComposeArgValue::Expr(KotlinExpr::LitStr(format!("s:{static_id}"))),
-                            )],
-                            single_line: true,
-                            trailing_param: None,
-                            body: Some(vec![ComposeBodyItem::Node(inner)]),
-                            deps: Vec::new(),
-                        };
-                        return Ok(ComposeNode::IfElse {
-                            cond: cond_code,
-                            then_body: vec![ComposeBodyItem::Node(item_node)],
-                            else_body: None,
-                            deps: Vec::new(),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            let inner = lower_view_node_inner(
-                ctx,
-                child,
-                env,
-                key_suffix,
-                false,
-                None,
-                child_scroll_v,
-                child_scroll_h,
-            )?;
-            Ok(ComposeNode::Call {
-                callee: "item".to_string(),
-                args: vec![(
-                    Some("key"),
-                    ComposeArgValue::Expr(KotlinExpr::LitStr(format!("s:{static_id}"))),
-                )],
-                single_line: true,
-                trailing_param: None,
-                body: Some(vec![ComposeBodyItem::Node(inner)]),
-                deps: Vec::new(),
-            })
-        }
-    }
-}
-
-pub(crate) fn wrap_pull_refresh_box(
-    ctx: &ScreenCtx<'_>,
-    node: &ViewNode,
-    env: &HashMap<&str, ValueType>,
-    outer_modifier: ComposeModChain,
-    body: ComposeNode,
-) -> Result<ComposeNode, CompileError> {
-    let ref_var = format!("__refinelRefreshing_{}", ctx.emit.next_local_id());
-    let (raw_call, is_async) = build_compose_raw_action_call(ctx, node, "on-refresh", env)?
-        .ok_or_else(|| CompileError::Internal("on-refresh must be an action call".to_string()))?;
-    let try_reset = KotlinStmt::TryFinally {
-        try_body: vec![KotlinStmt::Expr(raw_call)],
-        finally_body: vec![KotlinStmt::assign(
-            KotlinExpr::sym(ref_var.clone()),
-            KotlinExpr::LitBool(false),
-        )],
-    };
-    let refresh_action = if is_async {
-        KotlinStmt::LaunchBlock {
-            scope: "coroutineScope",
-            body: vec![try_reset],
-            inline_single: false,
-        }
-    } else {
-        try_reset
-    };
-    let on_refresh_lambda = ComposeLambda {
-        params: None,
-        body: vec![ComposeBodyItem::stmt(KotlinStmt::IfElse {
-            cond: KotlinExpr::unary("!", KotlinExpr::sym(ref_var.clone())),
-            then_body: vec![
-                KotlinStmt::assign(KotlinExpr::sym(ref_var.clone()), KotlinExpr::LitBool(true)),
-                refresh_action,
-            ],
-            else_body: None,
-            inline_single: false,
-            brace_single: true,
-        })],
-        multiline: true,
-    };
-    let ptr_node = ComposeNode::call_multi(
-        "PullToRefreshBox",
-        vec![
-            (
-                Some("isRefreshing"),
-                ComposeArgValue::Expr(KotlinExpr::sym(ref_var.clone())),
-            ),
-            (
-                Some("onRefresh"),
-                ComposeArgValue::Lambda(on_refresh_lambda),
-            ),
-            (Some("modifier"), ComposeArgValue::Mod(outer_modifier)),
-        ],
-        Some(vec![ComposeBodyItem::Node(body)]),
-        vec![ComposeDep::PullRefresh],
-    );
-    Ok(ComposeNode::Seq {
-        items: vec![
-            ComposeBodyItem::stmt(KotlinStmt::var_by(
-                ref_var,
-                KotlinExpr::TrailingLambdaCall {
-                    callee: Box::new(KotlinExpr::sym("remember")),
-                    args: vec![],
-                    params: None,
-                    body: vec![KotlinStmt::Expr(KotlinExpr::call(
-                        "mutableStateOf",
-                        vec![(None, KotlinExpr::LitBool(false))],
-                    ))],
-                    multiline: false,
-                },
-            )),
-            ComposeBodyItem::Node(ptr_node),
-        ],
-        deps: vec![ComposeDep::PullRefresh],
-    })
-}
-
 pub(crate) fn wrap_pull_refresh_box_for_prop(
     ctx: &ScreenCtx<'_>,
     on_refresh: &refinel_core::view_ir::StatefulProp<'_>,
@@ -1641,7 +1778,7 @@ pub(crate) fn wrap_pull_refresh_box_for_prop(
     let on_refresh_lambda = ComposeLambda {
         params: None,
         body: vec![ComposeBodyItem::stmt(KotlinStmt::IfElse {
-            cond: KotlinExpr::unary("!", KotlinExpr::sym(ref_var.clone())),
+            cond: KotlinExpr::ui_unary("!", KotlinExpr::sym(ref_var.clone())),
             then_body: vec![
                 KotlinStmt::assign(KotlinExpr::sym(ref_var.clone()), KotlinExpr::LitBool(true)),
                 refresh_action,
@@ -1692,29 +1829,41 @@ pub(crate) fn wrap_pull_refresh_box_for_prop(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_pull_refresh_modifiers(
     ctx: &ScreenCtx<'_>,
-    node: &ViewNode,
+    node: &refinel_core::view_ir::CommonStyle<'_>,
     env: &HashMap<&str, ValueType>,
     is_root: bool,
     test_tag: &KotlinExpr,
     node_id: &str,
-    parent_stack: Option<ViewKind>,
     skip_scroll: bool,
 ) -> Result<(ComposeModChain, ComposeModChain), CompileError> {
+    use refinel_core::view_ir::Placement;
     let mut outer = ComposeModChain::new();
-    if let Some(w) = emit_flex_weight_modifier(&ctx.emit, node, env, parent_stack)? {
+    if let Some(w) = emit_flex_weight_modifier(&ctx.emit, node, env)? {
         outer.push(w);
     }
     append_compose_margin(&mut outer, &ctx.emit, node, env)?;
-    append_size_modifiers(&mut outer, &ctx.emit, node, env, is_root, parent_stack)?;
+    append_size_modifiers(&mut outer, &ctx.emit, node, env, is_root)?;
     append_z_index_modifier(&mut outer, &ctx.emit, node, env)?;
 
     let mut inner = ComposeModChain::new();
     let has_bounded_h = is_root
         || node.prop("height").is_some()
-        || (matches!(parent_stack, Some(ViewKind::VStack)) && node.prop("flex").is_some());
+        || (matches!(
+            node.placement,
+            Placement::StackItem {
+                axis: refinel_core::view_ir::StackAxis::Vertical,
+                ..
+            }
+        ) && node.prop("flex").is_some());
     let has_bounded_w = node.prop("width").is_some()
-        || node.kind == ViewKind::Grid
-        || (matches!(parent_stack, Some(ViewKind::HStack)) && node.prop("flex").is_some());
+        || node.effective_kind == ViewKind::Grid
+        || (matches!(
+            node.placement,
+            Placement::StackItem {
+                axis: refinel_core::view_ir::StackAxis::Horizontal,
+                ..
+            }
+        ) && node.prop("flex").is_some());
     if has_bounded_h {
         inner.push_expr_call("fillMaxSize", vec![]);
     } else if has_bounded_w {
@@ -1728,22 +1877,22 @@ pub(crate) fn build_pull_refresh_modifiers(
     append_border_modifier(&mut inner, &ctx.emit, node, env, &shape_expr)?;
     append_compose_gesture_modifier(&mut inner, ctx, node, env, node_id)?;
     if !skip_scroll {
-        match ScrollAxis::from_node(node) {
-            ScrollAxis::Vertical => {
+        match node.scroll.base_scroll_axis() {
+            refinel_core::ScrollAxis::Vertical => {
                 inner.push_expr_call(
                     "verticalScroll",
                     vec![(None, KotlinExpr::call("rememberScrollState", vec![]))],
                 );
                 inner.push_dep(ComposeDep::VScroll);
             }
-            ScrollAxis::Horizontal => {
+            refinel_core::ScrollAxis::Horizontal => {
                 inner.push_expr_call(
                     "horizontalScroll",
                     vec![(None, KotlinExpr::call("rememberScrollState", vec![]))],
                 );
                 inner.push_dep(ComposeDep::HScroll);
             }
-            ScrollAxis::Both => {
+            refinel_core::ScrollAxis::Both => {
                 inner.push_expr_call(
                     "verticalScroll",
                     vec![(None, KotlinExpr::call("rememberScrollState", vec![]))],
@@ -1755,7 +1904,7 @@ pub(crate) fn build_pull_refresh_modifiers(
                 inner.push_dep(ComposeDep::VScroll);
                 inner.push_dep(ComposeDep::HScroll);
             }
-            ScrollAxis::None => {}
+            refinel_core::ScrollAxis::None => {}
         }
     }
     append_ignores_safe_area_modifier(&mut inner, &ctx.emit, node, env, is_root)?;

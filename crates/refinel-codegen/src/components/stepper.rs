@@ -16,13 +16,59 @@ use refinel_core::view_ir::*;
 
 pub struct StepperComponent;
 
-impl NativeComponent for StepperComponent {
-    type Ir<'a> = StepperIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct StepperReceipt {
+    pub bind: crate::PropReceipt,
+    pub label: crate::PropReceipt,
+    pub min: crate::PropReceipt,
+    pub max: crate::PropReceipt,
+    pub step: crate::PropReceipt,
+    pub on_change: crate::PropReceipt,
+    pub disabled: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub accent: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Stepper];
+fn stepper_swiftui_receipt(ir: &StepperIr<'_>) -> StepperReceipt {
+    StepperReceipt {
+        bind: crate::emit::swiftui::emit_bind_receipt(&ir.bind),
+        label: crate::emit::swiftui::emit_prop_receipt(&ir.label),
+        min: crate::emit::swiftui::emit_prop_receipt(&ir.min),
+        max: crate::emit::swiftui::emit_prop_receipt(&ir.max),
+        step: crate::emit::swiftui::emit_prop_receipt(&ir.step),
+        on_change: crate::emit::swiftui::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::swiftui::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        accent: crate::emit::swiftui::emit_prop_receipt(&ir.accent),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn stepper_compose_receipt(ir: &StepperIr<'_>) -> StepperReceipt {
+    StepperReceipt {
+        bind: crate::emit::compose::emit_bind_receipt(&ir.bind),
+        label: crate::emit::compose::emit_prop_receipt(&ir.label),
+        min: crate::emit::compose::emit_prop_receipt(&ir.min),
+        max: crate::emit::compose::emit_prop_receipt(&ir.max),
+        step: crate::emit::compose::emit_prop_receipt(&ir.step),
+        on_change: crate::emit::compose::emit_prop_receipt(&ir.on_change),
+        disabled: crate::emit::compose::emit_prop_receipt(&ir.disabled),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        accent: crate::emit::compose::emit_prop_receipt(&ir.accent),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+    }
+}
+
+impl StepperComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &StepperIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -56,9 +102,9 @@ impl NativeComponent for StepperComponent {
             (&min_v, &max_v),
             (SwiftExpr::LitInt(_), SwiftExpr::LitInt(_))
         ) {
-            SwiftExpr::binary("...", min_v, max_v)
+            SwiftExpr::ui_binary("...", min_v, max_v)
         } else {
-            SwiftExpr::binary(
+            SwiftExpr::ui_binary(
                 "...",
                 min_v.clone(),
                 SwiftExpr::call("Swift.max", vec![(None, min_v), (None, max_v)]),
@@ -178,8 +224,8 @@ impl NativeComponent for StepperComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &StepperIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -202,8 +248,6 @@ impl NativeComponent for StepperComponent {
         let ctx = c.ctx;
         let env = c.env;
         let key_suffix = c.key_suffix;
-        let child_scroll_v = c.child_scroll_v;
-        let child_scroll_h = c.child_scroll_h;
         let node_id = c.node_id;
         let (raw_name, state_ident) = emit_compose_state_bind_prop(bind, "stepper")?;
         let state_sym = KotlinExpr::sym(&state_ident);
@@ -224,7 +268,7 @@ impl NativeComponent for StepperComponent {
         let step_expr = if is_int {
             step_raw
                 .grouped()
-                .method("coerceAtLeast", vec![(None, KotlinExpr::LitInt(1))])
+                .method("coerceAtLeast", vec![(None, KotlinExpr::LitLong(1))])
         } else {
             step_raw
                 .grouped()
@@ -282,7 +326,7 @@ impl NativeComponent for StepperComponent {
             vec![
                 KotlinStmt::val(
                     "__next",
-                    KotlinExpr::binary(op, state_sym.clone(), step_delta.clone())
+                    KotlinExpr::ui_binary(op, state_sym.clone(), step_delta.clone())
                         .grouped()
                         .method(
                             "coerceIn",
@@ -290,7 +334,7 @@ impl NativeComponent for StepperComponent {
                         ),
                 ),
                 KotlinStmt::IfElse {
-                    cond: KotlinExpr::binary("!=", KotlinExpr::sym("__next"), state_sym.clone()),
+                    cond: KotlinExpr::ui_binary("!=", KotlinExpr::sym("__next"), state_sym.clone()),
                     then_body,
                     else_body: None,
                     inline_single: true,
@@ -300,10 +344,10 @@ impl NativeComponent for StepperComponent {
         };
         let make_step_btn =
             |symbol: &str, cmp_op: &'static str, bound: KotlinExpr, op: &'static str| {
-                let enabled = KotlinExpr::binary(
+                let enabled = KotlinExpr::ui_binary(
                     "&&",
-                    KotlinExpr::unary("!", step_disabled.clone()),
-                    KotlinExpr::binary(cmp_op, state_sym.clone(), bound),
+                    KotlinExpr::ui_unary("!", step_disabled.clone()),
+                    KotlinExpr::ui_binary(cmp_op, state_sym.clone(), bound),
                 );
                 let mut btn_mod = ComposeModChain::new();
                 btn_mod.push_expr_call(
@@ -384,15 +428,9 @@ impl NativeComponent for StepperComponent {
         ];
         if !children.is_empty() {
             for child in children {
-                body_items.push(ComposeBodyItem::Node(c.lower_norm_child(
-                    child,
-                    env,
-                    key_suffix,
-                    false,
-                    Some(ViewKind::HStack),
-                    child_scroll_v,
-                    child_scroll_h,
-                )?));
+                body_items.push(ComposeBodyItem::Node(
+                    c.lower_norm_child(child, env, key_suffix, false)?,
+                ));
             }
         } else if let Some(label) = label_expr {
             let mut lbl_style = vec![
@@ -474,7 +512,7 @@ impl NativeComponent for StepperComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "stepper_bounds_and_disabled",
             rfl: r##"(app StepperContractApp
@@ -528,5 +566,35 @@ impl NativeComponent for StepperComponent {
                 "enabled = !__stepDisabled",
             ],
         }]
+    }
+}
+
+impl NativeComponent for StepperComponent {
+    type Ir<'a> = StepperIr<'a>;
+    type Receipt = StepperReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Stepper];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, stepper_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, stepper_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

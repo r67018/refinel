@@ -2406,7 +2406,28 @@ impl DevSession {
     ) -> Result<RenderDiff, SessionError> {
         let mut doc = self.doc.lock().await;
         let host = SessionCapabilityHost { session: self };
-        let diff = doc.runtime.dispatch_action(action, &args, &host).await?;
+        let tx = self.tx.clone();
+        let cached_view = &self.cached_view;
+        let has_active_ticks = &self.has_active_ticks;
+        let source_path = doc.source_path.clone();
+        let can_undo_before = doc.can_undo();
+        let can_redo_before = doc.can_redo();
+        let diff = doc
+            .runtime
+            .dispatch_action_with_observer(action, &args, &host, |runtime, mid| {
+                let next_view = build_cached_view(runtime);
+                let mut cached = cached_view.lock().unwrap_or_else(|e| e.into_inner());
+                *cached = next_view;
+                has_active_ticks.store(runtime.has_active_ticks(), Ordering::Relaxed);
+                let mid = enrich_diff(mid.clone(), source_path.as_deref());
+                let _ = tx.send(ServerMessage::Diff {
+                    diff: mid,
+                    source: None,
+                    can_undo: can_undo_before,
+                    can_redo: can_redo_before,
+                });
+            })
+            .await?;
         self.refresh_cached_view(&doc.runtime);
         if diff.screen.is_some() {
             self.select_node(None, None, None);

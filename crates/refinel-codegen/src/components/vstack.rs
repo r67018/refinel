@@ -15,12 +15,11 @@ use refinel_core::view_ir::*;
 pub(crate) fn lower_stack_swiftui<'a>(
     default_horizontal: bool,
     ir: &StackIr<'a>,
-    _norm: &NormalizedNode<'a>,
+    norm: &NormalizedNode<'a>,
     c: &mut SwiftLowerCtx<'_, 'a>,
 ) -> Result<SwiftComponentOut, CompileError> {
     use crate::swiftui::expr::*;
     use crate::swiftui::modifiers::*;
-    use crate::swiftui::screen::*;
 
     let StackIr {
         direction,
@@ -56,20 +55,14 @@ pub(crate) fn lower_stack_swiftui<'a>(
             )
         })
         .collect();
-    let alert_pairs: Vec<(&AlertIr<'a>, &NormalizedNode<'a>)> = children
-        .iter()
-        .filter_map(|ch| match &ch.kind {
-            ViewIrKind::Alert(air) => Some((air, ch)),
-            _ => None,
-        })
-        .collect();
+    let alert_pairs: &[ChildItemIr<'a, AlertIr<'a>>] = &norm.hoisted_alerts;
     let has_child_transition = body_children
         .iter()
         .any(|ch| c.norm_if_transition_spec(ch).is_some());
     let use_lazy = if default_horizontal {
-        scroll_val == ScrollAxis::Horizontal && !ctx.ancestor_scroll_h
+        scroll_val == ScrollAxis::Horizontal && !norm.scroll_env.ancestor_scroll_h
     } else {
-        scroll_val == ScrollAxis::Vertical && !ctx.ancestor_scroll_v
+        scroll_val == ScrollAxis::Vertical && !norm.scroll_env.ancestor_scroll_v
     } && !wrap_val
         && !direction.has_state_override()
         && !has_child_transition
@@ -80,22 +73,7 @@ pub(crate) fn lower_stack_swiftui<'a>(
         && !wrap_val
         && !direction.has_state_override()
         && body_children.iter().any(|ch| c.norm_has_flex(ch));
-    let child_ctx = EmitCtx {
-        ancestor_scroll_v: ctx.ancestor_scroll_v
-            || matches!(scroll_val, ScrollAxis::Vertical | ScrollAxis::Both),
-        ancestor_scroll_h: ctx.ancestor_scroll_h
-            || matches!(scroll_val, ScrollAxis::Horizontal | ScrollAxis::Both),
-        parent_flex_axis: if use_flex {
-            Some(if default_horizontal {
-                FlexAxis::Horizontal
-            } else {
-                FlexAxis::Vertical
-            })
-        } else {
-            None
-        },
-        ..*ctx
-    };
+    let child_ctx = *ctx;
     let stack_items = if (default_horizontal && wrap_val) || use_flex {
         c.lower_norm_stack_children(&child_ctx, &body_children, None)?
     } else {
@@ -236,10 +214,11 @@ pub(crate) fn lower_stack_swiftui<'a>(
     )?;
     let pre_container_mods = c.child_transition_animations(&child_ctx, &body_children)?;
     let mut post_tail_mods = Vec::with_capacity(alert_pairs.len());
-    for (air, anorm) in alert_pairs {
-        post_tail_mods.push(AlertComponent::lower_swift_modifier(
-            air, anorm, ctx, env, actions,
-        )?);
+    for alert in alert_pairs {
+        let (m, _receipt) =
+            AlertComponent::lower_swift_modifier(&alert.ir, alert, ctx, env, actions)?;
+
+        post_tail_mods.push(m);
     }
     Ok(SwiftComponentOut::Container {
         view,
@@ -270,9 +249,6 @@ pub(crate) fn lower_stack_compose<'a>(
     let ctx = c.ctx;
     let env = c.env;
     let key_suffix = c.key_suffix;
-    let child_scroll_v = c.child_scroll_v;
-    let child_scroll_h = c.child_scroll_h;
-    let lazy_kind = c.lazy_kind;
     let v_anchor =
         AlignAnchor::from_keyword_for_kind(ViewKind::VStack, align.base_or_none_keyword());
     let h_anchor =
@@ -350,12 +326,13 @@ pub(crate) fn lower_stack_compose<'a>(
     } else {
         compose_horizontal_justify_expr(justify_val, h_anchor.horizontal, spacing.clone())
     };
-    let expected_lazy = if default_horizontal {
-        ViewKind::HStack
+    let expected_axis = if default_horizontal {
+        StackAxis::Horizontal
     } else {
-        ViewKind::VStack
+        StackAxis::Vertical
     };
-    let is_lazy = lazy_kind == Some(expected_lazy) && !direction.has_state_override();
+    let is_lazy =
+        norm.scroll_env.lazy_axis == Some(expected_axis) && !direction.has_state_override();
     let has_ptr =
         on_refresh.is_present() && matches!(scroll_val, ScrollAxis::Vertical | ScrollAxis::Both);
     let (outer_mod, inner_mod, stamp) = if has_ptr {
@@ -368,11 +345,7 @@ pub(crate) fn lower_stack_compose<'a>(
     let stack_node = if is_lazy {
         let mut body_items = Vec::new();
         for child in children {
-            body_items.push(ComposeBodyItem::Node(c.lower_norm_lazy_child(
-                child,
-                child_scroll_v,
-                child_scroll_h,
-            )?));
+            body_items.push(ComposeBodyItem::Node(c.lower_norm_lazy_child(child)?));
         }
         if default_horizontal {
             ComposeNode::call_multi(
@@ -418,15 +391,9 @@ pub(crate) fn lower_stack_compose<'a>(
             ) {
                 continue;
             }
-            body_items.push(ComposeBodyItem::Node(c.lower_norm_child(
-                child,
-                env,
-                key_suffix,
-                false,
-                Some(expected_lazy),
-                child_scroll_v,
-                child_scroll_h,
-            )?));
+            body_items.push(ComposeBodyItem::Node(
+                c.lower_norm_child(child, env, key_suffix, false)?,
+            ));
         }
         let make_flow_row = |m: ComposeModChain, items: Vec<ComposeBodyItem>| {
             ComposeNode::call_multi(
@@ -562,7 +529,7 @@ pub(crate) fn lower_stack_compose<'a>(
     } else {
         stack_node
     };
-    let alerts = c.lower_norm_hoisted_alerts(children)?;
+    let alerts = c.lower_norm_hoisted_alerts(norm)?;
     let out = if alerts.is_empty() {
         main_node
     } else {
@@ -578,28 +545,59 @@ pub(crate) fn lower_stack_compose<'a>(
 
 pub struct VStackComponent;
 
-impl NativeComponent for VStackComponent {
-    type Ir<'a> = StackIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct VStackReceipt {
+    pub direction: crate::PropReceipt,
+    pub gap: crate::PropReceipt,
+    pub align: crate::PropReceipt,
+    pub justify: crate::PropReceipt,
+    pub wrap: crate::PropReceipt,
+    pub scroll: crate::PropReceipt,
+    pub on_refresh: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::VStack];
+fn v_stack_swiftui_receipt(ir: &StackIr<'_>) -> VStackReceipt {
+    VStackReceipt {
+        direction: crate::emit::swiftui::emit_prop_receipt(&ir.direction),
+        gap: crate::emit::swiftui::emit_prop_receipt(&ir.gap),
+        align: crate::emit::swiftui::emit_prop_receipt(&ir.align),
+        justify: crate::emit::swiftui::emit_prop_receipt(&ir.justify),
+        wrap: crate::emit::swiftui::emit_prop_receipt(&ir.wrap),
+        scroll: crate::emit::swiftui::emit_prop_receipt(&ir.scroll),
+        on_refresh: crate::emit::swiftui::emit_prop_receipt(&ir.on_refresh),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn v_stack_compose_receipt(ir: &StackIr<'_>) -> VStackReceipt {
+    VStackReceipt {
+        direction: crate::emit::compose::emit_prop_receipt(&ir.direction),
+        gap: crate::emit::compose::emit_prop_receipt(&ir.gap),
+        align: crate::emit::compose::emit_prop_receipt(&ir.align),
+        justify: crate::emit::compose::emit_prop_receipt(&ir.justify),
+        wrap: crate::emit::compose::emit_prop_receipt(&ir.wrap),
+        scroll: crate::emit::compose::emit_prop_receipt(&ir.scroll),
+        on_refresh: crate::emit::compose::emit_prop_receipt(&ir.on_refresh),
+    }
+}
+
+impl VStackComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &StackIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
         lower_stack_swiftui(false, ir, norm, c)
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &StackIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
         lower_stack_compose(false, ir, norm, c)
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "vertical_layout_and_common_styles",
             rfl: r##"(app VStackContractApp
@@ -625,5 +623,35 @@ impl NativeComponent for VStackComponent {
             swift_must_contain: &["VStack(", ".id(\"root\")"],
             compose_must_contain: &["Column(", ".testTag(\"root\")"],
         }]
+    }
+}
+
+impl NativeComponent for VStackComponent {
+    type Ir<'a> = StackIr<'a>;
+    type Receipt = VStackReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::VStack];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, v_stack_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, v_stack_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

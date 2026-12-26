@@ -12,13 +12,32 @@ use refinel_core::view_ir::*;
 
 pub struct IconComponent;
 
-impl NativeComponent for IconComponent {
-    type Ir<'a> = IconIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct IconReceipt {
+    pub icon: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Icon];
+fn icon_swiftui_receipt(ir: &IconIr<'_>) -> IconReceipt {
+    IconReceipt {
+        icon: crate::emit::swiftui::emit_prop_receipt(&ir.icon),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.size),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.color),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn icon_compose_receipt(ir: &IconIr<'_>) -> IconReceipt {
+    IconReceipt {
+        icon: crate::emit::compose::emit_prop_receipt(&ir.icon),
+        size: crate::emit::compose::emit_prop_receipt(&ir.size),
+        color: crate::emit::compose::emit_prop_receipt(&ir.color),
+    }
+}
+
+impl IconComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &IconIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -41,8 +60,8 @@ impl NativeComponent for IconComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &IconIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -80,7 +99,7 @@ impl NativeComponent for IconComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "standalone_icon_with_size_and_color",
             rfl: r##"(app IconContractApp
@@ -100,5 +119,35 @@ impl NativeComponent for IconComponent {
             swift_must_contain: &[".id(\"star_icon\")", ".accessibilityLabel("],
             compose_must_contain: &[".testTag(\"star_icon\")", "contentDescription ="],
         }]
+    }
+}
+
+impl NativeComponent for IconComponent {
+    type Ir<'a> = IconIr<'a>;
+    type Receipt = IconReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Icon];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, icon_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, icon_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

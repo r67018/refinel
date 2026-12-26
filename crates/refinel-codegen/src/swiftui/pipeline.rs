@@ -8,8 +8,8 @@ use super::modifiers::*;
 use super::screen::EmitCtx;
 use refinel_core::CompileError;
 use refinel_core::MainAxisJustify;
-use refinel_core::ast::{ActionDecl, LiteralValue, PropValue, ValueType, ViewKind, ViewNode};
-use refinel_core::view_ir::{CommonStyle, NormalizedNode};
+use refinel_core::ast::{ActionDecl, LiteralValue, PropValue, ValueType, ViewKind};
+use refinel_core::view_ir::{CommonStyle, NormalizedNode, Placement, StackAxis};
 use std::collections::HashMap;
 
 /// Context passed to `NativeComponent::lower_swiftui`.
@@ -31,14 +31,14 @@ pub struct SwiftLowerCtx<'b, 'a> {
 }
 
 impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
-    pub(crate) fn lower_child(
+    pub(crate) fn lower_norm_child(
         &mut self,
-        child: &'a ViewNode,
+        child: &NormalizedNode<'a>,
         child_ctx: &EmitCtx<'a>,
         env: &HashMap<&'a str, ValueType>,
         is_root: bool,
     ) -> Result<SwiftView, CompileError> {
-        lower_view_node(
+        lower_norm_view_node(
             child_ctx,
             child,
             env,
@@ -49,27 +49,40 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
         )
     }
 
-    pub(crate) fn lower_stack_children(
+    pub(crate) fn lower_norm_stack_children(
         &mut self,
         child_ctx: &EmitCtx<'a>,
-        children: &[&'a ViewNode],
+        children: &[&NormalizedNode<'a>],
         justify: Option<MainAxisJustify>,
     ) -> Result<Vec<SwiftBodyItem>, CompileError> {
         if children.is_empty() {
             return Ok(vec![SwiftBodyItem::View(SwiftView::EmptyView)]);
         }
-        let outer_spacers = matches!(
-            justify,
-            Some(MainAxisJustify::SpaceAround | MainAxisJustify::SpaceEvenly)
-        );
-        let inner_spacers = matches!(
+        let outer_before = matches!(
             justify,
             Some(
-                MainAxisJustify::SpaceBetween
+                MainAxisJustify::Center
+                    | MainAxisJustify::End
                     | MainAxisJustify::SpaceAround
                     | MainAxisJustify::SpaceEvenly
             )
         );
+        let outer_after = matches!(
+            justify,
+            Some(
+                MainAxisJustify::Center
+                    | MainAxisJustify::SpaceAround
+                    | MainAxisJustify::SpaceEvenly
+            )
+        );
+        // CSS space-around gives each item an equal half-gap around it: outer
+        // gaps are half the size of inner gaps. Two SwiftUI Spacers per inner
+        // gap versus one per outer gap reproduces that ratio exactly.
+        let inner_spacers = match justify {
+            Some(MainAxisJustify::SpaceBetween | MainAxisJustify::SpaceEvenly) => 1,
+            Some(MainAxisJustify::SpaceAround) => 2,
+            _ => 0,
+        };
         let spacer = || {
             SwiftBodyItem::View(SwiftView::call(
                 "Spacer",
@@ -77,40 +90,22 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
             ))
         };
         let mut items = Vec::new();
-        if outer_spacers {
+        if outer_before {
             items.push(spacer());
         }
         for (idx, child) in children.iter().enumerate() {
-            if inner_spacers && idx > 0 {
-                items.push(spacer());
+            if inner_spacers > 0 && idx > 0 {
+                for _ in 0..inner_spacers {
+                    items.push(spacer());
+                }
             }
-            let view = self.lower_child(child, child_ctx, self.env, false)?;
+            let view = self.lower_norm_child(child, child_ctx, self.env, false)?;
             items.push(SwiftBodyItem::View(view));
         }
-        if outer_spacers {
+        if outer_after {
             items.push(spacer());
         }
         Ok(items)
-    }
-
-    pub(crate) fn lower_norm_child(
-        &mut self,
-        child: &NormalizedNode<'a>,
-        child_ctx: &EmitCtx<'a>,
-        env: &HashMap<&'a str, ValueType>,
-        is_root: bool,
-    ) -> Result<SwiftView, CompileError> {
-        self.lower_child(child.style.raw_node, child_ctx, env, is_root)
-    }
-
-    pub(crate) fn lower_norm_stack_children(
-        &mut self,
-        child_ctx: &EmitCtx<'a>,
-        children: &[&NormalizedNode<'a>],
-        justify: Option<MainAxisJustify>,
-    ) -> Result<Vec<SwiftBodyItem>, CompileError> {
-        let raw: Vec<&'a ViewNode> = children.iter().map(|ch| ch.style.raw_node).collect();
-        self.lower_stack_children(child_ctx, &raw, justify)
     }
 
     pub(crate) fn lower_norm_stack_children_stateful(
@@ -231,17 +226,14 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
     }
 
     pub(crate) fn child_ctx_no_flex(&self) -> EmitCtx<'a> {
-        EmitCtx {
-            parent_flex_axis: None,
-            ..*self.ctx
-        }
+        *self.ctx
     }
 
     pub(crate) fn aspect_ratio_expr(
         &self,
         style: &CommonStyle<'a>,
     ) -> Result<Option<SwiftExpr>, CompileError> {
-        emit_aspect_ratio_expr(self.ctx, style.raw_node, self.env)
+        emit_aspect_ratio_expr(self.ctx, style, self.env)
     }
 
     pub(crate) fn disabled_mod(
@@ -255,7 +247,7 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
         &self,
         style: &CommonStyle<'a>,
     ) -> Result<Vec<SwiftMod>, CompileError> {
-        let node = style.raw_node;
+        let node = style;
         let mut mods = build_frame_modifiers(self.ctx, node, self.env, false)?;
         mods.push(SwiftMod::call(
             "id",
@@ -272,10 +264,20 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
                     (Some("value"), w),
                 ],
             ));
-        } else if (self.ctx.parent_flex_axis == Some(super::screen::FlexAxis::Horizontal)
-            && !style.width.is_present())
-            || (self.ctx.parent_flex_axis == Some(super::screen::FlexAxis::Vertical)
-                && !style.height.is_present())
+        } else if (matches!(
+            style.placement,
+            Placement::StackItem {
+                axis: StackAxis::Horizontal,
+                parent_uses_flex: true
+            }
+        ) && !style.width.is_present())
+            || (matches!(
+                style.placement,
+                Placement::StackItem {
+                    axis: StackAxis::Vertical,
+                    parent_uses_flex: true
+                }
+            ) && !style.height.is_present())
         {
             mods.push(SwiftMod::call(
                 "layoutValue",
@@ -301,7 +303,7 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
         color: SwiftExpr,
         vertical: bool,
     ) -> Result<Vec<SwiftMod>, CompileError> {
-        let node = style.raw_node;
+        let node = style;
         let mut mods = vec![SwiftMod::call("fill", vec![(None, color)])];
         mods.push(SwiftMod::call(
             "frame",
@@ -313,7 +315,6 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
             self.env,
             self.is_root,
         )?);
-        mods.extend(build_swift_margin_modifiers(self.ctx, node, self.env)?);
         Ok(mods)
     }
 
@@ -323,7 +324,7 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
         skip_aspect_ratio: bool,
         alt_label: Option<SwiftExpr>,
     ) -> Result<Vec<SwiftMod>, CompileError> {
-        let node = style.raw_node;
+        let node = style;
         let mut mods = build_swift_padding_modifiers(self.ctx, node, self.env, None)?;
         mods.extend(build_frame_modifiers_inner(
             self.ctx,
@@ -349,7 +350,6 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
             self.node_id,
             true,
         )?);
-        mods.extend(build_swift_margin_modifiers(self.ctx, node, self.env)?);
         if let Some(alt_expr) = alt_label
             && !style.a11y_label.is_present()
         {
@@ -363,7 +363,7 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
         style: &CommonStyle<'a>,
         mut pre_id_mods: Vec<SwiftMod>,
     ) -> Result<Vec<SwiftMod>, CompileError> {
-        let node = style.raw_node;
+        let node = style;
         pre_id_mods.extend(build_swift_padding_modifiers(
             self.ctx, node, self.env, None,
         )?);
@@ -384,7 +384,6 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
         if let Some(m) = build_swift_layout_direction_modifier(self.ctx, node, self.env)? {
             pre_id_mods.push(m);
         }
-        pre_id_mods.extend(build_swift_margin_modifiers(self.ctx, node, self.env)?);
         Ok(pre_id_mods)
     }
 
@@ -392,7 +391,7 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
         &self,
         style: &CommonStyle<'a>,
     ) -> Result<Vec<SwiftMod>, CompileError> {
-        let hdr = style.raw_node;
+        let hdr = style;
         let mut hdr_mods = Vec::new();
         hdr_mods.extend(build_swift_padding_modifiers(
             self.ctx, hdr, self.env, None,
@@ -409,14 +408,14 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
     }
 
     pub(crate) fn norm_has_flex(&self, child: &NormalizedNode<'a>) -> bool {
-        node_or_control_flow_has_flex(child.style.raw_node)
+        child.has_flex_with_control_flow()
     }
 
     pub(crate) fn norm_if_transition_spec(
         &self,
         child: &NormalizedNode<'a>,
     ) -> Option<(&'a str, f64)> {
-        if_transition_spec(child.style.raw_node)
+        child.style.if_transition_spec
     }
 
     pub(crate) fn child_transition_animations(
@@ -424,15 +423,14 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
         child_ctx: &EmitCtx<'a>,
         children: &[&NormalizedNode<'a>],
     ) -> Result<Vec<SwiftMod>, CompileError> {
-        let raw: Vec<&ViewNode> = children.iter().map(|ch| ch.style.raw_node).collect();
-        build_swift_child_transition_animations(child_ctx, &raw, self.env)
+        build_swift_child_transition_animations(child_ctx, children, self.env)
     }
 
     pub(crate) fn state_if_transition_animation(
         &self,
-        style: &CommonStyle<'a>,
+        norm: &NormalizedNode<'a>,
     ) -> Result<Option<SwiftMod>, CompileError> {
-        build_swift_state_if_transition_animation(self.ctx, style.raw_node, self.env)
+        build_swift_state_if_transition_animation(self.ctx, norm, self.env)
     }
 
     pub(crate) fn collect_surface_mods(
@@ -440,7 +438,7 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
         style: &CommonStyle<'a>,
         cfg: &SwiftSurfaceConfig,
     ) -> Result<Vec<SwiftMod>, CompileError> {
-        let node = style.raw_node;
+        let node = style;
         let mut mods = Vec::new();
         mods.extend(build_swift_padding_modifiers(
             self.ctx,
@@ -512,9 +510,6 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
                 true,
             )?);
         }
-        if cfg.include_margin {
-            mods.extend(build_swift_margin_modifiers(self.ctx, node, self.env)?);
-        }
         Ok(mods)
     }
 
@@ -524,7 +519,7 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
     ) -> Result<Vec<SwiftMod>, CompileError> {
         build_container_modifiers(
             self.ctx,
-            style.raw_node,
+            style,
             self.env,
             self.actions,
             self.node_id,
@@ -537,7 +532,7 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
         style: &CommonStyle<'a>,
     ) -> Result<Vec<SwiftMod>, CompileError> {
         use super::ast::SwiftStmt;
-        let node = style.raw_node;
+        let node = style;
         let mut mods = Vec::new();
         mods.extend(build_visual_effects_modifiers(self.ctx, node, self.env)?);
         mods.extend(build_swift_state_transition_animations(
@@ -545,7 +540,7 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
         )?);
         if self.tracks_focus {
             if !matches!(
-                node.kind,
+                node.effective_kind,
                 ViewKind::TextField | ViewKind::TextArea | ViewKind::PasswordField
             ) {
                 mods.push(SwiftMod::call("focusable", vec![]));
@@ -621,6 +616,10 @@ impl<'b, 'a> SwiftLowerCtx<'b, 'a> {
     fn id_mod(&self) -> SwiftMod {
         SwiftMod::call("id", vec![(None, self.view_id_expr.clone())])
     }
+
+    fn margin_mods(&self, style: &CommonStyle<'a>) -> Result<Vec<SwiftMod>, CompileError> {
+        build_swift_margin_modifiers(self.ctx, style, self.env)
+    }
 }
 
 fn finalize_swift_component<'a>(
@@ -637,6 +636,7 @@ fn finalize_swift_component<'a>(
             let mut mods = ctx.collect_surface_mods(&norm.style, &surface)?;
             mods.extend(post_surface_mods);
             mods.push(ctx.id_mod());
+            mods.extend(ctx.margin_mods(&norm.style)?);
             mods.extend(ctx.collect_tail_mods(&norm.style)?);
             Ok(view.with_modifiers(mods))
         }
@@ -658,6 +658,7 @@ fn finalize_swift_component<'a>(
             body.push(SwiftBodyItem::View(decorated_label));
             let mut mods = outer_mods;
             mods.push(ctx.id_mod());
+            mods.extend(ctx.margin_mods(&norm.style)?);
             mods.extend(ctx.collect_tail_mods(&norm.style)?);
             Ok(SwiftView::Block {
                 callee: outer_callee.to_string(),
@@ -678,6 +679,7 @@ fn finalize_swift_component<'a>(
             let mut mods = pre_container_mods;
             mods.extend(ctx.collect_container_mods(&norm.style)?);
             mods.push(ctx.id_mod());
+            mods.extend(ctx.margin_mods(&norm.style)?);
             mods.extend(ctx.collect_tail_mods(&norm.style)?);
             mods.extend(post_tail_mods);
             Ok(view.with_modifiers(mods))
@@ -690,6 +692,7 @@ fn finalize_swift_component<'a>(
             let mut mods = pre_id_mods;
             mods.push(ctx.id_mod());
             mods.extend(post_id_mods);
+            mods.extend(ctx.margin_mods(&norm.style)?);
             mods.extend(ctx.collect_tail_mods(&norm.style)?);
             Ok(view.with_modifiers(mods))
         }
@@ -759,15 +762,7 @@ pub(crate) fn lower_norm_for_body<'b>(
     loop_counter: &mut usize,
     loop_entries: &[String],
 ) -> Result<SwiftView, CompileError> {
-    lower_view_node(
-        ctx,
-        child.style.raw_node,
-        env,
-        actions,
-        false,
-        loop_counter,
-        loop_entries,
-    )
+    lower_norm_view_node(ctx, child, env, actions, false, loop_counter, loop_entries)
 }
 
 pub(crate) fn lower_swift_overlay_children<'a>(
@@ -777,14 +772,10 @@ pub(crate) fn lower_swift_overlay_children<'a>(
     actions: &HashMap<&'a str, &ActionDecl>,
     loop_counter: &mut usize,
 ) -> Result<(Vec<SwiftBodyItem>, Vec<SwiftMod>), CompileError> {
-    let child_ctx = EmitCtx {
-        parent_flex_axis: None,
-        ..*ctx
-    };
-    let raw_children: Vec<&ViewNode> = children.iter().map(|ch| ch.style.raw_node).collect();
-    let mut body = Vec::with_capacity(raw_children.len());
-    for child in &raw_children {
-        body.push(SwiftBodyItem::View(lower_view_node(
+    let child_ctx = *ctx;
+    let mut body = Vec::with_capacity(children.len());
+    for child in children {
+        body.push(SwiftBodyItem::View(lower_norm_view_node(
             &child_ctx,
             child,
             env,
@@ -794,7 +785,8 @@ pub(crate) fn lower_swift_overlay_children<'a>(
             &[],
         )?));
     }
-    let tr_mods = build_swift_child_transition_animations(&child_ctx, &raw_children, env)?;
+    let child_refs: Vec<&NormalizedNode<'a>> = children.iter().collect();
+    let tr_mods = build_swift_child_transition_animations(&child_ctx, &child_refs, env)?;
     Ok((body, tr_mods))
 }
 
@@ -811,7 +803,7 @@ pub(crate) fn build_swift_sheet_chrome_mods<'a>(
     sheet_id: SwiftExpr,
     nested_dialog_mod: Option<SwiftMod>,
 ) -> Result<Vec<SwiftMod>, CompileError> {
-    let node = style.raw_node;
+    let node = style;
     let mut mods = Vec::new();
     let default_pad = [(None, SwiftExpr::LitInt(20))];
     mods.extend(build_swift_padding_modifiers(
@@ -954,7 +946,7 @@ pub(crate) fn build_swift_dialog_card_mods<'a>(
     dismiss_action: Option<(&str, &[refinel_core::ast::Expr])>,
     actions: &HashMap<&'a str, &ActionDecl>,
 ) -> Result<Vec<SwiftMod>, CompileError> {
-    let node = style.raw_node;
+    let node = style;
     let mut card_mods = Vec::new();
     let default_pad = [(None, SwiftExpr::LitInt(20))];
     card_mods.extend(build_swift_padding_modifiers(
@@ -1087,9 +1079,9 @@ pub(crate) fn build_swift_dialog_card_mods<'a>(
     Ok(card_mods)
 }
 
-pub(crate) fn lower_view_node<'a>(
+pub(crate) fn lower_norm_view_node<'a>(
     ctx: &EmitCtx<'a>,
-    node: &'a ViewNode,
+    node: &NormalizedNode<'a>,
     env: &HashMap<&'a str, ValueType>,
     actions: &HashMap<&'a str, &'a ActionDecl>,
     is_root: bool,
@@ -1098,9 +1090,16 @@ pub(crate) fn lower_view_node<'a>(
 ) -> Result<SwiftView, CompileError> {
     let has_state_vis = node.states.iter().any(|s| s.prop("visible").is_some());
     if has_state_vis {
-        let vis_expr = emit_stateful_bool_prop(ctx, node, "visible", env, true)?;
-        let inner =
-            lower_view_node_inner(ctx, node, env, actions, is_root, loop_counter, loop_entries)?;
+        let vis_expr = emit_stateful_bool_prop(ctx, &node.style, "visible", env, true)?;
+        let inner = lower_norm_view_node_inner(
+            ctx,
+            node,
+            env,
+            actions,
+            is_root,
+            loop_counter,
+            loop_entries,
+        )?;
         return Ok(SwiftView::IfElse {
             cond: vis_expr,
             then_body: vec![SwiftBodyItem::View(inner)],
@@ -1114,7 +1113,7 @@ pub(crate) fn lower_view_node<'a>(
             }
             PropValue::Expr { expr, .. } => {
                 let cond_code = emit_expr(expr, env, Some(&ValueType::Bool), ctx)?;
-                let inner = lower_view_node_inner(
+                let inner = lower_norm_view_node_inner(
                     ctx,
                     node,
                     env,
@@ -1132,39 +1131,32 @@ pub(crate) fn lower_view_node<'a>(
             _ => {}
         }
     }
-    lower_view_node_inner(ctx, node, env, actions, is_root, loop_counter, loop_entries)
+    lower_norm_view_node_inner(ctx, node, env, actions, is_root, loop_counter, loop_entries)
 }
 
-fn lower_view_node_inner<'a>(
+fn lower_norm_view_node_inner<'a>(
     ctx: &EmitCtx<'a>,
-    node: &'a ViewNode,
+    node: &NormalizedNode<'a>,
     env: &HashMap<&'a str, ValueType>,
     actions: &HashMap<&'a str, &'a ActionDecl>,
     is_root: bool,
     loop_counter: &mut usize,
     loop_entries: &[String],
 ) -> Result<SwiftView, CompileError> {
-    let node_id = node.id.as_deref().unwrap_or("");
+    let node_id = node.id;
     let view_id_expr = emit_swift_view_id_expr(node_id, loop_entries);
     let node_ctx = EmitCtx {
         current_view_id_expr: Some(&view_id_expr),
         loop_entries,
         ..*ctx
     };
-    let interaction_targets = node_ctx
-        .screen
-        .map(|screen| refinel_core::collect_view_interaction_targets(&screen.view))
-        .unwrap_or_default();
-    let tracks_hover = interaction_targets.hovered.contains(node_id);
-    let tracks_press = interaction_targets.pressed.contains(node_id);
-    let tracks_focus = interaction_targets.focused.contains(node_id);
     let replay_animations = node_ctx.screen.is_some_and(|screen| {
         screen.actions.iter().any(|a| a.body.contains_animate())
             || refinel_core::view_has_animation_trigger(&screen.view)
     });
-    let anim_mod = swift_animation_modifier_stateful(&node_ctx, node, env, replay_animations)?;
+    let anim_mod =
+        swift_animation_modifier_stateful(&node_ctx, &node.style, env, replay_animations)?;
 
-    let normalized = NormalizedNode::from_view_node(node, is_root);
     let mut lower = SwiftLowerCtx {
         ctx: &node_ctx,
         env,
@@ -1172,13 +1164,13 @@ fn lower_view_node_inner<'a>(
         is_root,
         view_id_expr: view_id_expr.clone(),
         node_id,
-        tracks_hover,
-        tracks_press,
-        tracks_focus,
+        tracks_hover: node.tracks_hover,
+        tracks_press: node.tracks_press,
+        tracks_focus: node.tracks_focus,
         anim_mod,
         loop_counter,
         loop_entries,
     };
-    let comp_out = crate::components::dispatch_swiftui(&normalized, &mut lower)?;
-    finalize_swift_component(comp_out, &normalized, &lower)
+    let comp_out = crate::components::dispatch_swiftui(node, &mut lower)?;
+    finalize_swift_component(comp_out, node, &lower)
 }

@@ -1,4 +1,4 @@
-use crate::{acquire_permit, swiftc_config};
+use crate::{acquire_permit, allow_skip_native_tests, swiftc_config};
 use refinel_codegen::ContractStep;
 use refinel_core::ast::{App, LiteralValue, PropValue, ViewKind, ViewNode};
 use std::collections::{BTreeMap, BTreeSet};
@@ -947,6 +947,14 @@ private func __selectChoice(step: Int, win: NSWindow, id: String, kind: String, 
         __fail("step \(step) SelectChoice('\(id)'): live node not found")
     }}
     let rect = p.convert(p.bounds, to: nil)
+    if kind == "tabs" {{
+        let count = max(optCount, 1)
+        let slot = rect.width / CGFloat(count)
+        let headerY = rect.maxY - min(rect.height * 0.5, 10.0)
+        __sendClick(win: w, at: NSPoint(x: rect.minX + slot * (CGFloat(optIdx) + 0.5), y: headerY))
+        __pump(8)
+        return
+    }}
     let pops = __findIntersecting(in: w, rect: rect, of: NSPopUpButton.self)
     if let pop = pops.first {{
         if pop.isEnabled, let menu = pop.menu {{
@@ -1196,6 +1204,9 @@ pub fn run_swiftui_contract(
         return;
     }
     let Some(cfg) = swiftc_config() else {
+        if allow_skip_native_tests() {
+            return;
+        }
         panic!("swiftc toolchain unavailable for headless SwiftUI contract test '{label}'");
     };
     let app_entry_file = format!("{}.swift", pascal_case(&app.name));

@@ -3166,6 +3166,99 @@ impl<'a> Verifier<'a> {
         self.verify_if_transition_placement(&screen.view, None);
         self.verify_ignores_safe_area_placement(&screen.view, true);
         self.verify_flex_and_scroll_rules(&screen.view, None, false, false);
+        self.verify_nested_structural_rules(&screen.view, false, false, None);
+    }
+
+    fn is_finite_scroll_axis_size(node: &'a ViewNode, axis: &str) -> bool {
+        let dim = if axis == "vertical" {
+            "height"
+        } else {
+            "width"
+        };
+        let max_dim = if axis == "vertical" {
+            "max-height"
+        } else {
+            "max-width"
+        };
+        node.prop(dim).is_some_and(prop_is_fixed_numeric)
+            || node.prop(max_dim).is_some_and(prop_is_fixed_numeric)
+    }
+
+    fn verify_nested_structural_rules(
+        &mut self,
+        node: &'a ViewNode,
+        in_vertical_scroll: bool,
+        in_horizontal_scroll: bool,
+        interactive_ancestor: Option<ViewKind>,
+    ) {
+        let is_modal_boundary = matches!(node.kind, ViewKind::Sheet | ViewKind::Dialog);
+        let effective_v = !is_modal_boundary && in_vertical_scroll;
+        let effective_h = !is_modal_boundary && in_horizontal_scroll;
+
+        let scroll = ScrollAxis::from_node(node);
+        let v_scroll = matches!(scroll, ScrollAxis::Vertical | ScrollAxis::Both);
+        let h_scroll = matches!(scroll, ScrollAxis::Horizontal | ScrollAxis::Both);
+        if v_scroll && effective_v && !Self::is_finite_scroll_axis_size(node, "vertical") {
+            self.error(
+                "nested_scroll_unbounded",
+                "vertically scrolling container inside another vertically scrolling ancestor requires a finite numeric ':height' or ':max-height'",
+                node.prop("scroll").map_or(node.span, |p| p.key_span),
+            );
+        }
+        if h_scroll && effective_h && !Self::is_finite_scroll_axis_size(node, "horizontal") {
+            self.error(
+                "nested_scroll_unbounded",
+                "horizontally scrolling container inside another horizontally scrolling ancestor requires a finite numeric ':width' or ':max-width'",
+                node.prop("scroll").map_or(node.span, |p| p.key_span),
+            );
+        }
+
+        let interactive_kinds = matches!(
+            node.kind,
+            ViewKind::Button
+                | ViewKind::Link
+                | ViewKind::Toggle
+                | ViewKind::Checkbox
+                | ViewKind::Slider
+                | ViewKind::Select
+                | ViewKind::TextField
+                | ViewKind::TextArea
+                | ViewKind::PasswordField
+                | ViewKind::Stepper
+                | ViewKind::Segmented
+                | ViewKind::DatePicker
+                | ViewKind::RadioGroup
+                | ViewKind::Tabs
+                | ViewKind::Disclosure
+        );
+        if interactive_kinds && let Some(ancestor) = interactive_ancestor {
+            self.error(
+                "nested_interactive_control",
+                format!(
+                    "'{}' cannot be nested inside '{}'",
+                    node.kind.as_str(),
+                    ancestor.as_str()
+                ),
+                node.span,
+            );
+        }
+        let next_interactive = match node.kind {
+            ViewKind::Button | ViewKind::Link => Some(node.kind),
+            _ => interactive_ancestor,
+        };
+        let next_v = if is_modal_boundary {
+            false
+        } else {
+            in_vertical_scroll || v_scroll
+        };
+        let next_h = if is_modal_boundary {
+            false
+        } else {
+            in_horizontal_scroll || h_scroll
+        };
+        for child in &node.children {
+            self.verify_nested_structural_rules(child, next_v, next_h, next_interactive);
+        }
     }
 
     fn verify_interaction_query_targets(
@@ -6795,6 +6888,24 @@ impl<'a> Verifier<'a> {
                             );
                             continue;
                         }
+                        if let Some(target) = self.target
+                            && crate::target_support::prop_target_support(
+                                node.kind, &prop.name, true, target,
+                            )
+                            .is_unsupported()
+                        {
+                            self.error(
+                                "unsupported_target_property",
+                                format!(
+                                    "property ':{}' in state '{}' on '{}' is not supported on target '{}'",
+                                    prop.name,
+                                    state_override.name,
+                                    node.kind.as_str(),
+                                    target.as_str()
+                                ),
+                                prop.key_span,
+                            );
+                        }
                         self.verify_prop(
                             node.kind,
                             prop,
@@ -7274,6 +7385,21 @@ impl<'a> Verifier<'a> {
         actions: &HashMap<&'a str, &'a ActionDecl>,
         pure_ctx: &CheckCtx<'_, 'a>,
     ) {
+        if let Some(target) = self.target
+            && crate::target_support::prop_target_support(kind, &prop.name, false, target)
+                .is_unsupported()
+        {
+            self.error(
+                "unsupported_target_property",
+                format!(
+                    "property ':{}' on '{}' is not supported on target '{}'",
+                    prop.name,
+                    kind.as_str(),
+                    target.as_str()
+                ),
+                prop.key_span,
+            );
+        }
         if !is_prop_allowed(kind, &prop.name) {
             let allowed = crate::schema::allowed_props_for_view(kind);
             let hint = match prop.name.as_str() {

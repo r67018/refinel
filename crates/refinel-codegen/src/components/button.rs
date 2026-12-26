@@ -15,13 +15,65 @@ use refinel_core::view_ir::*;
 
 pub struct ButtonComponent;
 
-impl NativeComponent for ButtonComponent {
-    type Ir<'a> = ButtonIr<'a>;
+#[derive(Debug, Clone, Copy)]
+pub struct ButtonReceipt {
+    pub label: crate::PropReceipt,
+    pub icon: crate::PropReceipt,
+    pub disabled: crate::PropReceipt,
+    pub size: crate::PropReceipt,
+    pub weight: crate::PropReceipt,
+    pub font: crate::PropReceipt,
+    pub italic: crate::PropReceipt,
+    pub tabular_nums: crate::PropReceipt,
+    pub line_height: crate::PropReceipt,
+    pub letter_spacing: crate::PropReceipt,
+    pub text_transform: crate::PropReceipt,
+    pub underline: crate::PropReceipt,
+    pub strikethrough: crate::PropReceipt,
+    pub color: crate::PropReceipt,
+}
 
-    const KINDS: &'static [ViewKind] = &[ViewKind::Button];
+fn button_swiftui_receipt(ir: &ButtonIr<'_>) -> ButtonReceipt {
+    ButtonReceipt {
+        label: crate::emit::swiftui::emit_prop_receipt(&ir.label),
+        icon: crate::emit::swiftui::emit_prop_receipt(&ir.icon),
+        disabled: crate::emit::swiftui::emit_prop_receipt(&ir.disabled),
+        size: crate::emit::swiftui::emit_prop_receipt(&ir.typography.size),
+        weight: crate::emit::swiftui::emit_prop_receipt(&ir.typography.weight),
+        font: crate::emit::swiftui::emit_prop_receipt(&ir.typography.font),
+        italic: crate::emit::swiftui::emit_prop_receipt(&ir.typography.italic),
+        tabular_nums: crate::emit::swiftui::emit_prop_receipt(&ir.typography.tabular_nums),
+        line_height: crate::emit::swiftui::emit_prop_receipt(&ir.typography.line_height),
+        letter_spacing: crate::emit::swiftui::emit_prop_receipt(&ir.typography.letter_spacing),
+        text_transform: crate::emit::swiftui::emit_prop_receipt(&ir.typography.text_transform),
+        underline: crate::emit::swiftui::emit_prop_receipt(&ir.typography.underline),
+        strikethrough: crate::emit::swiftui::emit_prop_receipt(&ir.typography.strikethrough),
+        color: crate::emit::swiftui::emit_prop_receipt(&ir.typography.color),
+    }
+}
 
-    fn lower_swiftui<'a>(
-        ir: &Self::Ir<'a>,
+fn button_compose_receipt(ir: &ButtonIr<'_>) -> ButtonReceipt {
+    ButtonReceipt {
+        label: crate::emit::compose::emit_prop_receipt(&ir.label),
+        icon: crate::emit::compose::emit_prop_receipt(&ir.icon),
+        disabled: crate::emit::compose::emit_prop_receipt(&ir.disabled),
+        size: crate::emit::compose::emit_prop_receipt(&ir.typography.size),
+        weight: crate::emit::compose::emit_prop_receipt(&ir.typography.weight),
+        font: crate::emit::compose::emit_prop_receipt(&ir.typography.font),
+        italic: crate::emit::compose::emit_prop_receipt(&ir.typography.italic),
+        tabular_nums: crate::emit::compose::emit_prop_receipt(&ir.typography.tabular_nums),
+        line_height: crate::emit::compose::emit_prop_receipt(&ir.typography.line_height),
+        letter_spacing: crate::emit::compose::emit_prop_receipt(&ir.typography.letter_spacing),
+        text_transform: crate::emit::compose::emit_prop_receipt(&ir.typography.text_transform),
+        underline: crate::emit::compose::emit_prop_receipt(&ir.typography.underline),
+        strikethrough: crate::emit::compose::emit_prop_receipt(&ir.typography.strikethrough),
+        color: crate::emit::compose::emit_prop_receipt(&ir.typography.color),
+    }
+}
+
+impl ButtonComponent {
+    fn lower_swiftui_inner<'a>(
+        ir: &ButtonIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut SwiftLowerCtx<'_, 'a>,
     ) -> Result<SwiftComponentOut, CompileError> {
@@ -135,7 +187,7 @@ impl NativeComponent for ButtonComponent {
                             }),
                             SwiftBodyItem::View(icon_view),
                             SwiftBodyItem::View(SwiftView::IfElse {
-                                cond: SwiftExpr::unary(
+                                cond: SwiftExpr::ui_unary(
                                     "!",
                                     SwiftExpr::sym("__refinelLabel.isEmpty"),
                                 ),
@@ -164,7 +216,7 @@ impl NativeComponent for ButtonComponent {
                             }),
                             SwiftBodyItem::View(icon_view),
                             SwiftBodyItem::View(SwiftView::IfElse {
-                                cond: SwiftExpr::unary(
+                                cond: SwiftExpr::ui_unary(
                                     "!",
                                     SwiftExpr::sym("__refinelLabel.isEmpty"),
                                 ),
@@ -209,8 +261,8 @@ impl NativeComponent for ButtonComponent {
         })
     }
 
-    fn lower_compose<'a>(
-        ir: &Self::Ir<'a>,
+    fn lower_compose_inner<'a>(
+        ir: &ButtonIr<'a>,
         norm: &NormalizedNode<'a>,
         c: &mut ComposeLowerCtx<'_, 'a>,
     ) -> Result<ComposeComponentOut, CompileError> {
@@ -229,8 +281,6 @@ impl NativeComponent for ButtonComponent {
         let ctx = c.ctx;
         let env = c.env;
         let key_suffix = c.key_suffix;
-        let child_scroll_v = c.child_scroll_v;
-        let child_scroll_h = c.child_scroll_h;
         let node_id = c.node_id;
         let has_children = matches!(content, ButtonContentIr::Children(_));
         let label_expr = if label.is_present() {
@@ -315,15 +365,9 @@ impl NativeComponent for ButtonComponent {
             ButtonContentIr::Children(children) => {
                 let mut items = Vec::with_capacity(children.len());
                 for child in children {
-                    items.push(ComposeBodyItem::Node(c.lower_norm_child(
-                        child,
-                        env,
-                        key_suffix,
-                        false,
-                        Some(ViewKind::Box),
-                        child_scroll_v,
-                        child_scroll_h,
-                    )?));
+                    items.push(ComposeBodyItem::Node(
+                        c.lower_norm_child(child, env, key_suffix, false)?,
+                    ));
                 }
                 items
             }
@@ -488,7 +532,7 @@ impl NativeComponent for ButtonComponent {
         Ok(c.decorated(out, stamp))
     }
 
-    fn contract_tests() -> &'static [ComponentContract] {
+    fn contract_tests_impl() -> &'static [ComponentContract] {
         &[ComponentContract {
             name: "tap_increments_and_respects_disabled",
             rfl: r##"(app ButtonContractApp
@@ -528,5 +572,35 @@ impl NativeComponent for ButtonComponent {
                 "horizontal = 16.dp, vertical = 10.dp",
             ],
         }]
+    }
+}
+
+impl NativeComponent for ButtonComponent {
+    type Ir<'a> = ButtonIr<'a>;
+    type Receipt = ButtonReceipt;
+    const KINDS: &'static [ViewKind] = &[ViewKind::Button];
+
+    fn lower_swiftui<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::swiftui::pipeline::SwiftLowerCtx<'_, 'a>,
+    ) -> Result<(crate::swiftui::ast::SwiftComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_swiftui_inner(ir, norm, c)?;
+        Ok((out, button_swiftui_receipt(ir)))
+    }
+
+    fn lower_compose<'a>(
+        ir: &Self::Ir<'a>,
+        norm: &refinel_core::view_ir::NormalizedNode<'a>,
+        c: &mut crate::compose::pipeline::ComposeLowerCtx<'_, 'a>,
+    ) -> Result<(crate::compose::ast::ComposeComponentOut, Self::Receipt), refinel_core::CompileError>
+    {
+        let out = Self::lower_compose_inner(ir, norm, c)?;
+        Ok((out, button_compose_receipt(ir)))
+    }
+
+    fn contract_tests() -> &'static [ComponentContract] {
+        Self::contract_tests_impl()
     }
 }

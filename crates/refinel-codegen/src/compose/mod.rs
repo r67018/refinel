@@ -36,6 +36,7 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
     if !report.valid {
         return Err(CompileError::VerificationFailed(report));
     }
+    crate::ensure_target_property_support(app, TargetId::Compose)?;
     let styled = app.with_resolved_styles();
     let mut resolved = app.prepare_for_compile();
     for (styled_screen, resolved_screen) in styled.screens.iter().zip(resolved.screens.iter_mut()) {
@@ -72,10 +73,8 @@ pub fn compile_compose(app: &App) -> Result<CompiledBundle, CompileError> {
         permissions = cap_perms;
     }
 
-    // 3. RefinelLogic.kt (ONLY emitted when app uses pure functions / compound types)
-    if app.needs_logic_support() {
-        files.insert("RefinelLogic.kt".to_string(), emit_logic_file(app)?);
-    }
+    // 3. RefinelLogic.kt (always emitted; RefinelRuntime provides all pure semantics)
+    files.insert("RefinelLogic.kt".to_string(), emit_logic_file(app)?);
 
     // 3b. RefinelIcon.kt, RefinelAnimation.kt, RefinelLayout.kt, and RefinelImage.kt (if needed)
     files.insert("RefinelIcon.kt".to_string(), emit_icons_file());

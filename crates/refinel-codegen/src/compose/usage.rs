@@ -1,7 +1,8 @@
 //! Shared Compose ScreenUsage analysis walking normalized component IR.
 
+use refinel_core::CompileError;
 use refinel_core::ast::{App, LiteralValue, PropValue, Screen, ValueType, ViewKind, ViewNode};
-use refinel_core::{CompileError, ScrollAxis};
+use refinel_core::view_ir::CommonStyle;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -282,38 +283,18 @@ pub(crate) fn collect_tap_trigger_targets(node: &ViewNode, out: &mut HashSet<Str
     }
 }
 
-pub(crate) fn if_transition_kind(node: &ViewNode) -> Option<&str> {
-    if node.kind != ViewKind::If || node.children.is_empty() {
-        return None;
-    }
-    match prop_keyword(node, "transition") {
-        Some("fade") => Some("fade"),
-        Some("scale") => Some("scale"),
-        Some("slide-up") => Some("slide-up"),
-        Some("slide-down") => Some("slide-down"),
-        Some("slide-left") => Some("slide-left"),
-        Some("slide-right") => Some("slide-right"),
+pub(crate) fn prop_layout_direction(style: &CommonStyle<'_>) -> Option<&'static str> {
+    match style.prop("layout-direction").and_then(|p| match &p.value {
+        PropValue::Literal(LiteralValue::Keyword(kw)) => Some(kw.as_str()),
         _ => None,
-    }
-}
-
-pub(crate) fn if_transition_duration_ms(node: &ViewNode) -> i64 {
-    match node.prop("duration").map(|p| &p.value) {
-        Some(PropValue::Literal(LiteralValue::Int(i))) => (*i).max(1),
-        Some(PropValue::Literal(LiteralValue::Float(f))) => (f.round() as i64).max(1),
-        _ => 250,
-    }
-}
-
-pub(crate) fn prop_layout_direction(node: &ViewNode) -> Option<&'static str> {
-    match prop_keyword(node, "layout-direction") {
+    }) {
         Some("ltr") => Some("LayoutDirection.Ltr"),
         Some("rtl") => Some("LayoutDirection.Rtl"),
         _ => None,
     }
 }
 
-pub(crate) fn node_has_structured_shadow(node: &ViewNode) -> bool {
+pub(crate) fn node_has_structured_shadow(node: &CommonStyle<'_>) -> bool {
     [
         "shadow-color",
         "shadow-x",
@@ -325,7 +306,7 @@ pub(crate) fn node_has_structured_shadow(node: &ViewNode) -> bool {
     .any(|p| node_has_prop_or_state(node, p))
 }
 
-pub(crate) fn node_has_state_override_or_expr(node: &ViewNode, prop_name: &str) -> bool {
+pub(crate) fn node_has_state_override_or_expr(node: &CommonStyle<'_>, prop_name: &str) -> bool {
     node.states.iter().any(|s| s.prop(prop_name).is_some())
         || matches!(
             node.prop(prop_name).map(|p| &p.value),
@@ -334,7 +315,7 @@ pub(crate) fn node_has_state_override_or_expr(node: &ViewNode, prop_name: &str) 
 }
 
 pub(crate) fn resolve_transition_easing_compose(
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     ctx: &EmitCtx<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> KotlinExpr {
@@ -417,7 +398,7 @@ pub(crate) fn resolve_transition_easing_compose(
 }
 
 pub(crate) fn node_transition_duration_expr(
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     ctx: &EmitCtx<'_>,
     env: &HashMap<&str, ValueType>,
 ) -> Option<KotlinExpr> {
@@ -436,9 +417,11 @@ pub(crate) fn node_transition_duration_expr(
                 Some(KotlinExpr::LitInt((f.round() as i64).max(1)))
             }
             PropValue::Expr { expr, .. } => emit_expr(expr, env, None, ctx).ok().map(|code| {
-                code.grouped()
-                    .method("toInt", vec![])
-                    .method("coerceAtLeast", vec![(None, KotlinExpr::LitInt(0))])
+                KotlinExpr::call(
+                    "RefinelRuntime.clampLongToInt32",
+                    vec![(None, code.grouped())],
+                )
+                .method("coerceAtLeast", vec![(None, KotlinExpr::LitInt(0))])
             }),
             _ => None,
         };
@@ -449,10 +432,14 @@ pub(crate) fn node_transition_duration_expr(
             PropValue::Literal(LiteralValue::Float(f)) => {
                 KotlinExpr::LitInt((f.round() as i64).max(0))
             }
-            PropValue::Expr { expr, .. } => emit_expr(expr, env, None, ctx)?
-                .grouped()
-                .method("toInt", vec![])
-                .method("coerceAtLeast", vec![(None, KotlinExpr::LitInt(0))]),
+            PropValue::Expr { expr, .. } => KotlinExpr::call(
+                "RefinelRuntime.clampLongToInt32",
+                vec![(
+                    None,
+                    emit_expr(expr, env, Some(&ValueType::Int), ctx)?.grouped(),
+                )],
+            )
+            .method("coerceAtLeast", vec![(None, KotlinExpr::LitInt(0))]),
             _ => KotlinExpr::LitInt(0),
         })
     };
@@ -615,7 +602,7 @@ pub(crate) fn node_has_active_transition(node: &ViewNode) -> bool {
 pub(crate) fn wrap_animated_prop(
     fn_name: &'static str,
     target_expr: KotlinExpr,
-    node: &ViewNode,
+    node: &CommonStyle<'_>,
     ctx: &EmitCtx<'_>,
     env: &HashMap<&str, ValueType>,
     prop_name: &str,
@@ -650,67 +637,4 @@ pub(crate) fn wrap_animated_prop(
     )
     .member("value")
     .with_deps(deps)
-}
-
-pub(crate) fn collect_screen_overlays<'a>(
-    node: &'a ViewNode,
-    sheets: &mut Vec<&'a ViewNode>,
-    dialogs: &mut Vec<&'a ViewNode>,
-) {
-    match node.kind {
-        ViewKind::Sheet => {
-            sheets.push(node);
-            return;
-        }
-        ViewKind::Dialog => {
-            dialogs.push(node);
-            return;
-        }
-        _ => {}
-    }
-    for child in &node.children {
-        collect_screen_overlays(child, sheets, dialogs);
-    }
-}
-
-pub(crate) fn effective_stack_kind(node: &ViewNode) -> ViewKind {
-    match (node.kind, prop_keyword(node, "direction")) {
-        (ViewKind::VStack | ViewKind::HStack, Some(dir))
-            if dir.eq_ignore_ascii_case("horizontal") =>
-        {
-            ViewKind::HStack
-        }
-        (ViewKind::VStack | ViewKind::HStack, Some(dir))
-            if dir.eq_ignore_ascii_case("vertical") =>
-        {
-            ViewKind::VStack
-        }
-        _ => node.kind,
-    }
-}
-
-pub(crate) fn should_use_lazy_list(
-    node: &ViewNode,
-    ancestor_scroll_v: bool,
-    ancestor_scroll_h: bool,
-) -> Option<ViewKind> {
-    if compose_container_wrap(node) {
-        return None;
-    }
-    if node
-        .children
-        .iter()
-        .any(|c| if_transition_kind(c).is_some())
-    {
-        return None;
-    }
-    let has_direct_for = node.children.iter().any(|c| c.kind == ViewKind::For);
-    if !has_direct_for {
-        return None;
-    }
-    match (effective_stack_kind(node), ScrollAxis::from_node(node)) {
-        (ViewKind::VStack, ScrollAxis::Vertical) if !ancestor_scroll_v => Some(ViewKind::VStack),
-        (ViewKind::HStack, ScrollAxis::Horizontal) if !ancestor_scroll_h => Some(ViewKind::HStack),
-        _ => None,
-    }
 }
